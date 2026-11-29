@@ -50,10 +50,17 @@ impl Rgb {
         let chroma = r.max(g).max(b) - r.min(g).min(b);
         let blend = |lo, hi, t: f32| lo + (hi - lo) * t.clamp(0., 1.);
         let gray = blend(5100., 8800., light / 0.38);
-        let neutral = blend(gray, 95., (light - 0.54) / 0.34);
-        let red = ((r - g.max(b)) * 3.2).clamp(0., 1.);
-        let colorful = blend(3450., 12500., red * (r - g).max(0.) * 2.4);
-        blend(neutral, colorful, (chroma - 0.045) / 0.23)
+        let pale = blend(2400., 95., (light - 0.65) / 0.23);
+        let neutral = blend(gray, pale, (light - 0.46) / 0.18);
+        let loose = blend(690., 340., (light - 0.52) / 0.25);
+        let amber = ((r - g.max(b) - 0.08) / 0.12).clamp(0., 1.)
+            * ((g - b - 0.09) / 0.055).clamp(0., 1.);
+        let dense = ((0.50 - light) / 0.14).clamp(0., 1.);
+        let earth = blend(loose, 6700., amber * dense);
+        let colorful = blend(neutral, earth, (chroma - 0.035) / 0.135);
+        // Reserve the reinforcement range for reds with very little green or blue.
+        let red = (r - g.max(b) - 0.66) / 0.29;
+        blend(colorful, 12500., red)
     }
 }
 
@@ -785,7 +792,20 @@ pub(crate) fn pivot_contact_impulse(
     inverse: Mat3,
     bounce: f32,
 ) -> Vec3 {
-    let response = |impulse| (inverse * arm.cross(impulse)).cross(arm);
+    coupled_contact_impulse(
+        velocity,
+        normal,
+        |impulse| (inverse * arm.cross(impulse)).cross(arm),
+        bounce,
+    )
+}
+
+pub(crate) fn coupled_contact_impulse(
+    velocity: Vec3,
+    normal: Vec3,
+    response: impl Fn(Vec3) -> Vec3,
+    bounce: f32,
+) -> Vec3 {
     let normal_response = response(normal);
     let normal_inverse_mass = normal_response.dot(normal).max(1e-6);
     let normal_impulse = -velocity.dot(normal).min(0.) * (1. + bounce) / normal_inverse_mass;

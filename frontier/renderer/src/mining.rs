@@ -19,6 +19,7 @@ const CHARGE_SECONDS: f32 = 0.70;
 const PICK_REACH: f64 = 2.5;
 const HAND_REACH: f64 = 1.85;
 const STROKE_LIMIT: f32 = 0.62;
+const GRIP_TRAVEL_PER_RADIAN: f32 = 0.25;
 const PATCH_RADIUS: i32 = 2;
 const DIRECTIONS: [IVec3; 6] = [
     IVec3::X,
@@ -74,6 +75,7 @@ pub struct Overlay {
     pub visible: bool,
     pub outline: Option<[[f32; 2]; 4]>,
     pub charge: Option<f32>,
+    cracked: bool,
 }
 
 impl Overlay {
@@ -98,20 +100,36 @@ impl Overlay {
                     rect.top() + (1. - p[1]) * 0.5 * rect.height(),
                 )
             });
-            painter.add(Shape::closed_line(points.to_vec(), Stroke::new(3.5, shade)));
             painter.add(Shape::closed_line(
                 points.to_vec(),
-                Stroke::new(1.5, target),
+                Stroke::new(3.5_f32, shade),
             ));
+            painter.add(Shape::closed_line(
+                points.to_vec(),
+                Stroke::new(1.5_f32, target),
+            ));
+            if self.cracked {
+                let a = points[0].lerp(points[1], 0.36);
+                let b = points[0].lerp(points[3], 0.43);
+                let c = points[1].lerp(points[2], 0.54);
+                let d = points[2].lerp(points[3], 0.33);
+                let crack = vec![a, b.lerp(c, 0.44), b.lerp(c, 0.29).lerp(d, 0.42), d];
+                painter.add(Shape::line(crack.clone(), Stroke::new(2.5_f32, shade)));
+                painter.add(Shape::line(crack, Stroke::new(1.0_f32, target)));
+            }
         }
         for axis in [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y] {
             let segment = [cursor + axis * 3.5, cursor + axis * 7.];
-            painter.line_segment(segment, Stroke::new(3., shade));
-            painter.line_segment(segment, Stroke::new(1.25, bright));
+            painter.line_segment(segment, Stroke::new(3.0_f32, shade));
+            painter.line_segment(segment, Stroke::new(1.25_f32, bright));
         }
         if let Some(charge) = self.charge {
-            painter.circle_stroke(cursor, 14., Stroke::new(3.5, shade));
-            painter.circle_stroke(cursor, 14., Stroke::new(1., bright.gamma_multiply(0.42)));
+            painter.circle_stroke(cursor, 14., Stroke::new(3.5_f32, shade));
+            painter.circle_stroke(
+                cursor,
+                14.,
+                Stroke::new(1.0_f32, bright.gamma_multiply(0.42)),
+            );
             let points = (0..=32)
                 .map(|i| {
                     let angle = std::f32::consts::TAU * charge * i as f32 / 32.;
@@ -120,7 +138,7 @@ impl Overlay {
                 .collect();
             painter.add(Shape::line(
                 points,
-                Stroke::new(2.5, if charge >= 1. { bright } else { target }),
+                Stroke::new(2.5_f32, if charge >= 1. { bright } else { target }),
             ));
         }
     }
@@ -128,7 +146,9 @@ impl Overlay {
 
 struct Pick {
     lattice: Lattice,
-    inverse: Mat3,
+    inertia: Mat3,
+    mass: f32,
+    center_of_mass: Vec3,
 }
 
 impl Pick {
@@ -149,17 +169,37 @@ impl Pick {
                 color: Rgb::RED,
             });
         }
-        let inverse = pickaxe::inertia(voxels.iter().copied().map(Voxel::center));
-        Self {
+        let mut pick = Self {
             lattice: Lattice::new(voxels),
-            inverse,
-        }
+            inertia: Mat3::ZERO,
+            mass: 0.,
+            center_of_mass: Vec3::ZERO,
+        };
+        pick.refresh_inertia();
+        pick
+    }
+
+    fn refresh_inertia(&mut self) {
+        let centers = || {
+            self.lattice
+                .voxels
+                .iter()
+                .flatten()
+                .copied()
+                .map(Voxel::center)
+        };
+        self.inertia = pickaxe::inertia(centers()).inverse();
+        let count = centers().count() as f32;
+        self.center_of_mass = centers().sum::<Vec3>() / count.max(1.);
+        self.mass = count * VOXEL_MASS;
     }
 }
 
 struct Stroke {
     anchor: Cell,
     basis: Quat,
+    swing_axis: Vec3,
+    grip_travel: Vec3,
     motion: Motion,
     power: f32,
     elapsed: f32,
@@ -179,12 +219,16 @@ impl Stroke {
             camera.position + camera.direction().as_dvec3() * 1.35,
             |a| a.point + camera.direction().as_dvec3() * 0.025,
         );
-        let position = aim_point - (basis * Quat::from_rotation_x(0.8) * tip).as_dvec3();
+        // At contact the long beak points along the view and the grip stays
+        // well clear of the face. The tip has forward momentum into the cut.
+        let start_angle = -0.42 - 0.95 * charge;
+        let grip_travel = camera.direction() * GRIP_TRAVEL_PER_RADIAN;
+        let position = aim_point + (start_angle * grip_travel - basis * tip).as_dvec3();
         let anchor = Cell::from_meters(position.to_array());
         let motion = Motion {
             start: Pose {
                 position: (position - center(anchor)).as_vec3(),
-                rotation: basis * Quat::from_rotation_x(-0.12 - 0.83 * charge),
+                rotation: basis * Quat::from_rotation_x(start_angle),
             },
             linear: Vec3::ZERO,
             angular: Vec3::ZERO,
@@ -192,6 +236,8 @@ impl Stroke {
         Self {
             anchor,
             basis,
+            swing_axis: basis * Vec3::X,
+            grip_travel,
             motion,
             power: 0.85 + 2.15 * charge,
             elapsed: 0.,
@@ -199,6 +245,24 @@ impl Stroke {
             solid: HashMap::new(),
             revision,
         }
+    }
+
+    fn grip_velocity(&self, spin: Vec3) -> Vec3 {
+        self.grip_travel * spin.dot(self.swing_axis)
+    }
+
+    fn inertia(&self, pick: &Pick) -> Mat3 {
+        let rotation = self.motion.start.rotation;
+        let axes = Mat3::from_quat(rotation);
+        let cross = (rotation * pick.center_of_mass).cross(self.grip_travel);
+        let outer = |a: Vec3, b: Vec3| Mat3::from_cols(a * b.x, a * b.y, a * b.z);
+        // Kinetic energy includes rotation about the grip, translation of the
+        // grip, and their cross term through the tool's center of mass.
+        axes * pick.inertia * axes.transpose()
+            + pick.mass
+                * (outer(cross, self.swing_axis)
+                    + outer(self.swing_axis, cross)
+                    + self.grip_travel.length_squared() * outer(self.swing_axis, self.swing_axis))
     }
 
     fn collide(&mut self, tool: &Pick, world: &World, dt: f32) -> Option<Contact> {
@@ -587,31 +651,40 @@ impl Mining {
         {
             return false;
         }
-        let axes = Mat3::from_quat(stroke.motion.start.rotation);
-        let inverse = axes * pick.inverse * axes.transpose();
         let acceleration = if stroke.follow.is_some() {
             -stroke.motion.angular * 3.
         } else {
-            let desired = stroke.basis * Quat::from_rotation_x(1.64);
+            let inverse = stroke.inertia(pick).inverse();
+            let desired = stroke.basis * Quat::from_rotation_x(1.25);
             let error = (desired * stroke.motion.start.rotation.conjugate()).to_scaled_axis();
             inverse
                 * (error * (31. * stroke.power) - stroke.motion.angular * 0.35)
                     .clamp_length_max(38. * stroke.power)
         };
         stroke.motion.angular = (stroke.motion.angular + dt * acceleration).clamp_length_max(36.);
+        stroke.motion.linear = stroke.grip_velocity(stroke.motion.angular);
         let Some(hit) = stroke.collide(pick, world, dt) else {
             stroke.motion.start = stroke.motion.at(dt);
             return true;
         };
         stroke.motion.start = stroke.motion.at(hit.time);
         let arm = hit.point - stroke.motion.start.position;
-        let axes = Mat3::from_quat(stroke.motion.start.rotation);
-        let inverse = axes * pick.inverse * axes.transpose();
-        let inertia = inverse.inverse();
+        let inertia = stroke.inertia(pick);
+        let inverse = inertia.inverse();
         let angular_before = stroke.motion.angular;
-        let velocity = angular_before.cross(arm);
-        let impulse = pickaxe::pivot_contact_impulse(velocity, hit.normal, arm, inverse, 0.);
-        let delta = inverse * arm.cross(impulse);
+        // The wrist advances with the swing. Use the same motion for contact
+        // velocity and the impulse returned through the grip.
+        let contact_velocity = |spin: Vec3| spin.cross(arm) + stroke.grip_velocity(spin);
+        let impulse_to_spin =
+            |j: Vec3| inverse * (arm.cross(j) + stroke.swing_axis * stroke.grip_travel.dot(j));
+        let velocity = contact_velocity(angular_before);
+        let impulse = pickaxe::coupled_contact_impulse(
+            velocity,
+            hit.normal,
+            |j| contact_velocity(impulse_to_spin(j)),
+            0.,
+        );
+        let delta = impulse_to_spin(impulse);
         if -velocity.dot(hit.normal) < 0.055 {
             stroke.motion.angular += delta;
             return true;
@@ -625,20 +698,28 @@ impl Mining {
         let local_point = hit.point - ((center(hit.cell) - center(stroke.anchor)).as_vec3());
         self.break_terrain(world, hit.cell, local_point, -impulse, &mut work);
 
+        // A contact that gives way transfers only the impulse associated with
+        // its fracture work and debris motion. A blocked strike takes the full
+        // reaction needed to stop the striking face.
+        let target_held = world.blocking_material(hit.cell).is_blocking();
+        let fraction = |spent: f32| 1. - (1. - spent / available.max(0.001)).clamp(0., 1.).sqrt();
+        let reaction = if target_held {
+            1.
+        } else {
+            fraction(available - work)
+        };
         let pick = self.pick.as_mut().unwrap();
         let rotation = stroke.motion.start.rotation;
         let outcome = pick.lattice.fracture(
             hit.moving,
             rotation.conjugate() * arm,
-            rotation.conjugate() * (impulse / IMPACT_DURATION),
+            rotation.conjugate() * (impulse * reaction / IMPACT_DURATION),
             &mut work,
         );
-        let through = !world.blocking_material(hit.cell).is_blocking()
-            || pick.lattice.voxels[hit.moving].is_none();
+        let through = !target_held || pick.lattice.voxels[hit.moving].is_none();
         let spent = available - work;
         if through {
-            let fraction = 1. - (1. - spent / available.max(0.001)).clamp(0., 1.).sqrt();
-            let next = angular_before + delta * fraction;
+            let next = angular_before + delta * fraction(spent);
             stroke.motion.angular = next
                 * ((before - spent).max(0.) / energy(next).max(0.001))
                     .min(1.)
@@ -648,25 +729,19 @@ impl Mining {
         }
         if !outcome.loose.is_empty() {
             let origin = center(stroke.anchor) + stroke.motion.start.position.as_dvec3();
+            let grip_velocity = stroke.grip_velocity(stroke.motion.angular);
             self.fractures
                 .extend(outcome.loose.into_iter().map(|voxels| {
                     Loose::new(
                         voxels,
                         origin,
                         rotation,
-                        Vec3::ZERO,
+                        grip_velocity,
                         stroke.motion.angular,
                         EDGE,
                     )
                 }));
-            pick.inverse = pickaxe::inertia(
-                pick.lattice
-                    .voxels
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .map(Voxel::center),
-            );
+            pick.refresh_inertia();
         }
         true
     }
@@ -701,17 +776,37 @@ impl Mining {
         }
     }
 
-    pub fn overlay(&self, camera: Camera, aspect: f32, active: bool, now: Instant) -> Overlay {
+    pub fn overlay(
+        &self,
+        world: &World,
+        camera: Camera,
+        aspect: f32,
+        active: bool,
+        now: Instant,
+    ) -> Overlay {
         if !active {
             return Overlay::default();
         }
         let outline = self
             .aim
             .and_then(|aim| face_outline(camera, aspect, aim.hit));
+        let cracked = self.aim.is_some_and(|aim| {
+            let cell = aim.hit.cell;
+            [IVec3::X, IVec3::Y, IVec3::Z].into_iter().any(|axis| {
+                [[cell, offset(cell, axis)], [offset(cell, -axis), cell]]
+                    .into_iter()
+                    .any(|ends| {
+                        self.broken_faces.get(&ends).is_some_and(|&materials| {
+                            ends.map(|at| world.material_without_fluid(at)) == materials
+                        })
+                    })
+            })
+        });
         Overlay {
             visible: true,
             outline,
             charge: self.charge(now),
+            cracked,
         }
     }
 
@@ -825,19 +920,50 @@ mod tests {
         (world, root, camera)
     }
 
+    fn full_swing(mining: &mut Mining, world: &mut World, camera: Camera) {
+        let now = Instant::now();
+        mining.press(now);
+        mining.release(world, camera, now + Duration::from_millis(700));
+        for _ in 0..90 {
+            mining.advance(world, camera, true, 1. / 120.);
+        }
+    }
+
+    #[test]
+    fn base_palette_separates_loose_ground_rock_and_reinforced_red() {
+        let world = World::new(7);
+        let cell = Cell { x: 0, y: 0, z: 0 };
+        let load = |material| pigment(&world, cell, material).strength();
+        let rock = load(Material::Stone);
+        assert!(load(Material::Snow) < load(Material::Sand));
+        assert!(load(Material::Sand) < load(Material::Soil));
+        assert!(load(Material::Soil) < rock * 0.35);
+        assert!(rock < Rgb::RED.strength() * 0.3);
+        assert!(Rgb([191, 55, 31]).strength() < Rgb::RED.strength() * 0.5);
+    }
+
     #[test]
     fn bare_hand_charge_is_capped_and_only_visible_during_the_press() {
         let (mut world, root, camera) = supported_voxel(Material::Snow);
         let mut mining = Mining::new(false);
         let now = Instant::now();
         mining.advance(&mut world, camera, true, 0.);
-        assert!(mining.overlay(camera, 1., true, now).outline.is_some());
-        assert_eq!(mining.overlay(camera, 1., true, now).charge, None);
+        assert!(mining
+            .overlay(&world, camera, 1., true, now)
+            .outline
+            .is_some());
+        assert_eq!(mining.overlay(&world, camera, 1., true, now).charge, None);
         mining.press(now);
         let deadline = now + Duration::from_secs(1);
-        assert_eq!(mining.overlay(camera, 1., true, deadline).charge, Some(1.));
+        assert_eq!(
+            mining.overlay(&world, camera, 1., true, deadline).charge,
+            Some(1.)
+        );
         mining.release(&mut world, camera, deadline);
-        assert_eq!(mining.overlay(camera, 1., true, deadline).charge, None);
+        assert_eq!(
+            mining.overlay(&world, camera, 1., true, deadline).charge,
+            None
+        );
         assert_eq!(world.material(root), Material::Air);
         assert_eq!(
             mining
@@ -867,5 +993,151 @@ mod tests {
             .voxels
             .iter()
             .any(|v| v.color == pigment(&world, root, Material::Snow))));
+    }
+
+    #[test]
+    fn reinforced_pick_excavates_a_solid_bank_with_repeated_swings() {
+        let (mut world, root, mut camera) = supported_voxel(Material::Soil);
+        world.set_batch((-13..=13).flat_map(|x| {
+            (-13..=13).flat_map(move |y| {
+                (0..=18).map(move |z| {
+                    let material = if z < 2 {
+                        Material::Soil
+                    } else {
+                        Material::Stone
+                    };
+                    (offset(root, IVec3::new(x, y, z)), material)
+                })
+            })
+        }));
+        let mut mining = Mining::new(true);
+        let original_pick = mining.pick.as_ref().unwrap().lattice.voxels.len();
+        let mut swings = 0;
+        for _ in 0..4 {
+            for y in [-5, -3, -1, 1, 3, 5] {
+                for x in [-5, -3, -1, 1, 3, 5] {
+                    camera.position = center(offset(root, IVec3::new(x, y, 0))) - DVec3::Z * 1.2;
+                    full_swing(&mut mining, &mut world, camera);
+                    swings += 1;
+                }
+            }
+        }
+        let depth = |x, y| {
+            (0..19)
+                .take_while(|&z| {
+                    !world
+                        .blocking_material(offset(root, IVec3::new(x, y, z)))
+                        .is_blocking()
+                })
+                .count()
+        };
+        let opening = (-4..=4)
+            .flat_map(|x| (-4..=4).map(move |y| (x, y)))
+            .map(|(x, y)| depth(x, y))
+            .min()
+            .unwrap();
+        let peak = (-5..=5)
+            .flat_map(|x| (-5..=5).map(move |y| (x, y)))
+            .map(|(x, y)| depth(x, y))
+            .max()
+            .unwrap();
+        let tool_remaining = mining
+            .pick
+            .as_ref()
+            .unwrap()
+            .lattice
+            .voxels
+            .iter()
+            .flatten()
+            .count();
+        eprintln!("bank: {} detached in {swings} swings, 9×9 opening {opening} cells deep, deepest {peak} cells, tool {tool_remaining}/{original_pick}", mining.mined);
+        assert!(opening >= 2);
+        assert!(peak >= 4);
+        assert!(mining.mined >= 450);
+        assert_eq!(tool_remaining, original_pick);
+        assert_eq!(world.material(offset(root, IVec3::Z * 12)), Material::Stone);
+    }
+
+    #[test]
+    fn reinforced_pick_digs_down_through_seeded_ground() {
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+
+        let terrain = FbmTerrain::new(
+            1601932663,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..FbmParams::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail();
+        let mut world = World::from_fbm_terrain(terrain);
+        let origin = Cell::from_meters([37121., 0., 39342.]);
+        let original = world.clone();
+        let top = |x, z| original.column(x, z).ground_height_cells() - 1;
+        let mut mining = Mining::new(true);
+        let mut camera = Camera {
+            position: DVec3::ZERO,
+            yaw: 0.,
+            pitch: -1.25,
+            roll: 0.,
+            fov_y: 60.,
+            far: 100.,
+        };
+        let original_pick = mining.pick.as_ref().unwrap().lattice.voxels.len();
+        let mut swings = 0;
+        for pass in 0..4 {
+            camera.yaw = pass as f32 * std::f32::consts::FRAC_PI_2;
+            for dx in [-5, -3, -1, 1, 3, 5] {
+                for dz in [-5, -3, -1, 1, 3, 5] {
+                    let x = origin.x + dx;
+                    let z = origin.z + dz;
+                    let target = center(Cell { x, y: top(x, z), z });
+                    camera.position = target - camera.direction().as_dvec3() * 1.7;
+                    full_swing(&mut mining, &mut world, camera);
+                    swings += 1;
+                }
+            }
+        }
+        let depth = |dx, dz| {
+            let x = origin.x + dx;
+            let z = origin.z + dz;
+            let initial_y = top(x, z);
+            (0..=16)
+                .take_while(|&depth| {
+                    !world
+                        .blocking_material(Cell {
+                            x,
+                            y: initial_y - depth,
+                            z,
+                        })
+                        .is_blocking()
+                })
+                .count()
+        };
+        let opening = (-4..=4)
+            .flat_map(|x| (-4..=4).map(move |z| (x, z)))
+            .map(|(x, z)| depth(x, z))
+            .min()
+            .unwrap();
+        let peak = (-6..=6)
+            .flat_map(|x| (-6..=6).map(move |z| (x, z)))
+            .map(|(x, z)| depth(x, z))
+            .max()
+            .unwrap();
+        let remaining = mining
+            .pick
+            .as_ref()
+            .unwrap()
+            .lattice
+            .voxels
+            .iter()
+            .flatten()
+            .count();
+        eprintln!("seeded ground: {} detached in {swings} swings, 9×9 opening {opening} cells deep, deepest {peak} cells, tool {remaining}/{original_pick}", mining.mined);
+        assert!(mining.mined >= 600);
+        assert!(opening >= 2);
+        assert!(peak >= 6);
+        assert_eq!(remaining, original_pick);
     }
 }

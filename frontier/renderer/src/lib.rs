@@ -3155,7 +3155,13 @@ impl Viewer {
         if let Some(mining) = &mut self.mining {
             mining.advance(&mut self.world, self.camera, mining_active, dt);
             if let Some(ui) = &mut self.settings_ui {
-                ui.set_mining_overlay(mining.overlay(self.camera, self.width as f32 / self.height as f32, mining_active, now));
+                ui.set_mining_overlay(mining.overlay(
+                    &self.world,
+                    self.camera,
+                    self.width as f32 / self.height as f32,
+                    mining_active,
+                    now,
+                ));
             }
         }
         let terrain_started = Instant::now();

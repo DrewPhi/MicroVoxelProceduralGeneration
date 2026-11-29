@@ -55,8 +55,12 @@ crosshair appears while you hold the button and fills in 0.7 seconds.
 
 The pick follows a simulated swing and hits the occupied voxels along its
 path. Bare hands use a shorter reach and less impact energy. Both strikes
-use the same color-based bond solver. Natural terrain strength uses its
-base pigment before lighting. Detached pieces land as loose voxels and stay
+use the same color-based bond solver. Sand and soil yield more readily than
+gray rock. Highly saturated red belongs to the reinforcement range, while
+natural terrain strength uses its base pigment before biome shading and
+lighting. A crack on the targeted face means some of its bonds have failed.
+Spread your swings across the opening and approach from different angles to
+clear space for the pick. Detached pieces land as loose voxels and stay
 separate for the session.
 
 ## Voxel pickaxe lab
