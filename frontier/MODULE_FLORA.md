@@ -4,20 +4,25 @@ Shared native vegetation is the default for Eroded terrain with 6.25 cm
 voxels. Use `--module-flora` to select it explicitly when benchmarking.
 Terrain, grass, and woody vegetation use the same radial view distance.
 
-Each 16 m world-space site has a deterministic chance of growing a woody
-plant. Habitat comes from smoothly varying grove density and the exact
-native terrain material and elevation. A site chooses one of 16 seed-grown
-conifer, deciduous, sapling, and shrub archetypes and a quarter turn. The
-archetypes are composed of the engine's woody strokes and foliage clusters.
-Their occupied cells are shared by every instance. Each site keeps its
-archetype at every distance.
+Each 12 m world-space site has a deterministic chance of growing a woody
+plant. Grove density and the canonical root's moisture, temperature, ground
+material and terrain height determine what can grow there. Mature stands can
+include broad-crowned deciduous trees, conifers, riparian alder, and wind-pruned
+trees at the cold fringe. Woody strokes and foliage clusters generate the
+shared voxel archetypes. Each site keeps its archetype at every distance.
 
 The GPU makes root and visibility decisions from the existing terrain
 controls. A projected rectangle schedules rays for a plant. Each ray checks
 a shared atlas of native 4³-cell bricks, skipping empty 16³-cell blocks and
-bricks. Solid terrain hits shorten the rays where applicable. The GPU
+bricks. Occupied envelopes for 32-cell vertical bands reject empty space below
+wide crowns. Solid terrain hits shorten the rays where applicable. The GPU
 retains the shared atlas and recomputes a compact list of visible sites as
 the camera moves.
+
+Dense overlaps use depth-sorted screen tiles. If a tile overflows, the
+bounded subset supplies a first-hit candidate. The remaining rectangles
+can use that hit to reject occluded voxels early, while the complete
+fallback resolves closer hits and preserves instance-order depth ties.
 
 Grass blades and occasional flowers are deterministic native columns in
 the five-cell ground band. The terrain relief atlas includes exact cover
@@ -40,7 +45,27 @@ foliage shadows, temporal foliage filtering, and cross-session edit
 persistence remain outside this launch mode. [Finite renderer and source
 research](EXACT_VEGETATION.md)
 
-## Radeon 760M results
+## Eroded climate update on Radeon 760M
+
+The Ryzen 5 7640U and Radeon 760M ran the old and revised Eroded generators
+in A/B/B/A order using release builds, the native renderer, a 6 km horizon,
+one sample per pixel, and the procedural sky. Runs used the same cameras
+and seeds, with two runs per build and 229 post-warmup frame intervals per
+run. Values below are the median of the two run percentiles, in milliseconds.
+
+| Route | Resolution | GPU p50 old → new | GPU p95 old → new | GPU p99 old → new | Presented p95 old → new |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Foothill flight at 80 m/s, seed 271339879 | 1280×720 | 27.46 → 29.16 | 29.42 → 31.38 | 29.73 → 32.21 | 31.79 → 33.76 |
+| Woodland walk with stops, seed 1601932663 | 1280×720 | 9.02 → 12.27 | 17.60 → 22.76 | 17.83 → 23.23 | 19.64 → 24.79 |
+| Foothill flight at 80 m/s, seed 271339879 | 1920×1080 | 59.31 → 62.04 | 62.32 → 65.18 | 64.06 → 66.66 | 65.29 → 68.28 |
+| Woodland walk with stops, seed 1601932663 | 1920×1080 | 19.64 → 20.38 | 35.71 → 40.69 | 36.25 → 43.19 | 37.61 → 43.73 |
+
+Wider crowns raise the cost of the dense 720p woodland view. Its vegetation
+GPU p95 rose from 6.33 to 9.90 ms. Foothill flight remains dominated by
+ground traversal. Peak process RSS across the two routes increased by
+roughly 57–87 MiB, including the revised generation and stream working set.
+
+## Original Radeon 760M results
 
 Ryzen 5 7640U, Radeon 760M Vulkan with Mesa RADV 25.2.8. All runs used
 release builds, a 6 km radial horizon, native output resolution, and one

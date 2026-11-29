@@ -188,7 +188,10 @@ fn sample_surface(
     let warmth = (f.temperature + 0.00019 * f.ground_height_m.max(0.)).clamp(0., 1.);
     let roughness = match f.biome {
         SeededBiome::Woodland => 0.85,
-        SeededBiome::Mountains => 0.68,
+        SeededBiome::BorealFringe => 0.66,
+        SeededBiome::Mountains | SeededBiome::RockyAlpine => 0.68,
+        SeededBiome::Glacier => 0.14,
+        SeededBiome::ArcticTundra | SeededBiome::PolarDesert => 0.25,
         SeededBiome::Desert => 0.23,
         SeededBiome::Wetland => 0.45,
         SeededBiome::Ocean => 0.06,

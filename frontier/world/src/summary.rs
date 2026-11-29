@@ -363,6 +363,7 @@ fn add_face(a: &mut AppearanceSummary, m: Material, axis: usize, area: f64) {
         Material::Water => 7,
         Material::Sand => 8,
         Material::Snow => 9,
+        Material::Ice => 10,
     };
     a.material_area_m2[i] += area;
     a.normal_area_m2[axis] += area;

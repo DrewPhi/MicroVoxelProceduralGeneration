@@ -14,7 +14,13 @@ pub const GRASS_HEIGHT: i64 = 10;
 pub const HEATH_COLD: i64 = 49;
 pub const WOODLAND_LITTER: i64 = 137;
 const WET_MARGIN: i64 = 42;
-pub const TEMPLATE_COUNT: usize = 29;
+pub const TEMPLATE_COUNT: usize = 31;
+pub const BROADLEAF: usize = 29;
+pub const WIND_PRUNED: usize = 30;
+
+pub fn is_mature_tree(kind: usize) -> bool {
+    kind < 11 || kind == BROADLEAF || kind == WIND_PRUNED
+}
 
 pub fn scale_cues_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -44,11 +50,13 @@ pub fn woody_site(site: [i64; 2], seed: u32) -> Option<([i64; 2], usize, u8)> {
         .map(|[x, z]| i64::from(hash(x, z, seed ^ 0xf7ba_a127) & 255));
     let [a, b, c, d] = groves;
     let grove = ((a * (16 - sx) + b * sx) * (16 - sz) + (c * (16 - sx) + d * sx) * sz) >> 8;
-    let threshold = 19 + (grove * 255 >> 8);
+    // Wide mature crowns compete for open space. Keep the background sparser,
+    // while the upper tail can still form interlocking stands.
+    let threshold = 44 + (grove * 176 >> 8);
     // Amplify the existing world-space grove field around its mean to open
     // clearings between distinct stands, using the same planting sites.
     let threshold = if scale_cues_enabled() {
-        (2 * threshold - 146).clamp(0, 256)
+        (2 * threshold - 132).clamp(0, 256)
     } else {
         threshold
     };
@@ -62,6 +70,22 @@ pub fn woody_site(site: [i64; 2], seed: u32) -> Option<([i64; 2], usize, u8)> {
     let kind = ((h >> 16) & 15) as usize;
     let rotation = ((h >> 20) & 3) as u8;
     Some((root, kind, rotation))
+}
+
+fn woodland_kind(roll: usize, cover: i64, arid: i64, cold: i64, wet: i64) -> usize {
+    if cold >= 47 {
+        if roll < 12 { WIND_PRUNED } else { 12 }
+    } else if wet >= WET_MARGIN && cold < 39 {
+        9 + (roll & 1)
+    } else if cold >= 28 {
+        [1, 2, 3, 3, 1, 2, 3, 11][roll & 7]
+    } else if arid >= 38 {
+        if roll < 10 { 4 + (roll & 1) } else { 12 + (roll & 1) }
+    } else if cover >= WOODLAND_LITTER {
+        [29, 3, 29, 5, 8, 29, 10, 2][roll & 7]
+    } else {
+        roll
+    }
 }
 
 /// One independent understory or rock cluster per site. The weight comes
@@ -104,7 +128,7 @@ fn field_site(terrain: &FbmTerrain, [x, z]: [i64; 2], seed: u32, cell: Cell) -> 
                 return None;
             }
         }
-        Material::Grass if woodland > 108 => match roll {
+        Material::Grass | Material::Soil if woodland > 108 => match roll {
             0..=3 if woodland < 178 || wet_margin >= WET_MARGIN => 21,
             0..=3 => 14,
             4..=6 if woodland < 178 => 11,
@@ -374,6 +398,9 @@ pub fn templates() -> &'static [Arc<PlantModel>; TEMPLATE_COUNT] {
             if i < 11 {
                 return Arc::new(living_flora::mature_canopy(seed, variants[i]));
             }
+            if i == BROADLEAF || i == WIND_PRUNED {
+                return Arc::new(living_flora::habitat_tree(seed, i == WIND_PRUNED));
+            }
             if is_rock(i) {
                 return Arc::new(living_flora::broken_stone(
                     seed,
@@ -422,16 +449,19 @@ fn woody_root(terrain: &FbmTerrain, seed: u32, site: [i64; 2], cell: Cell) -> Op
     if (cell.x - x).abs() > TREE_RADIUS || (cell.z - z).abs() > TREE_RADIUS {
         return None;
     }
-    let (surface, woodland, _, _) = terrain.native_flora_ecology(x, z);
-    if surface.visible_top != surface.ground_top || surface.ground_surface != Material::Grass
+    let (surface, woodland, [arid, cold], wet) = terrain.native_flora_ecology(x, z);
+    let substrate = surface.ground_surface == Material::Grass
+        || (surface.ground_surface == Material::Soil && woodland >= WOODLAND_LITTER);
+    if surface.visible_top != surface.ground_top || !substrate
         || i64::from(hash(x, z, seed ^ 0x3226a851) & 255) >= woodland
     {
         return None;
     }
+    let kind = woodland_kind(kind, woodland, arid, cold, wet);
     if kind == 15 && !log_supported(terrain, [x, z], surface.ground_top, rotation) {
         return None;
     }
-    let embed = if kind < 11 { 4 } else { 0 };
+    let embed = if is_mature_tree(kind) { 4 } else { 0 };
     Some((Cell { x, y: surface.ground_top - embed, z }, kind, rotation))
 }
 
@@ -521,7 +551,7 @@ mod tests {
     fn shared_models_and_grass_fit_their_conservative_bounds() {
         for (kind, model) in templates().iter().enumerate() {
             assert!(!model.voxels.is_empty());
-            let radius = if kind >= 16 || matches!(kind, 1 | 6 | 11 | 14 | 15) { 64 } else { TREE_RADIUS };
+            let radius = if !is_mature_tree(kind) { 64 } else { TREE_RADIUS };
             for v in &model.voxels {
                 assert!(v.cell.x.abs() <= radius && v.cell.z.abs() <= radius, "template {kind}, {:?}", v.cell);
                 assert!(v.cell.y >= 0);

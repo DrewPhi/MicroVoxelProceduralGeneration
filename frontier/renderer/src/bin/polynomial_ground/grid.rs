@@ -61,6 +61,7 @@ impl Lattice {
                             Material::Soil => 2,
                             Material::Sand => 3,
                             Material::Snow => 4,
+                            Material::Ice => 5,
                             _ => 0,
                         };
                         *output = [height, material];

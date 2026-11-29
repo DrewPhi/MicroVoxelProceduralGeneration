@@ -7,6 +7,7 @@ pub mod detail;
 pub const PITCH_CELLS: i64 = 128;
 pub const RELIEF_MAX: i64 = 3;
 pub const DRY_HEAD_DROP: i64 = 12;
+pub const MAX_COVER_DEPTH: u16 = 2047;
 
 pub fn relief_seed(seed: u64) -> u32 {
     (seed ^ (seed >> 32)) as u32
@@ -73,6 +74,7 @@ pub fn relief_weight_from_tag(material: u8, wet: bool) -> i64 {
         m if m == Material::Stone as u8 => RELIEF_FULL,
         m if m == Material::Soil as u8 => 18,
         m if m == Material::Grass as u8 || m == Material::Snow as u8 => 12,
+        m if m == Material::Ice as u8 => 8,
         m if m == Material::Sand as u8 => 5,
         _ => 0,
     }
@@ -154,6 +156,10 @@ pub(crate) fn sample(
     }
     let mut result = corners
         [usize::from(paint[0] >= PITCH_CELLS / 2) + 2 * usize::from(paint[1] >= PITCH_CELLS / 2)];
+    if result.cover_depth > 0 {
+        let depths = corners.map(|c| i64::from(c.cover_depth));
+        result.cover_depth = interpolate(depths, local, PITCH_CELLS).max(1) as u16;
+    }
     result.ground_top = interpolate(corners.map(|c| c.ground_top), local, PITCH_CELLS);
     let carrier = result.ground_top;
     if terrain.lattice_relief_at(origin) {
@@ -174,6 +180,10 @@ pub(crate) fn sample(
             result.ground_top = result.ground_top.min(water - 1);
         }
         result.visible_top = result.ground_top.max(water);
+        if result.visible_top > result.ground_top && result.cover_depth > 0 {
+            result.ground_surface = result.ground_subsurface;
+            result.cover_depth = 0;
+        }
     }
     (result, woodland, climate, wet_margin)
 }
@@ -187,6 +197,7 @@ mod tests {
     #[test]
     fn dry_cliff_cannot_lift_an_ocean_surface() {
         let cliff = TerrainColumn {
+            cover_depth: 0,
             ground_top: 640, visible_top: 640, ground_surface: Material::Stone,
             ground_subsurface: Material::Stone,
         };
@@ -201,6 +212,7 @@ mod tests {
     fn grass_and_sand_reduce_relief_without_changing_rock() {
         use Material::*;
         let base = TerrainColumn {
+            cover_depth: 0,
             ground_top: 64, visible_top: 64, ground_surface: Grass, ground_subsurface: Soil,
         };
         for (material, bound) in [(Grass, 11), (Soil, 16), (Sand, 5), (Snow, 11), (Stone, 55)] {
@@ -217,7 +229,7 @@ mod tests {
     #[test]
     fn native_lattice_covers_negative_coast_and_flattens_runway() {
         let terrain = FbmTerrain::new(
-            7,
+            1074065143,
             FbmParams {
                 recipe: FbmRecipe::Eroded,
                 ..Default::default()
@@ -225,7 +237,7 @@ mod tests {
         )
         .unwrap()
         .with_native_lattice();
-        let coast = [-144 * 16 + 9, 24 * 16 + 9];
+        let coast = [-8430 * 16 + 9, 1628 * 16 + 9];
         let wet = terrain.column_cells(coast[0], coast[1]);
         assert!(wet.visible_top > wet.ground_top);
         assert_eq!(wet.material(wet.visible_top - 1), Material::Water);
@@ -260,5 +272,21 @@ mod tests {
             }
         }
         assert_eq!(terrain.column_cells(coast[0], coast[1]), wet);
+    }
+
+    #[test]
+    fn glacial_ice_column_has_an_editable_thickness_and_a_bed() {
+        let terrain = FbmTerrain::new(1601932663, FbmParams {
+            recipe: FbmRecipe::Eroded,
+            ..Default::default()
+        }).unwrap().with_native_detail();
+        let cell = crate::Cell::from_meters([-40079., 0., -20934.]);
+        let col = terrain.column_cells(cell.x, cell.z);
+        assert_eq!(col.ground_surface, Material::Ice);
+        assert!(col.cover_depth > 16, "glacial ice thickness was {} cells", col.cover_depth);
+        let bed = col.ground_top - i64::from(col.cover_depth);
+        assert_eq!(col.material(bed), Material::Ice);
+        assert_eq!(col.material(bed - 1), col.ground_subsurface);
+        assert_eq!(col.material(col.ground_top), Material::Air);
     }
 }

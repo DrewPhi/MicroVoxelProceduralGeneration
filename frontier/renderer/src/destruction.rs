@@ -238,6 +238,7 @@ pub fn collide(
 fn toughness(material: Material) -> f32 {
     match material {
         Material::Snow => 38_000.,
+        Material::Ice => 180_000.,
         Material::Sand => 108_000.,
         Material::Grass | Material::Soil => 194_000.,
         Material::Wood => 1_800_000.,

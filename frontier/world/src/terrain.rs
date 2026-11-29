@@ -18,6 +18,8 @@ pub struct TerrainColumn {
     pub visible_top: i64,
     pub ground_surface: Material,
     pub ground_subsurface: Material,
+    /// Thickness in native cells of snow or ice above the mineral bed.
+    pub cover_depth: u16,
 }
 impl TerrainColumn {
     pub fn material(self, y: i64) -> Material {
@@ -25,9 +27,9 @@ impl TerrainColumn {
             Material::Air
         } else if y >= self.ground_top {
             Material::Water
-        } else if y == self.ground_top - 1 {
+        } else if y >= self.ground_top - i64::from(self.cover_depth.max(1)) {
             self.ground_surface
-        } else if y >= self.ground_top - 12 {
+        } else if y >= self.ground_top - i64::from(self.cover_depth) - 12 {
             self.ground_subsurface
         } else {
             Material::Stone
@@ -231,12 +233,13 @@ impl FbmTerrain {
                     visible_top: runway.top_cells(),
                     ground_surface: Material::Soil,
                     ground_subsurface: Material::Soil,
+                    cover_depth: 0,
                 }, 0, [0; 2]);
             }
         }
-        let (column, cover) = self.raw_column_and_cover(x, z, self.native_detail);
+        let (column, cover, fields) = self.raw_column_and_cover(x, z, self.native_detail);
         let climate = if self.native_detail && column.visible_top == column.ground_top {
-            self.lattice_pigment_climate([x, z], column.ground_top)
+            fields.map_or([0; 2], Self::lattice_pigment_climate)
         } else {
             [0; 2]
         };
@@ -245,13 +248,10 @@ impl FbmTerrain {
 
     /// Display-only pigmentation follows the same climate and temperature
     /// lapse as the canonical cover rules.
-    fn lattice_pigment_climate(&self, [x, z]: [i64; 2], ground: i64) -> [i64; 2] {
-        let [x, _, z] = Cell { x, y: 0, z }.center_m();
-        let [temperature, moisture] = seeded_world::climate(self.seed, self.params, x, z);
-        let temperature = temperature - 0.00019 * (ground as f64 * voxel_size()).max(0.);
-        let warm_dry = ((0.45 - moisture) / 0.19).clamp(0., 1.)
-            * ((temperature - 0.34) / 0.26).clamp(0., 1.);
-        let cold = ((0.36 - temperature) / 0.18).clamp(0., 1.);
+    fn lattice_pigment_climate(fields: SeededFields) -> [i64; 2] {
+        let warm_dry = ((0.46 - fields.moisture) / 0.23).clamp(0., 1.)
+            * ((fields.temperature - 0.39) / 0.23).clamp(0., 1.);
+        let cold = ((0.418 - fields.temperature - 0.47 * fields.summer_warmth_offset) / 0.19).clamp(0., 1.);
         [warm_dry, cold].map(|v| (v * 127.).round() as i64)
     }
 
@@ -297,12 +297,12 @@ impl FbmTerrain {
     /// source/cache identity. Elevation and material recipes evolve separately.
     pub fn source_version(&self) -> u32 {
         if self.native_lattice_enabled() {
-            return if self.native_detail { 0x1_000e } else { 0x1_000c };
+            return if self.native_detail { 0x1_0010 } else { 0x1_000f };
         }
         match self.params.recipe {
             FbmRecipe::SeededWorld => SEEDED_WORLD_SOURCE_VERSION,
             FbmRecipe::Watershed | FbmRecipe::Landscapes | FbmRecipe::Landforms => 1,
-            FbmRecipe::Eroded => 13,
+            FbmRecipe::Eroded => 16,
             FbmRecipe::Legacy => FBM_SOURCE_VERSION,
             FbmRecipe::Alpine => ALPINE_FBM_SOURCE_VERSION,
             FbmRecipe::Regional | FbmRecipe::RegionalUnwarped => REGIONAL_FBM_SOURCE_VERSION,
@@ -313,7 +313,7 @@ impl FbmTerrain {
             FbmRecipe::SeededWorld => SEEDED_WORLD_APPEARANCE_VERSION,
             FbmRecipe::Watershed => 2,
             FbmRecipe::Landscapes | FbmRecipe::Landforms => 1,
-            FbmRecipe::Eroded => 10,
+            FbmRecipe::Eroded => 11,
             FbmRecipe::Legacy => 0,
             FbmRecipe::Alpine => ALPINE_APPEARANCE_VERSION,
             FbmRecipe::Regional | FbmRecipe::RegionalUnwarped => REGIONAL_APPEARANCE_VERSION,
@@ -717,7 +717,11 @@ impl FbmTerrain {
     }
     /// Sample physical climate and landforms for diagnostics (seeded-world recipe).
     pub fn sample_fields(&self, x: f64, z: f64) -> SeededFields {
-        let mut fields = seeded_world::fields(self.seed, self.params, x, z);
+        let mut fields = if self.params.recipe == FbmRecipe::Eroded {
+            seeded_world::eroded_column(self.seed, self.params, x, z, false).2
+        } else {
+            seeded_world::fields(self.seed, self.params, x, z)
+        };
         if self.native_lattice_enabled() {
             let cell = Cell::from_meters([x, 0., z]);
             let column = self.column_cells(cell.x, cell.z);
@@ -796,7 +800,7 @@ impl FbmTerrain {
             let column = native_lattice::column(self, self.lattice_identity, [x, z]);
             let cover = if sample_cover
                 && column.visible_top == column.ground_top
-                && column.ground_surface == Material::Grass
+                && matches!(column.ground_surface, Material::Grass | Material::Soil)
             {
                 self.raw_column_and_cover(x, z, true).1
             } else {
@@ -804,19 +808,25 @@ impl FbmTerrain {
             };
             (column, cover)
         } else {
-            self.raw_column_and_cover(x, z, sample_cover)
+            let (column, cover, _) = self.raw_column_and_cover(x, z, sample_cover);
+            (column, cover)
         }
     }
 
     fn apply_lattice_fields(fields: &mut SeededFields, column: TerrainColumn) {
         let ground = column.ground_top as f64 * voxel_size();
-        fields.temperature -= 0.00019 * (ground - fields.ground_height_m);
+        fields.temperature -= 0.00019 * (ground.max(0.) - fields.ground_height_m.max(0.));
         fields.ground_height_m = ground;
         fields.water_height_m = (column.visible_top > column.ground_top)
             .then(|| column.visible_top as f64 * voxel_size());
+        if column.ground_surface == Material::Ice {
+            fields.biome = SeededBiome::Glacier;
+        } else if fields.biome == SeededBiome::Glacier {
+            fields.biome = SeededBiome::RockyAlpine;
+        }
     }
 
-    fn raw_column_and_cover(&self, x: i64, z: i64, sample_cover: bool) -> (TerrainColumn, f64) {
+    fn raw_column_and_cover(&self, x: i64, z: i64, sample_cover: bool) -> (TerrainColumn, f64, Option<SeededFields>) {
         let xm = (x as f64 + 0.5) * voxel_size();
         let zm = (z as f64 + 0.5) * voxel_size();
         let weight = self.runway.map_or(0., |r| r.weight([xm, zm]));
@@ -828,13 +838,16 @@ impl FbmTerrain {
                     visible_top: top,
                     ground_surface: Material::Soil,
                     ground_subsurface: Material::Soil,
+                    cover_depth: 0,
                 },
                 0.,
+                None,
             );
         }
         let mut cover = 0.;
+        let mut fields = None;
         let mut column = if self.params.recipe == FbmRecipe::Eroded {
-            let (column, density, _) = seeded_world::eroded_column(
+            let (column, density, site) = seeded_world::eroded_column(
                 self.seed,
                 self.params,
                 xm,
@@ -842,6 +855,7 @@ impl FbmTerrain {
                 sample_cover && weight == 0.,
             );
             cover = density;
+            fields = Some(site);
             column
         } else if sample_cover {
             let f = seeded_world::fields(self.seed, self.params, xm, zm);
@@ -866,6 +880,7 @@ impl FbmTerrain {
                 } else {
                     Material::Soil
                 },
+                cover_depth: 0,
             }
         };
         if weight > 0. {
@@ -873,13 +888,17 @@ impl FbmTerrain {
             let base = column.ground_top as f64;
             let top = self.runway.unwrap().top_cells() as f64;
             column.ground_top = ((top - base).mul_add(weight, base)).floor() as i64;
+            if column.cover_depth > 0 {
+                column.cover_depth = (f64::from(column.cover_depth) * (1. - weight)).floor() as u16;
+                if column.cover_depth == 0 { column.ground_surface = column.ground_subsurface; }
+            }
             column.visible_top = if wet {
                 column.visible_top.max(column.ground_top)
             } else {
                 column.ground_top
             };
         }
-        (column, cover)
+        (column, cover, fields)
     }
     pub fn surface_color(&self, x: f64, z: f64, height: f64) -> [f32; 3] {
         self.surface_material(x, z, height).color()

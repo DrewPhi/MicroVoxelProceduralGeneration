@@ -5,7 +5,8 @@ use std::cell::Cell;
 const TILE: u32 = 32;
 const HEADER: u64 = 4160;
 const MAX_TILES: u32 = 4096;
-const TABLE_BYTES: u64 = 4 * (HEADER + MAX_TILES as u64 * 128);
+const BIN_CAPACITY: u64 = 256;
+const TABLE_BYTES: u64 = 4 * (HEADER + MAX_TILES as u64 * BIN_CAPACITY);
 const RESULT_BYTES: u64 = 12 * crate::native_lattice::MAX_COMPUTE_PIXELS as u64;
 
 pub(super) struct FloraVisibility {
@@ -150,7 +151,7 @@ impl FloraVisibility {
             fallback: graphics("flora_vertex", "flora_scene_tile_fallback"),
             table: storage(
                 "exact plant screen bins",
-                TABLE_BYTES + if masks { 4 * u64::from(MAX_TILES) * 128 } else { 0 },
+                TABLE_BYTES + if masks { 4 * u64::from(MAX_TILES) * BIN_CAPACITY } else { 0 },
                 wgpu::BufferUsages::COPY_DST,
             ),
             dispatch_args: storage(
@@ -294,6 +295,7 @@ impl FloraVisibility {
                     buffer(43, instances),
                     buffer(45, edits),
                     buffer(65, &self.table),
+                    buffer(67, &self.results),
                 ],
                 receiver,
             ),
@@ -353,12 +355,14 @@ impl FloraVisibility {
         normal: (&wgpu::RenderPipeline, &wgpu::BindGroup),
     ) -> bool {
         if let Some(binds) = self.render_binds.as_ref().filter(|_| self.active.get()) {
-            pass.set_pipeline(&self.raster);
-            pass.set_bind_group(0, &binds[0], &[]);
-            pass.draw_indirect(&self.fallback_args, 32);
+            // Overflow candidates draw first. An earlier instance at the
+            // same quantized depth can then win the exact Less-test tie.
             pass.set_pipeline(&self.fallback);
             pass.set_bind_group(0, &binds[1], &[]);
             pass.draw_indirect(&self.fallback_args, 16);
+            pass.set_pipeline(&self.raster);
+            pass.set_bind_group(0, &binds[0], &[]);
+            pass.draw_indirect(&self.fallback_args, 32);
             pass.set_pipeline(normal.0);
             pass.set_bind_group(0, normal.1, &[]);
             pass.draw_indirect(&self.fallback_args, 0);

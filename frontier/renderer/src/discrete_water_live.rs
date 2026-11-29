@@ -637,9 +637,7 @@ impl DiscreteWaterLive {
             y: read(b, &mut p)? as i64,
             z: read(b, &mut p)? as i64,
         };
-        let inventory = Inventory::decode(b.get(p..p + 104).ok_or("Truncated inventory")?)
-            .ok_or("Invalid inventory")?;
-        p += 104;
+        let inventory = Inventory::read_from(b, &mut p).ok_or("Invalid inventory")?;
         let simtime = f64::from_bits(read(b, &mut p)?);
         if !simtime.is_finite() || simtime < 0. {
             return Err("Invalid simulated time".into());

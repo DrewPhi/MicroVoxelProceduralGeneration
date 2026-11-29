@@ -72,7 +72,7 @@ struct NativeView {
     source: [u32; 4],
     horizon_grid: [f32; 4],
     world_eye: [f32; 4],
-    palette: [[f32; 4]; 10],
+    palette: [[f32; 4]; Material::ALL.len()],
     tints: [f32; 4],
 }
 use crate::lod_curve::{LodCurve, TERRAIN_DISTANCES};
@@ -1525,6 +1525,7 @@ impl RollingTerrain {
                 Material::Water,
                 Material::Sand,
                 Material::Snow,
+                Material::Ice,
             ]
             .map(|m| Vec3::from_array(m.color()).extend(1.).to_array()),
             tints: [settings.light_tints.sunlight, settings.light_tints.shadow, 0., 0.],

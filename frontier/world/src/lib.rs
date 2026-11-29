@@ -93,8 +93,13 @@ pub enum Material {
     Water,
     Sand,
     Snow,
+    Ice,
 }
 impl Material {
+    pub const ALL: [Self; 11] = [
+        Self::Air, Self::Grass, Self::Soil, Self::Stone, Self::Wood, Self::Leaf,
+        Self::Flower, Self::Water, Self::Sand, Self::Snow, Self::Ice,
+    ];
     pub fn is_blocking(self) -> bool {
         !matches!(self, Self::Air | Self::Leaf | Self::Flower | Self::Water)
     }
@@ -110,6 +115,7 @@ impl Material {
             Self::Water => [0.035, 0.19, 0.29],
             Self::Sand => [0.62, 0.52, 0.32],
             Self::Snow => [0.88, 0.92, 0.96],
+            Self::Ice => [0.36, 0.63, 0.75],
         }
     }
 }

@@ -696,6 +696,7 @@ fn pack_native_quads_cancelled(
         Material::Water,
         Material::Sand,
         Material::Snow,
+        Material::Ice,
     ];
     // Bound tessellation before allocating: steep native cliffs can expose
     // many more unit faces than their greedy rectangle count suggests.
@@ -1586,6 +1587,7 @@ fn native_profile_entry<const TRACK_EXTREMA: bool>(
                     height: c.visible_top,
                     ground_height: c.ground_top,
                     bands: [c.ground_surface, c.ground_subsurface, Material::Stone],
+                    cover_depth: c.cover_depth,
                 }
             });
             let top = if let Some(c) = water_column {
@@ -1712,34 +1714,25 @@ fn profile_probe_bands(height: i64, neighbor: i64, probe: i64) -> [f32; 3] {
 
 /// Exact immutable source payload shared with native extraction.
 type NativeColumn = column_mesh::SampledColumn;
+const NATIVE_COLUMN_BYTES: usize = 21;
 fn encode_native_column(v: NativeColumn, b: &mut [u8]) {
     b[..8].copy_from_slice(&v.height.to_le_bytes());
     b[8..16].copy_from_slice(&v.ground_height.to_le_bytes());
     for i in 0..3 {
         b[16 + i] = v.bands[i] as u8;
     }
+    b[19..21].copy_from_slice(&v.cover_depth.to_le_bytes());
 }
 fn decode_native_column(b: &[u8]) -> Option<NativeColumn> {
-    if b.len() != 19 {
+    if b.len() != NATIVE_COLUMN_BYTES {
         return None;
     }
-    let material = |v| match v {
-        0 => Some(Material::Air),
-        1 => Some(Material::Grass),
-        2 => Some(Material::Soil),
-        3 => Some(Material::Stone),
-        4 => Some(Material::Wood),
-        5 => Some(Material::Leaf),
-        6 => Some(Material::Flower),
-        7 => Some(Material::Water),
-        8 => Some(Material::Sand),
-        9 => Some(Material::Snow),
-        _ => None,
-    };
+    let material = |v: u8| Material::ALL.get(v as usize).copied();
     Some(NativeColumn {
         height: i64::from_le_bytes(b[..8].try_into().ok()?),
         ground_height: i64::from_le_bytes(b[8..16].try_into().ok()?),
         bands: [material(b[16])?, material(b[17])?, material(b[18])?],
+        cover_depth: u16::from_le_bytes(b[19..21].try_into().ok()?),
     })
 }
 const SOURCE_SHARDS: usize = 32;
@@ -1846,7 +1839,7 @@ impl SharedSourcePages {
                             PageCache::with_cold(
                                 bytes,
                                 crate::source_page_cache::ValueCodec {
-                                    bytes: 19,
+                                    bytes: NATIVE_COLUMN_BYTES,
                                     encode: encode_native_column,
                                     decode: decode_native_column,
                                 },
@@ -5431,6 +5424,7 @@ mod tests {
                     height: x * 31 - z * 17,
                     ground_height: x * 31 - z * 17,
                     bands: [Material::Grass, Material::Soil, Material::Stone],
+                    cover_depth: 0,
                 };
                 dense.insert(p, v);
                 sparse.insert(p, v);
@@ -6423,6 +6417,7 @@ mod tests {
                             height: if x == 2 && z == 1 { 0 } else { 10 },
                             ground_height: if x == 2 && z == 1 { 0 } else { 10 },
                             bands: [Material::Grass, Material::Soil, Material::Stone],
+                            cover_depth: 0,
                         },
                     );
                 }
@@ -7213,9 +7208,10 @@ fn source_column_codec_retains_water_depth_and_new_ground_materials() {
     let column = NativeColumn {
         height: 47,
         ground_height: -81,
-        bands: [Material::Snow, Material::Sand, Material::Stone],
+        bands: [Material::Ice, Material::Sand, Material::Stone],
+        cover_depth: 38,
     };
-    let mut bytes = [0; 19];
+    let mut bytes = [0; NATIVE_COLUMN_BYTES];
     encode_native_column(column, &mut bytes);
     assert_eq!(decode_native_column(&bytes), Some(column));
     assert_eq!(decode_native_column(&bytes[..11]), None);

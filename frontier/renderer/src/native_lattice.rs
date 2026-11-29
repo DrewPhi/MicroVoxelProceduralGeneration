@@ -359,6 +359,8 @@ impl Window {
                         let wet = c.visible_top > c.ground_top;
                         let tag = if wet {
                             pack_head(c.visible_top - c.ground_top)
+                        } else if c.cover_depth > 0 {
+                            i32::from(c.cover_depth) | ((cold as i32) << 15)
                         } else if detailed {
                             woodland as i32 | ((dry as i32) << 8) | ((cold as i32) << 15)
                         } else {
@@ -741,8 +743,8 @@ impl Window {
                 }
                 edges.extend([
                     i64::from(i32::MIN),
-                    base.ground_top - 12,
-                    base.ground_top - 1,
+                    base.ground_top - i64::from(base.cover_depth) - 12,
+                    base.ground_top - i64::from(base.cover_depth.max(1)),
                     base.ground_top,
                     base.visible_top,
                 ]);

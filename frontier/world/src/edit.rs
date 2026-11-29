@@ -3,18 +3,10 @@
 use crate::{voxel_size, Cell, Material, World};
 use std::collections::{BTreeSet, VecDeque};
 
-pub const MATERIALS: [Material; 10] = [
-    Material::Air,
-    Material::Grass,
-    Material::Soil,
-    Material::Stone,
-    Material::Wood,
-    Material::Leaf,
-    Material::Flower,
-    Material::Water,
-    Material::Sand,
-    Material::Snow,
-];
+pub const MATERIALS: [Material; Material::ALL.len()] = Material::ALL;
+const LEGACY_MATERIALS: usize = Material::Ice as usize;
+const LEGACY_INVENTORY_BYTES: usize = (LEGACY_MATERIALS + 3) * 8;
+const EXTRA_COUNT: u64 = 1 << 63;
 #[derive(Clone, Copy, Debug)]
 pub struct HandSettings {
     pub reach_m: f64,
@@ -48,7 +40,7 @@ impl HandSettings {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Inventory {
-    pub counts: [u64; 10],
+    pub counts: [u64; Material::ALL.len()],
     pub capacity: u64,
     pub selected: Material,
     pub sequence: u64,
@@ -56,7 +48,7 @@ pub struct Inventory {
 impl Default for Inventory {
     fn default() -> Self {
         Self {
-            counts: [0; 10],
+            counts: [0; Material::ALL.len()],
             capacity: 64,
             selected: Material::Stone,
             sequence: 0,
@@ -78,6 +70,7 @@ impl Inventory {
             Material::Wood,
             Material::Sand,
             Material::Snow,
+            Material::Ice,
         ];
         if let Some(&m) = solids.get(slot) {
             self.selected = m;
@@ -85,28 +78,47 @@ impl Inventory {
     }
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Vec::new();
+        let ice = self.counts[Material::Ice as usize];
+        let flag = if ice == 0 { 0 } else { EXTRA_COUNT };
         for v in self
             .counts
             .into_iter()
-            .chain([self.capacity, self.selected as u64, self.sequence])
+            .take(LEGACY_MATERIALS)
+            .chain([self.capacity | flag, self.selected as u64, self.sequence])
         {
             b.extend(v.to_le_bytes());
+        }
+        if ice != 0 {
+            b.extend(ice.to_le_bytes());
         }
         b
     }
     pub fn decode(b: &[u8]) -> Option<Self> {
-        if b.len() != 13 * 8 {
-            return None;
-        }
-        let values: Vec<_> = b
-            .chunks_exact(8)
-            .map(|x| u64::from_le_bytes(x.try_into().unwrap()))
-            .collect();
-        let counts: [u64; 10] = values[..10].try_into().ok()?;
-        let selected = *MATERIALS.get(usize::try_from(values[11]).ok()?)?;
+        let mut offset = 0;
+        let inventory = Self::read_from(b, &mut offset)?;
+        (offset == b.len()).then_some(inventory)
+    }
+
+    pub fn read_from(b: &[u8], offset: &mut usize) -> Option<Self> {
+        let end = offset.checked_add(LEGACY_INVENTORY_BYTES)?;
+        let header = b.get(*offset..end)?;
+        let values: [u64; LEGACY_MATERIALS + 3] = std::array::from_fn(|i| {
+            u64::from_le_bytes(header[i * 8..(i + 1) * 8].try_into().unwrap())
+        });
+        let mut counts = [0; Material::ALL.len()];
+        counts[..LEGACY_MATERIALS].copy_from_slice(&values[..LEGACY_MATERIALS]);
+        let capacity = values[LEGACY_MATERIALS] & !EXTRA_COUNT;
+        let next = if values[LEGACY_MATERIALS] & EXTRA_COUNT != 0 {
+            let extra = end.checked_add(8)?;
+            counts[Material::Ice as usize] = u64::from_le_bytes(b.get(end..extra)?.try_into().ok()?);
+            extra
+        } else {
+            end
+        };
+        let selected = *MATERIALS.get(usize::try_from(values[LEGACY_MATERIALS + 1]).ok()?)?;
         let total = counts.iter().try_fold(0u64, |sum, x| sum.checked_add(*x))?;
-        if total > values[10]
-            || values[10] > 1_048_576
+        if total > capacity
+            || capacity > 1_048_576
             || !selected.is_blocking()
             || MATERIALS
                 .iter()
@@ -115,11 +127,12 @@ impl Inventory {
         {
             return None;
         }
+        *offset = next;
         Some(Self {
             counts,
-            capacity: values[10],
+            capacity,
             selected,
-            sequence: values[12],
+            sequence: values[LEGACY_MATERIALS + 2],
         })
     }
 }
@@ -312,6 +325,23 @@ mod tests {
             .unwrap();
         assert_eq!(world.material(a), Material::Soil);
         assert_eq!(inventory.total(), 1);
+    }
+
+    #[test]
+    fn inventory_extends_legacy_payload_only_for_ice_counts() {
+        let mut inventory = Inventory::default();
+        assert_eq!(inventory.encode().len(), LEGACY_INVENTORY_BYTES);
+        inventory.selected = Material::Ice;
+        inventory.counts[Material::Ice as usize] = 12;
+        let mut checkpoint = inventory.encode();
+        let end = checkpoint.len();
+        assert_eq!(end, LEGACY_INVENTORY_BYTES + 8);
+        checkpoint.extend([7, 5]);
+        let mut offset = 0;
+        assert_eq!(Inventory::read_from(&checkpoint, &mut offset), Some(inventory));
+        assert_eq!(offset, end);
+        assert_eq!(&checkpoint[offset..], &[7, 5]);
+        assert!(Inventory::decode(&checkpoint[..end - 1]).is_none());
     }
     #[test]
     fn underwater_solid_ray_has_two_metre_reach_and_nearest_solid_occlusion() {

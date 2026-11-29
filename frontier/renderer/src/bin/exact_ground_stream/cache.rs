@@ -62,6 +62,7 @@ pub fn encode_material(material: Material) -> i32 {
         Material::Soil => 2,
         Material::Sand => 3,
         Material::Snow => 4,
+        Material::Ice => 5,
         _ => 0,
     }
 }
@@ -71,6 +72,7 @@ pub fn albedo(id: u32) -> [f32; 3] {
         2 => Material::Soil,
         3 => Material::Sand,
         4 => Material::Snow,
+        5 => Material::Ice,
         _ => Material::Stone,
     }
     .color()

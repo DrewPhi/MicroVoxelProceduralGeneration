@@ -194,12 +194,17 @@ fn lattice_material_corner(local:vec2i,world:vec2i,materials:vec4u)->u32 {
     return u32(paint.x>=64)+2u*u32(paint.y>=64);
 }
 
+fn lattice_cover_depths(tags:vec4i,materials:vec4u)->vec4i {
+    return select(vec4i(0),tags&vec4i(2047),(materials>=vec4u(9u)) & ((tags&vec4i(1<<30))==vec4i(0)));
+}
+
 fn lattice_relief_weights(tags:vec4i)->vec4i {
     let material=(tags>>vec4u(22u))&vec4i(15);
     var weight=select(vec4i(0),vec4i(12),(material==vec4i(1)) | (material==vec4i(9)));
     weight=select(weight,vec4i(18),material==vec4i(2));
     weight=select(weight,vec4i(64),material==vec4i(3));
     weight=select(weight,vec4i(5),material==vec4i(8));
+    weight=select(weight,vec4i(8),material==vec4i(10));
     return select(weight,vec4i(0),(tags&vec4i(1<<30))!=vec4i(0));
 }
 
@@ -232,8 +237,25 @@ fn lattice_woody_candidate(site:vec2i,hash:u32,seed:u32)->bool {
     let c=i32(flora_hash(p+vec2i(0,1),salt)&255u);
     let d=i32(flora_hash(p+1,salt)&255u);
     let grove=((a*(16-f.x)+b*f.x)*(16-f.y)+(c*(16-f.x)+d*f.x)*f.y)>>8;
-    let threshold=19+((grove*255)>>8);
-    return (hash>>24u)<u32(select(threshold,clamp(2*threshold-146,0,256),SCALE_CUE_FLORA));
+    let threshold=44+((grove*176)>>8);
+    return (hash>>24u)<u32(select(threshold,clamp(2*threshold-132,0,256),SCALE_CUE_FLORA));
+}
+
+fn lattice_mature_tree(kind:u32)->bool {return kind<11u || kind==29u || kind==30u;}
+fn lattice_woodland_soil(habitat:vec4i)->bool {
+    return habitat.y==1 || (habitat.y==2 && habitat.z>=WOODLAND_LITTER);
+}
+
+fn lattice_woodland_kind(roll:u32,habitat:vec4i)->u32 {
+    let arid=habitat.w&127;
+    let cold=(habitat.w>>7)&127;
+    let wet=(habitat.w>>14)&255;
+    if cold>=47 {return select(12u,30u,roll<12u);}
+    if wet>=42 && cold<39 {return 9u+(roll&1u);}
+    if cold>=28 {return array<u32,8>(1u,2u,3u,3u,1u,2u,3u,11u)[roll&7u];}
+    if arid>=38 {return select(12u,4u,roll<10u)+(roll&1u);}
+    if habitat.z>=WOODLAND_LITTER {return array<u32,8>(29u,3u,29u,5u,8u,29u,10u,2u)[roll&7u];}
+    return roll;
 }
 
 // Exact root height and dry/grass admission from the same controls used for
@@ -254,10 +276,10 @@ fn lattice_woody_root(root:vec2i) -> vec4i {
     let materials=vec4u((tags>>vec4u(22u))&vec4i(15));
     let corner=lattice_material_corner(local,root,materials);
     let dry=(tags&vec4i(1<<30))==vec4i(0);
-    let ecology=select(vec4i(0),tags,dry);
+    let ecology=select(vec4i(0),tags,dry & (materials<vec4u(9u)));
     let suitability=lattice_small(ecology&vec4i(255),local);
     let arid=lattice_small((ecology>>vec4u(8u))&vec4i(127),local);
-    let cold=lattice_small((ecology>>vec4u(15u))&vec4i(127),local);
+    let cold=lattice_small((select(vec4i(0),tags,dry)>>vec4u(15u))&vec4i(127),local);
 
     let heights=lattice_control_heights(vec4i(a.x,b.x,c.x,d.x));
     let carrier=lattice_interpolate(heights,local);
@@ -286,15 +308,16 @@ fn lattice_canopy_cover(location:vec2f,softness:f32)->f32 {
     for(var i=0i;i<4;i+=1) {
         let cell=site+vec2i(i&1,i>>1u);
         let key=flora_hash(cell,seed^0x7e013e59u);
-        let kind=(key>>16u)&15u;
-        if kind>=11u {continue;}
+        let roll=(key>>16u)&15u;
         let root=lattice_woody_position(cell,key);
         let delta=(local-vec2f(root-world)-.5)*.0625;
         let radius=length(delta);
         if radius>6.7 || !lattice_woody_candidate(cell,key,seed) {continue;}
         let column=lattice_woody_root(root);
-        if column.y!=1 || (flora_hash(root,seed^0x3226a851u)&255u)>=u32(column.z) {continue;}
-        let scale=select(4.3,6.7,kind==3u || kind==5u || kind==8u || kind==10u);
+        if !lattice_woodland_soil(column) || (flora_hash(root,seed^0x3226a851u)&255u)>=u32(column.z) {continue;}
+        let kind=lattice_woodland_kind(roll,column);
+        if !lattice_mature_tree(kind) {continue;}
+        let scale=select(4.3,6.7,kind==3u || kind==5u || kind==8u || kind==10u || kind==29u);
         let inside=scale*softness;
         let crown=(1.-smoothstep(inside,scale,radius));
         cover=1.-(1.-cover)*(1.-crown);
@@ -892,7 +915,8 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
                             water=height-ground;
                         }
                     }
-                    let bed=materials[corner];
+                    let raw_material=materials[corner];
+                    let bed=select(raw_material,subsurface[corner],water>0. && raw_material>=9u);
                     if water>0. {grass_code=0u;}
                     height+=f32(grass_code&15u)*.0625;
                     var distance=-1.;
@@ -1362,7 +1386,29 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
         let b=lattice_controls[index+1];
         let c=lattice_controls[index+side];
         let d=lattice_controls[index+side+1];
-        let h=vec4f(lattice_control_heights(vec4i(a.x,b.x,c.x,d.x)))*.0625;
+        let heights=lattice_control_heights(vec4i(a.x,b.x,c.x,d.x));
+        let h=vec4f(heights)*.0625;
+        let tags=vec4i(a.y,b.y,c.y,d.y);
+        let materials=vec4u((tags>>vec4u(22u))&vec4i(15));
+        if hit.bed>=9u && hit.material!=7u && hit.face!=0u {
+            // The tracer only needs the upper surface. Resolve the buried
+            // boundary against the exact cell after the first hit is known.
+            let local=local_cell&vec2i(127);
+            var top=lattice_interpolate(heights,local);
+            if a.y<0 {
+                if LATTICE_DETAIL {
+                    let delta=lattice_detail_top(u32(a.x)>>24u,local,0u);
+                    top+=lattice_relief_scale(delta,lattice_small(lattice_relief_weights(tags),local));
+                } else {
+                    top=i32(lattice_exact_height(heights,local,voxel.xz,INF,-INF,true)*16.);
+                }
+            }
+            let depth=max(1,lattice_small(lattice_cover_depths(tags,materials),local));
+            let corner=lattice_material_corner(local,voxel.xz,materials);
+            let substrate=u32((tags[corner]>>26u)&15);
+            let base=top-depth;
+            hit.material=select(select(substrate,hit.bed,voxel.y>=base),3u,voxel.y<base-12);
+        }
         var gradient=lattice_lighting_gradient(column,position,h,side);
         if LATTICE_DETAIL {
             let carrier=normalize(vec3f(-gradient.x,1.,-gradient.y));
@@ -1372,21 +1418,19 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
             }
             let passband=1.-smoothstep(.24,1.45,detail_footprint);
             if passband>0. {
-                let tags=vec4i(a.y,b.y,c.y,d.y);
                 let cell=clamp(vec2i(position*128.),vec2i(0),vec2i(127));
                 let weight=f32(lattice_small(lattice_relief_weights(tags),cell))/64.;
                 gradient+=weight*passband*lattice_detail_normal_gradient(position_m,3u,column,a);
             }
         }
         slope=normalize(vec3f(-gradient.x,1.,-gradient.y));
-        let materials=vec4u((vec4i(a.y,b.y,c.y,d.y)>>vec4u(22u))&vec4i(15));
         pigment=mix(mix(native_view.palette[materials.x].rgb,native_view.palette[materials.y].rgb,position.x),
                     mix(native_view.palette[materials.z].rgb,native_view.palette[materials.w].rgb,position.x),position.y);
         if LATTICE_DETAIL {
-            let tags=vec4i(a.y,b.y,c.y,d.y);
             let dry=(tags&vec4i(1<<30))==vec4i(0);
             let warmth=f32(1.)/127.;
-            let arid=vec4f(select(vec4i(0),(tags>>vec4u(8u))&vec4i(127),dry));
+            let ordinary=dry & (materials<vec4u(9u));
+            let arid=vec4f(select(vec4i(0),(tags>>vec4u(8u))&vec4i(127),ordinary));
             let cold=vec4f(select(vec4i(0),(tags>>vec4u(15u))&vec4i(127),dry));
             let weights=vec4f((1.-position.x)*(1.-position.y),position.x*(1.-position.y),
                 (1.-position.x)*position.y,position.x*position.y);
@@ -1394,7 +1438,7 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
             // over the dry samples so a pond does not tint its bank green.
             let land_weight=dot(vec4f(select(vec4i(0),vec4i(1),dry)),weights);
             climate=vec2f(dot(arid,weights),dot(cold,weights))*warmth/max(.20,land_weight);
-            woodland=dot(vec4f(select(vec4i(0),tags&vec4i(255),dry)),weights)/255.;
+            woodland=dot(vec4f(select(vec4i(0),tags&vec4i(255),ordinary)),weights)/255.;
             bank=1.-land_weight;
             snow_cover=dot(vec4f(select(vec4i(0),vec4i(1),materials==vec4u(9u))),weights);
         }
@@ -1497,6 +1541,14 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
         } else if hit.material==9u {
             let snow_depth=smoothstep(.08,.79,snow_cover)*(.92+.17*low_grain);
             albedo=mix(pigment,snow_tint,clamp(snow_depth,0.,1.));
+        } else if hit.material==10u {
+            let seam=abs(fract(material_center.y*.117+low_grain*.36)-.5);
+            let split=smoothstep(.31,.49,seam)*(.48+.52*max(grain,0.));
+            let firn=vec3f(.65,.69,.72)*(.89+.17*low_grain);
+            let exposed=vec3f(.34,.45,.52)*(.90+.16*grain);
+            let rockfall=smoothstep(.44,.73,relief_grain+.45*low_grain);
+            let fissure=max(split,smoothstep(.42,.78,1.-slope.y)*.62);
+            albedo=mix(mix(firn,exposed,fissure),vec3f(.32,.33,.32),rockfall*.70);
         } else {
             if tundra>0. {
                 let community=.5+f32(flora_community(voxel.xz,u32(lattice_view.origin.z)))/255.;

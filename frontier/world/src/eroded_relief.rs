@@ -221,7 +221,7 @@ pub(super) fn province_relief(
 pub(crate) const ESCARPMENT_RANGE: [f64; 2] = [-22., 105.];
 
 pub(super) fn escarpment_and_sand(
-    seed: u64, x: f64, z: f64, base: f64, uplift: f64, rain: f64,
+    seed: u64, x: f64, z: f64, base: f64, uplift: f64, rain: f64, dune_warmth: f64,
 ) -> [f64; 4] {
     let dry = smooth((-rain - 0.13) / 0.25);
     let coast = smooth((base + 0.75) / 1.5) * (1. - smooth((base - 38.) / 72.));
@@ -257,7 +257,8 @@ pub(super) fn escarpment_and_sand(
     let spread = 0.38 + 0.48 * apron;
     let step = 56. * lower + 9. * (middle * (1. - spread) + foot * spread) + 31. * upper - 12.;
     let rubble = dry_land * foot * (1. - lower) * (0.57 + 0.43 * apron);
-    let basin = (1. - smooth((bed + 0.36) / 0.24)) * (1. - smooth((uplift - 0.34) / 0.34));
+    let basin = dune_warmth * (1. - smooth((bed + 0.36) / 0.24))
+        * (1. - smooth((uplift - 0.34) / 0.34));
     let dune = if basin > 0. {
         let spacing = noise(u / 1250., v / 480., seed ^ 0x51c3);
         let drift = noise(u / 1700., v / 1040., seed ^ 0x51c4);

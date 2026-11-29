@@ -6,6 +6,7 @@ use wgpu::util::DeviceExt;
 const BRICK: i64 = 4;
 const TILE: i64 = 16;
 const HEADER: usize = 16;
+const SLAB_HEIGHT: i64 = 32;
 // Tile and brick pointers each pack a 24-bit address and eight child occupancy bits.
 const TILE_ADDRESS_BITS: u32 = 24;
 const TILE_ADDRESS_MASK: u32 = (1 << TILE_ADDRESS_BITS) - 1;
@@ -36,6 +37,25 @@ fn atlas() -> Vec<u32> {
         let lo = min.map(|p| p.div_euclid(TILE) * TILE);
         let dims = std::array::from_fn(|i| (max[i] - lo[i] + TILE - 1) as usize / TILE as usize);
         let index = kind * HEADER;
+        let slabs = data.len();
+        let slab_count = ((max[1] - lo[1]) as usize).div_ceil(SLAB_HEIGHT as usize);
+        let mut envelopes = vec![[i64::MAX, i64::MAX, i64::MIN, i64::MIN]; slab_count];
+        for voxel in &tree.voxels {
+            let [x, y, z] = [voxel.cell.x, voxel.cell.y, voxel.cell.z];
+            let slab = &mut envelopes[((y - lo[1]) / SLAB_HEIGHT) as usize];
+            slab[0] = slab[0].min(x);
+            slab[1] = slab[1].min(z);
+            slab[2] = slab[2].max(x + 1);
+            slab[3] = slab[3].max(z + 1);
+        }
+        let pack = |x: i64, z: i64| (x as u32 & 65535) | ((z as u32 & 65535) << 16);
+        for [x0, z0, x1, z1] in envelopes {
+            if x0 <= x1 {
+                data.extend([pack(x0, z0), pack(x1, z1)]);
+            } else {
+                data.extend([0x7fff7fff, 0]);
+            }
+        }
         let tiles = data.len();
         data[index..index + HEADER].copy_from_slice(&[
             lo[0] as u32,
@@ -45,7 +65,7 @@ fn atlas() -> Vec<u32> {
             dims[0] as u32,
             dims[1] as u32,
             dims[2] as u32,
-            0,
+            slabs as u32,
             min[0] as u32,
             min[1] as u32,
             min[2] as u32,
@@ -743,7 +763,19 @@ mod tests {
     fn brick_occupancy_bits_match_every_native_material() {
         let data = atlas();
         let mut partial = 0;
-        for header in data[..HEADER * module_flora::TEMPLATE_COUNT].chunks_exact(HEADER) {
+        for (header, model) in data[..HEADER * module_flora::TEMPLATE_COUNT]
+            .chunks_exact(HEADER).zip(module_flora::templates())
+        {
+            let unpack_xz = |packed: u32| [i64::from(packed as i16), i64::from((packed >> 16) as i16)];
+            let base_y = i64::from(header[1] as i32);
+            for voxel in &model.voxels {
+                let slab = ((voxel.cell.y - base_y) / SLAB_HEIGHT) as usize;
+                let entry = header[7] as usize + 2 * slab;
+                let lo = unpack_xz(data[entry]);
+                let hi = unpack_xz(data[entry + 1]);
+                assert!((lo[0]..hi[0]).contains(&voxel.cell.x));
+                assert!((lo[1]..hi[1]).contains(&voxel.cell.z));
+            }
             let tiles = header[3] as usize;
             let count = header[4..7].iter().map(|&n| n as usize).product::<usize>();
             for tile in data[tiles..tiles + count].iter().copied().filter(|&p| p != 0) {

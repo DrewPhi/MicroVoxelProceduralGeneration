@@ -38,6 +38,7 @@ impl Packed {
             Material::Water,
             Material::Sand,
             Material::Snow,
+            Material::Ice,
         ];
         // Validate the complete tile before allocating or discarding exact data.
         // Custom normals and non-palette colors retain mode1 losslessly.
@@ -260,7 +261,8 @@ mod tests {
                         Material::Water,
                         Material::Sand,
                         Material::Snow,
-                    ][i % 9]
+                        Material::Ice,
+                    ][i % 10]
                         .color(),
                     profile_index: i as u32,
                 })
@@ -279,6 +281,7 @@ mod tests {
             Material::Water,
             Material::Sand,
             Material::Snow,
+            Material::Ice,
         ];
         for (original, triangle) in input.iter().zip(packed.derived.as_ref().unwrap()) {
             assert_eq!(

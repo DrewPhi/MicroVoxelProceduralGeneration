@@ -11,7 +11,7 @@ struct NativeView {
     source: vec4u,
     horizon_grid: vec4f,
     world_eye: vec4f,
-    palette: array<vec4f, 10>,
+    palette: array<vec4f, 11>,
     tints: vec4f, // sunlight and shadow chroma strengths
 }
 @group(ROLLING_WATER_GROUP) @binding(9) var<uniform> native_view: NativeView;

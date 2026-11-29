@@ -2638,6 +2638,7 @@ mod tests {
             Material::Water,
             Material::Sand,
             Material::Snow,
+            Material::Ice,
         ]
         .into_iter()
         .enumerate()

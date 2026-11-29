@@ -72,6 +72,10 @@ The native height agreed with the CPU for every query in that batch.
 The shader evaluates heights and performs no ray intersection in this
 test. The GPU's Vulkan adapter reports native FP64, int64 and ray queries.
 
+Those numbers describe the archived canonical source. The standalone WGSL
+kernel predates the current CPU-generated regional climate, snow and glacier
+layers. Its error report measures divergence when run against current Eroded.
+
 With the original exact streaming renderer, the 720p open view completed
 in 159.55 s with no pending pixels. After warm-up, stationary visibility
 alone took about 48 ms. The fixed-generator experiment exercises a

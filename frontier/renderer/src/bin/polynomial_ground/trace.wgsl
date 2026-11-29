@@ -149,8 +149,8 @@ fn miss(distance:f32) -> Hit {
 
 fn albedo(packed:i32) -> vec3f {
     let palette=array(vec3f(.25,.25,.24),vec3f(.15,.29,.079),
-        vec3f(.29,.19,.098),vec3f(.47,.37,.21),vec3f(.82,.88,.93));
-    return palette[min(u32(packed)&15u,4u)];
+        vec3f(.29,.19,.098),vec3f(.47,.37,.21),vec3f(.82,.88,.93),vec3f(.42,.62,.72));
+    return palette[min(u32(packed)&15u,5u)];
 }
 
 fn lit_color(packed:i32) -> vec3f {

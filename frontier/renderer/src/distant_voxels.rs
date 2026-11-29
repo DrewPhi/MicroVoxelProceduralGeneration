@@ -828,7 +828,7 @@ fn seam_spans(
     .filter(|(span, _, _)| !span.is_empty())
 }
 
-pub(crate) const TERRAIN_PALETTE: [Material; 10] = [
+pub(crate) const TERRAIN_PALETTE: [Material; Material::ALL.len()] = [
     Material::Air,
     Material::Grass,
     Material::Soil,
@@ -839,6 +839,7 @@ pub(crate) const TERRAIN_PALETTE: [Material; 10] = [
     Material::Water,
     Material::Sand,
     Material::Snow,
+    Material::Ice,
 ];
 
 /// Use the existing instanced axis-face layout, without re-tessellating coarse
@@ -1061,6 +1062,7 @@ mod tests {
     #[test]
     fn seed_appearance_tracks_visible_water_and_directional_ground() {
         let center = NativeColumn {
+            cover_depth: 0,
             height: 12,
             ground_height: 8,
             bands: [Material::Grass, Material::Soil, Material::Stone],

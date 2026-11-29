@@ -1,17 +1,18 @@
 // Sort conservative plant projections per screen tile and trace the original voxel modules.
 const FLORA_BIN_EDGE=32u;
-const FLORA_BIN_SMALL=96u;
+const FLORA_BIN_SMALL=224u;
 const FLORA_BIN_LARGE=32u;
-const FLORA_BIN_MAX=128u;
+const FLORA_BIN_MAX=256u;
 const FLORA_BIN_LARGE_COUNT=4096u;
 const FLORA_BIN_OVERFLOW=4131u;
 const FLORA_BIN_ACCUMULATED=4132u;
 const FLORA_BIN_MODE=4133u;
 override FLORA_OVERDRAW_GATE:u32=0u;
 override FLORA_BIN_MASKS:bool=false;
-const FLORA_MASK_BASE=4160u+4096u*128u;
+const FLORA_MASK_BASE=4160u+4096u*FLORA_BIN_MAX;
 const FLORA_BIN_BASE=4160u;
 const FLORA_BIN_INVALID=0xffffffffu;
+const FLORA_CAN_OVERFLOW=0x80000000u;
 @group(0) @binding(64) var<storage,read_write> flora_bins:array<atomic<u32>>;
 @group(0) @binding(65) var<storage,read> flora_published_bins:array<u32>;
 struct FloraTileHit { distance:u32, instance_and_face:u32, cell:u32 }
@@ -118,8 +119,8 @@ fn flora_bin_scatter(@builtin(global_invocation_id) id:vec3u) {
 }
 
 var<workgroup> flora_wg_counts:vec2u;
-var<workgroup> flora_wg_ids:array<u32,128>;
-var<workgroup> flora_wg_depths:array<u32,128>;
+var<workgroup> flora_wg_ids:array<u32,256>;
+var<workgroup> flora_wg_depths:array<u32,256>;
 var<workgroup> flora_subtile_roofs:array<f32,16>;
 
 fn flora_candidate_mask(instance:FloraInstance, bin:vec2u)->u32 {
@@ -153,16 +154,15 @@ fn flora_bin_sort(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_i
         flora_wg_counts=vec2u(atomicLoad(&flora_bins[bin]),atomicLoad(&flora_bins[FLORA_BIN_LARGE_COUNT]));
     }
     let counts=workgroupUniformLoad(&flora_wg_counts);
-    let small=counts.x;
-    let large=counts.y;
-    if small>FLORA_BIN_SMALL || large>FLORA_BIN_LARGE {
-        if lane==0u {atomicStore(&flora_bins[bin],FLORA_BIN_MAX+1u);}
-        return;
-    }
+    let small=min(counts.x,FLORA_BIN_SMALL);
+    let large=min(counts.y,FLORA_BIN_LARGE);
+    let overflow=counts.x>small || counts.y>large;
     let max_count=small+large;
     if max_count==0u {return;}
-    for (var offset=0u; offset<128u; offset+=64u) {
+    let count=1u<<u32(firstLeadingBit(max_count-1u)+1u);
+    for (var offset=0u; offset<count; offset+=64u) {
         let slot=lane+offset;
+        if slot>=count {continue;}
         var index=FLORA_BIN_INVALID;
         if slot<small {
             index=atomicLoad(&flora_bins[FLORA_BIN_BASE+bin*FLORA_BIN_MAX+slot]);
@@ -178,7 +178,6 @@ fn flora_bin_sort(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_i
     }
     workgroupBarrier();
 
-    let count=1u<<u32(firstLeadingBit(max_count-1u)+1u);
     for(var length=2u;length<=count;length<<=1u) {
         for(var step=length>>1u;step>0u;step>>=1u) {
             for (var i=lane;i<count;i+=64u) {
@@ -212,7 +211,7 @@ fn flora_bin_sort(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_i
         }
         workgroupBarrier();
     }
-    if lane==0u {atomicStore(&flora_bins[bin],max_count);}
+    if lane==0u {atomicStore(&flora_bins[bin],max_count|select(0u,FLORA_CAN_OVERFLOW,overflow));}
     for (var i=lane;i<max_count;i+=64u) {
         let index=flora_wg_ids[i];
         let slot=bin*FLORA_BIN_MAX+i;
@@ -246,7 +245,7 @@ fn flora_bin_fallback_args() {
 fn flora_bin_fallback_pixel(pixel:vec2u)->bool {
     let cell=pixel/FLORA_BIN_EDGE;
     let bin=cell.x+cell.y*flora_bin_dimensions().x;
-    return flora_published_bins[FLORA_BIN_LARGE_COUNT]>FLORA_BIN_LARGE || flora_published_bins[bin]>FLORA_BIN_MAX;
+    return (flora_published_bins[bin]&FLORA_CAN_OVERFLOW)!=0u;
 }
 
 @compute @workgroup_size(8,8)
@@ -257,12 +256,8 @@ fn flora_bin_trace(@builtin(global_invocation_id) id:vec3u, @builtin(workgroup_i
     // the uniform group ID lets all lanes share the bin address and count.
     let p=group.xy/(FLORA_BIN_EDGE/8u);
     let bin=p.x+p.y*flora_bin_dimensions().x;
-    let count=flora_published_bins[bin];
+    let count=flora_published_bins[bin]&~FLORA_CAN_OVERFLOW;
     var record=FloraTileHit(0u,FLORA_TILE_INSTANCE_MASK,0u);
-    if count>FLORA_BIN_MAX || flora_published_bins[FLORA_BIN_LARGE_COUNT]>FLORA_BIN_LARGE {
-        flora_hits[pixel]=record;
-        return;
-    }
     let screen=flora_sample_position(vec2f(id.xy)+.5);
     let direction=view.forward.xyz+view.right.xyz*screen.x+view.up.xyz*screen.y;
     let scale=length(direction);
@@ -320,6 +315,12 @@ fn flora_scene_tile_result(@builtin(position) position:vec4f)->RollingFragment {
 
 @fragment
 fn flora_scene_tile_fallback(input:FloraVertex)->RollingFragment {
-    if !flora_bin_fallback_pixel(vec2u(input.position.xy)) {discard;}
-    return flora_fragment_color(input);
+    let pixel=vec2u(input.position.xy);
+    if !flora_bin_fallback_pixel(pixel) {discard;}
+    let prior=flora_published_hits[pixel.y*view.size.x+pixel.x];
+    let instance=prior.instance_and_face&FLORA_TILE_INSTANCE_MASK;
+    // These are real hits from the entries that fit. The original instances
+    // still resolve every overflow. Use the partial hit to reject exact
+    // losers, with the same instance-order tie break as the resolved path.
+    return flora_fragment_color(input,bitcast<f32>(prior.distance),instance);
 }

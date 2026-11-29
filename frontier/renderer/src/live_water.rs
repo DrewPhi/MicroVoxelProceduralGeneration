@@ -415,6 +415,7 @@ impl LiveWater {
             Material::Water,
             Material::Sand,
             Material::Snow,
+            Material::Ice,
         ];
         let mut edits = Vec::new();
         for _ in 0..n {
@@ -443,9 +444,7 @@ impl LiveWater {
         let inventory = if legacy {
             Inventory::default()
         } else {
-            let bytes = b.get(pos..pos + 104).ok_or("truncated inventory")?;
-            pos += 104;
-            Inventory::decode(bytes).ok_or("invalid saved inventory")?
+            Inventory::read_from(b, &mut pos).ok_or("invalid saved inventory")?
         };
         let mut fluid = FluidWorld::from_bytes(&b[pos..])?;
         let config = self.fluid.config();

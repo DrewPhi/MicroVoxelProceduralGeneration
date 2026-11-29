@@ -493,9 +493,7 @@ impl MovingWaterLive {
             p += 1;
             edits.push((c, material));
         }
-        let inventory = Inventory::decode(b.get(p..p + 104).ok_or("truncated moving inventory")?)
-            .ok_or("invalid moving inventory")?;
-        p += 104;
+        let inventory = Inventory::read_from(b, &mut p).ok_or("invalid moving inventory")?;
         let saved_rate = if legacy { 128 } else { read(b, &mut p)? };
         if saved_rate > 1_000_000 {
             return Err("saved river rate exceeds limit".into());

@@ -105,6 +105,7 @@ pub fn id(m: Material) -> u32 {
         Material::Water => 7,
         Material::Sand => 8,
         Material::Snow => 9,
+        Material::Ice => 10,
     }
 }
 fn palette() -> Vec<Pigment> {
@@ -119,6 +120,7 @@ fn palette() -> Vec<Pigment> {
         Material::Water.color(),
         Material::Sand.color(),
         Material::Snow.color(),
+        Material::Ice.color(),
     ]
     .into_iter()
     .enumerate()

@@ -674,9 +674,7 @@ impl ProceduralWaterLive {
             p += 1;
             edits.push((c, m));
         }
-        self.inventory = Inventory::decode(b.get(p..p + 104).ok_or("truncated inventory")?)
-            .ok_or("invalid inventory")?;
-        p += 104;
+        self.inventory = Inventory::read_from(b, &mut p).ok_or("invalid inventory")?;
         let mut numbers = [0.; 6];
         for v in &mut numbers {
             *v = f64::from_bits(read(b, &mut p)?);

@@ -25,6 +25,9 @@ const REGION_BINS_PER_AXIS: usize = 16;
 const RUNOFF_HOPS: usize = 8;
 pub(crate) const WATERSHED_MAX_WATER_DEPTH: f64 = 9.;
 pub(crate) const WATERSHED_WATER_ABOVE_LAND: f64 = 0.7;
+pub(crate) const ICE_MAX_M: f64 = 46.;
+pub(crate) const CIRQUE_CUT_BOUND: f64 = 52.;
+const CLIMATE_PITCH: f64 = 512.;
 
 pub(crate) fn minimum_radius(p: FbmParams) -> f64 {
     if p.recipe.has_watershed_drainage() {
@@ -44,7 +47,7 @@ pub(crate) fn maximum_lake_radius(p: FbmParams) -> f64 {
 
 pub(crate) fn global_height_range(p: FbmParams) -> [f64; 2] {
     let authored = if p.recipe == FbmRecipe::Eroded {
-        [-978., 2973.]
+        [-978. - CIRQUE_CUT_BOUND, 2973.]
     } else if p.recipe == FbmRecipe::Landforms {
         [-750., 2680.]
     } else if p.recipe.has_landscape_relief() {
@@ -54,7 +57,11 @@ pub(crate) fn global_height_range(p: FbmParams) -> [f64; 2] {
     } else {
         [-402., 1663.]
     };
-    authored.map(|h| h * p.amplitude / 1000.)
+    let mut range = authored.map(|h| h * p.amplitude / 1000.);
+    if p.recipe == FbmRecipe::Eroded {
+        range[1] += ICE_MAX_M;
+    }
+    range
 }
 
 /// Shared scalar and affine composition. Independent texture contributes most
@@ -143,6 +150,12 @@ pub enum SeededBiome {
     Woodland,
     Wetland,
     Steppe,
+    ArcticTundra,
+    BorealFringe,
+    AlpineTundra,
+    RockyAlpine,
+    Glacier,
+    PolarDesert,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SeededFields {
@@ -155,6 +168,8 @@ pub struct SeededFields {
     pub water_height_m: Option<f64>,
     /// Fractional support for wind-deposited sand in sheltered dry basins.
     pub dune_potential: f64,
+    /// Difference between annual warmth and the typical warmest season.
+    pub summer_warmth_offset: f64,
 }
 fn smooth(t: f64) -> f64 {
     let t = t.clamp(0., 1.);
@@ -199,10 +214,13 @@ struct Land {
     outcrop: f64,
     rubble: f64,
     snow_chute: f64,
+    glacial_trough: f64,
     dune_potential: f64,
     parent_grade: [f64; 2],
+    climate: Option<Climate>,
 }
 fn land(seed: u64, p: FbmParams, x: f64, z: f64) -> Land {
+    let climate = (p.recipe == FbmRecipe::Eroded).then(|| regional_climate(seed, p, x, z));
     // World scale changes wavelengths alone; amplitude changes meters of relief.
     let x = x * 1800. / p.horizontal_scale;
     let z = z * 1800. / p.horizontal_scale;
@@ -239,12 +257,16 @@ fn land(seed: u64, p: FbmParams, x: f64, z: f64) -> Land {
     let mut outcrop = 0.;
     let mut rubble = 0.;
     let mut snow_chute = 0.;
+    let mut glacial_trough = 0.;
     let mut dune_potential = 0.;
     let authored = if p.recipe.has_watershed_drainage() {
         let strata = fbm(seed, x, z, 1050., 3, 0.45, 0x5121);
         let base = watershed_relief(continental, mountain, ridge, foothill, fine, strata);
         if p.recipe.has_landscape_relief() {
-            let moisture = fbm(seed, x, z, 27000., 3, 0.5, 0x5104);
+            let moisture = climate.map_or_else(
+                || fbm(seed, x, z, 27000., 3, 0.5, 0x5104),
+                |c| relief_moisture(c.moisture),
+            );
             let ribs = fbm(seed, x, z, 620., 2, 0.47, 0x5130);
             let cuts = fbm(seed, x, z, 180., 2, 0.40, 0x5131);
             let base = landscape_relief(base, mountain, ridge, strata, moisture, ribs, cuts);
@@ -253,8 +275,11 @@ fn land(seed: u64, p: FbmParams, x: f64, z: f64) -> Land {
                 let debris = noise(x / 3.1, z / 3.1, seed ^ 0x5141);
                 let rock = base + jointed_relief(ridge, mountain, strata, joints, debris);
                 if p.recipe == FbmRecipe::Eroded {
-                    let [escarpment, sand, ledges, apron] =
-                        eroded_relief::escarpment_and_sand(seed, x, z, rock, mountain, moisture);
+                    let c = climate.unwrap();
+                    let warmth = c.warmth - 0.00019 * (rock * p.amplitude / 1000.).max(0.);
+                    let [escarpment, sand, ledges, apron] = eroded_relief::escarpment_and_sand(
+                        seed, x, z, rock, mountain, moisture, smooth((warmth - 0.39) / 0.14),
+                    );
                     let rock = rock + eroded_relief::province_relief(
                         seed, x, z, rock, mountain, strata, moisture,
                     ) + escarpment;
@@ -266,7 +291,18 @@ fn land(seed: u64, p: FbmParams, x: f64, z: f64) -> Land {
                     rubble = apron;
                     snow_chute = chute;
                     dune_potential = sand;
-                    rock + exposed * displacement
+                    let summer = warmth + c.summer;
+                    let glaciation = smooth((0.40 - summer) / 0.22)
+                        * smooth((c.moisture - 0.39) / 0.32)
+                        * smooth((mountain - 0.45) / 0.43)
+                        * smooth((rock - 260.) / 530.);
+                    // The pre-drainage bed has broad cirques with narrower
+                    // hanging gullies. The same bowl collects perennial ice.
+                    let exposed_crest = smooth((ridge - 0.78) / 0.21);
+                    let bowl = smooth((0.43 - (ribs + 0.26 * cuts).abs()) / 0.40)
+                        * (1. - 0.52 * exposed_crest);
+                    glacial_trough = glaciation * bowl * bowl;
+                    rock + exposed * displacement - CIRQUE_CUT_BOUND * glacial_trough
                 } else {
                     rock
                 }
@@ -291,8 +327,10 @@ fn land(seed: u64, p: FbmParams, x: f64, z: f64) -> Land {
         outcrop,
         rubble,
         snow_chute,
+        glacial_trough,
         dune_potential,
         parent_grade,
+        climate,
     }
 }
 // Climate is a smooth, globally anchored 512m field. Fine native columns reuse
@@ -302,19 +340,27 @@ struct ClimateKey {
     seed: u64,
     x: i64,
     z: i64,
+    regional: bool,
 }
+#[derive(Clone, Copy)]
+struct Climate {
+    warmth: f64,
+    moisture: f64,
+    summer: f64,
+}
+
 #[derive(Default)]
 struct ClimateCache {
-    nodes: HashMap<ClimateKey, [f64; 2]>,
-    last: Option<(ClimateKey, [[f64; 2]; 4])>,
+    nodes: HashMap<ClimateKey, [f64; 3]>,
+    last: Option<(ClimateKey, [[f64; 3]; 4])>,
 }
 thread_local! {
     static CLIMATE: RefCell<ClimateCache> = RefCell::new(ClimateCache::default());
 }
-fn climate_node(seed: u64, ix: i64, iz: i64) -> [f64; 2] {
-    let x = ix as f64 * 512.;
-    let z = iz as f64 * 512.;
-    let temperature = (0.52 + 0.62 * fbm(seed, x, z, 38000., 3, 0.5, 0x5103)).clamp(0., 1.);
+fn climate_node(seed: u64, ix: i64, iz: i64, regional: bool) -> [f64; 3] {
+    let x = ix as f64 * CLIMATE_PITCH;
+    let z = iz as f64 * CLIMATE_PITCH;
+    let local_temperature = fbm(seed, x, z, 38000., 3, 0.5, 0x5103);
     let uplift = |x, z| {
         let m = smooth((fbm(seed, x, z, 22000., 3, 0.45, 0x5102) + 0.08) / 0.48);
         m * m
@@ -327,19 +373,43 @@ fn climate_node(seed: u64, ix: i64, iz: i64) -> [f64; 2] {
         _ => [0., -1.],
     };
     let mut barrier: f64 = 0.;
+    let mut lift: f64 = 0.;
     for distance in [2000., 4000., 8000., 16000.] {
-        barrier = barrier.max(uplift(x - wind[0] * distance, z - wind[1] * distance) - local);
+        let upstream = uplift(x - wind[0] * distance, z - wind[1] * distance);
+        barrier = barrier.max(upstream - local);
+        if regional && distance <= 8000. {
+            lift = lift.max((local - upstream) * (1. - distance / 12000.));
+        }
     }
-    let moisture =
-        (0.50 + 0.75 * fbm(seed, x, z, 27000., 3, 0.5, 0x5104) - 0.24 * barrier).clamp(0., 1.);
-    [temperature, moisture]
+    let rainfall = fbm(seed, x, z, 27000., 3, 0.5, 0x5104);
+    if !regional {
+        return [
+            (0.52 + 0.62 * local_temperature).clamp(0., 1.),
+            (0.50 + 0.75 * rainfall - 0.24 * barrier).clamp(0., 1.),
+            0.,
+        ];
+    }
+    // Broad maritime and cold air masses persist across watersheds. Local
+    // uplift wets the facing slope and reduces moisture beyond the divide.
+    let inland = smooth((fbm(seed, x, z, 48000., 3, 0.45, 0x5101) + 0.12) / 0.56);
+    let province = noise(x / 116000. + 8.3, z / 92000. - 9.1, seed ^ 0x51d5);
+    let warmth = (0.504 + 0.48 * local_temperature + 0.32 * province - 0.023 * inland)
+        .clamp(0., 1.);
+    let moisture = (0.515 + 0.62 * rainfall + 0.18 * lift - 0.26 * barrier
+        + 0.09 * (0.5 - inland)).clamp(0., 1.);
+    [warmth, moisture, 0.034 + 0.067 * inland]
 }
-pub(super) fn climate(seed: u64, p: FbmParams, x: f64, z: f64) -> [f64; 2] {
-    let x = x * 1800. / p.horizontal_scale / 512.;
-    let z = z * 1800. / p.horizontal_scale / 512.;
+
+fn cached_climate_node(cache: &mut ClimateCache, key: ClimateKey) -> [f64; 3] {
+    *cache.nodes.entry(key).or_insert_with(|| climate_node(key.seed, key.x, key.z, key.regional))
+}
+
+fn regional_climate(seed: u64, p: FbmParams, x: f64, z: f64) -> Climate {
+    let x = x * 1800. / p.horizontal_scale / CLIMATE_PITCH;
+    let z = z * 1800. / p.horizontal_scale / CLIMATE_PITCH;
     let ix = x.floor() as i64;
     let iz = z.floor() as i64;
-    let key = ClimateKey { seed, x: ix, z: iz };
+    let key = ClimateKey { seed, x: ix, z: iz, regional: p.recipe == FbmRecipe::Eroded };
     let corners = CLIMATE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some((old, values)) = cache.last {
@@ -352,21 +422,50 @@ pub(super) fn climate(seed: u64, p: FbmParams, x: f64, z: f64) -> [f64; 2] {
             cache.nodes.clear();
         }
         let coords = [(ix, iz), (ix + 1, iz), (ix, iz + 1), (ix + 1, iz + 1)];
-        let values = coords.map(|(x, z)| {
-            *cache
-                .nodes
-                .entry(ClimateKey { seed, x, z })
-                .or_insert_with(|| climate_node(seed, x, z))
-        });
+        let values = coords.map(|(x, z)| cached_climate_node(&mut cache, ClimateKey { x, z, ..key }));
         cache.last = Some((key, values));
         values
     });
     let tx = smooth(x - x.floor());
     let tz = smooth(z - z.floor());
-    [0, 1].map(|i| {
+    let [warmth, moisture, summer] = [0, 1, 2].map(|i| {
         let a = corners[0][i] + tx * (corners[1][i] - corners[0][i]);
         let b = corners[2][i] + tx * (corners[3][i] - corners[2][i]);
         a + tz * (b - a)
+    });
+    Climate { warmth, moisture, summer }
+}
+
+pub(super) fn climate(seed: u64, p: FbmParams, x: f64, z: f64) -> [f64; 2] {
+    let c = regional_climate(seed, p, x, z);
+    [c.warmth, c.moisture]
+}
+
+fn relief_moisture(moisture: f64) -> f64 {
+    ((moisture - 0.52) * 2.5).clamp(-1., 1.)
+}
+
+/// Bounds in scaled, authored coordinates. The climate interpolation uses
+/// nonnegative weights that sum to one, so every point lies in this node hull.
+pub(crate) fn bound_relief_moisture(seed: u64, lo: [f64; 2], hi: [f64; 2]) -> [f64; 2] {
+    let lo = lo.map(|v| ((v - 1e-7) / CLIMATE_PITCH).floor() as i64);
+    let hi = hi.map(|v| ((v + 1e-7) / CLIMATE_PITCH).floor() as i64 + 1);
+    if (0..2).any(|i| hi[i].abs_diff(lo[i]) > 8) {
+        return [-1., 1.];
+    }
+    CLIMATE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.nodes.len() > CLIMATE_CACHE_CAPACITY - 81 {
+            cache.nodes.clear();
+        }
+        let mut bounds = [1_f64, 0_f64];
+        for z in lo[1]..=hi[1] {
+            for x in lo[0]..=hi[0] {
+                let [_, moisture, _] = cached_climate_node(&mut cache, ClimateKey { seed, x, z, regional: true });
+                bounds = [bounds[0].min(moisture), bounds[1].max(moisture)];
+            }
+        }
+        [relief_moisture(bounds[0] - 1e-12), relief_moisture(bounds[1] + 1e-12)]
     })
 }
 // Graph nodes sample the same canonical landform at globally fixed coordinates;
@@ -829,8 +928,9 @@ fn project(r: Reach, x: f64, z: f64) -> (f64, f64) {
     )
 }
 pub(super) fn climate_surface(seed: u64, p: FbmParams, x: f64, z: f64) -> [f64; 3] {
-    let [temperature, moisture] = climate(seed, p, x, z);
-    [land(seed, p, x, z).h, temperature, moisture]
+    let land = land(seed, p, x, z);
+    let climate = land.climate.unwrap_or_else(|| regional_climate(seed, p, x, z));
+    [land.h, climate.warmth, climate.moisture]
 }
 
 #[derive(Clone, Copy)]
@@ -885,12 +985,12 @@ fn place_tarn(seed: u64, p: FbmParams, ix: i64, iz: i64, hash: u64) -> Option<Ta
         (iz as f64 + 0.30 + 0.40 * unit(24)) * pitch,
     ];
     let [x, z] = center;
-    let [temperature, moisture] = climate(seed, p, x, z);
-    if temperature > 0.40 || moisture < 0.28 || relief <= 0. {
+    let c = regional_climate(seed, p, x, z);
+    if c.warmth > 0.41 || c.moisture < 0.31 || relief <= 0. {
         return None;
     }
     let h = land(seed, p, x, z).h;
-    if !(15. * relief..500. * relief).contains(&h) || temperature - 0.00019 * h >= 0.29 {
+    if !(15. * relief..550. * relief).contains(&h) || c.warmth + c.summer - 0.00019 * h >= 0.38 {
         return None;
     }
     let radii = [(0.101 + 0.080 * unit(32)) * pitch, (0.082 + 0.077 * unit(40)) * pitch];
@@ -903,25 +1003,39 @@ fn place_tarn(seed: u64, p: FbmParams, ix: i64, iz: i64, hash: u64) -> Option<Ta
     if rim[1] - rim[0] > 13. * relief || h - stage > 5. * relief {
         return None;
     }
-    for u in [-0.27, 0.27] {
-        for v in [-0.27, 0.27] {
-            let interior = land(seed, p, x + u * radii[0], z + v * radii[1]).h;
-            if !(stage - 0.43 * relief..stage + 5.2 * relief).contains(&interior) {
-                return None;
-            }
-        }
-    }
     let reach_padding = 1.26 * radii[0].max(radii[1]);
     let watershed = region(seed, p, x, z);
     if watershed.reaches.iter().any(|r| {
-        if !r.wet || r.a.stage.max(r.b.stage) <= 0. {
+        if r.a.stage.max(r.b.stage) <= 0. {
             return false;
         }
         let (distance, _) = project(*r, x, z);
-        let floodplain = (r.width.max(r.width_b) * 4.5).max(28. * p.horizontal_scale / 1800.);
+        // Dry reaches still carve a valley. A hanging pond must clear that
+        // incision too, or its water depth can exceed the fixed lake roof.
+        let floodplain = if r.wet {
+            (r.width.max(r.width_b) * 4.5).max(28. * p.horizontal_scale / 1800.)
+        } else {
+            r.outer_radius()
+        };
         distance < reach_padding + floodplain
     }) {
         return None;
+    }
+    // Certify representative points in the interior against the carved
+    // primary bed as well as the uncut land. Tarn construction must not
+    // recurse into the tarn cache or the secondary watershed.
+    for u in [-0.24, 0., 0.24] {
+        for v in [-0.24, 0., 0.24] {
+            let px = x + u * radii[0];
+            let pz = z + v * radii[1];
+            let primary = evaluate::<false>(seed, p, px, pz, false);
+            if primary.fields.water_height_m.is_some()
+                || primary.floodplain > 0.
+                || !(stage - 0.48 * relief..stage + 4.6 * relief).contains(&primary.fields.ground_height_m)
+            {
+                return None;
+            }
+        }
     }
     Some(Tarn { center, radii, stage, depth: (1.35 + 1.55 * unit(48)) * relief })
 }
@@ -931,7 +1045,7 @@ pub(super) fn fields(seed: u64, p: FbmParams, x: f64, z: f64) -> SeededFields {
 }
 
 fn fields_with_relief(seed: u64, p: FbmParams, x: f64, z: f64, secondary: bool) -> SeededFields {
-    evaluate(seed, p, x, z, secondary).fields
+    evaluate::<true>(seed, p, x, z, secondary).fields
 }
 
 struct TerrainState {
@@ -939,12 +1053,13 @@ struct TerrainState {
     outcrop: f64,
     rubble: f64,
     snow_chute: f64,
+    glacial_trough: f64,
     cut: f64,
     floodplain: f64,
     parent_grade: [f64; 2],
 }
 
-fn evaluate(seed: u64, p: FbmParams, x: f64, z: f64, secondary: bool) -> TerrainState {
+fn evaluate<const TARNS: bool>(seed: u64, p: FbmParams, x: f64, z: f64, secondary: bool) -> TerrainState {
     let l = land(seed, p, x, z);
     let mut ground = l.h;
     let mut water = if ground < 0. { Some(0.) } else { None };
@@ -1041,7 +1156,7 @@ fn evaluate(seed: u64, p: FbmParams, x: f64, z: f64, secondary: bool) -> Terrain
     }
     let mut tarn_cut = 0.;
     let mut tarn_shore = 0.;
-    if p.recipe == FbmRecipe::Eroded && relief > 0. && water.is_none() && nearest_bank.is_none() && ground > 12. * relief {
+    if TARNS && p.recipe == FbmRecipe::Eroded && relief > 0. && water.is_none() && nearest_bank.is_none() && ground > 12. * relief {
         let pitch = tarn_pitch(p);
         if let Some(tarn) = tarn(seed, p, (x / pitch).floor() as i64, (z / pitch).floor() as i64) {
             let u = (x - tarn.center[0]) / tarn.radii[0];
@@ -1084,8 +1199,9 @@ fn evaluate(seed: u64, p: FbmParams, x: f64, z: f64, secondary: bool) -> Terrain
             ground -= incision;
         }
     }
-    let [temperature, moisture] = climate(seed, p, x, z);
-    let effective_temperature = temperature - 0.00019 * ground.max(0.);
+    let climate = l.climate.unwrap_or_else(|| regional_climate(seed, p, x, z));
+    let moisture = climate.moisture;
+    let effective_temperature = climate.warmth - 0.00019 * ground.max(0.);
     let riparian = nearest_bank.is_some_and(|(_, stage)| {
         stage > 0. && (stage - 2. * relief..=stage + 7. * relief).contains(&ground)
     });
@@ -1122,10 +1238,12 @@ fn evaluate(seed: u64, p: FbmParams, x: f64, z: f64, secondary: bool) -> Terrain
             ground_height_m: ground,
             water_height_m: water.filter(|w| *w > ground),
             dune_potential: l.dune_potential,
+            summer_warmth_offset: climate.summer,
         },
         outcrop: l.outcrop,
         rubble: l.rubble,
         snow_chute: l.snow_chute,
+        glacial_trough: l.glacial_trough,
         cut: incision / relief.max(0.001),
         floodplain,
         parent_grade: l.parent_grade,
@@ -1165,13 +1283,11 @@ pub(super) fn eroded_column(
     z: f64,
     sample_cover: bool,
 ) -> (TerrainColumn, f64, SeededFields) {
-    let state = evaluate(seed, p, x, z, true);
-    let f = state.fields;
-    let ground_top = (f.ground_height_m / voxel_size()).floor() as i64;
-    let visible_top = f
-        .water_height_m
-        .map_or(ground_top, |w| (w / voxel_size()).floor() as i64)
-        .max(ground_top);
+    let state = evaluate::<true>(seed, p, x, z, true);
+    let mut f = state.fields;
+    let bed_top = (f.ground_height_m / voxel_size()).floor() as i64;
+    let water_top = f.water_height_m.map_or(bed_top, |w| (w / voxel_size()).floor() as i64);
+    let dry = water_top <= bed_top;
     let nx = x * 1800. / p.horizontal_scale;
     let nz = z * 1800. / p.horizontal_scale;
     // Connected patches model differences in soil retention and exposure.
@@ -1182,36 +1298,80 @@ pub(super) fn eroded_column(
     let parent_grade = dx.hypot(dz);
     let grade = parent_grade * (1. - 0.85 * state.floodplain);
     let bare_grade = smooth((grade - 0.51) / 0.68);
-    // The canonical midlatitude snowpack lasts longer on poleward slopes.
-    // Weight the aspect by slope so plains have no preferred exposure.
+    // Pole-facing gullies hold snow and exposed slopes shed it.
     let snow_shelter = -dz / (0.42 + parent_grade);
     let rock = state.outcrop + 0.62 * smooth((state.cut - 3.5) / 12.) + 0.65 * bare_grade;
     let cold_retention = 0.10 * (1. - smooth((f.temperature - 0.29) / 0.23));
     let local_moisture = f.moisture + 0.12 * soil + 0.28 * state.floodplain + cold_retention;
-    let snow_line = 0.218 + 0.143 * smooth((f.moisture - 0.33) / 0.34) + 0.050 * soil
-        - 0.096 * smooth(state.outcrop)
-        - 0.245 * bare_grade
-        + 0.065 * snow_shelter;
     let highland = smooth((f.mountain - 0.43) / 0.41)
         * smooth((f.ground_height_m / (p.amplitude / 1000.).max(0.001) - 200.) / 570.);
-    // Wind scours open tundra. In the seasonal band snow survives mainly
-    // in sheltered, moister patches, while alpine snow keeps its own limit.
-    let tundra_scour = if f.biome == SeededBiome::Tundra {
-        (1. - highland) * (0.048 - 0.061 * soil)
+    let summer = f.temperature + f.summer_warmth_offset;
+    let cool = smooth((0.46 - summer) / 0.16);
+    let snow_supply = smooth((f.moisture - 0.29) / 0.42);
+    let gully = (0.65 * state.snow_chute + 0.35 * smooth((state.cut - 1.) / 12.)).clamp(0., 1.);
+    let drift = (0.54 + 0.64 * gully + 0.40 * snow_shelter - 0.50 * bare_grade).clamp(0., 1.);
+    let rock_exposure = rock + 0.76 * state.rubble + highland * (0.55 - 0.36 * soil);
+    let summit = highland * smooth((0.49 - summer) / 0.17);
+    let soil_limit = 0.45 + 0.33 * smooth((local_moisture - 0.27) / 0.43);
+    let [snow_depth, ice_depth] = if dry && f.ground_height_m > 3. && summer < 0.48 {
+        let snowline = 0.239 + 0.118 * snow_supply + 0.073 * drift
+            - 0.091 * bare_grade - 0.038 * state.outcrop + 0.055 * soil;
+        let snow = 1.42 * smooth((snowline - summer) / 0.145) * snow_supply * drift;
+        let ice = if summer < 0.396 && highland > 0.2 && snow_supply > 0.2 {
+            let [u, v] = [if seed & 2 == 0 { 0.6 } else { -0.6 }, 0.8];
+            let trough = noise((v * nx + u * nz) / 830., (-u * nx + v * nz) / 1330., seed ^ 0x51f1);
+            let valley = smooth((0.42 - trough.abs()) / 0.40) * (0.24 + 0.76 * drift);
+            let accumulation = smooth((0.33 + 0.066 * snow_supply - summer) / 0.18);
+            let retained = summit * smooth((highland - 0.2) / 0.37)
+                * smooth((snow_supply - 0.2) / 0.62) * accumulation * (1. - 0.92 * bare_grade);
+            let sheltered = smooth((0.68 * valley + 0.65 * state.glacial_trough + 0.10 * gully - 0.13) / 0.50);
+            ICE_MAX_M * retained * sheltered
+        } else {
+            0.
+        };
+        [snow, ice]
     } else {
-        0.
+        [0.; 2]
     };
-    let lee_gully = highland * (0.61 * smooth((state.cut - 1.0) / 5.5)
-        + 0.39 * smooth((snow_shelter - 0.08) / 0.53));
-    let frost_line = (snow_line.min(0.275) - tundra_scour
-        + 0.122 * lee_gully.max(0.71 * state.snow_chute)).max(0.105);
-    let sand_line = 0.263 + 0.094 * smooth((f.temperature - 0.48) / 0.27);
+    let ice = ice_depth > snow_depth && ice_depth > 0.;
+    let depth_m = ice_depth.max(snow_depth);
+    let cover_depth = (depth_m / voxel_size()).floor().clamp(0., f64::from(crate::native_lattice::MAX_COVER_DEPTH)) as u16;
+    let ground_top = bed_top + i64::from(cover_depth);
+    let visible_top = water_top.max(ground_top);
+    let frost_desert = cool * (1. - smooth((local_moisture - 0.25) / 0.13));
+    let frost_poorest = frost_desert > 0.48;
+    f.biome = if f.ground_height_m < -4. {
+        SeededBiome::Ocean
+    } else if f.ground_height_m < 10. && f.temperature >= 0.29 {
+        SeededBiome::Coast
+    } else if ice && cover_depth > 0 {
+        SeededBiome::Glacier
+    } else if highland > 0.34 && (summit > 0.51 || (rock_exposure > soil_limit && grade > 0.60)) {
+        SeededBiome::RockyAlpine
+    } else if summer < 0.405 && (highland > 0.22
+        || f.mountain > 0.62 && f.ground_height_m > 350. * p.amplitude / 1000.) {
+        SeededBiome::AlpineTundra
+    } else if frost_poorest {
+        SeededBiome::PolarDesert
+    } else if summer < 0.342 {
+        SeededBiome::ArcticTundra
+    } else if f.biome == SeededBiome::Wetland && state.floodplain > 0.19 {
+        SeededBiome::Wetland
+    } else if summer < 0.425 && local_moisture > 0.39 {
+        SeededBiome::BorealFringe
+    } else if f.biome == SeededBiome::Tundra {
+        SeededBiome::Steppe
+    } else {
+        f.biome
+    };
+    let dry_heat = smooth((f.temperature - 0.34) / 0.25);
+    let sand_line = 0.240 + 0.135 * dry_heat;
     let apron = state.rubble * (0.80 + 0.40 * soil);
-    let heath_outcrop = f.biome == SeededBiome::Tundra
+    let heath_outcrop = cool > 0.56
         && state.floodplain < 0.09
         && soil < -0.24
         && soil_fine < -0.32;
-    let surface = if visible_top > ground_top {
+    let substrate = if !dry {
         if matches!(
             f.biome,
             SeededBiome::Ocean | SeededBiome::Coast | SeededBiome::Desert
@@ -1220,42 +1380,41 @@ pub(super) fn eroded_column(
         } else {
             Material::Soil
         }
-    } else if f.dune_potential > 0.32 && f.temperature > 0.39 {
+    } else if f.dune_potential > 0.26 {
         Material::Sand
-    } else if f.temperature < frost_line {
-        Material::Snow
-    } else if heath_outcrop || (rock + 0.76 * apron) + highland * (0.43 - 0.42 * soil)
-        > 0.42 + 0.34 * smooth((local_moisture - 0.27) / 0.43)
+    } else if heath_outcrop || rock_exposure + summit * 0.59 + 0.42 * frost_desert > soil_limit
     {
         Material::Stone
     } else if f.ground_height_m < 6. + 7. * soil && f.biome == SeededBiome::Coast
-        || f.temperature > 0.43 && local_moisture < sand_line && rock < 0.30 && apron < 0.15
+        || f.temperature > 0.39 && local_moisture < sand_line - 0.11 * state.floodplain
+            && rock < 0.30 && apron < 0.15
     {
         Material::Sand
     } else if apron > 0.15
-        || f.biome == SeededBiome::Desert
-        || local_moisture < 0.267 + 0.082 * highland
+        || local_moisture < 0.293 + 0.105 * dry_heat + 0.068 * highland
+        || frost_desert > 0.36
         || rock > 0.47 + 0.17 * soil
     {
         Material::Soil
     } else {
         Material::Grass
     };
-    let cover = if sample_cover && surface == Material::Grass && visible_top == ground_top {
+    let surface = if cover_depth == 0 { substrate } else if ice { Material::Ice } else { Material::Snow };
+    let cover = if sample_cover && surface == Material::Grass && dry {
         let broad = noise(nx / 415., nz / 440., seed ^ 0x5134);
         let edge = noise(nx / 95., nz / 110., seed ^ 0x5135);
-        let climate = smooth((local_moisture - 0.29) / 0.31);
-        let warmth = smooth((f.temperature - 0.29) / 0.14);
-        let canopy = smooth((0.76 * broad + 0.33 * edge + climate * 0.45 + 0.2) / 0.72);
-        let refuge = smooth((local_moisture - 0.29) / 0.24);
-        let benches = 1. - highland * smooth((grade + state.snow_chute - 0.31) / 0.54);
-        let shelter = (1. - smooth((rock - 0.18) / 0.52)) * refuge * benches;
-        (shelter * warmth * (1.42 * canopy + 0.56 * state.floodplain)).min(0.95)
+        let growing_season = smooth((summer - (0.351 + 0.078 * highland)) / 0.106);
+        let refuge = smooth((local_moisture - 0.34) / 0.26);
+        let stand = smooth((0.72 * broad + 0.36 * edge + 0.58 * refuge - 0.03) / 0.66);
+        let benches = 1. - highland * smooth((grade + state.snow_chute - 0.28) / 0.58);
+        let shelter = (1. - smooth((rock - 0.25) / 0.49)) * benches;
+        let riparian = 0.65 * state.floodplain * smooth((local_moisture - 0.37) / 0.26);
+        (shelter * growing_season * (1.49 * stand * refuge + riparian)).min(0.99)
     } else {
         0.
     };
-    let ground_subsurface = match surface {
-        Material::Sand | Material::Stone => surface,
+    let ground_subsurface = match substrate {
+        Material::Sand | Material::Stone => substrate,
         _ if rock > 0.51 => Material::Stone,
         _ => Material::Soil,
     };
@@ -1265,10 +1424,14 @@ pub(super) fn eroded_column(
             visible_top,
             ground_surface: surface,
             ground_subsurface,
+            cover_depth,
         },
         cover,
         SeededFields {
             moisture: local_moisture,
+            temperature: f.temperature - 0.00019
+                * ((ground_top as f64 * voxel_size()).max(0.) - f.ground_height_m.max(0.)),
+            ground_height_m: ground_top as f64 * voxel_size(),
             ..f
         },
     )
@@ -1345,6 +1508,9 @@ pub(super) fn column_from_fields(
                 Material::Grass
             }
         }
+        SeededBiome::ArcticTundra | SeededBiome::AlpineTundra | SeededBiome::BorealFringe => Material::Grass,
+        SeededBiome::PolarDesert | SeededBiome::RockyAlpine => Material::Stone,
+        SeededBiome::Glacier => Material::Ice,
     };
     if p.recipe.has_landscape_relief() && visible_top == ground_top {
         let sx = x * 1800. / p.horizontal_scale;
@@ -1397,6 +1563,7 @@ pub(super) fn column_from_fields(
         } else {
             Material::Soil
         },
+        cover_depth: 0,
     }
 }
 
@@ -2148,7 +2315,7 @@ mod tests {
                         })
                     });
                     for sample in wet {
-                        assert_eq!(sample.water_height_m, Some(pond.stage));
+                        assert_eq!(sample.water_height_m, Some(pond.stage), "seed {seed}, center {x},{z}, sample {sample:?}");
                         assert!((0.1..=WATERSHED_MAX_WATER_DEPTH).contains(&(pond.stage - sample.ground_height_m)));
                     }
                     checked += 1;
@@ -2242,7 +2409,7 @@ mod climate_tests {
         for i in -16..=16 {
             let ix = i * 13;
             let iz = i * 7 + 3;
-            let [_, moisture] = climate_node(7, ix, iz);
+            let [_, moisture, _] = climate_node(7, ix, iz, false);
             let baseline = (0.50
                 + 0.75
                     * fbm(
@@ -2265,5 +2432,19 @@ mod climate_tests {
             let b = climate(7, p, x + 1e-5, 37.);
             assert!((a[0] - b[0]).abs() < 1e-8 && (a[1] - b[1]).abs() < 1e-8);
         }
+    }
+
+    #[test]
+    fn eroded_habitats_follow_climate_and_relief_across_seeds() {
+        let p = FbmParams { recipe: FbmRecipe::Eroded, ..Default::default() };
+        let (_, _, heath) = eroded_column(2468132771, p, -9480., 4221., true);
+        assert!(heath.dune_potential < 0.02, "cold dune mantle at {heath:?}");
+        let (_, cover, cliff) = eroded_column(1074065143, p, -32558., -5018., true);
+        assert!(matches!(cliff.biome, SeededBiome::RockyAlpine | SeededBiome::Glacier));
+        assert_eq!(cover, 0.);
+        let (grass_or_litter, canopy, _) = eroded_column(1601932663, p, 37121., 39342., true);
+        let (without_canopy_query, _, _) = eroded_column(1601932663, p, 37121., 39342., false);
+        assert_eq!(grass_or_litter, without_canopy_query);
+        assert!(canopy > 0.75);
     }
 }

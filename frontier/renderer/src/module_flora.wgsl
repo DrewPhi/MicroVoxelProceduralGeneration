@@ -286,14 +286,14 @@ fn flora_field_kind(h:vec4i,key:u32,community_value:i32)->u32 {
         if roll<6u {return select(18u,26u,alternate);}
         return select(0u,17u,roll<9u);
     }
+    if (ground==1 || ground==2) && h.z>108 {
+        if roll<=3u {return select(14u,21u,h.z<178 || wet_margin);}
+        if roll<=6u {return select(28u,11u,h.z<178);}
+        if roll<=10u {return 14u;}
+        if roll<=12u && h.z>=WOODLAND_LITTER {return 15u;}
+        return select(0u,18u,roll==13u);
+    }
     if ground==1 {
-        if h.z>108 {
-            if roll<=3u {return select(14u,21u,h.z<178 || wet_margin);}
-            if roll<=6u {return select(28u,11u,h.z<178);}
-            if roll<=10u {return 14u;}
-            if roll<=12u && h.z>=WOODLAND_LITTER {return 15u;}
-            return select(0u,18u,roll==13u);
-        }
         if SCALE_CUE_FLORA && roll<5u && community_value>18 {return select(18u,26u,alternate);}
         if roll<3u {return select(18u,22u,SCALE_CUE_FLORA && roll!=0u);}
         return select(0u,22u,roll<14u && (community_value>8 || wet_margin));
@@ -318,11 +318,11 @@ fn flora_site_plan(site:vec2i,seed:u32,hash:u32,root:vec2i,key:u32,xz:vec2i)->ve
     var result=vec4i(0,-1,0,-1);
     if lattice_woody_candidate(site,hash,seed) {
         let h=lattice_woody_root(root);
-        if h.y==1 && (flora_hash(root,seed^0x3226a851u)&255u)<u32(h.z) {
-            let kind=(hash>>16u)&15u;
+        if lattice_woodland_soil(h) && (flora_hash(root,seed^0x3226a851u)&255u)<u32(h.z) {
+            let kind=lattice_woodland_kind((hash>>16u)&15u,h);
             let rotation=(hash>>20u)&3u;
             if kind!=15u || flora_log_supported(root,h.x,rotation) {
-                result=vec4i(h.x-select(0,4,kind<11u),i32(kind|(rotation<<5u)),0,-1);
+                result=vec4i(h.x-select(0,4,lattice_mature_tree(kind)),i32(kind|(rotation<<5u)),0,-1);
             }
         }
     }
@@ -400,6 +400,7 @@ struct FloraVertex {
     @builtin(position) position:vec4f,
     @location(0) @interpolate(flat) root:vec4i,
     @location(1) @interpolate(linear,sample) screen:vec2f,
+    @location(2) @interpolate(flat) instance_index:u32,
 }
 
 @vertex
@@ -410,7 +411,7 @@ fn flora_vertex(@builtin(vertex_index) index:u32,@builtin(instance_index) instan
         vec2<bool>(false,true),vec2<bool>(true,false),vec2<bool>(true,true)
     )[index];
     let p=select(unpack2x16snorm(tree.lower),unpack2x16snorm(tree.upper),corner);
-    return FloraVertex(vec4f(p,0.,1.),vec4i(tree.x,tree.y,tree.z,tree.flags),p);
+    return FloraVertex(vec4f(p,0.,1.),vec4i(tree.x,tree.y,tree.z,tree.flags),p,instance);
 }
 
 fn flora_address(p:vec3u,dims:vec3u) -> u32 {
@@ -450,6 +451,47 @@ struct FloraHit {
     world:vec3i,
 }
 
+fn flora_unpack_xz(value:u32)->vec2f {
+    return vec2f(vec2i((i32(value)<<16u)>>16u,i32(value)>>16u));
+}
+
+// Fine rays still visit the original occupancy hierarchy. For shallow rays,
+// the occupied envelope of each 32-cell height band rules out empty space
+// beneath a wide canopy and around the base of its trunk.
+fn flora_clip_slabs(pointer:u32,base:i32,top:i32,origin:vec3f,dir:vec3f,inv:vec3f,stationary:vec3<bool>,start:f32,stop:f32)->vec2f {
+    let ay=fma(start,dir.y,origin.y)-f32(base);
+    let by=fma(stop,dir.y,origin.y)-f32(base);
+    let maximum=(top-base-1)>>5u;
+    let first=clamp(i32(floor((min(ay,by)-.08)/32.)),0,maximum);
+    let last=clamp(i32(floor((max(ay,by)+.08)/32.)),0,maximum);
+    if last-first>3 {return vec2f(start,stop);}
+    var nearest=INF;
+    var farthest=-INF;
+    for(var slab=first;slab<=last;slab++) {
+        let index=pointer+u32(slab)*2u;
+        let packed=flora_atlas[index];
+        if packed==0x7fff7fffu {continue;}
+        let a=flora_unpack_xz(packed);
+        let b=flora_unpack_xz(flora_atlas[index+1u]);
+        let y=base+32*slab;
+        // Pad both the slab selection and its bound for far-ray rounding.
+        let lo=vec3f(a.x,f32(y),a.y)-.08;
+        let hi=vec3f(b.x,f32(y+32),b.y)+.08;
+        if any(stationary & ((origin<lo)|(origin>hi))) {continue;}
+        let u=(lo-origin)*inv;
+        let v=(hi-origin)*inv;
+        let enter=select(min(u,v),vec3f(-INF),stationary);
+        let exit=select(max(u,v),vec3f(INF),stationary);
+        let near=max(start,max(enter.x,max(enter.y,enter.z)));
+        let far=min(stop,min(exit.x,min(exit.y,exit.z)));
+        if near<far {
+            nearest=min(nearest,near);
+            farthest=max(farthest,far);
+        }
+    }
+    return vec2f(nearest,farthest);
+}
+
 fn flora_trace(root:vec4i,view_origin:vec3f,ray:vec3f,near:f32,far:f32) -> FloraHit {
     let kind=u32(root.w)&31u;
     let rot=(u32(root.w)>>5u)&3u;
@@ -472,10 +514,16 @@ fn flora_trace(root:vec4i,view_origin:vec3f,ray:vec3f,near:f32,far:f32) -> Flora
     let enter=select(min(a,b),vec3f(-INF),stationary);
     let exit=select(max(a,b),vec3f(INF),stationary);
     var t=max(near,max(enter.x,max(enter.y,enter.z)));
-    let stop=min(far,min(exit.x,min(exit.y,exit.z)));
+    var stop=min(far,min(exit.x,min(exit.y,exit.z)));
     if t>=stop {return miss;}
     let p=16u*kind;
     let base=vec3i(i32(flora_atlas[p]),i32(flora_atlas[p+1u]),i32(flora_atlas[p+2u]));
+    if FLORA_SUBBRICKS && max(upper.x-lower.x,upper.z-lower.z)>=72 && abs(ray.y)<.55 {
+        let interval=flora_clip_slabs(flora_atlas[p+7u],base.y,upper.y,origin,dir,inv,stationary,t,stop);
+        if interval.x>=interval.y {return miss;}
+        t=interval.x;
+        stop=interval.y;
+    }
     let dims=vec3u(flora_atlas[p+4u],flora_atlas[p+5u],flora_atlas[p+6u]);
     let positive=dir>=vec3f(0.);
     let step=select(vec3i(-1),vec3i(1),positive);
@@ -585,14 +633,23 @@ fn flora_terrain_limit(pixel:vec2u)->f32 {
     return far;
 }
 
-fn flora_fragment_color(input:FloraVertex) -> RollingFragment {
+fn flora_fragment_color(input:FloraVertex, prior_distance:f32, prior_instance:u32) -> RollingFragment {
+    if prior_distance>0. && input.instance_index==prior_instance {discard;}
     let xy=vec2u(input.position.xy);
     let ndc=flora_sample_position(input.position.xy);
     let screen=select(ndc,input.screen,FLORA_MSAA);
     let direction=view.forward.xyz+view.right.xyz*screen.x+view.up.xyz*screen.y;
     let scale=length(direction);
     let ray=direction/scale;
+    let prior_depth=select(1.,projected_depth(prior_distance/scale,view.eye.w),prior_distance>0.);
+    let nearest=f32(u32(input.root.w)>>7u)*.0625;
+    if prior_depth<1. && projected_depth(nearest/scale,view.eye.w)>prior_depth {discard;}
     var far=view.eye.w;
+    if prior_depth<1. {
+        let padded=min(1.,bitcast<f32>(bitcast<u32>(prior_depth)+8u));
+        let tie_limit=NEAR*far/max(NEAR,far-padded*(far-NEAR));
+        far=min(far,tie_limit*scale+.01);
+    }
     var terrain_depth_limit=1.;
     if FLORA_TERRAIN_DEPTH && !flora_depth_fits()
         && view.size.x*view.size.y<=u32(lattice_view.eye_fraction.z) {
@@ -624,15 +681,15 @@ fn flora_fragment_color(input:FloraVertex) -> RollingFragment {
     }
     let hit=flora_trace(input.root,vec3f(0.),ray,NEAR*scale,far);
     if hit.t<0. {discard;}
-    if terrain_depth_limit<1. && projected_depth(hit.t/scale,view.eye.w)>terrain_depth_limit {
-        discard;
-    }
+    let depth=projected_depth(hit.t/scale,view.eye.w);
+    if depth>terrain_depth_limit || depth>prior_depth
+        || (depth==prior_depth && input.instance_index>=prior_instance) {discard;}
     return flora_color(input.root,hit,ray,scale);
 }
 
 @fragment
 fn flora_fragment(input:FloraVertex) -> RollingFragment {
-    return flora_fragment_color(input);
+    return flora_fragment_color(input,0.,0xffffffffu);
 }
 
 fn flora_color(root:vec4i,hit:FloraHit,ray:vec3f,scale:f32)->RollingFragment {
@@ -653,6 +710,8 @@ fn flora_color(root:vec4i,hit:FloraHit,ray:vec3f,scale:f32)->RollingFragment {
     if kind==20u || kind==23u || kind==25u {leaves=vec3f(.283,.226,.082);}
     if kind==21u || kind==12u || kind==28u {leaves=vec3f(.121,.233,.052);}
     if kind==22u {leaves=vec3f(.173,.251,.057);}
+    if kind==29u {leaves=vec3f(.079,.158,.042); bark=vec3f(.255,.216,.152);}
+    if kind==30u {leaves=vec3f(.066,.107,.054); bark=vec3f(.221,.156,.098);}
     if rock {bark=select(vec3f(.26,.274,.255),vec3f(.36,.204,.118),kind==19u || kind==27u);}
     let palette=array<vec3f,3>(bark,leaves,vec3f(.52,.105,.038));
     let position=hit.t*ray;

@@ -275,6 +275,62 @@ pub(crate) fn mature_canopy(seed: u64, variant: u8) -> PlantModel {
         .expect("native canopy recipe")
 }
 
+pub(crate) fn habitat_tree(seed: u64, wind_pruned: bool) -> PlantModel {
+    let mut rng = Rng(seed);
+    let h = if wind_pruned { rng.between(54., 69.) } else { rng.between(223., 258.) };
+    let phase = rng.unit() * TAU;
+    let lean = if wind_pruned { 21. } else { 8. };
+    let trunk = |t: f64| radial([0, (h * t).round() as i64, 0], phase, lean * t, 0.);
+    let mut wood = Vec::new();
+    let mut foliage = Vec::new();
+    let trunk_width: f64 = if wind_pruned { 4. } else { 12. };
+    for i in 0..10 {
+        let t = f64::from(i) / 10.;
+        let width = (trunk_width * (1. - t)).round() as i64;
+        wood.push(WoodyStroke::new(trunk(t), trunk(t + 0.1), width));
+    }
+    for i in 0..5 {
+        let direction = phase + f64::from(i) * TAU / 5.;
+        let root = radial([0; 3], direction, trunk_width * rng.between(1.7, 3.1), 0.);
+        wood.push(WoodyStroke::new(trunk(0.1), root, if wind_pruned { 1 } else { 3 }));
+    }
+    let trunk_strokes = wood.len();
+    let limbs = if wind_pruned { 13 } else { 12 };
+    for i in 0..limbs {
+        let t = f64::from(i) / f64::from(limbs - 1);
+        let start = if wind_pruned { 0.2 } else { 0.34 };
+        let root = trunk(((start + 0.44 * t) * 10.).round() / 10.);
+        let heading = if wind_pruned {
+            phase + rng.between(-1.42, 1.42)
+        } else {
+            phase + f64::from(i) * 2.399_963 + rng.between(-0.16, 0.16)
+        };
+        let span = if wind_pruned { 32. } else { 83. };
+        let reach = span * (1. - 0.66 * t * t) * rng.between(0.76, 1.04);
+        let lift = h * rng.between(0.18, 0.35);
+        let elbow = radial(root, heading, reach * 0.48, lift * 0.63);
+        let tip = radial(root, heading, reach, lift);
+        wood.push(WoodyStroke::new(root, elbow, if wind_pruned { 1 } else { 4 }));
+        wood.push(WoodyStroke::new(elbow, tip, if wind_pruned { 1 } else { 2 }));
+        for [progress, side] in [[0.11, 0.], [0.40, -1.], [0.71, 1.], [1., 0.]] {
+            let joint = on_branch(elbow, tip, progress);
+            let bend = radial(joint, heading + side * 0.91, side.abs() * reach * 0.20, 4.);
+            wood.push(WoodyStroke::new(joint, bend, 1));
+            let radius = if wind_pruned { rng.between(6., 11.) } else { rng.between(13., 22.) };
+            let rgb = if wind_pruned { [64, 87, 58] } else { [83, 114, 57] };
+            foliage.push(cluster(bend, [radius, radius * 0.64, radius * 0.87], rgb));
+        }
+    }
+    WoodlandRecipe {
+        wood,
+        foliage,
+        bark: [103, 87, 67],
+        trunk_strokes,
+        bark_pattern: BarkPattern::Furrows,
+        bloom: None,
+    }.materialize(seed, &|| false).expect("native habitat tree")
+}
+
 fn woody_growth(seed: u64, variant: u8, broad_crown: bool) -> Option<WoodlandRecipe> {
     if is_sapling(variant) {
         Some(conifer(seed, variant - SAPLING, true, false))
@@ -298,8 +354,8 @@ fn conifer(seed: u64, maturity: u8, young: bool, broad_crown: bool) -> WoodlandR
         [189., 245., 302., 373.]
     };
     let h = heights[usize::from(maturity % 4)] * rng.between(0.88, 1.10);
-    let crown_scale = if broad_crown { 1.48 } else if young { 1.34 } else { 1. };
-    let crown_radius = h * rng.between(0.125, 0.161) * crown_scale;
+    let crown_scale = if broad_crown { 1.81 } else if young { 1.34 } else { 1. };
+    let crown_radius = (h * rng.between(0.125, 0.161) * crown_scale).min(88.);
     let phase = rng.unit() * TAU;
     let shelter_heading = phase + f64::from((seed >> 34) as u16) / 65535. * TAU;
     let lean = rng.between(2., 13.);
@@ -398,9 +454,9 @@ fn conifer(seed: u64, maturity: u8, young: bool, broad_crown: bool) -> WoodlandR
                     length * -0.04,
                 );
                 wood.push(WoodyStroke::new(fork, shoot, 0));
-                add_needles(&mut foliage, fork, shoot, spruce, &mut rng);
+                add_needles(&mut foliage, fork, shoot, spruce, broad_crown, &mut rng);
             }
-            add_needles(&mut foliage, middle, tip, spruce, &mut rng);
+            add_needles(&mut foliage, middle, tip, spruce, broad_crown, &mut rng);
         }
     }
     foliage.push(cluster(
@@ -423,10 +479,11 @@ fn add_needles(
     from: [i64; 3],
     to: [i64; 3],
     spruce: bool,
+    broad: bool,
     rng: &mut Rng,
 ) {
     for t in [0.30, 0.63, 0.96] {
-        let radius = rng.between(2.7, 5.4) * (1.18 - 0.32 * t);
+        let radius = rng.between(2.7, 5.4) * (1.18 - 0.32 * t) * if broad { 1.49 } else { 1. };
         let young = rng.between(0., 1.) * t;
         let color = if spruce {
             [58. + 28. * young, 91. + 32. * young, 64. + 12. * young]
@@ -463,7 +520,7 @@ fn broadleaf(seed: u64, variant: u8, broad_crown: bool) -> WoodlandRecipe {
         } else {
             rng.between(0.12, 0.18)
         })
-    .min(58.) * if broad_crown { 1.42 } else { 1. };
+    .min(58.) * if broad_crown { 1.58 } else { 1. };
     let tint = rng.between(0.0, 1.0);
     let leaves = if alder {
         [70. + 19. * tint, 103. + 24. * tint, 65. + 12. * tint]
@@ -556,7 +613,8 @@ fn broadleaf(seed: u64, variant: u8, broad_crown: bool) -> WoodlandRecipe {
             );
             wood.push(WoodyStroke::new(bud, spray, 0));
             for t in [0.32, 0.74, 1.] {
-                let r = (4.5 + 1.2 * age as f64) * rng.between(0.74, 1.38);
+                let r = (4.5 + 1.2 * age as f64) * rng.between(0.74, 1.38)
+                    * if broad_crown { 1.38 } else { 1. };
                 let light = rng.between(0.84, 1.15);
                 foliage.push(cluster(
                     on_branch(bud, spray, t),

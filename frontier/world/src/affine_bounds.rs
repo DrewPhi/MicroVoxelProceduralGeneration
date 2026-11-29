@@ -1031,8 +1031,8 @@ fn segment_distance_lipschitz(x: Aa, z: Aa, a: [f64; 2], b: [f64; 2]) -> I {
     }
 }
 
-/// Outward-rounded evaluation of SeededWorld's geometry. Climate changes only
-/// materials. Keep this composition paired with the canonical source: the
+/// Outward-rounded evaluation of SeededWorld's geometry. Keep this
+/// composition paired with the canonical source: the
 /// held-out tests below exercise land, water, banks and cache boundaries.
 fn seeded_elevation(t: &FbmTerrain, x: Aa, z: Aa, c: &mut Context) -> Aa {
     let base = seeded_primary_elevation(t, x, z, c);
@@ -1040,7 +1040,8 @@ fn seeded_elevation(t: &FbmTerrain, x: Aa, z: Aa, c: &mut Context) -> Aa {
         let q = base.range();
         let incision = crate::terrain::seeded_world::eroded_relief::INCISION_HEIGHT_BOUND
             * (t.params().amplitude / 1000.);
-        Aa::interval(I::point(q.lo).sub(I::point(incision)).lo, q.hi)
+        let ice = crate::terrain::seeded_world::ICE_MAX_M;
+        Aa::interval(I::point(q.lo).sub(I::point(incision)).lo, I::point(q.hi).add(I::point(ice)).hi)
     } else {
         base
     }
@@ -1050,7 +1051,7 @@ mod eroded;
 
 /// A ceiling for the opaque, unedited Eroded ground. The watershed profiles
 /// are capped by the uncut land and secondary incision only removes ground.
-/// The uncut land is sufficient for rejecting a ray without building columns.
+/// Add the maximum snow or ice load to the pre-cryosphere ceiling.
 pub fn bound_eroded_ground_ceiling(
     terrain: &FbmTerrain,
     region: ColumnBox,
@@ -1109,7 +1110,8 @@ fn eroded_ground_ceiling(
     } else {
         range.hi
     };
-    let top = range.hi.min(roof).min(crate::terrain::seeded_world::global_height_range(p)[1]);
+    let ceiling = I::point(range.hi.min(roof)).add(I::point(crate::terrain::seeded_world::ICE_MAX_M)).hi;
+    let top = ceiling.min(crate::terrain::seeded_world::global_height_range(p)[1]);
     // Reserve rounding for the difference in scalar ordering and the
     // positive-weighted average of river profiles.
     top.is_finite().then_some((top + fp_pad(1e5 * (1. + top.abs()))).next_up())
@@ -1158,7 +1160,16 @@ fn seeded_land_elevation<F: eroded::RangeField>(t: &FbmTerrain, x: F, z: F, c: &
         use crate::terrain::seeded_world::{jointed_relief, landscape_relief, watershed_relief};
         let base = watershed_relief(continent, mountain, ridge, hills, fine, strata);
         if p.recipe.has_landscape_relief() {
-            let moisture = band(27000., 3, 0.5, 0x5104);
+            let moisture = if p.recipe == FbmRecipe::Eroded {
+                let rx = sx.range();
+                let rz = sz.range();
+                let [lo, hi] = crate::terrain::seeded_world::bound_relief_moisture(
+                    t.seed(), [rx.lo, rz.lo], [rx.hi, rz.hi],
+                );
+                F::lift(I { lo, hi })
+            } else {
+                band(27000., 3, 0.5, 0x5104)
+            };
             let ribs = band(620., 2, 0.47, 0x5130);
             let cuts = band(180., 2, 0.40, 0x5131);
             let base = landscape_relief(base, mountain, ridge, strata, moisture, ribs, cuts);
@@ -1172,13 +1183,15 @@ fn seeded_land_elevation<F: eroded::RangeField>(t: &FbmTerrain, x: F, z: F, c: &
                 let debris = noise(sx.div_scalar(3.1), sz.div_scalar(3.1), t.seed() ^ 0x5141, c);
                 let rock = base.add(jointed_relief(ridge, mountain, strata, joints, debris));
                 if p.recipe == FbmRecipe::Eroded && tight {
-                    eroded::land(t.seed(), sx, sz, rock, mountain, strata, moisture, c)
+                    let land = eroded::land(t.seed(), sx, sz, rock, mountain, strata, moisture, c);
+                    land.add(F::lift(I { lo: -crate::terrain::seeded_world::CIRQUE_CUT_BOUND, hi: 0. }))
                 } else if p.recipe == FbmRecipe::Eroded && rock.range().hi > -0.75 {
                     use crate::terrain::seeded_world::eroded_relief::{
                         BEDROCK_HEIGHT_BOUND, ESCARPMENT_RANGE, PROVINCE_HEIGHT_BOUND,
                     };
                     let bound = BEDROCK_HEIGHT_BOUND + PROVINCE_HEIGHT_BOUND;
-                    rock.add(F::lift(I { lo: -bound + ESCARPMENT_RANGE[0], hi: bound + ESCARPMENT_RANGE[1] }))
+                    let lower = -bound + ESCARPMENT_RANGE[0] - crate::terrain::seeded_world::CIRQUE_CUT_BOUND;
+                    rock.add(F::lift(I { lo: lower, hi: bound + ESCARPMENT_RANGE[1] }))
                 } else {
                     rock
                 }

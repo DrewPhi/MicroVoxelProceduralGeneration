@@ -17,6 +17,34 @@ presets and comparison scenes have their own defaults. Rebuild with
 `cargo build --release --locked` after source changes because the launcher
 prefers an existing release binary.
 
+## Eroded climates and habitats
+
+Eroded climate is a seeded regional field. The same prevailing-wind moisture
+and elevation-adjusted warmth shape the terrain, its ground cover, plant
+placement, and the regional weather inputs. Windward uplift increases
+precipitation and the lee is drier. Dunes need a dry, sufficiently warm basin.
+Steppe shrubs and riverbank vegetation occupy the transition from dry land
+to forest. Crown width, tree species, forest gaps and litter all respond to
+the same habitat.
+
+Cooler landscapes can progress from boreal fringe through low Arctic heath
+or alpine tundra to rock and ice. Exposed high slopes shed snow. Cold, wet
+cirques collect perennial snow and glacial ice. Snow and ice add whole editable
+cells above the original mineral bed. They are deterministic world-generation
+features. The weather simulation continues to drive clouds and precipitation.
+
+Try these sites in the native Eroded world.
+
+```sh
+./run.sh --seed 1601932663 --start-xz 37121,39342
+./run.sh --seed 1601932663 --start-xz -37984,23824
+./run.sh --seed 1601932663 --start-xz -40079,-20934
+```
+
+The generator version changed. Saved seed and coordinate pairs now generate
+the revised Eroded relief, watercourses, and vegetation. The other terrain
+recipes retain their source versions. Legacy inventory payloads still load.
+
 ## Mining in the world
 
 Run `./run.sh --red-pickaxe` to start in the native Eroded world with the

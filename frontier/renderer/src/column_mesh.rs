@@ -17,6 +17,7 @@ pub struct SampledColumn {
     pub height: i64,
     pub ground_height: i64,
     pub bands: [Material; 3],
+    pub cover_depth: u16,
 }
 impl Default for SampledColumn {
     fn default() -> Self {
@@ -24,6 +25,7 @@ impl Default for SampledColumn {
             height: 0,
             ground_height: 0,
             bands: [Material::Air; 3],
+            cover_depth: 0,
         }
     }
 }
@@ -32,14 +34,17 @@ impl SampledColumn {
         let column = world.column(x, z);
         let height = column.height_cells();
         let ground_height = column.ground_height_cells();
+        let cover_depth = column.terrain_column().map_or(0, |column| column.cover_depth);
+        let bed = ground_height.saturating_sub(i64::from(cover_depth));
         Self {
             height,
             ground_height,
             bands: [
                 column.material(ground_height.saturating_sub(1)),
-                column.material(ground_height.saturating_sub(2)),
-                column.material(ground_height.saturating_sub(13)),
+                column.material(bed.saturating_sub(if cover_depth == 0 { 2 } else { 1 })),
+                column.material(bed.saturating_sub(13)),
             ],
+            cover_depth,
         }
     }
     pub fn material(self, y: i64) -> Material {
@@ -47,9 +52,9 @@ impl SampledColumn {
             Material::Air
         } else if y >= self.ground_height {
             Material::Water
-        } else if y == self.ground_height - 1 {
+        } else if y >= self.ground_height - i64::from(self.cover_depth.max(1)) {
             self.bands[0]
-        } else if y >= self.ground_height - 12 {
+        } else if y >= self.ground_height - i64::from(self.cover_depth) - 12 {
             self.bands[1]
         } else {
             self.bands[2]
@@ -58,8 +63,8 @@ impl SampledColumn {
     /// Upper boundaries of the deep, subsurface, surface and water runs.
     pub fn run_ends(self) -> [i64; 4] {
         [
-            self.ground_height - 12,
-            self.ground_height - 1,
+            self.ground_height - i64::from(self.cover_depth) - 12,
+            self.ground_height - i64::from(self.cover_depth.max(1)),
             self.ground_height,
             self.height,
         ]
@@ -797,6 +802,7 @@ fn static_water_retains_independent_bed_and_material_run_boundaries() {
         height: 32,
         ground_height: -20,
         bands: [Material::Sand, Material::Soil, Material::Stone],
+        cover_depth: 0,
     };
     assert_eq!(c.run_ends(), [-32, -21, -20, 32]);
     for y in -40..40 {

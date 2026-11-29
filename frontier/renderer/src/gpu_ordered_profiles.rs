@@ -656,6 +656,7 @@ mod tests {
         let world = World::fbm(7, FbmParams::default()).unwrap();
         let page = CachedPage::from_cache(&world, [-257, -513], |x, z| {
             Some(SampledColumn {
+                cover_depth: 0,
                 height: if flat {
                     -300
                 } else {
@@ -784,6 +785,7 @@ mod tests {
         let p = CachedPage::from_cache(&world, [-128, -128], |_, _| {
             reads += 1;
             Some(SampledColumn {
+                cover_depth: 0,
                 height: i64::MIN,
                 ground_height: i64::MIN,
                 bands: [Material::Grass, Material::Soil, Material::Stone],
