@@ -4,18 +4,16 @@ From `frontier/`, launch `./run.sh` to walk in a fresh Eroded world.
 The launch prints the seed. Pass `--seed INTEGER` to return to that world,
 or add `--flight-walkup` to start beside the Skyhawk on a dirt runway.
 
-The default uses the meshless rolling terrain cache with a 6 km view radius,
-procedural vegetation, regional weather, volumetric clouds, a day/night
-cycle, and 1× sampling. The exact NAADF radius is 128 voxels (8 m at the
-default 6.25 cm voxel size). Open the terrain and vegetation LOD curves in
-Settings to adjust projected detail by distance. Press **F4** for the
-weather radar.
+The default uses the meshless 6.25 cm native terrain renderer and shared
+native vegetation out to 6 km. Surface shading filters are off. Play starts
+with regional weather, volumetric clouds, a day/night cycle, and 1× sampling.
+Press **F4** for the weather radar.
 
-Use `--weather off` for the procedural sky, `--msaa 4` for 4× sampling, or
-`--naadf off` to use the exact column cache for ordinary nearby terrain.
-Explicit presets and comparison scenes retain their own launch defaults.
-`--terrain-recipe regional` opens the previous Regional preview and
-`--packed-terrain` selects the previous mesh renderer. Rebuild with
+Use `--weather off` for the procedural sky, `--naadf on` to add the nearby
+volumetric renderer, or `--native-shading-filter on` to filter voxel shading
+by its projected size. `--rolling-terrain` selects the sampled heightfield
+renderer and `--packed-terrain` selects the mesh renderer. Other terrain
+presets and comparison scenes have their own defaults. Rebuild with
 `cargo build --release --locked` after source changes because the launcher
 prefers an existing release binary.
 

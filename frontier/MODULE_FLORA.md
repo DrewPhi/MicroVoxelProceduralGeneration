@@ -1,8 +1,8 @@
 # Shared native vegetation at a 6 km horizon
 
-`--module-flora` is an opt-in vegetation source for seeded Eroded terrain
-and 6.25 cm voxels. It selects the native-detail terrain renderer. Terrain,
-grass, and woody vegetation all use the same radial view distance.
+Shared native vegetation is the default for Eroded terrain with 6.25 cm
+voxels. Use `--module-flora` to select it explicitly when benchmarking.
+Terrain, grass, and woody vegetation use the same radial view distance.
 
 Each 16 m world-space site has a deterministic chance of growing a woody
 plant. Habitat comes from smoothly varying grove density and the exact
@@ -22,9 +22,9 @@ the camera moves.
 Grass blades and occasional flowers are deterministic native columns in
 the five-cell ground band. The terrain relief atlas includes exact cover
 heights at leaves and conservative combined relief-and-cover extrema at
-coarser nodes. Those nodes skip empty intervals. The projected footprint
-filters grass color and normals while intersections and edits stay at
-native cells. Shorter 4×4 screen beams, interval leaps, and 16×2 compute
+coarser nodes. Those nodes skip empty intervals. Use `--native-shading-filter on`
+to filter grass color and normals by projected size. Intersections and edits
+use native cells. Shorter 4×4 screen beams, interval leaps, and 16×2 compute
 groups are scheduling and empty-space skipping choices.
 
 Picking and wood collision use the same world-cell source. Edited columns

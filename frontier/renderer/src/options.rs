@@ -962,18 +962,18 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
                 )
             }
             "--help" | "-h" => {
-                println!("Native shading: --native-shading-filter on|off (default off). Turning it on filters surface detail by its projected size and requires --native-detail or --module-flora.");
+                println!("Native shading: --native-shading-filter on|off (default off). Turning it on filters surface detail by its projected size in the native-detail renderer.");
                 println!("Live lighting tints: --aerial-tint 0..8, --shadow-tint 0..3, --sun-warmth 0..3. Open Esc → Light & atmosphere to tune them in-game.");
-                println!("Default play: a random Eroded world with rolling terrain, procedural vegetation, regional weather, a day/night cycle and 1× MSAA. Use --seed INTEGER to revisit a world. --weather off selects the procedural sky. Explicit --preset, --terrain-recipe and --scene select alternate worlds with their own defaults. Use --packed-terrain for the previous mesh renderer. Live water, packed quality diagnostics, longer view distances and larger exact volumes use packed terrain.");
+                println!("Default play: a random Eroded world with exact 6.25 cm terrain and native vegetation to 6 km, regional weather, a day/night cycle and 1× sampling. Use --seed INTEGER to revisit a world. --weather off selects the procedural sky. Use --rolling-terrain for the sampled heightfield renderer or --packed-terrain for the mesh renderer. Other presets and comparison scenes have their own defaults.");
                 println!("--model-preview opens the aircraft studio. Run --model-preview --help for headless captures and pose controls.");
-                println!("--native-lattice selects the original Eroded voxel-column experiment. --native-detail selects the multiscale relief experiment. Both use 6.25 cm voxels and a 6 km maximum horizon.");
+                println!("--native-lattice selects the original Eroded voxel-column experiment. --native-detail selects exact relief with the legacy vegetation path. Both require 6.25 cm voxels and support a horizon of up to 7 km.");
                 println!("Add --flight-view chase or --flight-view pilot to fly an aircraft over rolling terrain. Click to take control. Shift/Ctrl increase/decrease throttle, W/S pitch down/up, A/D roll, Q/E rudder and ground steering, Z/X extend/retract flaps, Page Up/Down pitch trim, Space brakes, C changes view.");
                 println!("--weather off|dynamic|regional|clear|rain|convective enables a world-space atmosphere. --weather-age SECONDS advances the simulation before spawn. --weather-day DAY --weather-hour HOUR choose the initial local time. --weather-center X,Z anchors the region. --weather-latitude DEG sets the regional Coriolis reference. --weather-save PATH resumes and saves regional weather. --weather-speed 0..64 sets the time multiplier. --day-length SECONDS sets the solar day. --day-night on|off controls celestial lighting (on with weather). F4 opens the live weather radar. In flight N/M cycle the left/right display, K cycles weather products, comma/period change range, semicolon/apostrophe change altitude or tilt. --airborne-radar adds the stabilized sweep and profile.");
                 println!("--benchmark-flight advances the airborne aircraft with neutral controls at --route-step seconds per frame.");
                 println!("--aircraft skyhawk|da62|scout selects the aircraft. G cycles DA62 landing gear in flight. --flight-altitude METRES sets the airborne spawn height above terrain. --flight-heading DEGREES sets the spawn heading. --flight-wind X,Y,Z sets constant wind in world axes in m/s. --flight-parked starts seated on a flat dirt runway with rolling terrain. --flight-walkup starts beside the plane. V boards at either door or exits when stopped. O operates both doors while parked, L toggles freelook, Tab toggles the cockpit cursor, H toggles heading/altitude hold, and [ / ] tune COM.");
                 println!("Terrain detail: --preset eroded enables seed-wide dissected geological relief and denser middle coverage. --terrain-mid-detail on|off, --terrain-mid-cells 512|1024|2048, --terrain-mid-spacing 0.75|1|1.5|2|3|4 metres, --terrain-mid-strips on|off. Optional extra detail: --terrain-detail on --terrain-near-spacing 0.25|0.5|0.75|1|1.5 --terrain-near-cells 512|1024; --terrain-far-detail on|off. --terrain-depth-occlusion on|off reuses foreground depth before tracing the terrain. --natural-terrain-light on|off enables the shared terrain horizon and revised clouds. Experiments: --terrain-mid-error 0..4 pixels, --terrain-mid-tile-error 0..1 metres, --terrain-mid-boundary-ascent on|off, --terrain-gray, --formation-site X,Z (Landforms). For terrain-only captures, --capture-terrain-distance writes first-hit distance in metres to the float RGB readback.");
                 println!("--rolling-walk-frames DIR captures a deterministic Alpine trail walk. Use --route fly or bank-return with --eye and --target to capture flight and terrain ownership. The walking routes work with any terrain recipe.");
-                println!("--module-flora selects shared native trees and procedural native ground cover for the 6 km Eroded renderer.");
+                println!("--module-flora explicitly selects the default native Eroded renderer with shared voxel trees and procedural native ground cover.");
                 println!("Native vegetation experiment: --exact-vegetation with rolling terrain, --vegetation on and --capture-far up to 256 m traces editable native plant voxels without plant meshes or distance-based geometry changes.");
                 println!("NAADF experiment: --naadf on|off --naadf-follow on|off --naadf-gpu-distance on|off --naadf-radius-voxels 1..4096 (native voxel half-extent, enables NAADF); --naadf-radius 1..256 (legacy meters) --naadf-budget-mib 16..16384. Exact region follows the player by default; --naadf-follow off freezes it. Initial visibility prototype, no NAADF GI.\nResource profiles: --resource-profile development|constrained|custom. Interactive default: development; finite comparisons retain constrained baseline. Overrides: --native-radius METERS --vegetation-near METERS --terrain-cache-mib N --build-memory-mib N --terrain-gpu-mib N --plant-cpu-mib N --plant-gpu-mib N --triangle-budget N --upload-mib 1..64. Existing --adaptive-workers and --adaptive-refinements set throughput. CPU and shared GPU working budgets leave RAM headroom; capacities allocate lazily.");
                 println!("Player pickup defaults on with live water: --player-edit on|off. L press previews, release picks up; quick <150ms takes one voxel, charge to 900ms takes up to two. R places owned selected material; 1..6 selects Grass/Soil/Stone/Wood/Sand/Snow. --pickup-reach 2 --hand-volume-liters 0.5 --hand-extent 0.125 --pickup-quick-ms 150 --pickup-full-ms 900 --inventory-capacity 64. Preview outlines exact selected native cells; wet placement is rejected pending supported displacement. --player-edit off enables explicit creative/debug L remove/R Stone. Inventory, sequence, terrain and fluid share the save.");
@@ -1264,6 +1264,27 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     );
     let eroded =
         rolling_terrain && seeded_preset && params.recipe == frontier_world::FbmRecipe::Eroded;
+    let sampled_detail_requested = visual.terrain_detail
+        || visual.terrain_far_detail
+        || mid_detail_override.is_some()
+        || mid_strips_override.is_some()
+        || mid_spacing_explicit
+        || visual.terrain_mid_cells.is_some()
+        || visual.terrain_mid_error_px > 0.
+        || visual.terrain_mid_tile_error_m > 0.
+        || visual.terrain_mid_boundary_ascent;
+    if eroded
+        && rolling_preference.is_none()
+        && !benchmark_input_lock
+        && !sampled_detail_requested
+        && !visual.exact_vegetation
+        && frontier_world::voxel_size() == frontier_world::VOXEL_SIZE
+        && capture_far.is_none_or(|far| far <= crate::native_lattice::MAX_FAR)
+    {
+        visual.native_lattice = true;
+        visual.native_detail = true;
+        visual.module_flora = true;
+    }
     if eroded
         && !frontier_world::vegetation::uses_decorative_ground_cover()
         && resource_profile.is_none()
@@ -1346,7 +1367,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
         return Err("--module-flora requires native-detail terrain and its own vegetation path".into());
     }
     if visual.native_shading_filter && !visual.native_detail {
-        return Err("--native-shading-filter on requires --native-detail or --module-flora".into());
+        return Err("--native-shading-filter on requires native-detail terrain".into());
     }
     if visual.exact_vegetation
         && (!rolling_terrain
@@ -1671,10 +1692,19 @@ mod tests {
         let options = parse(&[]);
         assert_eq!(options.params.recipe, frontier_world::FbmRecipe::Eroded);
         assert!(options.rolling_terrain && options.visual.natural_terrain_light);
+        assert!(options.visual.native_detail && options.visual.module_flora);
+        assert!(options.visual.vegetation && !options.visual.native_shading_filter);
+        assert!(!options.visual.terrain_mid_detail && !options.visual.terrain_mid_strips);
+        assert_eq!(options.visual.terrain_mid_cells, None);
+        assert!(options.visual.terrain_depth_occlusion);
+        let no_vegetation = parse(&["--vegetation", "off"]);
+        assert!(no_vegetation.visual.native_detail && !no_vegetation.visual.vegetation);
+        assert!(parse(&["--native-shading-filter", "on"]).visual.native_shading_filter);
+        let options = parse(&["--rolling-terrain"]);
+        assert!(!options.visual.native_lattice && !options.visual.module_flora);
         assert!(options.visual.terrain_mid_detail && options.visual.terrain_mid_strips);
         assert_eq!(options.visual.terrain_mid_cells, Some(1024));
         assert_eq!(options.visual.terrain_mid_spacing, 3.);
-        assert!(options.visual.terrain_depth_occlusion);
         let options = parse(&[
             "--terrain-mid-detail",
             "off",
@@ -1802,7 +1832,9 @@ mod tests {
         let default = parse(&["--seed", "19"]).unwrap().unwrap();
         assert_eq!(default.params.recipe, frontier_world::FbmRecipe::Eroded);
         assert_eq!(default.seed, 19);
-        assert!(default.rolling_terrain && default.visual.naadf_enabled);
+        assert!(default.rolling_terrain && !default.visual.naadf_enabled);
+        assert!(default.visual.native_lattice && default.visual.native_detail);
+        assert!(default.visual.module_flora && !default.visual.native_shading_filter);
         assert!(default.visual.walking && default.visual.vegetation);
         assert!(default.visual.natural_terrain_light && default.visual.day_night);
         assert_eq!(

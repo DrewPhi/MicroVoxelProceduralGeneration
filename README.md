@@ -2,17 +2,18 @@
 
 ## Play Frontier
 
-The Frontier game engine lives in [`frontier/`](frontier/). Its default
-renderer uses exact NAADF voxels nearby and meshless rolling terrain out to
-6 km. To start a new procedural world with biomes and static water, run
+The Frontier game engine lives in [`frontier/`](frontier/). By default it
+opens a random Eroded world with exact 6.25 cm terrain, native vegetation out
+to 6 km, and regional weather. Native shading filters are off.
 
 ```sh
 cd frontier
 cargo build --release --locked --bin frontier
-./run.sh --preset seeded-world --seed random
+./target/release/frontier
 ```
 
-Use `--packed-terrain` to select the previous Frontier mesh renderer.
+Use `--seed INTEGER` to revisit a world, `--rolling-terrain` for the sampled
+heightfield renderer, or `--packed-terrain` for the mesh renderer.
 See the [controls and launch options](frontier/VISUAL_PREVIEW.md).
 
 ## Legacy engine
