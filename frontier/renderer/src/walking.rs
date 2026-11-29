@@ -18,6 +18,9 @@ pub struct WalkingCamera {
     last_eye: Option<[f64; 3]>,
     samples: HashMap<Cell, bool>,
     presented_eye: Option<[f64; 3]>,
+    dive_held: bool,
+    water_height: Option<f64>,
+    wet_fraction: f64,
 }
 impl WalkingCamera {
     pub fn reset(&mut self) {
@@ -27,6 +30,18 @@ impl WalkingCamera {
         self.last_eye = None;
         self.samples.clear();
         self.presented_eye = None;
+        self.dive_held = false;
+        self.water_height = None;
+        self.wet_fraction = 0.;
+    }
+
+    pub fn water_input(&mut self, height: Option<f64>, dive: bool) {
+        self.water_height = height;
+        self.dive_held = dive;
+    }
+
+    pub fn wet_fraction(&self) -> f64 {
+        self.wet_fraction
     }
     /// Render-only upward step easing. Collision and gravity continue from
     /// last_eye, never from the eased presentation. External camera changes
@@ -61,7 +76,12 @@ impl WalkingCamera {
         };
         let previous = self.presented_eye.filter(|_| continuous);
         let actual = self.advance_sampled(physical, velocity, jump, dt, material);
-        let shown = ease_step(previous, actual, dt, smooth && self.grounded && !jump);
+        let shown = ease_step(
+            previous,
+            actual,
+            dt,
+            smooth && self.grounded && !jump && self.wet_fraction < 0.4,
+        );
         self.presented_eye = Some(shown);
         shown
     }
@@ -128,7 +148,8 @@ impl WalkingCamera {
         }
         let probe = sweep(eye, 1, -0.002, &mut solid);
         self.grounded = self.vertical_velocity <= 0. && probe > -0.002 + EPS;
-        if self.grounded && jump_held && !self.jump_was_held {
+        self.wet_fraction = immersion(self.water_height, eye[1]);
+        if self.grounded && jump_held && !self.jump_was_held && self.wet_fraction < 0.55 {
             self.vertical_velocity = JUMP_SPEED;
             self.grounded = false;
         }
@@ -145,8 +166,10 @@ impl WalkingCamera {
         let sub_dt = elapsed / steps as f64;
         let step_cells = (STEP_HEIGHT_M / voxel_size()).floor() as usize;
         for _ in 0..steps {
+            let wet = immersion(self.water_height, eye[1]);
+            let resistance = 1. + 2.3 * wet;
             for (axis, velocity) in [(0, horizontal[0]), (2, horizontal[1])] {
-                let delta = velocity * sub_dt;
+                let delta = velocity * sub_dt / resistance;
                 let allowed = sweep(eye, axis, delta, &mut solid);
                 if (allowed - delta).abs() > EPS && self.grounded {
                     let mut stepped = false;
@@ -171,7 +194,11 @@ impl WalkingCamera {
                 }
                 eye[axis] += allowed;
             }
-            self.vertical_velocity -= GRAVITY * sub_dt;
+            let swim = ((wet - 0.37) / 0.33).clamp(0., 1.);
+            let stroke = f64::from(jump_held) - f64::from(self.dive_held);
+            let acceleration = GRAVITY * (wet * 1.09 - 1.) + swim * stroke * 10.;
+            self.vertical_velocity =
+                (self.vertical_velocity + acceleration * sub_dt) / (1. + 5.2 * wet * sub_dt);
             let vertical = self.vertical_velocity * sub_dt;
             let allowed = sweep(eye, 1, vertical, &mut solid);
             eye[1] += allowed;
@@ -180,9 +207,14 @@ impl WalkingCamera {
                 self.vertical_velocity = 0.;
             }
         }
+        self.wet_fraction = immersion(self.water_height, eye[1]);
         self.last_eye = Some(eye);
         eye
     }
+}
+
+fn immersion(surface: Option<f64>, eye: f64) -> f64 {
+    surface.map_or(0., |y| ((y - eye + EYE_HEIGHT) / BODY_HEIGHT).clamp(0., 1.))
 }
 
 fn ease_step(previous: Option<[f64; 3]>, actual: [f64; 3], dt: f64, enabled: bool) -> [f64; 3] {

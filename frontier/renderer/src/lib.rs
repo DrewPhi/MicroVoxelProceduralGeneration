@@ -57,6 +57,7 @@ pub mod physical_pressure_gpu;
 mod playability;
 mod pickaxe;
 mod pickaxe_demo;
+mod play_water;
 mod player_edit;
 mod procedural_water_live;
 mod rolling_terrain;
@@ -1171,6 +1172,7 @@ impl Gpu {
                 naadf_bounds,
                 settings,
                 self.water_time.get(),
+                self.camera_submerged.get(),
                 self.rolling_probe_depth.get().is_some(),
                 self.vegetation_stats.tree_radius_m,
             );
@@ -2086,6 +2088,7 @@ struct Viewer {
     flight_audio: flight_audio::Audio,
     destruction: destruction::Scene,
     live_water: Option<discrete_water_live::WaterDriver>,
+    play_water: Option<play_water::Interactions>,
     player_edit: player_edit::PlayerEdit,
     mining: Option<mining::Mining>,
     queued_player_action: Option<(frontier_world::edit::EditTransaction, Instant, Camera)>,
@@ -2996,6 +2999,14 @@ impl Viewer {
                     }
                 };
                 if self.visual_settings.walking && self.world.fbm_terrain().is_some() {
+                    let before = self.walking.physical_eye()
+                        .map_or(self.camera.position, DVec3::from_array);
+                    let stage = self.play_water.as_ref().and_then(|_| {
+                        play_water::surface(&self.world, before, before.y - walking::EYE_HEIGHT)
+                    });
+                    let dive = self.keys.contains(&KeyCode::ControlLeft)
+                        || self.keys.contains(&KeyCode::ControlRight);
+                    self.walking.water_input(stage, dive);
                     let horizontal =
                         Vec3::new(movement.x, 0., movement.z).normalize_or_zero() * speed.min(6.);
                     let collider = self
@@ -3029,6 +3040,11 @@ impl Viewer {
                                 self.world.blocking_material(cell)
                             },
                         ));
+                    if let Some(water) = &mut self.play_water {
+                        let after = self.walking.physical_eye()
+                            .map_or(self.camera.position, DVec3::from_array);
+                        water.player(&self.world, before, after, self.walking.wet_fraction(), stage, dt);
+                    }
                 } else {
                     self.camera.position +=
                         movement.normalize_or_zero().as_dvec3() * (dt * speed) as f64;
@@ -3090,6 +3106,12 @@ impl Viewer {
                     (pose.position[0] - previous.position[0]) / dt.max(0.000001) as f64,
                     (pose.position[2] - previous.position[2]) / dt.max(0.000001) as f64,
                 ];
+                let before = self.walking.physical_eye()
+                    .map_or(self.camera.position, DVec3::from_array);
+                let stage = self.play_water.as_ref().and_then(|_| {
+                    play_water::surface(&self.world, before, before.y - walking::EYE_HEIGHT)
+                });
+                self.walking.water_input(stage, false);
                 self.camera.position = DVec3::from_array(self.walking.advance_presented(
                     &self.world,
                     self.camera.position.to_array(),
@@ -3098,6 +3120,11 @@ impl Viewer {
                     dt as f64,
                     self.visual_settings.step_smoothing,
                 ));
+                if let Some(water) = &mut self.play_water {
+                    let after = self.walking.physical_eye()
+                        .map_or(self.camera.position, DVec3::from_array);
+                    water.player(&self.world, before, after, self.walking.wet_fraction(), stage, dt);
+                }
             } else {
                 self.camera.position = DVec3::from_array(pose.position);
                 if self.fbm || self.hybrid {
@@ -3164,12 +3191,22 @@ impl Viewer {
                 ));
             }
         }
+        if let Some(water) = &mut self.play_water {
+            let impacts = self.destruction.falling_fragments()
+                .chain(self.mining.iter().flat_map(mining::Mining::water_impacts));
+            water.impacts(&self.world, self.camera.position, impacts);
+            water.flow(&mut self.world, self.camera.position, dt);
+            water.waves.advance(dt);
+        }
         let terrain_started = Instant::now();
         self.poll_terrain();
         let terrain_ms = terrain_started.elapsed().as_secs_f64() * 1000.;
         let plants_started = Instant::now();
         let display_camera = self.display_camera();
         if let Some(gpu) = &mut self.gpu {
+            if let Some(native) = gpu.rolling.as_ref().and_then(|rolling| rolling.lattice.as_ref()) {
+                native.update_waves(&gpu.queue, self.play_water.as_ref().map(|water| &water.waves));
+            }
             gpu.visual_settings = Some(self.visual_settings.clone());
             gpu.set_aircraft_pose(
                 &self.world,
@@ -5052,6 +5089,8 @@ pub fn run() -> Result<()> {
         flight_audio: Default::default(),
         destruction: Default::default(),
         live_water,
+        play_water: (rolling_terrain && visual_settings.native_lattice && !live_water_enabled)
+            .then(play_water::Interactions::default),
         player_edit: player_edit::PlayerEdit::new(player_edit_enabled, hand),
         mining: mining_enabled.then(|| mining::Mining::new(red_pickaxe)),
         queued_player_action: None,
@@ -5540,6 +5579,14 @@ pub fn run() -> Result<()> {
         if let Some(mining) = &viewer.mining {
             json.pop();
             json.push_str(&format!(",\"mining\":{{\"impacts\":{},\"detached_voxels\":{}}}}}", mining.impacts, mining.mined));
+        }
+        if let Some(water) = &viewer.play_water {
+            json.pop();
+            json.push_str(&format!(
+                ",\"water_interactions\":{{\"wave_steps\":{},\"contacts\":{},\"flow_transfers\":{},\"wet_fraction\":{}}}}}",
+                water.waves.frame(), water.waves.contacts(), water.flow_transfers,
+                viewer.walking.wet_fraction(),
+            ));
         }
         if let Some((plane, damage)) = viewer
             .aircraft

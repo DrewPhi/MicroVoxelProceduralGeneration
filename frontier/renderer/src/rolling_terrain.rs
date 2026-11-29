@@ -1408,6 +1408,7 @@ impl RollingTerrain {
         owner: Option<[[f64; 3]; 2]>,
         settings: &VisualSettings,
         water_time: f32,
+        submerged: bool,
         ownership_probe: bool,
         tree_radius: f64,
     ) {
@@ -1465,7 +1466,7 @@ impl RollingTerrain {
         };
         queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&view));
         if let Some(lattice) = &self.lattice {
-            lattice.prepare(queue, camera, [width, height], settings.vegetation);
+            lattice.prepare(queue, camera, [width, height], settings.vegetation, submerged);
         }
         let [lo, hi] = owner
             .unwrap_or([[0.; 3]; 2])

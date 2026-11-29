@@ -484,9 +484,14 @@ pub struct Scene {
     pub bodies: Vec<Fragment>,
     pub removed_cells: usize,
     last_revision: Option<u64>,
+    falling: Vec<(DVec3, DVec3, f32)>,
 }
 
 impl Scene {
+    pub fn falling_fragments(&self) -> impl Iterator<Item = (DVec3, DVec3, f32)> + '_ {
+        self.falling.iter().copied()
+    }
+
     pub fn report(&self) -> String {
         let bodies: Vec<_> = self
             .bodies
@@ -526,6 +531,7 @@ impl Scene {
         dt: f32,
         wind: impl Fn(DVec3) -> Vec3,
     ) {
+        self.falling.clear();
         if self.last_revision != Some(world.revision()) {
             self.last_revision = Some(world.revision());
             for body in &mut self.bodies {
@@ -539,6 +545,7 @@ impl Scene {
             if body.sleep >= 1.2 {
                 continue;
             }
+            let previous = body.pose.center;
             body.clock += dt;
             let remote = body.pose.center.distance_squared(eye) > 350. * 350.;
             let approach = body.pose.center + body.velocity.as_dvec3() / 30.;
@@ -585,6 +592,9 @@ impl Scene {
                     body.angular = Vec3::ZERO;
                     break;
                 }
+            }
+            if body.pose.center.y < previous.y && eye.distance_squared(body.pose.center) < 144. {
+                self.falling.push((previous, body.pose.center, body.shape.mass));
             }
         }
         self.bodies.extend(spawned);

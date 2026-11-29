@@ -337,6 +337,7 @@ struct Loose {
     local_center: Vec3,
     edge: f32,
     quiet: f32,
+    previous: DVec3,
 }
 
 impl Loose {
@@ -404,6 +405,7 @@ impl Loose {
             local_center,
             edge,
             quiet: 0.,
+            previous: origin + arm.as_dvec3(),
         }
     }
 
@@ -766,6 +768,7 @@ impl Mining {
             }
         }
         for body in &mut self.fractures {
+            body.previous = body.body.pose.center;
             let count = (dt * 120.).ceil().max(1.) as u32;
             for _ in 0..count {
                 body.tick(world, dt / count as f32);
@@ -774,6 +777,14 @@ impl Mining {
         if active {
             self.aim_at(world, camera);
         }
+    }
+
+    pub(crate) fn water_impacts(&self) -> impl Iterator<Item = (DVec3, DVec3, f32)> + '_ {
+        self.fractures.iter().filter_map(|piece| {
+            let current = piece.body.pose.center;
+            (piece.previous.y > current.y)
+                .then_some((piece.previous, current, piece.body.shape.mass))
+        })
     }
 
     pub fn overlay(

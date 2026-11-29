@@ -10,6 +10,7 @@ struct LatticeView {
     eye_cell:vec4i,
     eye_fraction:vec4f,
     plant_planes:vec4f,
+    waves:vec4f,
 }
 @group(0) @binding(32) var<uniform> lattice_view:LatticeView;
 @group(0) @binding(33) var<storage,read> lattice_controls:array<vec2i>;
@@ -1332,6 +1333,9 @@ fn lattice_material_cell(relative:vec3f,face:vec3f) -> vec3i {
 fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:bool) -> vec4f {
     let scale=length(direction);
     let ray=direction/scale;
+    if lattice_view.eye_fraction.w>.5 && !CAPTURE_DISTANCE && (native_view.source.w&5u)==0u {
+        return native_underwater(ray,scale,far);
+    }
     var hit=lattice_miss(-1.);
     if LATTICE_COMPUTE_ONLY || (center_sample && LATTICE_COMPUTE && lattice_compute_fits()) {
         let stored=lattice_read_hits[pixel.y*view.size.x+pixel.x];
@@ -1360,12 +1364,7 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
     let center=vec3f(material_relative.x,material_center.y-lattice_view.eye.y,material_relative.y);
     let center_depth=max(NEAR,dot(center,view.forward.xyz));
     if hit.material==7u && (native_view.source.w&4u)==0u {
-        // Liquid keeps the exact stepped silhouette. Shading uses a rippled
-        // fluid surface, avoiding dark bands at every quantized river level.
-        let normal=rolling_water_normal(center,vec3f(0.,1.,0.),ray,hit.t);
-        let bed=native_view.palette[water_bed_material(hit.bed)].rgb;
-        let below=rolling_bed_transmission(ray,normal,bed,hit.water_depth,center,hit.t);
-        return vec4f(rolling_water(ray,normal,below),distance);
+        return vec4f(native_water_color(ray,relative,center,face,hit),distance);
     }
     var slope=face;
     var detail_footprint=select(0.,.0625,NATIVE_SHADING_FILTER);

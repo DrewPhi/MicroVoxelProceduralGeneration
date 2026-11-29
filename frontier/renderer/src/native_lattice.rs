@@ -16,6 +16,7 @@ use wgpu::util::DeviceExt;
 
 pub(crate) const SHADER: &str = concat!(
     include_str!("native_lattice.wgsl"),
+    include_str!("native_water.wgsl"),
     include_str!("native_column_cache.wgsl"),
     include_str!("native_ray_queue.wgsl")
 );
@@ -123,6 +124,7 @@ struct View {
     eye_cell: [i32; 4],
     eye_fraction: [f32; 4],
     plant_planes: [f32; 4],
+    waves: [f32; 4],
 }
 
 pub(super) struct Window {
@@ -761,10 +763,17 @@ impl Window {
                 edges.dedup();
                 let start = data.len();
                 for span in edges.windows(2) {
-                    let material = column.terrain_and_ground_cover(span[0]);
+                    let material = column.terrain_and_fluid(span[0]);
                     if material != Material::Air {
                         let top = i32::try_from(span[1]).unwrap();
-                        data.push([i32::try_from(span[0]).unwrap(), top, material as i32, 0]);
+                        let bottom = i32::try_from(span[0]).unwrap();
+                        if data.len() > start && data.last().is_some_and(|run| {
+                            run[1] == bottom && run[2] == material as i32
+                        }) {
+                            data.last_mut().unwrap()[1] = top;
+                        } else {
+                            data.push([bottom, top, material as i32, 0]);
+                        }
                         roof = roof.max(top);
                     }
                 }
@@ -999,6 +1008,8 @@ pub(crate) struct NativeLattice {
     pending: Option<JoinHandle<PreparedWindow>>,
     async_window_upload: bool,
     view: wgpu::Buffer,
+    wave_buffer: wgpu::Buffer,
+    wave_frame: std::cell::Cell<Option<(u64, [f64; 2], f64)>>,
     prefix: wgpu::Buffer,
     beam_pipeline: Option<wgpu::ComputePipeline>,
     beam_bind: Option<wgpu::BindGroup>,
@@ -1228,6 +1239,12 @@ impl NativeLattice {
         } else {
             compute_pixels
         };
+        let wave_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("local water surface displacement"),
+            size: (crate::play_water::WAVE_SIDE.pow(2) * std::mem::size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Self {
             broad_sweep,
             window: None,
@@ -1235,6 +1252,8 @@ impl NativeLattice {
             overlay: None,
             edit_arena: None,
             ray_queue,
+            wave_buffer,
+            wave_frame: Default::default(),
             pending: None,
             async_window_upload: std::env::var_os("FRONTIER_NATIVE_ASYNC_WINDOW").is_none_or(|v| v != "0"),
             view: device.create_buffer(&wgpu::BufferDescriptor {
@@ -1722,7 +1741,16 @@ impl NativeLattice {
         [left.x, left.y, right.x, right.y]
     }
 
-    pub fn prepare(&self, queue: &wgpu::Queue, camera: Camera, size: [u32; 2], vegetation: bool) {
+    pub fn update_waves(&self, queue: &wgpu::Queue, waves: Option<&crate::play_water::Waves>) {
+        let next = waves.filter(|w| w.active());
+        let frame = next.map(|w| (w.frame(), w.meters(), w.stage()));
+        if self.wave_frame.replace(frame) == frame { return; }
+        if let Some(waves) = next {
+            queue.write_buffer(&self.wave_buffer, 0, bytemuck::cast_slice(waves.values()));
+        }
+    }
+
+    pub fn prepare(&self, queue: &wgpu::Queue, camera: Camera, size: [u32; 2], vegetation: bool, submerged: bool) {
         self.frame.set(Some(NativeFrame {
             camera,
             size,
@@ -1785,22 +1813,25 @@ impl NativeLattice {
                 (eye[0] - cell[0]) as f32,
                 (eye[1] - cell[1]) as f32,
                 self.compute_pixels as f32,
-                0.,
+                f32::from(submerged),
             ],
             plant_planes: Self::plant_planes(camera, size),
+            waves: self.wave_frame.get().map_or([0.; 4], |(_, [x, z], stage)| [
+                (x - camera.position.x) as f32, (z - camera.position.z) as f32, stage as f32, 1.,
+            ]),
         };
         queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&data));
     }
 
-    pub fn layout() -> [wgpu::BindGroupLayoutEntry; 7] {
-        [32, 33, 34, 35, 36, 38, 40].map(|binding| wgpu::BindGroupLayoutEntry {
+    pub fn layout() -> [wgpu::BindGroupLayoutEntry; 8] {
+        [32, 33, 34, 35, 36, 38, 40, 59].map(|binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: if binding == 40 {
                 detail_binding()
             } else {
                 wgpu::BindingType::Buffer {
-                    ty: if binding == 32 {
+                    ty: if binding == 32 || binding == 59 {
                         wgpu::BufferBindingType::Uniform
                     } else {
                         wgpu::BufferBindingType::Storage { read_only: true }
@@ -1813,7 +1844,7 @@ impl NativeLattice {
         })
     }
 
-    pub fn bindings(&self) -> [wgpu::BindGroupEntry<'_>; 7] {
+    pub fn bindings(&self) -> [wgpu::BindGroupEntry<'_>; 8] {
         let [controls, roofs, edits] = self.buffers.as_ref().unwrap();
         let buffers = [
             &self.view,
@@ -1824,9 +1855,11 @@ impl NativeLattice {
             &self.results,
         ];
         std::array::from_fn(|i| wgpu::BindGroupEntry {
-            binding: [32, 33, 34, 35, 36, 38, 40][i],
+            binding: [32, 33, 34, 35, 36, 38, 40, 59][i],
             resource: if i == 6 {
                 wgpu::BindingResource::TextureView(&self.detail)
+            } else if i == 7 {
+                self.wave_buffer.as_entire_binding()
             } else {
                 buffers[i].as_entire_binding()
             },

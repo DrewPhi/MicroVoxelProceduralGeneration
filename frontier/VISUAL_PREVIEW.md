@@ -45,6 +45,28 @@ The generator version changed. Saved seed and coordinate pairs now generate
 the revised Eroded relief, watercourses, and vegetation. The other terrain
 recipes retain their source versions. Legacy inventory payloads still load.
 
+## Wading and swimming
+
+This generated pond in Eroded seed 83 has a shallow approach and a deeper
+middle. Start on its eastern bank and walk toward the water.
+
+```sh
+./run.sh --seed 83 --eye -10990.8,103.60,-28155.93 \
+  --target -11014,102,-28155.93 --red-pickaxe
+```
+
+**WASD** moves, **Ctrl** dives, and **Space** swims up. The submerged part
+of the player determines how much drag and buoyancy they experience.
+Footsteps, swim strokes, and falling debris push a local shallow-water wave
+field. Waves spread through wet cells and change reflection and refraction.
+The native surface and bed keep their editable voxel geometry.
+
+Use the pickaxe to open a notch below the surface at the bank. The local
+flow worker moves water through the opening and publishes the wet cells.
+It activates around wet edits and exchanges mass inside at most eight
+1 m³ tiles. The rest of the pond uses the generated stage, and the local
+flow state lasts for the session. [Water simulation details](LIVE_WATER.md)
+
 ## Mining in the world
 
 Run `./run.sh --red-pickaxe` to start in the native Eroded world with the

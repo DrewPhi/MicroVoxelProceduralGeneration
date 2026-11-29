@@ -250,6 +250,12 @@ impl WorldColumn<'_> {
         };
         self.world.compose_fluid(c, self.material_without_fluid(y))
     }
+    pub fn terrain_and_fluid(&self, y: i64) -> Material {
+        self.world.compose_fluid(
+            Cell { x: self.x, y, z: self.z },
+            self.terrain_and_ground_cover(y),
+        )
+    }
     /// Canonical edited terrain plus vegetation before fluid composition.
     pub fn canonical_material_without_fluid(&self, y: i64) -> Material {
         let c = Cell {

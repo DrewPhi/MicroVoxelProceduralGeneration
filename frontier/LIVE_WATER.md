@@ -1,6 +1,37 @@
-# Local native voxel water (experimental)
+# Local native voxel water
 
-Live water is opt-in. Existing Alpine, Regional, Legacy and Seeded World launches keep their static source behavior unless `--live-water on`, `--water-demo` or `--water-model` is supplied. The first sections below describe the original CA path (`--water-model ca`). The supplied whole-voxel waterfall (`discrete`), fixed generated river patch (`procedural`) and player-following water (`moving`) are separate experimental paths described later in this document.
+The default native Eroded renderer uses voxel bed intersections, water
+attenuation, surface reflection and underwater refraction. The playable
+water path activates a fixed-step shallow-water wave field around contact
+with liquid, and runs local, mass-conserving voxel flow around wet edits.
+The wave field covers 8 m × 8 m at 12.5 cm spacing. Physics and terrain
+edits use the canonical 6.25 cm cells. [Pond launch and controls](VISUAL_PREVIEW.md#wading-and-swimming)
+
+On the Radeon 760M, two 1080p runs at each seed-83 pond pose used the
+6 km native renderer, 1× sampling, and the procedural sky. Each run measured
+104 post-warmup frame intervals and 76 GPU timestamps. Times are the median
+of the two run p95 values, in milliseconds. The dry woodland control used
+seed 1601932663. The wading route had the same input speed and camera origin.
+Water drag changes the distance traveled on that route.
+
+| View | GPU p95 old → new | Presented p95 old → new |
+| --- | ---: | ---: |
+| Dry woodland | 19.66 → 19.64 | 23.26 → 23.57 |
+| Pond from shore | 4.45 → 9.95 | 7.33 → 13.17 |
+| Submerged at a fixed pose | 4.70 → 15.08 | 7.32 → 18.19 |
+| Walk into the pond | 22.51 → 26.18 | 25.53 → 29.61 |
+
+The optical rays skip segments using conservative bounds on the native bed
+and the water surface. The interval skips reduced submerged GPU p95 from
+34.19 ms in the initial implementation. The new native optics trace up to
+9 m of liquid before fading to the deep-water color. Weather provides the
+background ripple strength. Contact waves evolve on their local grid.
+
+The `--live-water`, `--water-demo`, and `--water-model` flags select the
+dedicated experimental modes below. They keep their own simulation budgets,
+ownership rules, and save formats. The original CA path uses `--water-model
+ca`. Other modes include the supplied waterfall (`discrete`), fixed generated
+river patch (`procedural`), and player-following water (`moving`).
 
 ## Original CA path
 
