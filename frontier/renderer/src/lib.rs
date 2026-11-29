@@ -44,6 +44,8 @@ mod integrated_profiles;
 mod live_water;
 mod lod_curve;
 pub mod mesh;
+mod mining;
+mod mining_gpu;
 mod model_preview;
 mod moving_water_live;
 mod naadf;
@@ -53,6 +55,8 @@ mod options;
 mod page_terrain;
 pub mod physical_pressure_gpu;
 mod playability;
+mod pickaxe;
+mod pickaxe_demo;
 mod player_edit;
 mod procedural_water_live;
 mod rolling_terrain;
@@ -309,6 +313,7 @@ struct Gpu {
     airframe: Option<aircraft_model::Model>,
     airframe_pose: Option<aircraft::Presentation>,
     fragments: Option<destruction_gpu::Display>,
+    mining_display: Option<mining_gpu::Display>,
     weather_frame: Option<Arc<world_weather::Frame>>,
     weather_fraction: f32,
     visual_settings: Option<settings::VisualSettings>,
@@ -596,6 +601,7 @@ impl Gpu {
             airframe: None,
             airframe_pose: None,
             fragments: None,
+            mining_display: None,
             weather_frame: None,
             weather_fraction: 0.,
             rolling_probe_depth: std::cell::Cell::new(None),
@@ -873,6 +879,17 @@ impl Gpu {
             display.update(&self.device, &self.queue, bodies, camera);
         }
     }
+    fn update_mining(&mut self, mining: Option<&mining::Mining>, camera: Camera, active: bool, now: Instant) {
+        let Some(mining) = mining.filter(|mining| mining.has_models(active)) else {
+            self.mining_display = None;
+            return;
+        };
+        if self.mining_display.as_ref().is_none_or(|display| display.samples != self.sample_count) {
+            self.mining_display = Some(mining_gpu::Display::new(&self.device, self.scene_format, self.sample_count));
+        }
+        self.mining_display.as_mut().unwrap().update(&self.device, &self.queue, mining, camera, active, now);
+    }
+
     fn draw(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -948,6 +965,10 @@ impl Gpu {
             ) {
                 model.draw_shadow(&self.queue, encoder, &shadow.depth, projection);
             }
+        }
+        if let Some(mining) = &self.mining_display {
+            let sun = self.visual_settings.as_ref().map_or(Vec3::Y, |s| s.light_direction());
+            mining.prepare(&self.queue, *camera, width as f32 / height as f32, sun);
         }
         if let Some(fragments) = &self.fragments {
             let sun = self
@@ -1341,6 +1362,9 @@ impl Gpu {
                 pass.set_vertex_buffer(0, self.vertices.slice(..));
                 pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..self.index_count, 0, 0..1);
+            }
+            if let Some(mining) = &self.mining_display {
+                mining.draw(&mut pass);
             }
             if let Some(fragments) = &self.fragments {
                 fragments.draw(&mut pass);
@@ -2063,6 +2087,7 @@ struct Viewer {
     destruction: destruction::Scene,
     live_water: Option<discrete_water_live::WaterDriver>,
     player_edit: player_edit::PlayerEdit,
+    mining: Option<mining::Mining>,
     queued_player_action: Option<(frontier_world::edit::EditTransaction, Instant, Camera)>,
     visual_settings: settings::VisualSettings,
     settings_ui: Option<settings_ui::SettingsUi>,
@@ -2711,10 +2736,18 @@ impl Viewer {
         }
     }
 
+    fn can_mine(&self) -> bool {
+        self.grabbed && self.aircraft.is_none() && self.pending_teleport.is_none()
+            && self.settings_ui.as_ref().is_none_or(|ui| !ui.owns_cursor())
+    }
+
     fn grab(&mut self, grabbed: bool) {
         self.pointer = None;
         if !grabbed {
             self.player_edit.cancel();
+            if let Some(mining) = &mut self.mining {
+                mining.cancel();
+            }
         }
         if let Some(plane) = &mut self.aircraft {
             plane.set_cockpit_control(None);
@@ -3118,6 +3151,13 @@ impl Viewer {
                 controls: plane.radar,
             });
         }
+        let mining_active = self.can_mine();
+        if let Some(mining) = &mut self.mining {
+            mining.advance(&mut self.world, self.camera, mining_active, dt);
+            if let Some(ui) = &mut self.settings_ui {
+                ui.set_mining_overlay(mining.overlay(self.camera, self.width as f32 / self.height as f32, mining_active, now));
+            }
+        }
         let terrain_started = Instant::now();
         self.poll_terrain();
         let terrain_ms = terrain_started.elapsed().as_secs_f64() * 1000.;
@@ -3132,6 +3172,7 @@ impl Viewer {
                 self.camera,
             );
             gpu.update_fragments(&self.destruction.bodies, display_camera);
+            gpu.update_mining(self.mining.as_ref(), display_camera, mining_active, now);
             gpu.weather_fraction = weather_fraction;
             gpu.weather_frame = weather_frame;
             if let (Some(model), Some(weather)) = (&mut gpu.airframe, &self.world_weather) {
@@ -3855,6 +3896,15 @@ impl ApplicationHandler for Viewer {
                 {
                     if self.player_edit.enabled {
                         self.player_mouse(button, state);
+                    } else if button == MouseButton::Left && self.mining.is_some() {
+                        if self.can_mine() {
+                            let mining = self.mining.as_mut().unwrap();
+                            let now = Instant::now();
+                            match state {
+                                ElementState::Pressed => mining.press(now),
+                                ElementState::Released => mining.release(&mut self.world, self.camera, now),
+                            }
+                        }
                     } else if state == ElementState::Pressed {
                         self.edit(button == MouseButton::Right);
                     }
@@ -4057,8 +4107,10 @@ fn capture_pose(
 /// Camera movement never rebuilds geometry; edits rebuild on one bounded background worker.
 pub fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("--model-preview") {
-        return model_preview::run(args);
+    match args.next().as_deref() {
+        Some("--model-preview") => return model_preview::run(args),
+        Some("--pickaxe-demo") => return pickaxe_demo::run(args),
+        _ => {}
     }
     appearance_method::initialize_application();
     let Some(options::Options {
@@ -4068,6 +4120,7 @@ pub fn run() -> Result<()> {
         moving_water,
         water_river_rate,
         player_edit: player_edit_enabled,
+        red_pickaxe,
         hand,
         inventory_capacity,
         water_active_radius,
@@ -4142,6 +4195,11 @@ pub fn run() -> Result<()> {
     };
     let visual_menu_enabled =
         scene == "adaptive" && !benchmark_input_lock && !adaptive_wait_quality;
+    let mining_enabled = rolling_terrain && visual.native_lattice && visual_menu_enabled
+        && !live_water_enabled && !player_edit_enabled;
+    if red_pickaxe && !mining_enabled {
+        return Err("--red-pickaxe requires the playable native terrain renderer".into());
+    }
     let visual_disk_cache = adaptive_disk_cache.clone();
     let mut visual_settings = settings::VisualSettings {
         pixel_error,
@@ -4870,6 +4928,10 @@ pub fn run() -> Result<()> {
         };
         gpu.settle_vegetation(&world, vegetation_camera, width, height)?;
         gpu.settle_naadf(&world, camera)?;
+        if red_pickaxe && aircraft.is_none() {
+            let mining = mining::Mining::new(true);
+            gpu.update_mining(Some(&mining), display, true, Instant::now());
+        }
         gpu.capture(&world, &display, &path, width, height)?;
         let metadata_path = path.with_extension("capture.json");
         let mut metadata = std::fs::read_to_string(&metadata_path)?;
@@ -4985,6 +5047,7 @@ pub fn run() -> Result<()> {
         destruction: Default::default(),
         live_water,
         player_edit: player_edit::PlayerEdit::new(player_edit_enabled, hand),
+        mining: mining_enabled.then(|| mining::Mining::new(red_pickaxe)),
         queued_player_action: None,
         visual_settings,
         settings_ui: None,
@@ -5468,6 +5531,10 @@ pub fn run() -> Result<()> {
             ",\"destruction\":{}}}",
             viewer.destruction.report()
         ));
+        if let Some(mining) = &viewer.mining {
+            json.pop();
+            json.push_str(&format!(",\"mining\":{{\"impacts\":{},\"detached_voxels\":{}}}}}", mining.impacts, mining.mined));
+        }
         if let Some((plane, damage)) = viewer
             .aircraft
             .as_ref()

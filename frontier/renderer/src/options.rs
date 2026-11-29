@@ -9,6 +9,7 @@ pub struct Options {
     pub moving_water: bool,
     pub water_river_rate: Option<u64>,
     pub player_edit: bool,
+    pub red_pickaxe: bool,
     pub hand: frontier_world::edit::HandSettings,
     pub inventory_capacity: u64,
     pub water_active_radius: u32,
@@ -134,6 +135,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     let mut moving_water = false;
     let mut water_river_rate = None;
     let mut player_edit = None;
+    let mut red_pickaxe = false;
     let mut hand = frontier_world::edit::HandSettings::default();
     let mut inventory_capacity = 64u64;
     let mut water_active_radius = 1u32;
@@ -282,6 +284,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
                     return Err("--water-history-cells requires 32768..16777216".into());
                 }
             }
+            "--red-pickaxe" => red_pickaxe = true,
             "--player-edit" => player_edit=Some(parse_on_off(&mut args,&arg)?),
             "--pickup-reach" => hand.reach_m=args.next().ok_or("pickup reach requires metres")?.parse()?,
             "--hand-volume-liters" => hand.volume_liters=args.next().ok_or("hand volume requires litres")?.parse()?,
@@ -965,6 +968,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
                 println!("Native shading: --native-shading-filter on|off (default off). Turning it on filters surface detail by its projected size in the native-detail renderer.");
                 println!("Live lighting tints: --aerial-tint 0..8, --shadow-tint 0..3, --sun-warmth 0..3. Open Esc → Light & atmosphere to tune them in-game.");
                 println!("Default play: a random Eroded world with exact 6.25 cm terrain and native vegetation to 6 km, regional weather, a day/night cycle and 1× sampling. Use --seed INTEGER to revisit a world. --weather off selects the procedural sky. Use --rolling-terrain for the sampled heightfield renderer or --packed-terrain for the mesh renderer. Other presets and comparison scenes have their own defaults.");
+                println!("--red-pickaxe equips a reinforced red pickaxe in the native world. Hold left mouse to charge and release to mine. Ordinary play uses the same controls bare-handed.");
+                println!("--pickaxe-demo opens the voxel fracture test bench. Hold left mouse to wind up and release to swing. Run --pickaxe-demo --help for color and capture options.");
                 println!("--model-preview opens the aircraft studio. Run --model-preview --help for headless captures and pose controls.");
                 println!("--native-lattice selects the original Eroded voxel-column experiment. --native-detail selects exact relief with the legacy vegetation path. Both require 6.25 cm voxels and support a horizon of up to 7 km.");
                 println!("Add --flight-view chase or --flight-view pilot to fly an aircraft over rolling terrain. Click to take control. Shift/Ctrl increase/decrease throttle, W/S pitch down/up, A/D roll, Q/E rudder and ground steering, Z/X extend/retract flaps, Page Up/Down pitch trim, Space brakes, C changes view.");
@@ -1473,6 +1478,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
         moving_water,
         water_river_rate,
         player_edit,
+        red_pickaxe,
         hand,
         inventory_capacity,
         water_active_radius,

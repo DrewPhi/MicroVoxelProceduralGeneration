@@ -17,6 +17,61 @@ presets and comparison scenes have their own defaults. Rebuild with
 `cargo build --release --locked` after source changes because the launcher
 prefers an existing release binary.
 
+## Mining in the world
+
+Run `./run.sh --red-pickaxe` to start in the native Eroded world with the
+reinforced red pick. A normal launch starts bare-handed. Click the window
+to capture the mouse. Aim at a nearby voxel, hold **left mouse** to charge,
+and release to strike. The targeted face is outlined. The ring around the
+crosshair appears while you hold the button and fills in 0.7 seconds.
+
+The pick follows a simulated swing and hits the occupied voxels along its
+path. Bare hands use a shorter reach and less impact energy. Both strikes
+use the same color-based bond solver. Natural terrain strength uses its
+base pigment before lighting. Detached pieces land as loose voxels and stay
+separate for the session.
+
+## Voxel pickaxe lab
+
+Run `./run.sh --pickaxe-demo`. Hold the left mouse button over the scene to
+wind up, then release to swing. Use the color swatches to change the head,
+handle, front layer, or backing. **Handle length** sets the actual handle
+to 6–18 voxels. The bench repositions the grip to keep the target in reach.
+**Player strength** scales the swing torque from 0.25× to 3×. The panel
+reports pick mass and the speed, time, and energy at the first hit.
+Changing the length or a color
+resets the bench. Press **R** to reset with your current settings. The target
+selector includes an exposed
+backing, a weak facing over the same backing, an off-center lip, and a
+block made entirely from the front color.
+
+The pickaxe has a tapered point, a short rear chisel, a reinforced collar,
+and an adjustable handle. Each native voxel carries its authored RGB color.
+A continuous palette curve yields its strength. Each shared face
+takes the lower rating of the two colors. Lighting only affects the displayed
+color. Pieces become independent bodies and keep their colors and identity
+when they settle.
+
+To replay a full windup and three seconds of simulation without a window,
+run `./run.sh --pickaxe-demo --simulate 720`. Add `--capture /tmp/pickaxe.png`
+for a GPU image of the final pose. Use `--head EEEAE1 --handle EEEAE1 --target gray`
+to try an all-white pick against the exposed gray backing. Use
+`--handle-voxels 16 --player-strength 1.5` to replay a specific setup.
+
+To chip the original solid gray wall, use **All red**, **Bare backing**,
+an **11-voxel** handle, and **2×** strength. The same setup chips a
+solid wall with the maximum-strength red at **3×**. A full-windup
+replay leaves the pick intact in both cases.
+Try `./run.sh --pickaxe-demo --target gray --head FF0000 --handle FF0000 --player-strength 2`.
+Use `--backing FF0000 --player-strength 3` to try the red wall.
+
+The 11-voxel pick weighs about 3.6 kg in the lab. The swing accelerates
+under torque and coasts through contact with its remaining momentum.
+For calibration, manually swung sledgehammers in the Kansas Geological
+Survey tests hit at roughly 10–12 m/s. The lab uses an approximate grip
+and a fixed contact duration to convert the impulse into a bond load.
+[Measured hammer speeds and energies](https://www.kgs.ku.edu/Publications/OFR/1992/KGSOFR1992-21.pdf)
+
 ## Aircraft studio
 
 Launch `./run.sh --model-preview` to inspect the Skyhawk in Frontier's aircraft

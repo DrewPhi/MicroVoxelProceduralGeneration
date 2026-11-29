@@ -1,0 +1,871 @@
+//! Held tools, bare-hand strikes, and persistent loose pieces in the live world.
+use crate::{
+    destruction::{self, Fragment},
+    pickaxe::{
+        self, Lattice, Motion, Pose, Rgb, Voxel, DEFAULT_HANDLE_VOXELS, EDGE, IMPACT_DURATION,
+        PICK_POINT_Z, VOXEL_MASS,
+    },
+    Camera,
+};
+use frontier_world::{voxel_size, Cell, Material, RayHit, World};
+use glam::{DVec3, IVec3, Mat3, Quat, Vec3};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
+
+const CHARGE_SECONDS: f32 = 0.70;
+const PICK_REACH: f64 = 2.5;
+const HAND_REACH: f64 = 1.85;
+const STROKE_LIMIT: f32 = 0.62;
+const PATCH_RADIUS: i32 = 2;
+const DIRECTIONS: [IVec3; 6] = [
+    IVec3::X,
+    IVec3::NEG_X,
+    IVec3::Y,
+    IVec3::NEG_Y,
+    IVec3::Z,
+    IVec3::NEG_Z,
+];
+
+fn offset(c: Cell, v: IVec3) -> Cell {
+    Cell {
+        x: c.x + i64::from(v.x),
+        y: c.y + i64::from(v.y),
+        z: c.z + i64::from(v.z),
+    }
+}
+
+fn center(cell: Cell) -> DVec3 {
+    DVec3::from_array(cell.center_m())
+}
+
+fn pigment(world: &World, cell: Cell, material: Material) -> Rgb {
+    // The terrain's base pigment is linear. Use the same sRGB palette space as
+    // the authored tool, including the authored tint of wood when available.
+    let base = if material == Material::Wood
+        && world.column(cell.x, cell.z).material_without_fluid(cell.y) == Material::Air
+    {
+        world
+            .vegetation_voxel(cell)
+            .map_or_else(|| material.color(), |p| p.color)
+    } else {
+        material.color()
+    };
+    Rgb(base.map(|channel| {
+        let srgb = if channel < 0.0031308 {
+            12.92 * channel
+        } else {
+            1.055 * channel.powf(1. / 2.4) - 0.055
+        };
+        (srgb.clamp(0., 1.) * 255.).round() as u8
+    }))
+}
+
+#[derive(Clone, Copy)]
+struct Aim {
+    hit: RayHit,
+    point: DVec3,
+}
+
+#[derive(Default)]
+pub struct Overlay {
+    pub visible: bool,
+    pub outline: Option<[[f32; 2]; 4]>,
+    pub charge: Option<f32>,
+}
+
+impl Overlay {
+    pub fn draw(&self, ctx: &egui::Context) {
+        use egui::{Color32, Shape, Stroke, Vec2};
+        if !self.visible {
+            return;
+        }
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("mining aim"),
+        ));
+        let rect = ctx.screen_rect();
+        let cursor = rect.center();
+        let bright = Color32::from_rgb(244, 245, 237);
+        let shade = Color32::from_rgba_premultiplied(0, 0, 0, 185);
+        let target = Color32::from_rgb(255, 213, 134);
+        if let Some(outline) = self.outline {
+            let points = outline.map(|p| {
+                egui::pos2(
+                    rect.left() + (p[0] + 1.) * 0.5 * rect.width(),
+                    rect.top() + (1. - p[1]) * 0.5 * rect.height(),
+                )
+            });
+            painter.add(Shape::closed_line(points.to_vec(), Stroke::new(3.5, shade)));
+            painter.add(Shape::closed_line(
+                points.to_vec(),
+                Stroke::new(1.5, target),
+            ));
+        }
+        for axis in [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y] {
+            let segment = [cursor + axis * 3.5, cursor + axis * 7.];
+            painter.line_segment(segment, Stroke::new(3., shade));
+            painter.line_segment(segment, Stroke::new(1.25, bright));
+        }
+        if let Some(charge) = self.charge {
+            painter.circle_stroke(cursor, 14., Stroke::new(3.5, shade));
+            painter.circle_stroke(cursor, 14., Stroke::new(1., bright.gamma_multiply(0.42)));
+            let points = (0..=32)
+                .map(|i| {
+                    let angle = std::f32::consts::TAU * charge * i as f32 / 32.;
+                    cursor + Vec2::new(angle.sin(), -angle.cos()) * 14.
+                })
+                .collect();
+            painter.add(Shape::line(
+                points,
+                Stroke::new(2.5, if charge >= 1. { bright } else { target }),
+            ));
+        }
+    }
+}
+
+struct Pick {
+    lattice: Lattice,
+    inverse: Mat3,
+}
+
+impl Pick {
+    fn reinforced() -> Self {
+        let mut voxels: Vec<_> = (0..DEFAULT_HANDLE_VOXELS)
+            .map(|y| Voxel {
+                cell: IVec3::new(0, y, 0),
+                pinned: y == 0,
+                color: Rgb::RED,
+            })
+            .collect();
+        voxels.extend(pickaxe::pick_head(DEFAULT_HANDLE_VOXELS, Rgb::RED));
+        // A second collar row spreads shear from the head into the handle.
+        for direction in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
+            voxels.push(Voxel {
+                cell: IVec3::Y * (DEFAULT_HANDLE_VOXELS - 2) + direction,
+                pinned: false,
+                color: Rgb::RED,
+            });
+        }
+        let inverse = pickaxe::inertia(voxels.iter().copied().map(Voxel::center));
+        Self {
+            lattice: Lattice::new(voxels),
+            inverse,
+        }
+    }
+}
+
+struct Stroke {
+    anchor: Cell,
+    basis: Quat,
+    motion: Motion,
+    power: f32,
+    elapsed: f32,
+    follow: Option<f32>,
+    // A stroke revisits the same small set of cells across fixed ticks.
+    solid: HashMap<IVec3, bool>,
+    revision: u64,
+}
+
+impl Stroke {
+    fn new(camera: Camera, aim: Option<Aim>, charge: f32, revision: u64) -> Self {
+        // Bring the beak down from the player's right shoulder. Rotate
+        // around the viewing axis so the point still crosses the aim ray.
+        let basis = grip_basis(camera) * Quat::from_rotation_z(0.5);
+        let tip = Vec3::new(0., (DEFAULT_HANDLE_VOXELS - 1) as f32, PICK_POINT_Z as f32) * EDGE;
+        let aim_point = aim.map_or(
+            camera.position + camera.direction().as_dvec3() * 1.35,
+            |a| a.point + camera.direction().as_dvec3() * 0.025,
+        );
+        let position = aim_point - (basis * Quat::from_rotation_x(0.8) * tip).as_dvec3();
+        let anchor = Cell::from_meters(position.to_array());
+        let motion = Motion {
+            start: Pose {
+                position: (position - center(anchor)).as_vec3(),
+                rotation: basis * Quat::from_rotation_x(-0.12 - 0.83 * charge),
+            },
+            linear: Vec3::ZERO,
+            angular: Vec3::ZERO,
+        };
+        Self {
+            anchor,
+            basis,
+            motion,
+            power: 0.85 + 2.15 * charge,
+            elapsed: 0.,
+            follow: None,
+            solid: HashMap::new(),
+            revision,
+        }
+    }
+
+    fn collide(&mut self, tool: &Pick, world: &World, dt: f32) -> Option<Contact> {
+        if self.revision != world.revision() {
+            self.solid.clear();
+            self.revision = world.revision();
+        }
+        let edge = voxel_size() as f32;
+        let motion = self.motion;
+        let mut limit = dt;
+        let mut nearest = None;
+        let mut columns = HashMap::new();
+        let half = Mat3::from_quat(motion.start.rotation).abs() * Vec3::splat(0.5 * EDGE)
+            + Vec3::splat(edge * 0.5);
+        for (moving, local) in tool.lattice.surface_cells() {
+            let origin = motion.start.transform(local);
+            let extent = half + Vec3::splat(motion.speed_bound(local) * limit + 0.0003);
+            let lo = ((origin - extent) / edge).ceil().as_ivec3();
+            let hi = ((origin + extent) / edge).floor().as_ivec3();
+            for z in lo.z..=hi.z {
+                for x in lo.x..=hi.x {
+                    let at = IVec3::new(x, 0, z);
+                    let col = offset(self.anchor, at);
+                    for y in lo.y..=hi.y {
+                        let at = IVec3::new(x, y, z);
+                        let cell = offset(self.anchor, at);
+                        if !*self.solid.entry(at).or_insert_with(|| {
+                            columns
+                                .entry((col.x, col.z))
+                                .or_insert_with(|| world.column(col.x, col.z))
+                                .canonical_material_without_fluid(cell.y)
+                                .is_blocking()
+                        }) {
+                            continue;
+                        }
+                        if let Some((time, normal, point)) = pickaxe::sweep_cube_scaled(
+                            motion,
+                            local,
+                            at.as_vec3() * edge,
+                            Quat::IDENTITY,
+                            limit,
+                            edge,
+                        ) {
+                            limit = time;
+                            nearest = Some(Contact {
+                                time,
+                                normal,
+                                point,
+                                moving,
+                                cell,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        nearest
+    }
+}
+
+struct Contact {
+    time: f32,
+    normal: Vec3,
+    point: Vec3,
+    moving: usize,
+    cell: Cell,
+}
+
+struct Loose {
+    voxels: Vec<Voxel>,
+    body: Fragment,
+    local_center: Vec3,
+    edge: f32,
+    quiet: f32,
+}
+
+impl Loose {
+    fn new(
+        voxels: Vec<Voxel>,
+        origin: DVec3,
+        rotation: Quat,
+        velocity: Vec3,
+        angular: Vec3,
+        edge: f32,
+    ) -> Self {
+        let local_center =
+            voxels.iter().map(|v| v.cell.as_vec3() * edge).sum::<Vec3>() / voxels.len() as f32;
+        let voxel_mass = VOXEL_MASS * (edge / EDGE).powi(3);
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        let probes = voxels
+            .iter()
+            .flat_map(|v| {
+                let p = v.cell.as_vec3() * edge - local_center;
+                min = min.min(p);
+                max = max.max(p);
+                (0..8).map(move |corner| {
+                    p + (Vec3::new(
+                        (corner & 1) as f32,
+                        ((corner >> 1) & 1) as f32,
+                        (corner >> 2) as f32,
+                    ) - 0.5)
+                        * edge
+                })
+            })
+            .collect();
+        let inverse = pickaxe::inertia_scaled(
+            voxels
+                .iter()
+                .map(|v| v.cell.as_vec3() * edge - local_center),
+            edge,
+            voxel_mass,
+        );
+        let arm = rotation * local_center;
+        let body = Fragment {
+            shape: Arc::new(destruction::Shape {
+                vertices: Vec::new(),
+                probes,
+                center: Vec3::ZERO,
+                size: max - min + edge,
+                mass: voxel_mass * voxels.len() as f32,
+                inverse_inertia: inverse,
+                pressure_centers: [Vec3::ZERO; 6],
+            }),
+            pose: destruction::Pose {
+                center: origin + arm.as_dvec3(),
+                orientation: rotation,
+            },
+            velocity: velocity + angular.cross(arm),
+            angular,
+            source: None,
+            sleep: 0.,
+            clock: 0.,
+            clearance: Default::default(),
+        };
+        Self {
+            voxels,
+            body,
+            local_center,
+            edge,
+            quiet: 0.,
+        }
+    }
+
+    fn tick(&mut self, world: &mut World, dt: f32) {
+        if self.quiet >= 0.4 {
+            return;
+        }
+        let before = self.body.pose.center;
+        let collision = self.body.advance(world, dt, &|_| Vec3::ZERO);
+        if collision.is_some()
+            && self.body.pose.center.distance_squared(before) < f64::from((dt * 0.15).powi(2))
+            && self.body.angular.length_squared() < 4.
+        {
+            self.quiet += dt;
+        } else {
+            self.quiet = (self.quiet - dt).max(0.);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Mining {
+    pick: Option<Pick>,
+    held: Option<Instant>,
+    stroke: Option<Stroke>,
+    aim: Option<Aim>,
+    aim_signature: Option<(DVec3, Vec3, u64)>,
+    fractures: Vec<Loose>,
+    broken_faces: HashMap<[Cell; 2], [Material; 2]>,
+    physics_time: f32,
+    pub mined: usize,
+    pub impacts: u64,
+}
+
+impl Mining {
+    pub fn new(red_pickaxe: bool) -> Self {
+        Self {
+            pick: red_pickaxe.then(Pick::reinforced),
+            ..Default::default()
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.held = None;
+        self.stroke = None;
+        self.physics_time = 0.;
+        self.aim_signature = None;
+        self.aim = None;
+    }
+
+    pub fn press(&mut self, now: Instant) {
+        if self.held.is_none() && self.stroke.is_none() {
+            self.held = Some(now);
+        }
+    }
+
+    fn charge(&self, now: Instant) -> Option<f32> {
+        self.held.map(|start| {
+            (now.saturating_duration_since(start).as_secs_f32() / CHARGE_SECONDS).min(1.)
+        })
+    }
+
+    fn aim_at(&mut self, world: &World, camera: Camera) {
+        let direction = camera.direction();
+        let key = (camera.position, direction, world.revision());
+        if self.aim_signature != Some(key) {
+            let reach = if self.pick.is_some() {
+                PICK_REACH
+            } else {
+                HAND_REACH
+            };
+            self.aim = frontier_world::raycast_solid(
+                world,
+                camera.position.to_array(),
+                direction.as_dvec3().to_array(),
+                reach,
+            )
+            .filter(|hit| hit.normal != [0; 3])
+            .map(|hit| Aim {
+                point: camera.position + direction.as_dvec3() * hit.distance,
+                hit,
+            });
+            self.aim_signature = Some(key);
+        }
+    }
+
+    pub fn release(&mut self, world: &mut World, camera: Camera, now: Instant) {
+        let Some(charge) = self.charge(now) else {
+            return;
+        };
+        self.held = None;
+        self.physics_time = 0.;
+        self.aim_at(world, camera);
+        if self.pick.is_some() {
+            self.stroke = Some(Stroke::new(camera, self.aim, charge, world.revision()));
+        } else if let Some(aim) = self.aim {
+            // Represent the hand by its effective striking mass and the
+            // straight path from the aim ray. Keep the ordinary fracture solver.
+            let mass = 2.2;
+            let speed = 2. + 5. * charge;
+            let direction = camera.direction();
+            let normal = IVec3::from_array(aim.hit.normal).as_vec3();
+            let closing = (-direction.dot(normal) * speed).max(0.);
+            let impulse = -normal * (mass * closing);
+            let mut work = 0.5 * mass * closing * closing;
+            let point = (aim.point - center(aim.hit.cell)).as_vec3();
+            self.impacts += 1;
+            self.break_terrain(world, aim.hit.cell, point, impulse, &mut work);
+        }
+    }
+
+    fn snapshot(world: &World, root: Cell) -> Vec<(Voxel, Material)> {
+        let mut voxels = Vec::new();
+        for x in -PATCH_RADIUS..=PATCH_RADIUS {
+            for z in -PATCH_RADIUS..=PATCH_RADIUS {
+                let base = offset(root, IVec3::new(x, 0, z));
+                let column = world.column(base.x, base.z);
+                for y in -PATCH_RADIUS..=PATCH_RADIUS {
+                    let at = IVec3::new(x, y, z);
+                    let c = offset(root, at);
+                    let material = column.canonical_material_without_fluid(c.y);
+                    if !material.is_blocking() {
+                        continue;
+                    }
+                    let pinned = at.abs().max_element() == PATCH_RADIUS
+                        && DIRECTIONS.iter().any(|&direction| {
+                            (at + direction).abs().max_element() > PATCH_RADIUS
+                                && world.blocking_material(offset(c, direction)).is_blocking()
+                        });
+                    voxels.push((
+                        Voxel {
+                            cell: at,
+                            color: pigment(world, c, material),
+                            pinned,
+                        },
+                        material,
+                    ));
+                }
+            }
+        }
+        voxels
+    }
+
+    fn break_terrain(
+        &mut self,
+        world: &mut World,
+        root: Cell,
+        point: Vec3,
+        impulse: Vec3,
+        work: &mut f32,
+    ) {
+        if *work < 0.05 || impulse.length_squared() < 1e-5 {
+            return;
+        }
+        let mut records = Self::snapshot(world, root);
+        // Scope the fracture to the body the hit was applied to. An unrelated
+        // ledge or leaf cluster in the same sampling box cannot be released.
+        let occupied: HashSet<_> = records.iter().map(|(voxel, _)| voxel.cell).collect();
+        let mut connected = HashSet::from([IVec3::ZERO]);
+        let mut pending = vec![IVec3::ZERO];
+        while let Some(cell) = pending.pop() {
+            for direction in DIRECTIONS {
+                let next = cell + direction;
+                if occupied.contains(&next) && connected.insert(next) {
+                    pending.push(next);
+                }
+            }
+        }
+        records.retain(|(voxel, _)| connected.contains(&voxel.cell));
+        let mut lattice = Lattice::new(records.iter().map(|(v, _)| *v).collect());
+        let Some(index) = lattice.index(IVec3::ZERO) else {
+            return;
+        };
+        let key = |ends: [IVec3; 2]| ends.map(|at| offset(root, at));
+        lattice.apply_cracks(|ends| {
+            self.broken_faces.get(&key(ends)).is_some_and(|colors| {
+                ends.map(|at| world.material_without_fluid(offset(root, at))) == *colors
+            })
+        });
+        let edge = voxel_size() as f32;
+        let outcome = lattice.fracture_scaled(index, point, impulse / IMPACT_DURATION, work, edge);
+        if outcome.faces == 0 {
+            return;
+        }
+
+        self.broken_faces
+            .extend(lattice.surviving_cracks().map(|ends| {
+                let cells = key(ends);
+                (cells, cells.map(|c| world.material_without_fluid(c)))
+            }));
+        if outcome.loose.is_empty() {
+            return;
+        }
+        let removed: Vec<_> = outcome
+            .loose
+            .iter()
+            .flatten()
+            .map(|v| offset(root, v.cell))
+            .collect();
+        self.mined += removed.len();
+        world.set_batch(removed.iter().map(|&c| (c, Material::Air)));
+        for piece in &mut self.fractures {
+            let radius = f64::from(piece.body.shape.size.length() + edge * 2.);
+            if removed
+                .iter()
+                .any(|&c| center(c).distance_squared(piece.body.pose.center) < radius * radius)
+            {
+                piece.quiet = 0.;
+            }
+        }
+        // Only six adjacent face keys can reference a removed voxel.
+        for &c in &removed {
+            for direction in [IVec3::X, IVec3::Y, IVec3::Z] {
+                self.broken_faces.remove(&[c, offset(c, direction)]);
+                self.broken_faces.remove(&[offset(c, -direction), c]);
+            }
+        }
+        let mass = removed.len() as f32 * VOXEL_MASS * (edge / EDGE).powi(3);
+        let momentum = (impulse * 0.24).clamp_length_max((2. * mass * *work * 0.25).sqrt());
+        let velocity = momentum / mass;
+        *work = (*work - 0.5 * mass * velocity.length_squared()).max(0.);
+        self.fractures
+            .extend(outcome.loose.into_iter().map(|voxels| {
+                Loose::new(
+                    voxels,
+                    center(root),
+                    Quat::IDENTITY,
+                    velocity,
+                    Vec3::ZERO,
+                    edge,
+                )
+            }));
+    }
+
+    fn step_stroke(&mut self, world: &mut World, stroke: &mut Stroke) -> bool {
+        let Some(pick) = self.pick.as_ref() else {
+            return false;
+        };
+        let dt = pickaxe::STEP;
+        stroke.elapsed += dt;
+        if stroke.elapsed > STROKE_LIMIT
+            || stroke
+                .follow
+                .is_some_and(|after| stroke.elapsed - after > 0.14)
+        {
+            return false;
+        }
+        let axes = Mat3::from_quat(stroke.motion.start.rotation);
+        let inverse = axes * pick.inverse * axes.transpose();
+        let acceleration = if stroke.follow.is_some() {
+            -stroke.motion.angular * 3.
+        } else {
+            let desired = stroke.basis * Quat::from_rotation_x(1.64);
+            let error = (desired * stroke.motion.start.rotation.conjugate()).to_scaled_axis();
+            inverse
+                * (error * (31. * stroke.power) - stroke.motion.angular * 0.35)
+                    .clamp_length_max(38. * stroke.power)
+        };
+        stroke.motion.angular = (stroke.motion.angular + dt * acceleration).clamp_length_max(36.);
+        let Some(hit) = stroke.collide(pick, world, dt) else {
+            stroke.motion.start = stroke.motion.at(dt);
+            return true;
+        };
+        stroke.motion.start = stroke.motion.at(hit.time);
+        let arm = hit.point - stroke.motion.start.position;
+        let axes = Mat3::from_quat(stroke.motion.start.rotation);
+        let inverse = axes * pick.inverse * axes.transpose();
+        let inertia = inverse.inverse();
+        let angular_before = stroke.motion.angular;
+        let velocity = angular_before.cross(arm);
+        let impulse = pickaxe::pivot_contact_impulse(velocity, hit.normal, arm, inverse, 0.);
+        let delta = inverse * arm.cross(impulse);
+        if -velocity.dot(hit.normal) < 0.055 {
+            stroke.motion.angular += delta;
+            return true;
+        }
+        self.impacts += 1;
+        stroke.follow.get_or_insert(stroke.elapsed);
+        let energy = |spin: Vec3| 0.5 * spin.dot(inertia * spin);
+        let before = energy(angular_before);
+        let available = (before - energy(angular_before + delta)).max(0.);
+        let mut work = available;
+        let local_point = hit.point - ((center(hit.cell) - center(stroke.anchor)).as_vec3());
+        self.break_terrain(world, hit.cell, local_point, -impulse, &mut work);
+
+        let pick = self.pick.as_mut().unwrap();
+        let rotation = stroke.motion.start.rotation;
+        let outcome = pick.lattice.fracture(
+            hit.moving,
+            rotation.conjugate() * arm,
+            rotation.conjugate() * (impulse / IMPACT_DURATION),
+            &mut work,
+        );
+        let through = !world.blocking_material(hit.cell).is_blocking()
+            || pick.lattice.voxels[hit.moving].is_none();
+        let spent = available - work;
+        if through {
+            let fraction = 1. - (1. - spent / available.max(0.001)).clamp(0., 1.).sqrt();
+            let next = angular_before + delta * fraction;
+            stroke.motion.angular = next
+                * ((before - spent).max(0.) / energy(next).max(0.001))
+                    .min(1.)
+                    .sqrt();
+        } else {
+            stroke.motion.angular += delta;
+        }
+        if !outcome.loose.is_empty() {
+            let origin = center(stroke.anchor) + stroke.motion.start.position.as_dvec3();
+            self.fractures
+                .extend(outcome.loose.into_iter().map(|voxels| {
+                    Loose::new(
+                        voxels,
+                        origin,
+                        rotation,
+                        Vec3::ZERO,
+                        stroke.motion.angular,
+                        EDGE,
+                    )
+                }));
+            pick.inverse = pickaxe::inertia(
+                pick.lattice
+                    .voxels
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .map(Voxel::center),
+            );
+        }
+        true
+    }
+
+    pub fn advance(&mut self, world: &mut World, camera: Camera, active: bool, dt: f32) {
+        if !active {
+            self.cancel();
+        }
+        if let Some(mut stroke) = self.stroke.take() {
+            self.physics_time += dt;
+            while self.physics_time >= pickaxe::STEP {
+                self.physics_time -= pickaxe::STEP;
+                if !self.step_stroke(world, &mut stroke) {
+                    self.physics_time = 0.;
+                    break;
+                }
+            }
+            if stroke.elapsed <= STROKE_LIMIT
+                && !stroke.follow.is_some_and(|t| stroke.elapsed - t > 0.14)
+            {
+                self.stroke = Some(stroke);
+            }
+        }
+        for body in &mut self.fractures {
+            let count = (dt * 120.).ceil().max(1.) as u32;
+            for _ in 0..count {
+                body.tick(world, dt / count as f32);
+            }
+        }
+        if active {
+            self.aim_at(world, camera);
+        }
+    }
+
+    pub fn overlay(&self, camera: Camera, aspect: f32, active: bool, now: Instant) -> Overlay {
+        if !active {
+            return Overlay::default();
+        }
+        let outline = self
+            .aim
+            .and_then(|aim| face_outline(camera, aspect, aim.hit));
+        Overlay {
+            visible: true,
+            outline,
+            charge: self.charge(now),
+        }
+    }
+
+    pub fn has_models(&self, active: bool) -> bool {
+        (active && self.pick.is_some()) || !self.fractures.is_empty()
+    }
+
+    pub fn append_grids(
+        &self,
+        camera: Camera,
+        active: bool,
+        now: Instant,
+        grids: &mut crate::pickaxe_demo::Grids,
+    ) {
+        if let Some(pick) = self.pick.as_ref().filter(|_| active) {
+            let pose = if let Some(stroke) = &self.stroke {
+                Pose {
+                    position: (center(stroke.anchor) - camera.position).as_vec3()
+                        + stroke.motion.start.position,
+                    rotation: stroke.motion.start.rotation,
+                }
+            } else {
+                let basis = grip_basis(camera);
+                let rest = Pose {
+                    position: basis * Vec3::new(-0.44, -0.78, 0.70),
+                    rotation: basis * Quat::from_rotation_x(0.27),
+                };
+                if let Some(draw_back) = self.charge(now) {
+                    let stroke = Stroke::new(camera, self.aim, draw_back, 0);
+                    let ready = (center(stroke.anchor) - camera.position).as_vec3()
+                        + stroke.motion.start.position;
+                    let blend = (draw_back * 5.).clamp(0., 1.);
+                    Pose {
+                        position: rest.position.lerp(ready, blend),
+                        rotation: rest.rotation.slerp(stroke.motion.start.rotation, blend),
+                    }
+                } else {
+                    rest
+                }
+            };
+            grids.push(pose, EDGE, pick.lattice.voxels.iter().flatten().copied());
+        }
+        for chunk in &self.fractures {
+            let relative = chunk.body.pose.center - camera.position;
+            let orientation = chunk.body.pose.orientation;
+            let size = chunk.body.shape.size.length();
+            if relative.length_squared() > f64::from((camera.far + size).powi(2))
+                || relative.dot(camera.direction().as_dvec3()) < -f64::from(size)
+            {
+                continue;
+            }
+            let position = relative.as_vec3() - orientation * chunk.local_center;
+            grids.push(
+                Pose {
+                    position,
+                    rotation: orientation,
+                },
+                chunk.edge,
+                chunk.voxels.iter().copied(),
+            );
+        }
+    }
+}
+
+fn grip_basis(camera: Camera) -> Quat {
+    let forward = camera.direction();
+    let right = camera.view_up().cross(forward).normalize();
+    let up = forward.cross(right);
+    Quat::from_mat3(&Mat3::from_cols(right, up, forward))
+}
+
+fn face_outline(camera: Camera, aspect: f32, hit: RayHit) -> Option<[[f32; 2]; 4]> {
+    let normal = IVec3::from_array(hit.normal).as_vec3();
+    let axis = hit.normal.iter().position(|&value| value != 0)?;
+    let u = DIRECTIONS[((axis + 1) % 3) * 2].as_vec3();
+    let v = DIRECTIONS[((axis + 2) % 3) * 2].as_vec3();
+    let matrix = camera.matrix(camera.position, aspect);
+    let edge = voxel_size() as f32;
+    let origin = (center(hit.cell) - camera.position).as_vec3() + normal * (0.5 * edge + 0.00035);
+    let mut outline = [[0.; 2]; 4];
+    for (point, uv) in outline.iter_mut().zip([-u - v, u - v, u + v, -u + v]) {
+        let clip = matrix * (origin + uv * edge * 0.5).extend(1.);
+        if clip.w <= 0.025 {
+            return None;
+        }
+        *point = [clip.x / clip.w, clip.y / clip.w];
+    }
+    Some(outline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn supported_voxel(material: Material) -> (World, Cell, Camera) {
+        let mut world = World::new(7);
+        let root = Cell { x: 0, y: 640, z: 0 };
+        world.set_batch((0..=5).map(|z| {
+            let cell = offset(root, IVec3::Z * z);
+            (cell, if z == 0 { material } else { Material::Stone })
+        }));
+        let camera = Camera {
+            position: center(root) - DVec3::Z * 1.2,
+            yaw: 0.,
+            pitch: 0.,
+            roll: 0.,
+            fov_y: 60.,
+            far: 100.,
+        };
+        (world, root, camera)
+    }
+
+    #[test]
+    fn bare_hand_charge_is_capped_and_only_visible_during_the_press() {
+        let (mut world, root, camera) = supported_voxel(Material::Snow);
+        let mut mining = Mining::new(false);
+        let now = Instant::now();
+        mining.advance(&mut world, camera, true, 0.);
+        assert!(mining.overlay(camera, 1., true, now).outline.is_some());
+        assert_eq!(mining.overlay(camera, 1., true, now).charge, None);
+        mining.press(now);
+        let deadline = now + Duration::from_secs(1);
+        assert_eq!(mining.overlay(camera, 1., true, deadline).charge, Some(1.));
+        mining.release(&mut world, camera, deadline);
+        assert_eq!(mining.overlay(camera, 1., true, deadline).charge, None);
+        assert_eq!(world.material(root), Material::Air);
+        assert_eq!(
+            mining
+                .fractures
+                .iter()
+                .map(|piece| piece.voxels.len())
+                .sum::<usize>(),
+            1
+        );
+        assert_eq!(world.material(offset(root, IVec3::Z)), Material::Stone);
+    }
+
+    #[test]
+    fn native_pick_swings_into_canonical_terrain_and_keeps_debris_separate() {
+        let (mut world, root, camera) = supported_voxel(Material::Snow);
+        let mut mining = Mining::new(true);
+        let now = Instant::now();
+        mining.press(now);
+        mining.release(&mut world, camera, now + Duration::from_secs(1));
+        assert_eq!(world.material(root), Material::Snow);
+        for _ in 0..90 {
+            mining.advance(&mut world, camera, true, 1. / 120.);
+        }
+        assert!(mining.impacts > 0);
+        assert_eq!(world.material(root), Material::Air);
+        assert!(mining.fractures.iter().any(|chunk| chunk
+            .voxels
+            .iter()
+            .any(|v| v.color == pigment(&world, root, Material::Snow))));
+    }
+}

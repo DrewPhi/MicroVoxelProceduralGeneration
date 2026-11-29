@@ -141,6 +141,7 @@ pub struct SettingsUi {
     started: std::time::Instant,
     settings_error: Option<String>,
     player_overlay: crate::player_edit::Overlay,
+    mining_overlay: crate::mining::Overlay,
     radar: crate::weather_panel::Panel,
 }
 
@@ -172,6 +173,7 @@ impl SettingsUi {
             started: std::time::Instant::now(),
             settings_error: None,
             player_overlay: Default::default(),
+            mining_overlay: Default::default(),
             radar: Default::default(),
             context,
             input,
@@ -195,6 +197,10 @@ impl SettingsUi {
     pub fn set_player_overlay(&mut self, overlay: crate::player_edit::Overlay) {
         self.player_overlay = overlay;
     }
+    pub fn set_mining_overlay(&mut self, overlay: crate::mining::Overlay) {
+        self.mining_overlay = overlay;
+    }
+
     pub fn restore_after_error(&mut self, previous: VisualSettings, message: String) {
         self.loading_draft = previous.clone();
         self.settings = previous;
@@ -299,6 +305,7 @@ impl SettingsUi {
                 crate::flight_instruments::show(ctx, flight);
             }
             if !self.open && !self.radar.open {
+                self.mining_overlay.draw(ctx);
                 if let (Some(pointer), Some(control)) = (stats.cockpit_pointer, stats.cockpit_control) {
                     let screen = ctx.screen_rect();
                     let anchor = screen.min + egui::vec2(pointer.x * screen.width(), pointer.y * screen.height());
