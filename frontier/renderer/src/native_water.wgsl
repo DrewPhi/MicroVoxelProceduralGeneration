@@ -291,7 +291,9 @@ fn water_bed_shade(hit:WaterSegment,relative:vec3f,ray:vec3f,dist:f32) -> vec3f 
 }
 
 fn native_water_medium(color:vec3f,path:f32) -> vec3f {
-    return mix(water_medium(color,.88*path),water_deep(),smoothstep(6.5,WATER_PATH,path));
+    // Let a few metres of clean water show the bed before scattering wins.
+    // Fade the remaining signal out before the bounded optical ray ends.
+    return mix(water_medium(color,.68*path),water_deep(),smoothstep(6.5,WATER_PATH,path));
 }
 
 fn native_water_color(ray:vec3f,position:vec3f,center:vec3f,face:vec3f,hit:LatticeHit) -> vec3f {
@@ -319,7 +321,16 @@ fn native_water_color(ray:vec3f,position:vec3f,center:vec3f,face:vec3f,hit:Latti
             below=rolling_bed_transmission(ray,normal,fallback,hit.water_depth,center,hit.t);
         }
     }
-    return rolling_water(ray,normal,below);
+    // The transmitted direction is already available. Use both interface
+    // angles for the two Fresnel polarizations instead of the grazing fit.
+    let incident=max(0.,-dot(ray,normal));
+    let transmitted=max(0.,-dot(path,normal));
+    let s=(incident-1.333*transmitted)/max(.001,incident+1.333*transmitted);
+    let p=(1.333*incident-transmitted)/max(.001,1.333*incident+transmitted);
+    let reflection=select(1.,.5*(s*s+p*p),dot(path,path)>.5);
+    let sky=water_sky(reflect(ray,normal),native_view.sun.xyz,native_view.sky.x);
+    return mix(below,sky,reflection)
+        + water_glint(ray,normal,native_view.sun.xyz,native_view.sky.x)*min(1.,3.*reflection);
 }
 
 fn native_underwater(ray:vec3f,scale:f32,far:f32) -> vec4f {
