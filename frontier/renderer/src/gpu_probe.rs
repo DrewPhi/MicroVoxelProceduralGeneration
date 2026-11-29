@@ -2,6 +2,8 @@
 //! waiting for the GPU; saturated profiling drops measurements, never frames.
 use std::sync::mpsc;
 
+const QUERIES_PER_SLOT: u32 = 15;
+
 struct Slot {
     readback: wgpu::Buffer,
     pending: Option<mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
@@ -19,6 +21,8 @@ pub struct GpuProbe {
     pub full_supported: bool,
     pub vegetation_supported: bool,
     pub plant_color_stats: frontier_runtime::FrameStats,
+    pub native_stages: [frontier_runtime::FrameStats; 4],
+    pub native_visibility_stats: frontier_runtime::FrameStats,
     pub naadf_stats: frontier_runtime::FrameStats,
     pub plant_shadow_stats: frontier_runtime::FrameStats,
 }
@@ -33,6 +37,12 @@ impl VegetationTiming<'_> {
     }
     pub fn shadow_end(&self, encoder: &mut wgpu::CommandEncoder) {
         encoder.write_timestamp(self.query, self.first + 1);
+    }
+    pub fn native_visibility_start(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.write_timestamp(self.query, self.first + 6);
+    }
+    pub fn native_visibility_end(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.write_timestamp(self.query, self.first + 7);
     }
     pub fn naadf_compute_start(&self, encoder: &mut wgpu::CommandEncoder) {
         encoder.write_timestamp(self.query, self.first + 4);
@@ -60,7 +70,7 @@ impl GpuProbe {
             query: device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("render pass timestamps"),
                 ty: wgpu::QueryType::Timestamp,
-                count: 30,
+                count: 3 * QUERIES_PER_SLOT,
             }),
             resolve: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("timestamp resolve"),
@@ -71,7 +81,7 @@ impl GpuProbe {
             slots: std::array::from_fn(|_| Slot {
                 readback: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("timestamp asynchronous readback"),
-                    size: 80,
+                    size: u64::from(QUERIES_PER_SLOT) * 8,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 }),
@@ -83,6 +93,8 @@ impl GpuProbe {
             dropped: 0,
             full_stats: frontier_runtime::FrameStats::new(10000),
             plant_color_stats: frontier_runtime::FrameStats::new(10000),
+            native_stages: std::array::from_fn(|_| frontier_runtime::FrameStats::new(10000)),
+            native_visibility_stats: frontier_runtime::FrameStats::new(10000),
             naadf_stats: frontier_runtime::FrameStats::new(10000),
             plant_shadow_stats: frontier_runtime::FrameStats::new(10000),
             vegetation_supported: device.features().contains(
@@ -124,9 +136,26 @@ impl GpuProbe {
                                 self.naadf_stats
                                     .record((end - start) as f64 * self.period_ns / 1_000_000.);
                             }
+                            let timestamp = |i: usize| {
+                                u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap())
+                            };
+                            let boundaries = [10, 12, 13, 14, 11].map(timestamp);
+                            for (span, stats) in boundaries.windows(2).zip(&mut self.native_stages)
+                            {
+                                if span[0] != 0
+                                    && span[1] >= span[0]
+                                    && span[1] <= timestamp(11)
+                                    && span[0] >= timestamp(10)
+                                {
+                                    stats.record(
+                                        (span[1] - span[0]) as f64 * self.period_ns / 1_000_000.,
+                                    );
+                                }
+                            }
                             for (offset, stats) in [
                                 (32, &mut self.plant_shadow_stats),
                                 (48, &mut self.plant_color_stats),
+                                (80, &mut self.native_visibility_stats),
                             ] {
                                 let start = u64::from_le_bytes(
                                     bytes[offset..offset + 8].try_into().unwrap(),
@@ -166,56 +195,44 @@ impl GpuProbe {
     pub fn writes(&self, slot: usize) -> wgpu::RenderPassTimestampWrites<'_> {
         wgpu::RenderPassTimestampWrites {
             query_set: &self.query,
-            beginning_of_pass_write_index: Some(slot as u32 * 10),
-            end_of_pass_write_index: Some(slot as u32 * 10 + 1),
+            beginning_of_pass_write_index: Some(slot as u32 * QUERIES_PER_SLOT),
+            end_of_pass_write_index: Some(slot as u32 * QUERIES_PER_SLOT + 1),
         }
     }
 
     pub fn begin_frame(&self, encoder: &mut wgpu::CommandEncoder, slot: usize) {
         if self.full_supported {
-            encoder.write_timestamp(&self.query, slot as u32 * 10 + 2);
+            encoder.write_timestamp(&self.query, slot as u32 * QUERIES_PER_SLOT + 2);
         }
     }
     pub fn end_frame(&self, encoder: &mut wgpu::CommandEncoder, slot: usize) {
         if self.full_supported {
-            encoder.write_timestamp(&self.query, slot as u32 * 10 + 3);
+            encoder.write_timestamp(&self.query, slot as u32 * QUERIES_PER_SLOT + 3);
         }
     }
     pub fn resolve(&self, encoder: &mut wgpu::CommandEncoder, slot: usize) {
-        let first = slot as u32 * 10;
-        encoder.resolve_query_set(
-            &self.query,
-            first
-                ..first
-                    + if self.vegetation_supported {
-                        10
-                    } else if self.full_supported {
-                        4
-                    } else {
-                        2
-                    },
-            &self.resolve,
-            0,
-        );
+        let first = slot as u32 * QUERIES_PER_SLOT;
+        let count = if self.vegetation_supported {
+            QUERIES_PER_SLOT
+        } else if self.full_supported {
+            4
+        } else {
+            2
+        };
+        encoder.resolve_query_set(&self.query, first..first + count, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(
             &self.resolve,
             0,
             &self.slots[slot].readback,
             0,
-            if self.vegetation_supported {
-                80
-            } else if self.full_supported {
-                32
-            } else {
-                16
-            },
+            u64::from(count) * 8,
         );
     }
 
     pub fn vegetation_writes(&self, slot: usize) -> Option<VegetationTiming<'_>> {
         self.vegetation_supported.then_some(VegetationTiming {
             query: &self.query,
-            first: slot as u32 * 10 + 4,
+            first: slot as u32 * QUERIES_PER_SLOT + 4,
         })
     }
 

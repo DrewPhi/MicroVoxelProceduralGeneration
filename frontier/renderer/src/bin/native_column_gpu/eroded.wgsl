@@ -86,6 +86,54 @@ fn province_relief(seed: u64, x: f64, z: f64, base: f64, uplift: f64, strata: f6
     return clamp(mountain * mountain_relief + coastal * coast_relief, f64(-86.), 86.lf);
 }
 
+fn escarpment_and_sand(seed:u64,x:f64,z:f64,base:f64,uplift:f64,rain:f64)->vec2<f64> {
+    let dry=cubic((-rain-0.13lf)/0.25lf);
+    let coast=cubic((base+0.75lf)/1.5lf)*(1.lf-cubic((base-38.lf)/72.lf));
+    if coast==0.lf && dry==0.lf {return vec2<f64>(0.lf);}
+    let strike=select(f64(-0.6),0.6lf,(seed&2lu)==0lu);
+    let u=0.8lf*x+strike*z;
+    let v=-strike*x+0.8lf*z;
+    var coastal=f64(0.);
+    if coast>0.lf {
+        let headland=noise(u/1750.lf,v/1100.lf,seed^0x51c0lu);
+        coastal=36.lf*coast*cubic((headland+0.11lf)/0.36lf);
+    }
+    let dry_land=dry*cubic((base-10.lf)/45.lf);
+    if dry_land==0.lf {return vec2<f64>(coastal,0.lf);}
+    let foundation=noise(u/3800.lf,v/1900.lf,seed^0x51c1lu);
+    let breaks=noise(u/460.lf,v/680.lf,seed^0x51c2lu);
+    let bed=foundation+0.11lf*breaks;
+    let joints=noise(u/95.lf,v/195.lf,seed^0x51c5lu);
+    let trunks=noise(u/255.lf,v/116.lf,seed^0x51c6lu);
+    let chute=1.lf-cubic((abs(joints)-0.03lf)/0.23lf);
+    let apron=cubic((trunks+0.25lf)/0.64lf);
+    let lower=cubic((bed+0.055lf-0.015lf*chute)/0.033lf);
+    let middle=cubic((bed-0.108lf+0.022lf*apron)/(0.028lf+0.017lf*apron));
+    let upper=cubic((bed-0.25lf-0.012lf*joints)/0.055lf);
+    let foot=cubic((bed+0.153lf+0.029lf*apron)/(0.086lf+0.049lf*apron));
+    let spread=0.38lf+0.48lf*apron;
+    let step=56.lf*lower+9.lf*(middle*(1.lf-spread)+foot*spread)+31.lf*upper-12.lf;
+    let basin=(1.lf-cubic((bed+0.36lf)/0.24lf))*(1.lf-cubic((uplift-0.34lf)/0.34lf));
+    var dune=f64(0.);
+    if basin>0.lf {
+        let spacing=noise(u/1250.lf,v/480.lf,seed^0x51c3lu);
+        let drift=noise(u/1700.lf,v/1040.lf,seed^0x51c4lu);
+        let wave=v/153.lf+0.54lf*spacing+0.22lf*drift;
+        let phase=wave-floor(wave);
+        let crest=0.80lf+0.035lf*drift;
+        let q=max(0.lf,phase-0.13lf)/(crest-0.13lf);
+        let slip=(1.lf-phase)/(1.lf-crest);
+        let profile=select(slip*(0.53lf+0.47lf*slip),q*q,phase<crest);
+        let subwave=2.45lf*wave+0.66lf*spacing;
+        let waves=subwave-floor(subwave);
+        let toe=cubic((phase-0.16lf)/0.30lf)*(1.lf-cubic((profile-0.26lf)/0.49lf))
+            *(0.12lf+0.06lf*trunks);
+        let secondary=select((1.lf-waves)/0.17lf,(waves/0.83lf)*(waves/0.83lf),waves<0.83lf);
+        dune=basin*(28.lf*(profile*(1.lf-toe)+secondary*toe)-7.lf)*(0.81lf+0.19lf*breaks);
+    }
+    return vec2<f64>(clamp(coastal+dry_land*(step+dune),f64(-22.),105.lf),dry_land*basin);
+}
+
 fn bedrock(seed: u64, x: f64, z: f64, base: f64, uplift: f64, strata: f64, moisture: f64) -> f64 {
     if base <= 4.lf {
         return 0.lf;
@@ -125,10 +173,19 @@ fn bedrock(seed: u64, x: f64, z: f64, base: f64, uplift: f64, strata: f64, moist
     let ribs = cubic((0.20lf - abs(fan + 0.30lf * branch)) / 0.25lf);
     let relief = strength * (38.lf * (fan + 0.10lf) + 21.lf * (ribs - 0.35lf) + 9.lf * branch);
     let lowland = (1.lf - uplift * uplift) * cubic((base - 4.lf) / 26.lf) * (1.lf - cubic((base - 155.lf) / 185.lf));
-    return clamp(ledges + relief + lowland * (13.lf * fan + 4.lf * branch), f64(-61.), 61.lf);
+    let alpine=uplift*uplift*cubic((base-270.lf)/350.lf);
+    var buttress=f64(0.);
+    if alpine>0.lf {
+        let spur=noise(along/62.lf+0.65lf*fan,across/186.lf,seed^0x51a8lu);
+        let flute=noise(along/24.lf-0.22lf*branch,across/57.lf,seed^0x51a9lu);
+        let groove=cubic((0.24lf-abs(spur+0.28lf*flute))/0.21lf);
+        buttress=alpine*(17.lf*spur+6.5lf*flute-12.lf*groove);
+    }
+    return clamp(ledges + relief + lowland * (13.lf * fan + 4.lf * branch) + buttress,
+        f64(-61.), 61.lf);
 }
 
-fn land(xm: f64, zm: f64) -> f64 {
+fn land(xm: f64, zm: f64) -> vec2<f64> {
     let seed = params[0];
     let scale = bitcast<f64>(params[1]);
     let amplitude = bitcast<f64>(params[2]);
@@ -139,7 +196,9 @@ fn land(xm: f64, zm: f64) -> f64 {
     let continent = fbm(x, z, 48000.lf, 3u, 0.45lf, 0x5101lu, seed);
     let province = fbm(x, z, 22000.lf, 3u, 0.45lf, 0x5102lu, seed);
     let mountain = cubic((province + 0.08lf) / 0.48lf);
-    let ridge = 1.lf - abs(fbm(x, z, 3600.lf, 4u, 0.48lf, 0x5105lu, seed));
+    let strike=select(f64(-0.6),0.6lf,(seed&2lu)==0lu);
+    let ridge = 1.lf - abs(fbm((0.8lf*x+strike*z)/3.1lf,-strike*x+0.8lf*z,
+        3600.lf,4u,0.48lf,0x5105lu,seed));
     let hills = fbm(x, z, 1800.lf, 3u, 0.45lf, 0x5106lu, seed);
     let fine = fbm(x, z, 90.lf, octaves, 0.65lf * roughness, 0x5107lu, seed);
     let strata = fbm(x, z, 1050.lf, 3u, 0.45lf, 0x5121lu, seed);
@@ -168,8 +227,12 @@ fn land(xm: f64, zm: f64) -> f64 {
         + 4.2lf * cubic((fracture - 0.21lf) * (5.2631578947368425lf)) - 3.5lf;
     let strength = exposure * (0.80lf * upland + 0.20lf);
     let rock = landscape + (strength * (ledges + debris * debris * 0.85lf) + 0.24lf * debris);
-    let foundation = rock + province_relief(seed, x, z, rock, mountain, strata, moisture);
-    return amplitude / 1000.lf * (foundation + bedrock(seed, x, z, foundation, mountain, strata, moisture));
+    let dry_landforms = escarpment_and_sand(seed, x, z, rock, mountain, moisture);
+    let foundation = rock + province_relief(seed, x, z, rock, mountain, strata, moisture)
+        + dry_landforms.x;
+    let exposed = 1.lf - 0.88lf * cubic((dry_landforms.y - 0.20lf) / 0.52lf);
+    let height = amplitude / 1000.lf * (foundation + exposed * bedrock(seed, x, z, foundation, mountain, strata, moisture));
+    return vec2<f64>(height,dry_landforms.y);
 }
 
 // Each region and bin uses the coordinate transforms of the CPU graph.
@@ -219,7 +282,8 @@ fn incision(x: f64, z: f64) -> f64 {
 }
 
 fn ground_height(x: f64, z: f64) -> f64 {
-    let uncut = land(x, z);
+    let authored = land(x, z);
+    let uncut = authored.x;
     let relief = bitcast<f64>(params[2]) / 1000.lf;
     if relief <= 0.lf {
         return uncut;
@@ -257,9 +321,15 @@ fn ground_height(x: f64, z: f64) -> f64 {
             profile = stage - depth + (depth + bank_height) * cubic(distance / width);
         } else {
             let side = (distance - width) / (outer - width);
-            let shoulder = 0.56lf * cubic(side)
+            let terrace = 0.56lf * cubic(side)
                 + 0.19lf * cubic((side - 0.10lf) / 0.14lf)
                 + 0.25lf * cubic((side - 0.57lf) / 0.36lf);
+            let gorge = 0.12lf * cubic(side)
+                + 0.78lf * cubic((side - 0.20lf) / 0.093lf)
+                + 0.10lf * cubic((side - 0.56lf) / 0.37lf);
+            let incised=select(0.lf,cubic(((uncut-stage)/relief-29.lf)/74.lf),
+                stage>0.lf && drainage[r+11u]==0.lf);
+            let shoulder=terrace+(gorge-terrace)*incised;
             profile = stage + bank_height + (uncut - stage - bank_height) * shoulder;
         }
         let taper = 1.lf - cubic(distance / outer);
@@ -275,16 +345,43 @@ fn ground_height(x: f64, z: f64) -> f64 {
             }
         }
     }
-    let ground = weighted_ground / total_weight;
+    var ground = weighted_ground / total_weight;
     if uncut < 0.lf || water_stage > ground {
         return ground;
     }
+    var tarn_cut = f64(0.);
+    if bank_distance >= 1.lf && ground > 12.lf * relief {
+        let pond = drainage_bin(x, z, 14u);
+        if pond.y != 0u {
+            let i = pond.x;
+            let u = (x - drainage[i]) / drainage[i + 2u];
+            let v = (z - drainage[i + 1u]) / drainage[i + 3u];
+            let radial = sqrt(u*u + v*v);
+            var r = radial;
+            if radial < 1.26lf {
+                let bays = noise(x/25.lf,z/21.lf,params[0]^0x51a81lu);
+                r += 0.24lf*bays*cubic((radial-0.31lf)/0.30lf);
+            }
+            if r < 1.lf {
+                let stage = drainage[i + 4u];
+                let basin = stage - drainage[i + 5u] * (1.lf-r*r)
+                    + 2.7lf * relief * cubic((r-0.60lf)/0.37lf);
+                tarn_cut = clamp(ground - basin, 0.lf, 7.5lf*relief) * cubic((1.lf-r)/0.29lf);
+                ground -= tarn_cut;
+                if r < 0.86lf && stage > ground && stage <= max(0.lf,uncut + 0.7lf*relief)
+                    && stage <= ground + 9.lf*relief {
+                    return ground;
+                }
+            }
+        }
+    }
     let floodplain = cubic((bank_distance - 0.30lf) / 0.65lf);
-    let exposure = cubic((ground / relief - 3.lf) / 14.lf);
+    let sand_retention = 1.lf - 0.94lf * cubic((authored.y - 0.22lf) / 0.50lf);
+    let exposure = cubic((ground / relief - 3.lf) / 14.lf) * sand_retention;
     if floodplain * exposure <= 0.lf {
         return ground;
     }
-    return ground - floodplain * exposure * incision(x, z);
+    return ground - min(floodplain * exposure * incision(x, z),max(0.lf,27.lf*relief-tarn_cut));
 }
 
 @compute @workgroup_size(64)
@@ -298,6 +395,6 @@ fn generate(@builtin(global_invocation_id) id: vec3u) {
     if FULL_SOURCE {
         heights[id.x] = ground_height(x, z);
     } else {
-        heights[id.x] = land(x, z);
+        heights[id.x] = land(x, z).x;
     }
 }

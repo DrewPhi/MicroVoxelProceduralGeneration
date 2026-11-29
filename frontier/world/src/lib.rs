@@ -187,8 +187,14 @@ pub struct WorldColumn<'a> {
     z: i64,
     height: i64,
     terrain_column: Option<terrain::TerrainColumn>,
+    natural_span: std::sync::OnceLock<Option<(std::ops::Range<i64>, Material)>>,
 }
 impl WorldColumn<'_> {
+    /// The canonical heightfield sample already computed for this column.
+    pub fn terrain_column(&self) -> Option<terrain::TerrainColumn> {
+        self.terrain_column
+    }
+
     pub fn height_cells(&self) -> i64 {
         self.height
     }
@@ -210,8 +216,11 @@ impl WorldColumn<'_> {
             z: self.z,
         };
         self.world.edits.get(&c).copied().unwrap_or_else(|| {
-            self.world
-                .source_with_column(c, self.height, self.terrain_column)
+            self.world.source_with_span(c, self.height, self.terrain_column, || {
+                self.natural_span
+                    .get_or_init(|| self.world.natural_span(c.x, c.z))
+                    .clone()
+            })
         })
     }
     /// Terrain plus the module flora ground band. Woody models are queried separately.
@@ -222,7 +231,8 @@ impl WorldColumn<'_> {
             return base;
         }
         self.terrain_column
-            .and_then(|column| module_flora::grass_material(c, native_lattice::relief_seed(self.world.seed), column))
+            .zip(self.world.fbm_terrain())
+            .and_then(|(column, terrain)| module_flora::grass_material(c, terrain, column))
             .unwrap_or(base)
     }
 
@@ -322,6 +332,7 @@ impl World {
         self.rock_formations
             .iter()
             .any(|f| f.intersects_columns(min, max))
+            || self.terrain.as_ref().is_some_and(|t| !t.natural_rocks_in_columns(min, max).is_empty())
     }
 
     pub fn topology_base_cells(&self) -> Option<i64> {
@@ -386,23 +397,22 @@ impl World {
     /// are source changes; material edits preserve these identities.
     pub fn shares_source_lineage(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.counter, &other.counter)
+            && self.topology_base == other.topology_base
+            && (Arc::ptr_eq(&self.rock_formations, &other.rock_formations)
+                || (self.rock_formations.is_empty() && other.rock_formations.is_empty()))
             && match (&self.vegetation, &other.vegetation) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
             }
     }
-    /// Exact override-map difference, including material changes and overrides
-    /// removed by returning to an earlier immutable snapshot. Camera-independent.
-    /// Recent lineage changes inspect only touched cells (including branches and
-    /// reverts). Evicted/oversized deltas and replaced sources fall back to the
-    /// exact override scan; journal storage is bounded independently of history.
-    pub fn changed_edit_cells(&self, other: &Self) -> Vec<Cell> {
+    /// Stored terrain or fluid overrides that differ between two snapshots.
+    /// The bounded journal handles recent changes, including reverts. An
+    /// evicted journal entry falls back to the complete override maps.
+    pub fn changed_override_cells(&self, other: &Self) -> Vec<Cell> {
         if Arc::ptr_eq(&self.edits, &other.edits) && Arc::ptr_eq(&self.fluid, &other.fluid) {
             return Vec::new();
         }
-        let mut left = BTreeMap::new();
-        let mut right = BTreeMap::new();
         let candidates = if self.shares_source_lineage(other) {
             self.changes
                 .lock()
@@ -420,12 +430,17 @@ impl World {
                     .collect()
             })
             .into_iter()
+            .filter(|c| self.edits.get(c) != other.edits.get(c) || self.fluid.get(c) != other.fluid.get(c))
+            .collect()
+    }
+
+    /// Exact composed material difference for stored overrides.
+    pub fn changed_edit_cells(&self, other: &Self) -> Vec<Cell> {
+        let mut left = BTreeMap::new();
+        let mut right = BTreeMap::new();
+        self.changed_override_cells(other)
+            .into_iter()
             .filter(|&c| {
-                if self.edits.get(&c) == other.edits.get(&c)
-                    && self.fluid.get(&c) == other.fluid.get(&c)
-                {
-                    return false;
-                }
                 left.entry((c.x, c.z))
                     .or_insert_with(|| self.column(c.x, c.z))
                     .canonical_material(c.y)
@@ -593,6 +608,7 @@ impl World {
             z,
             height: terrain_column.map_or_else(|| self.height_cells(x, z), |c| c.visible_top),
             terrain_column,
+            natural_span: std::sync::OnceLock::new(),
         }
     }
     pub fn revision(&self) -> u64 {
@@ -663,11 +679,27 @@ impl World {
         let h = column.map_or_else(|| self.height_cells(c.x, c.z), |v| v.visible_top);
         self.source_with_column(c, h, column)
     }
+    fn natural_span(&self, x: i64, z: i64) -> Option<(std::ops::Range<i64>, Material)> {
+        self.terrain.as_ref()
+            .and_then(|terrain| terrain.natural_rock_at(x, z))
+            .and_then(|rock| rock.run(x, z))
+    }
+
     fn source_with_column(
         &self,
         c: Cell,
         h: i64,
         column: Option<terrain::TerrainColumn>,
+    ) -> Material {
+        self.source_with_span(c, h, column, || self.natural_span(c.x, c.z))
+    }
+
+    fn source_with_span(
+        &self,
+        c: Cell,
+        h: i64,
+        column: Option<terrain::TerrainColumn>,
+        natural_span: impl FnOnce() -> Option<(std::ops::Range<i64>, Material)>,
     ) -> Material {
         if self
             .rock_formations
@@ -708,7 +740,13 @@ impl World {
         }
         if let Some(terrain) = &self.terrain {
             if terrain.params().recipe.has_static_water() {
-                return column.expect("FBM source column").material(c.y);
+                let column = column.expect("FBM source column");
+                if let Some((span, material)) = natural_span() {
+                    if span.contains(&c.y) && (material == Material::Air) == (c.y < column.ground_top) {
+                        return material;
+                    }
+                }
+                return column.material(c.y);
             }
             return if c.y >= h {
                 Material::Air

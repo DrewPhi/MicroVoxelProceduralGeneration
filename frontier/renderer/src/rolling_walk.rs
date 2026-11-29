@@ -31,7 +31,7 @@ pub(super) fn capture(
         &empty,
         visual.msaa,
         visual.voxel_filter,
-        false,
+        visual.module_flora,
     ))?;
     let mut walker = walking::WalkingCamera::default();
     let fly = matches!(route, Route::Fly | Route::BankReturn);

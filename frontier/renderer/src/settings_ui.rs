@@ -1,6 +1,6 @@
 //! Small egui overlay composited at output resolution after the terrain scene.
 use crate::lod_curve::{distance_at, LodCurve, DISTANCES, LAST_KNOT, TERRAIN_DISTANCES};
-use crate::settings::{ResourceProfile, SettingsChanges, SettingsStats, VisualSettings};
+use crate::settings::{LightTints, ResourceProfile, SettingsChanges, SettingsStats, VisualSettings};
 use egui_wgpu::{Renderer, ScreenDescriptor};
 use winit::{
     event::{ElementState, WindowEvent},
@@ -129,6 +129,7 @@ pub struct SettingsUi {
     input: egui_winit::State,
     renderer: Renderer,
     settings: VisualSettings,
+    starting_tints: LightTints,
     rolling: bool,
     loading_draft: VisualSettings,
     open: bool,
@@ -176,6 +177,7 @@ impl SettingsUi {
             input,
             renderer: Renderer::new(device, format, None, 1, false),
             loading_draft: settings.clone(),
+            starting_tints: settings.light_tints,
             settings,
             rolling,
             open: false,
@@ -371,7 +373,14 @@ impl SettingsUi {
                         }
                         ui.small("Render GPU includes shadows/atmosphere/UI when supported; excludes CPU and prior uploads.");
                         if self.settings.vegetation {
-                            ui.label(format!("Plants: {} instances · {} pending · {:.1} MiB GPU", stats.plant_instances, stats.plant_pending, stats.plant_gpu_mib));
+                            if let Some(mib) = stats.module_flora_gpu_mib {
+                                ui.label(format!("Native vegetation · {mib:.1} MiB GPU"));
+                            } else {
+                                ui.label(format!(
+                                    "Plants: {} instances · {} pending · {:.1} MiB GPU",
+                                    stats.plant_instances, stats.plant_pending, stats.plant_gpu_mib
+                                ));
+                            }
                         }
                     });
                 });
@@ -575,6 +584,23 @@ impl SettingsUi {
                                 egui::Slider::new(&mut self.settings.exposure, 0.4..=2.5)
                                     .text("Exposure"),
                             );
+                            ui.label("Lighting tints");
+                            let tints = &mut self.settings.light_tints;
+                            ui.add_enabled(self.settings.atmosphere,
+                                egui::Slider::new(&mut tints.aerial, 0.0..=LightTints::AERIAL_MAX)
+                                    .fixed_decimals(2).suffix("×").text("Aerial tint"))
+                                .on_hover_text("Blue shift in air between you and distant surfaces. Haze density has its own control.");
+                            ui.add_enabled(self.settings.beauty,
+                                egui::Slider::new(&mut tints.shadow, 0.0..=LightTints::SURFACE_MAX)
+                                    .fixed_decimals(2).suffix("×").text("Shadow tint"))
+                                .on_hover_text("Color strength of ambient light in shade. Zero gives neutral shade.");
+                            ui.add_enabled(self.settings.beauty,
+                                egui::Slider::new(&mut tints.sunlight, 0.0..=LightTints::SURFACE_MAX)
+                                    .fixed_decimals(2).suffix("×").text("Sun warmth"))
+                                .on_hover_text("Color strength of direct sunlight. Zero gives neutral sunlight.");
+                            if ui.button("Reset tints").clicked() {
+                                *tints = self.starting_tints;
+                            }
                             ui.add(egui::Slider::new(&mut self.settings.ground_bounce, 0.0..=2.0).text("Ground bounce"));
                             ui.add_enabled_ui(self.settings.atmosphere, |ui| {
                                 ui.add(egui::Slider::new(&mut self.settings.sunbeams, 0.0..=2.0).text("Sunbeams"));

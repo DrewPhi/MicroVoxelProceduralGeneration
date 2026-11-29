@@ -38,12 +38,20 @@ fn animate_vertex(p:vec3f, normal:vec3f, part:u32)->AnimatedVertex {
     let joint=view.joints[part];
     var pos=joint*vec4f(p,1.);
     var n=(joint*vec4f(normal,0.)).xyz;
-    let twin=view.eye.w>.5;
-    let wing=select(abs(p.x)>.60 && p.y>.57 && p.y<1.42 && abs(p.z)<.96,
+    let twin=view.eye.w==1.;
+    var wing=select(abs(p.x)>.60 && p.y>.57 && p.y<1.42 && abs(p.z)<.96,
         abs(p.x)>.72 && abs(p.x)<7.29 && abs(p.z+.32)<1.20 && p.y>-.39 && p.y<.61,twin);
+    let scout=view.eye.w==2.;
+    if scout {
+        let u=clamp(abs(p.x)/6.375,0.,1.);
+        let lead=.67-.53*u;
+        let chord=2.05-.65*u;
+        wing=p.z>lead-chord-.063 && p.z<lead+.063
+            && abs(p.y-(.57+.0525*abs(p.x)))<.23;
+    }
     if (part==0u && wing)
         || part==5u || part==6u || part==20u || part==21u {
-        let width=select(4.9,6.675,twin);
+        let width=select(select(4.9,6.675,twin),5.775,scout);
         let span=clamp((abs(p.x)-.60)/width,0.,1.);
         let flex=select(view.inspection.z,view.inspection.w,p.x<0.);
         pos.y+=flex*span*span;
@@ -326,7 +334,7 @@ fn systems(uv:vec2f)->vec3f {
                         48u+khz/100u,48u+khz/10u%10u,48u+khz%10u,0u);
     color=mix(color,WHITE,letters(uv,vec2f(.336,.194),vec2f(.018,.023),com,7u));
 
-    let twin=view.eye.w>.5;
+    let twin=view.eye.w==1.;
     color=mix(color,MINT,label(uv,vec2f(.05,.394),unit,select(vec3u(84,72,82),vec3u(76,80,87),twin)));
     color=mix(color,WHITE,number(uv,vec2f(.76,.382),vec2f(.014,.022),
         u32(round(view.motion.y*100.)),3u));
@@ -342,7 +350,8 @@ fn systems(uv:vec2f)->vec3f {
     color=mix(color,WHITE,letters(uv,vec2f(.785,.675),unit,
         array<u32,8>(sign,0,0,0,0,0,0,0),1u));
     color=mix(color,WHITE,number(uv,vec2f(.834,.675),unit,u32(round(abs(view.motion.w)*100.)),3u));
-    color=mix(color,MINT,label(uv,vec2f(.05,.843),unit,select(vec3u(77,73,88),vec3u(82,80,87),twin)));
+    let secondary=select(select(vec3u(77,73,88),vec3u(82,80,77),view.eye.w==2.),vec3u(82,80,87),twin);
+    color=mix(color,MINT,label(uv,vec2f(.05,.843),unit,secondary));
     color=mix(color,WHITE,number(uv,vec2f(.251,.843),unit,
         u32(round(view.motion.x*100.)),3u));
     if view.screen_pages.w==0u {
@@ -465,7 +474,12 @@ fn screen(uv:vec2f, page:u32)->vec3f {
 fn section_hidden(v:V)->bool {
     // The cutaway removes the roof and one side of the airframe over the cabin.
     if view.inspection.x==0. {return false;}
-    if view.eye.w>.5 {
+    if view.eye.w==2. {
+        return v.part==3u || (v.part==0u && v.local.z>.40 && v.local.z<1.97
+            && abs(v.local.x)<.65 && (v.local.y>.50 ||
+                (v.local.x*view.inspection.x>.20 && v.local.y>-.36)));
+    }
+    if view.eye.w==1. {
         let cabin_shell=v.part==0u || v.part==3u || v.part==4u || v.part==27u;
         return cabin_shell && abs(v.local.x)<.85 && v.local.z> -3.12 && v.local.z<1.58
             && (v.local.y>.51 || (v.local.x*view.inspection.x>.36 && v.local.y>-.395));
@@ -507,7 +521,7 @@ fn section_hidden(v:V)->bool {
     let direct=vec3f(.77,.71,.63)*max(dot(n,view.sun.xyz),0.);
     let gloss=pow(max(dot(n,half_vec),0.),35.)*.075;
     var paint=v.color;
-    if view.eye.w>.5 && v.part==18u && v.color.g>.5 && v.color.r<.2
+    if view.eye.w==1. && v.part==18u && v.color.g>.5 && v.color.r<.2
         && v.local.x>.12 && v.local.x<.23 && abs(v.local.y+.062)<.015
         && abs(v.local.z-.855)<.030 {
         if view.radio.w<.5 { paint=vec3f(.037,.067,.044); }
@@ -536,10 +550,14 @@ fn section_hidden(v:V)->bool {
     let mirror=reflect(-eye,n);
     let sky=mix(vec3f(.21,.39,.54),vec3f(.095,.23,.44),sqrt(clamp(mirror.y,0.,1.)));
     let glint=.60*pow(max(dot(mirror,view.sun.xyz),0.),130.);
-    if view.eye.w>.5 && dot(face,eye)<0. {
+    if view.eye.w==1. && dot(face,eye)<0. {
         return vec4f(sky, .035 + .12*pow(grazing,5.));
     }
-    let tint=select(.05,.17,view.eye.w>.5);
+    let scout=view.eye.w==2.;
+    let tint=select(.05,.17,view.eye.w==1. || scout);
+    if scout && dot(face,eye)<0. {
+        return vec4f(sky,.05 + .10*pow(grazing,4.));
+    }
     return vec4f(sky+vec3f(glint,glint*.82,glint*.60),clamp(tint+fresnel*.56+glint*.35,0.,.72));
 }
 

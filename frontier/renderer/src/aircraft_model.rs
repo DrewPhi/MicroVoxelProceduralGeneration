@@ -1,6 +1,6 @@
 //! Voxel airframes, articulated parts and shared aircraft rendering.
 use crate::aircraft::airframe::{
-    elevator_deflection, fin_section, AILERON_HINGE_Z, AILERON_TRAVEL, CONTROL_TIP,
+    elevator_deflection, fin_section, trimmed_pitch, AILERON_HINGE_Z, AILERON_TRAVEL, CONTROL_TIP,
     ELEVATOR_HINGE_Z, FIN_HEIGHT, FIN_ROOT, FLAP_SPLIT, FLAP_TRAVEL, PROP_Z, RUDDER_HINGE_Z,
     RUDDER_TRAVEL, TAIL, WING,
 };
@@ -262,11 +262,15 @@ pub(crate) use cockpit::Control as CockpitControl;
 #[path = "aircraft_da62.rs"]
 pub(crate) mod da62;
 
+#[path = "aircraft_scout.rs"]
+pub(crate) mod scout;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ModelKind {
     #[default]
     Skyhawk,
     Da62,
+    Scout,
 }
 
 impl ModelKind {
@@ -274,6 +278,7 @@ impl ModelKind {
         match self {
             Self::Skyhawk => geometry(),
             Self::Da62 => da62::geometry(),
+            Self::Scout => scout::geometry(),
         }
     }
 
@@ -281,6 +286,7 @@ impl ModelKind {
         match self {
             Self::Skyhawk => joints(pose, rig),
             Self::Da62 => da62::joints(pose, rig),
+            Self::Scout => scout::joints(pose, rig),
         }
     }
 
@@ -288,6 +294,7 @@ impl ModelKind {
         match value {
             "skyhawk" => Some(Self::Skyhawk),
             "da62" => Some(Self::Da62),
+            "scout" => Some(Self::Scout),
             _ => None,
         }
     }
@@ -296,11 +303,14 @@ impl ModelKind {
         match self {
             Self::Skyhawk => "Skyhawk",
             Self::Da62 => "DA62",
+            Self::Scout => "Turboprop Scout",
         }
     }
 
     pub(crate) fn part_name(self, part: Part) -> &'static str {
         match (self, part) {
+            (Self::Scout, Part::LeftDoor) => "canopy",
+            (Self::Scout, Part::Yoke) => "pilot-stick",
             (Self::Da62, Part::Prop) => "left-propeller",
             (Self::Da62, Part::Yoke) => "pilot-stick",
             (Self::Da62, Part::CopilotYoke) => "copilot-stick",
@@ -726,17 +736,13 @@ fn geometry() -> &'static Geometry {
     })
 }
 
-pub(super) fn solid_parts() -> &'static [voxels::Voxels; Part::COUNT] {
-    &geometry().solids
-}
-
 pub(super) fn solid_parts_for(kind: ModelKind) -> &'static [voxels::Voxels; Part::COUNT] {
     &kind.geometry().solids
 }
 
 pub(super) fn structural_cells(kind: ModelKind) -> &'static [voxels::Voxels; Part::COUNT] {
-    if kind == ModelKind::Skyhawk {
-        return solid_parts();
+    if kind != ModelKind::Da62 {
+        return solid_parts_for(kind);
     }
     static CELLS: OnceLock<[voxels::Voxels; Part::COUNT]> = OnceLock::new();
     CELLS.get_or_init(|| {
@@ -836,7 +842,7 @@ pub(crate) fn pick_cockpit_control(
     let origin = frame * (camera.position - pose.pose.position).as_vec3();
     let ray = frame * direction;
     let joints = pose.kind.joints(pose, Rig::flight(pose));
-    [
+    let diamond = [
         (
             CockpitControl::LeftPower,
             Part::Throttle,
@@ -855,8 +861,10 @@ pub(crate) fn pick_cockpit_control(
             Vec3::new(0.175, -0.13, 0.801),
             0.036,
         ),
-    ]
-    .into_iter()
+    ];
+    let scout = scout::controls();
+    let controls: &[_] = if pose.kind == ModelKind::Scout { &scout } else { &diamond };
+    controls.iter().copied()
     .filter_map(|(control, part, center, radius)| {
         let offset = joints[part as usize].transform_point3(center) - origin;
         let t = ray.dot(offset);
@@ -879,10 +887,11 @@ pub(super) fn fragment_part(
     out.extend(voxels::mesh(cells).into_iter().map(|v| {
         let p = Vec3::from_array(v.position);
         let moved = transform.transform_point3(p);
-        let wing = if kind == ModelKind::Da62 {
-            (1..17).contains(&crate::aircraft_damage::da62_owner(part, p))
-        } else {
-            match part {
+        let wing = match kind {
+            ModelKind::Da62 | ModelKind::Scout => (1..17).contains(
+                &crate::aircraft_damage::owner_at(kind, part, p)
+            ),
+            ModelKind::Skyhawk => match part {
                 Part::Body => p.x.abs() > 0.60 && (0.57..1.42).contains(&p.y) && p.z.abs() < 0.96,
                 Part::LeftAileron | Part::RightAileron | Part::LeftFlap | Part::RightFlap => true,
                 _ => false,
@@ -942,7 +951,7 @@ pub(super) fn joints(pose: Presentation, rig: Rig) -> [Mat4; Part::COUNT] {
     joints[Part::Elevator as usize] = turn(
         Vec3::new(0., 0.23, ELEVATOR_HINGE_Z),
         Mat4::from_rotation_x(elevator_deflection(
-            (pitch + pose.instruments.pitch_trim).clamp(-1., 1.),
+            trimmed_pitch(pitch, pose.instruments.pitch_trim),
         )),
     );
     for side in [-1., 1.] {
@@ -1062,6 +1071,7 @@ pub(crate) fn inspect(kind: ModelKind) -> String {
         .collect::<Vec<_>>();
     let extra = match kind {
         ModelKind::Skyhawk => format!(r#","cockpit_clearance":{}"#, cockpit::clearance_json()),
+        ModelKind::Scout => format!(r#","reference_dimensions_m":[12.75,3.76,8.75],"seats":1,"engines":1,"glazed_groups":{}"#, mesh.panes.iter().filter(|p| !p.prop_disc).count()),
         ModelKind::Da62 => format!(
             r#","reference_dimensions_m":[14.55,2.82,9.19],"seats":7,"engines":2,"glazed_groups":{}"#,
             mesh.panes.len()
@@ -1374,7 +1384,7 @@ impl Model {
                     .into_iter()
                     .map(|v| solid_vertex(v, part as usize)),
             );
-            if self.kind == ModelKind::Skyhawk && live(mask, 0) {
+            if self.kind != ModelKind::Da62 && live(mask, 0) {
                 let fine = original.fine_parts[part as usize].clone();
                 vertices
                     .extend_from_slice(&original.vertices[fine.start as usize..fine.end as usize]);
@@ -1522,6 +1532,7 @@ impl Model {
         world: &frontier_world::World,
         queue: &wgpu::Queue,
         position: glam::DVec3,
+        controls: Option<&crate::native_lattice::Window>,
     ) {
         let center = [position.x, position.z].map(|v| (v / 512.).round() * 512.);
         if self
@@ -1539,11 +1550,14 @@ impl Model {
                     0.,
                     center[1] + offset(row),
                 ]);
-                let column = world.column(cell.x, cell.z);
-                samples.push([
-                    column.ground_height_m() as f32,
-                    (column.height_m() - column.ground_height_m()) as f32,
-                ]);
+                let [ground, visible] = match controls.and_then(|window| window.tops([cell.x, cell.z])) {
+                    Some(tops) => tops.map(|height| height as f64 * frontier_world::voxel_size()),
+                    None => {
+                        let column = world.column(cell.x, cell.z);
+                        [column.ground_height_m(), column.height_m()]
+                    }
+                };
+                samples.push([ground as f32, (visible - ground) as f32]);
             }
         }
         queue.write_texture(
@@ -1593,7 +1607,7 @@ impl Model {
     ) {
         let axes = crate::aircraft::axes(plane.pose);
         self.prop_blur
-            .set(self.kind == ModelKind::Skyhawk && plane.engine_running && self.glass.is_some());
+            .set(self.kind != ModelKind::Da62 && plane.engine_running && self.glass.is_some());
         let eye = axes.transpose() * (camera.position - plane.pose.position).as_vec3();
         let forward = axes.transpose() * camera.direction();
         let joints = self.kind.joints(plane, rig);
@@ -1629,6 +1643,8 @@ impl Model {
             motion: [
                 if self.kind == ModelKind::Da62 {
                     plane.right_power
+                } else if self.kind == ModelKind::Scout {
+                    scout::prop_speed_fraction(meters.throttle) * f32::from(plane.engine_running)
                 } else {
                     plane.mixture
                 },
@@ -1659,7 +1675,7 @@ impl Model {
             joints: joints.map(|joint| joint.to_cols_array_2d()),
             sun: (axes.transpose() * sun).extend(time).to_array(),
             eye: eye
-                .extend(f32::from(self.kind == ModelKind::Da62))
+                .extend(match self.kind { ModelKind::Skyhawk => 0., ModelKind::Da62 => 1., ModelKind::Scout => 2. })
                 .to_array(),
             flight: [
                 meters.speed_mps * 3.6,
@@ -1733,7 +1749,7 @@ impl Model {
         self.draw_part(pass, None);
     }
 
-    pub(crate) fn draw_part<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, part: Option<Part>) {
+    pub(crate) fn draw_solid_part<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, part: Option<Part>) {
         let mesh = self.kind.geometry();
         let damage = self.damaged.as_ref().filter(|_| part.is_none());
         let buffer = damage.map_or(&self.vertices, |m| &m.buffer);
@@ -1755,6 +1771,17 @@ impl Model {
         } else {
             pass.draw(0..opaque, 0..1);
         }
+    }
+
+    pub(crate) fn draw_part<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, part: Option<Part>) {
+        self.draw_solid_part(pass, part);
+        self.draw_transparent_part(pass, part);
+    }
+
+    pub(crate) fn draw_transparent_part<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, part: Option<Part>) {
+        let mesh = self.kind.geometry();
+        let damage = self.damaged.as_ref().filter(|_| part.is_none());
+        let buffer = damage.map_or(&self.vertices, |m| &m.buffer);
         if let Some(airflow) = self.airflow.as_ref().filter(|_| part.is_none()) {
             airflow.draw(pass, &self.markers);
         }

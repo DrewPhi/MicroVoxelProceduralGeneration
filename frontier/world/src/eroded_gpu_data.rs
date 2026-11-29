@@ -1,6 +1,6 @@
 //! Packed source descriptors for the experimental GPU column evaluator.
 //! The canonical source still constructs and orders both drainage graphs.
-use super::{eroded_relief, fields_with_relief, region, REGION_BINS_PER_AXIS};
+use super::{eroded_relief, fields_with_relief, region, tarn, tarn_pitch, REGION_BINS_PER_AXIS};
 use crate::FbmParams;
 
 const DIRECTORY_WORDS: usize = 7;
@@ -12,9 +12,9 @@ pub(in crate::terrain) fn bounds_descriptors(
     lo: [f64; 2],
     hi: [f64; 2],
 ) -> Vec<f64> {
-    // Two directory entries precede the arrays. All addresses count f64
+    // Three directory entries precede the arrays. All addresses count f64
     // words so the shader can bind the entire snapshot as one storage buffer.
-    let mut data = vec![0.; DIRECTORY_WORDS * 2];
+    let mut data = vec![0.; DIRECTORY_WORDS * 3];
     let primary_width = (2400. * params.horizontal_scale / 1800.) * 4.;
     append_grid(
         &mut data,
@@ -51,6 +51,25 @@ pub(in crate::terrain) fn bounds_descriptors(
                 })
                 .collect();
             (region.origin, region.bin_size, bins)
+        },
+    );
+    let pond_width = tarn_pitch(params);
+    append_grid(
+        &mut data,
+        DIRECTORY_WORDS * 2,
+        lo,
+        hi,
+        pond_width,
+        1,
+        |x, z| {
+            let ix = (x / pond_width).floor();
+            let iz = (z / pond_width).floor();
+            let descriptors = tarn(seed, params, ix as i64, iz as i64)
+                .map(|p| [
+                    p.center[0], p.center[1], p.radii[0], p.radii[1],
+                    p.stage, p.depth, 0., 0., 0., 0., 0., 0.,
+                ]).into_iter().collect();
+            ([ix * pond_width, iz * pond_width], pond_width, vec![descriptors])
         },
     );
     let (secondary_width, secondary_bins) = eroded_relief::gpu_tile_dimensions(params);

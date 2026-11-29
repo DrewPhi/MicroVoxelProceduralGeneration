@@ -21,6 +21,8 @@ fn naadf_terrain_lighting_normal(hit: vec3f, face: vec3f, ray: vec3f) -> vec3f {
 
 fn naadf_gray_enabled() -> bool {return (native_view.source.w&4u)!=0u;}
 
+fn naadf_native_outdoor() -> bool {return (native_view.source.w&16u)!=0u;}
+
 fn naadf_terrain_irradiance(hit:vec3f)->vec2f {
     return terrain_irradiance(native_view.world_eye.xyz+hit-naadf.eye.xyz);
 }

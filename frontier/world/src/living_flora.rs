@@ -22,6 +22,150 @@ pub const FLOWER: u8 = 128;
 pub const WOODY_HEIGHT: i64 = 432;
 pub const GROUND_HEIGHT: i64 = 24;
 
+pub(crate) fn fallen_wood(seed: u64) -> PlantModel {
+    let mut cells = Cells::new();
+    let wood = [77, 56, 32];
+    // Broken ends and an exposed branch stub keep this recognizable from the path.
+    for x in -36_i64..=36 {
+        let radius = 5 + (x + 36) / 34;
+        for z in -radius..=radius {
+            for y in -radius..=radius {
+                if y >= -3 && y * y + z * z <= radius * radius {
+                    let end = x.abs() > 33;
+                    let bark = if end { [124, 92, 56] } else { wood };
+                    put(&mut cells, [x, y + 3, z], Material::Wood, bark);
+                }
+            }
+        }
+    }
+    stroke(&mut cells, [-13, 3, 0], [-18, 12, 7], 2, Material::Wood, wood);
+    model(cells, seed)
+}
+
+pub(crate) fn broken_stone(seed: u64, talus: bool, landmark: bool) -> PlantModel {
+    let mut cells = Cells::new();
+    let mut rng = Rng(seed);
+    let pigment = if talus { [142, 113, 92] } else { [125, 127, 116] };
+    // A large fracture block with smaller buried fragments. Horizontal
+    // bedding and two slanted fracture planes share the same solid.
+    let foot = if seed & 1 == 0 { [0, 0, 18, 17] } else { [0, 0, 13, 21] };
+    for (piece, [ox, oz, radius, height]) in [foot, [-17, 5, 7, 7], [12, -10, 8, 9]]
+        .into_iter()
+        .enumerate()
+    {
+        let exposed_block = landmark && piece == 0;
+        let mut height = if talus { height * 3 / 4 } else { height };
+        if exposed_block {
+            // Raise the exposed shoulder without widening the supported base.
+            height += 2 * height / 3;
+        }
+        let skew = rng.between(-0.19, 0.21);
+        let mut crown_x = rng.between(-0.38, 0.47);
+        let crown_z = rng.between(-0.37, 0.42);
+        if exposed_block {
+            crown_x += if crown_x < 0. { -0.24 } else { 0.24 };
+        }
+        for y in 0..=height {
+            let taper = if exposed_block { 0.48 } else { 0.27 };
+            let foot = 1.0 - taper * y as f64 / height as f64;
+            for x in -radius..=radius {
+                for z in -radius..=radius {
+                    let a = (x as f64 + skew * y as f64) / radius as f64;
+                    let b = (z as f64 + 0.25 * x as f64) / radius as f64;
+                    let fissure = 0.83 + 0.08 * ((y / 3) % 3) as f64;
+                    let crown = if talus && !exposed_block { 1. } else {
+                        (0.88 + crown_x * a + crown_z * b)
+                            .min(0.96 + 0.46 * a - 0.52 * b)
+                            .min(0.92 - 0.42 * a + 0.34 * b)
+                    };
+                    if y as f64 <= crown * height as f64
+                        && a.abs().max(b.abs()) < foot && (a + b).abs() < foot * 1.38
+                        && (a - 0.3 * b).abs() < fissure
+                    {
+                        put(&mut cells, [ox + x, y, oz + z], Material::Stone, pigment);
+                    }
+                }
+            }
+        }
+    }
+    // Fragments are rooted independently in the terrain, so no component
+    // pruning is needed for this collection of rock.
+    model_from_connected_cells(cells.into_iter(), seed)
+}
+
+pub(crate) fn dwarf_heath(seed: u64, tall: bool) -> PlantModel {
+    let mut cells = Cells::new();
+    let mut rng = Rng(seed);
+    let bearing = rng.unit() * TAU;
+    for i in 0..14 {
+        let phase = bearing + f64::from(i) * 2.399_963;
+        let reach = rng.between(4., if tall { 26. } else { 18. });
+        let origin = radial([0; 3], phase, reach * 0.57, 0.);
+        let tip = radial([0; 3], phase, reach, rng.between(2., if tall { 8. } else { 4. }));
+        let stem = [103, 75, 46];
+        let leaves = if tall { [173, 75, 30] } else { [187, 111, 40] };
+        stroke(&mut cells, origin, tip, 0, Material::Leaf, stem);
+        for fraction in [0.47, 0.69, 0.87, 1.] {
+            let [x, y, z] = on_branch(origin, tip, fraction);
+            put(&mut cells, [x, y + 1, z], Material::Leaf, leaves);
+            put(&mut cells, [x + 1, y, z], Material::Leaf, leaves);
+            put(&mut cells, [x, y, z + 1], Material::Leaf, leaves);
+        }
+    }
+    model_from_connected_cells(cells.into_iter(), seed)
+}
+
+pub(crate) fn meadow_flowers(seed: u64) -> PlantModel {
+    let mut cells = Cells::new();
+    let mut rng = Rng(seed);
+    let phase = rng.unit() * TAU;
+    for i in 0..13u64 {
+        let angle = phase + i as f64 * 2.399_963;
+        let radius = if i == 0 { 0. } else { rng.between(3., 21.) };
+        let [dx, _, dz] = radial([0; 3], angle, radius, 0.);
+        let variant = FLOWER + if i % 5 == 0 { 2 } else { 13 };
+        let tuft = flower(seed.wrapping_add(i * 0x1bb7), variant);
+        for voxel in tuft.voxels {
+            let cell = voxel.cell;
+            let color = if voxel.material == Material::Flower {
+                if i % 5 == 0 { [244, 202, 88] } else { [242, 239, 220] }
+            } else {
+                [78, 118, 57]
+            };
+            put(
+                &mut cells,
+                [cell.x + dx, cell.y, cell.z + dz],
+                voxel.material,
+                color,
+            );
+        }
+    }
+    model_from_connected_cells(cells.into_iter(), seed)
+}
+
+pub(crate) fn woodland_floor_patch(seed: u64, variant: u8) -> PlantModel {
+    let mut cells = Cells::new();
+    let mut rng = Rng(seed);
+    let phase = rng.unit() * TAU;
+    for i in 0..5 {
+        let seed = seed.wrapping_add(0xe73917u64.wrapping_mul(i + 1));
+        let plant = grass(seed, variant);
+        let bearing = phase + i as f64 * 2.399_963;
+        let reach = if i == 0 { 0. } else { rng.between(7., 31.) };
+        let [dx, _, dz] = radial([0; 3], bearing, reach, 0.);
+        let pigment = if variant >= RUSH { [147, 123, 61] }
+            else { [88, 118, 52] };
+        for voxel in plant.voxels {
+            let cell = voxel.cell;
+            put(
+                &mut cells, [cell.x + dx, cell.y, cell.z + dz],
+                voxel.material, pigment,
+            );
+        }
+    }
+    model_from_connected_cells(cells.into_iter(), seed)
+}
+
 pub(super) fn uses_growth_recipe(species: Species, variant: u8) -> bool {
     match species {
         Species::Rowan => (CONIFER..SAPLING + 4).contains(&variant),
@@ -122,20 +266,30 @@ fn radial(p: [i64; 3], angle: f64, length: f64, rise: f64) -> [i64; 3] {
 }
 
 pub fn woody_recipe(seed: u64, variant: u8) -> Option<WoodlandRecipe> {
+    woody_growth(seed, variant, false)
+}
+
+pub(crate) fn mature_canopy(seed: u64, variant: u8) -> PlantModel {
+    woody_growth(seed, variant, true)
+        .and_then(|recipe| recipe.materialize(seed, &|| false))
+        .expect("native canopy recipe")
+}
+
+fn woody_growth(seed: u64, variant: u8, broad_crown: bool) -> Option<WoodlandRecipe> {
     if is_sapling(variant) {
-        Some(conifer(seed, variant - SAPLING, true))
+        Some(conifer(seed, variant - SAPLING, true, false))
     } else if is_conifer(variant) {
-        Some(conifer(seed, variant - CONIFER, false))
+        Some(conifer(seed, variant - CONIFER, false, broad_crown))
     } else if is_shrub(variant) {
         Some(shrub(seed, variant - SHRUB))
     } else if (ASPEN..ALDER + 4).contains(&variant) {
-        Some(broadleaf(seed, variant - ASPEN))
+        Some(broadleaf(seed, variant - ASPEN, broad_crown))
     } else {
         None
     }
 }
 
-fn conifer(seed: u64, maturity: u8, young: bool) -> WoodlandRecipe {
+fn conifer(seed: u64, maturity: u8, young: bool, broad_crown: bool) -> WoodlandRecipe {
     let mut rng = Rng(seed);
     let spruce = maturity < 4;
     let heights = if young {
@@ -144,7 +298,8 @@ fn conifer(seed: u64, maturity: u8, young: bool) -> WoodlandRecipe {
         [189., 245., 302., 373.]
     };
     let h = heights[usize::from(maturity % 4)] * rng.between(0.88, 1.10);
-    let crown_radius = h * rng.between(0.125, 0.161) * if young { 1.34 } else { 1. };
+    let crown_scale = if broad_crown { 1.48 } else if young { 1.34 } else { 1. };
+    let crown_radius = h * rng.between(0.125, 0.161) * crown_scale;
     let phase = rng.unit() * TAU;
     let shelter_heading = phase + f64::from((seed >> 34) as u16) / 65535. * TAU;
     let lean = rng.between(2., 13.);
@@ -165,16 +320,33 @@ fn conifer(seed: u64, maturity: u8, young: bool) -> WoodlandRecipe {
         let y = y.clamp(a[1], b[1]);
         branch_path(a, b).find(|p| p[1] == y).unwrap()
     };
+    if broad_crown {
+        for layer in 0..5 {
+            let y = i64::from(layer) * 3;
+            let width = trunk_radius + (5 - i64::from(layer));
+            wood.push(WoodyStroke::new(trunk_at(y), trunk_at(y + 3), width));
+        }
+        for i in 0..7 {
+            let heading = phase + f64::from(i) * TAU / 7.;
+            let bottom = 7 + (i % 3) * 4;
+            let upper = (h * (0.32 + 0.027 * f64::from(i))).round() as i64;
+            let edge = |y| radial(trunk_at(y), heading, trunk_radius as f64
+                * (1. - y as f64 / h).powf(1.45), 0.);
+            wood.push(WoodyStroke::new(trunk_at(i64::from(bottom)), edge(i64::from(bottom)), 1));
+            wood.push(WoodyStroke::new(edge(i64::from(bottom)), edge(upper), 1));
+        }
+    }
     for k in 0..4 {
+        let base = if broad_crown { trunk_radius * 4 } else { trunk_radius * 2 };
         wood.push(WoodyStroke::new(
-            trunk_at(6),
+            trunk_at(if broad_crown { 12 } else { 6 }),
             radial(
                 [0; 3],
                 phase + f64::from(k) * TAU / 4.,
-                (trunk_radius * 2) as f64,
+                base as f64,
                 0.,
             ),
-            2,
+            if broad_crown { 3 } else { 2 },
         ));
     }
     let mut foliage = Vec::new();
@@ -273,7 +445,7 @@ fn add_needles(
     }
 }
 
-fn broadleaf(seed: u64, variant: u8) -> WoodlandRecipe {
+fn broadleaf(seed: u64, variant: u8, broad_crown: bool) -> WoodlandRecipe {
     let mut rng = Rng(seed);
     let alder = variant >= ALDER - ASPEN;
     let age = usize::from(variant % 4);
@@ -291,7 +463,7 @@ fn broadleaf(seed: u64, variant: u8) -> WoodlandRecipe {
         } else {
             rng.between(0.12, 0.18)
         })
-    .min(58.);
+    .min(58.) * if broad_crown { 1.42 } else { 1. };
     let tint = rng.between(0.0, 1.0);
     let leaves = if alder {
         [70. + 19. * tint, 103. + 24. * tint, 65. + 12. * tint]
@@ -305,6 +477,16 @@ fn broadleaf(seed: u64, variant: u8) -> WoodlandRecipe {
         let t = f64::from(band) / 16.;
         let radius = (height * 0.024 * (1. - t).powf(1.42)).round() as i64;
         wood.push(WoodyStroke::new(center(t), center(t + 1. / 16.), radius));
+    }
+    if broad_crown {
+        for k in 0..5 {
+            let angle = phase + f64::from(k) * TAU / 5.;
+            wood.push(WoodyStroke::new(
+                center(0.0625),
+                radial([0; 3], angle, height * 0.10, 0.),
+                2,
+            ));
+        }
     }
     // Riparian alder commonly sends up several leaders from one rootstock.
     // Vary their reach and relative height independently of the main crown.

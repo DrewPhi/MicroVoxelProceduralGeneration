@@ -1,5 +1,5 @@
 //! A fixed world-space control lattice defining exact integer voxel columns.
-use crate::{terrain::TerrainColumn, FbmTerrain};
+use crate::{terrain::TerrainColumn, FbmTerrain, Material};
 use std::cell::RefCell;
 
 pub mod detail;
@@ -21,6 +21,22 @@ pub fn interpolate(corners: [i64; 4], local: [i64; 2], width: i64) -> i64 {
     (north * (d - v) + south * v).div_euclid(d * d)
 }
 
+fn water_heads(corners: [TerrainColumn; 4]) -> [i64; 4] {
+    let ceiling = corners.iter()
+        .filter(|c| c.visible_top > c.ground_top)
+        .map(|c| c.visible_top)
+        .max()
+        .expect("a wet corner supplies the water stage");
+    corners.map(|c| {
+        if c.visible_top > c.ground_top {
+            c.visible_top
+        } else {
+            // A dry cliff must not lift the adjacent water surface.
+            (c.ground_top - DRY_HEAD_DROP).min(ceiling)
+        }
+    })
+}
+
 fn hash(x: i64, z: i64, seed: u32) -> i32 {
     let mut v = (x as u32).wrapping_mul(0x9e3779b9) ^ (z as u32).wrapping_mul(0x85ebca6b) ^ seed;
     v = (v ^ (v >> 16)).wrapping_mul(0x7feb352d);
@@ -28,7 +44,7 @@ fn hash(x: i64, z: i64, seed: u32) -> i32 {
     ((v ^ (v >> 16)) & 255) as i32 - 128
 }
 
-fn band([x, z]: [i64; 2], power: u32, seed: u32) -> i32 {
+pub(crate) fn band([x, z]: [i64; 2], power: u32, seed: u32) -> i32 {
     let width = 1 << power;
     let [u, v] = [x, z].map(|c| c as i32 & (width - 1));
     let [x, z] = [x >> power, z >> power];
@@ -41,10 +57,37 @@ pub fn relief(cell: [i64; 2], seed: u32) -> i64 {
     i64::from((3 * band(cell, 4, seed) + band(cell, 2, seed ^ 0x2d1189a1)) >> 7)
 }
 
+// Fixed-point weights shared with native_lattice.wgsl. Interpolating weights
+// at column centers keeps the transition independent of tile ownership.
+pub const RELIEF_FULL: i64 = 64;
+
+pub fn relief_weight(column: TerrainColumn) -> i64 {
+    relief_weight_from_tag(column.ground_surface as u8, column.visible_top > column.ground_top)
+}
+
+pub fn relief_weight_from_tag(material: u8, wet: bool) -> i64 {
+    if wet {
+        return 0;
+    }
+    match material {
+        m if m == Material::Stone as u8 => RELIEF_FULL,
+        m if m == Material::Soil as u8 => 18,
+        m if m == Material::Grass as u8 || m == Material::Snow as u8 => 12,
+        m if m == Material::Sand as u8 => 5,
+        _ => 0,
+    }
+}
+
+pub fn scale_relief(height: i64, weight: i64) -> i64 {
+    (height * weight + RELIEF_FULL / 2).div_euclid(RELIEF_FULL)
+}
+
 #[derive(Clone, Copy)]
 struct CachedControl {
     origin: [i64; 2],
     column: TerrainColumn,
+    woodland: i64,
+    climate: [i64; 2],
 }
 
 thread_local! {
@@ -55,6 +98,14 @@ thread_local! {
 }
 
 pub(crate) fn column(terrain: &FbmTerrain, identity: u64, cell: [i64; 2]) -> TerrainColumn {
+    sample(terrain, identity, cell).0
+}
+
+pub(crate) fn sample(
+    terrain: &FbmTerrain,
+    identity: u64,
+    cell: [i64; 2],
+) -> (TerrainColumn, i64, [i64; 2], i64) {
     let local = cell.map(|p| p.rem_euclid(PITCH_CELLS));
     let origin = [cell[0] - local[0], cell[1] - local[1]];
     let corners = CONTROLS.with(|cache| {
@@ -76,39 +127,47 @@ pub(crate) fn column(terrain: &FbmTerrain, identity: u64, cell: [i64; 2]) -> Ter
                 & 255
                 | ((point[1] / PITCH_CELLS) as usize & 15) << 8];
             if let Some(sample) = slot.filter(|sample| sample.origin == point) {
-                return sample.column;
+                return sample;
             }
-            let column = terrain.lattice_control(point);
-            *slot = Some(CachedControl {
-                origin: point,
-                column,
-            });
-            column
+            let (column, woodland, climate) = terrain.lattice_control_ecology(point);
+            let sample = CachedControl { origin: point, column, woodland, climate };
+            *slot = Some(sample);
+            sample
         })
     });
+    let detailed = terrain.native_detail_enabled();
+    let seed = relief_seed(terrain.seed());
+    let woodland = interpolate(corners.map(|c| c.woodland), local, PITCH_CELLS);
+    let climate = std::array::from_fn(|i| {
+        interpolate(corners.map(|c| c.climate[i]), local, PITCH_CELLS)
+    });
+    let corners = corners.map(|c| c.column);
+    let wet_margin = interpolate(
+        corners.map(|c| if c.visible_top > c.ground_top { 255 } else { 0 }),
+        local,
+        PITCH_CELLS,
+    );
+    let mut paint = local;
+    if detailed && corners.iter().any(|c| c.ground_surface != corners[0].ground_surface) {
+        paint[0] += i64::from(band(cell, 5, seed ^ 0x6a719b3d) >> 3);
+        paint[1] += i64::from(band(cell, 5, seed ^ 0xb43983f1) >> 3);
+    }
     let mut result = corners
-        [usize::from(local[0] >= PITCH_CELLS / 2) + 2 * usize::from(local[1] >= PITCH_CELLS / 2)];
+        [usize::from(paint[0] >= PITCH_CELLS / 2) + 2 * usize::from(paint[1] >= PITCH_CELLS / 2)];
     result.ground_top = interpolate(corners.map(|c| c.ground_top), local, PITCH_CELLS);
     let carrier = result.ground_top;
-    let detailed = terrain.native_detail_enabled();
     if terrain.lattice_relief_at(origin) {
-        let seed = relief_seed(terrain.seed());
         result.ground_top += if detailed {
             let tile = detail::tile_index(origin.map(|v| v / PITCH_CELLS), seed);
-            detail::column(tile, local[0] as usize, local[1] as usize)
+            let weight = interpolate(corners.map(relief_weight), local, PITCH_CELLS);
+            scale_relief(detail::column(tile, local[0] as usize, local[1] as usize), weight)
         } else {
             relief(cell, seed)
         };
     }
     result.visible_top = result.ground_top;
     if corners.iter().any(|c| c.visible_top > c.ground_top) {
-        let heads = corners.map(|c| {
-            if c.visible_top > c.ground_top {
-                c.visible_top
-            } else {
-                c.ground_top - DRY_HEAD_DROP
-            }
-        });
+        let heads = water_heads(corners);
         let water = interpolate(heads, local, PITCH_CELLS);
         if detailed && water > carrier {
             // Maintain connected channels through small-scale bed relief.
@@ -116,7 +175,7 @@ pub(crate) fn column(terrain: &FbmTerrain, identity: u64, cell: [i64; 2]) -> Ter
         }
         result.visible_top = result.ground_top.max(water);
     }
-    result
+    (result, woodland, climate, wet_margin)
 }
 
 #[cfg(test)]
@@ -124,6 +183,36 @@ mod tests {
     use super::*;
     use crate::affine_bounds::{bound_native_height, BoundBudget, ColumnBox};
     use crate::{voxel_size, DirtRunway, FbmParams, FbmRecipe, Material};
+
+    #[test]
+    fn dry_cliff_cannot_lift_an_ocean_surface() {
+        let cliff = TerrainColumn {
+            ground_top: 640, visible_top: 640, ground_surface: Material::Stone,
+            ground_subsurface: Material::Stone,
+        };
+        let wet = TerrainColumn { ground_top: -60, visible_top: 0, ..cliff };
+        let heads = water_heads([wet, cliff, wet, cliff]);
+        assert_eq!(heads, [0; 4]);
+        let river = TerrainColumn { ground_top: 11, visible_top: 20, ..wet };
+        assert_eq!(water_heads([river, cliff, river, cliff]), [20; 4]);
+    }
+
+    #[test]
+    fn grass_and_sand_reduce_relief_without_changing_rock() {
+        use Material::*;
+        let base = TerrainColumn {
+            ground_top: 64, visible_top: 64, ground_surface: Grass, ground_subsurface: Soil,
+        };
+        for (material, bound) in [(Grass, 11), (Soil, 16), (Sand, 5), (Snow, 11), (Stone, 55)] {
+            let c = TerrainColumn { ground_surface: material, ..base };
+            let w = relief_weight(c);
+            assert!(scale_relief(detail::HEIGHT_LIMIT, w) <= bound);
+        }
+        for y in -detail::HEIGHT_LIMIT..=detail::HEIGHT_LIMIT {
+            assert_eq!(scale_relief(y, relief_weight(TerrainColumn { ground_surface: Stone, ..base })), y);
+            assert_eq!(scale_relief(y, relief_weight(TerrainColumn { visible_top: 65, ..base })), 0);
+        }
+    }
 
     #[test]
     fn native_lattice_covers_negative_coast_and_flattens_runway() {

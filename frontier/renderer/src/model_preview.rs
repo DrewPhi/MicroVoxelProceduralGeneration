@@ -94,18 +94,18 @@ impl Default for Studio {
 
 impl Studio {
     fn target(&self) -> Vec3 {
-        if self.aircraft == ModelKind::Da62 {
-            Vec3::new(0., 0.16, -0.85)
-        } else {
-            TARGET
+        match self.aircraft {
+            ModelKind::Da62 => Vec3::new(0., 0.16, -0.85),
+            ModelKind::Scout => Vec3::new(0., -0.12, -0.625),
+            ModelKind::Skyhawk => TARGET,
         }
     }
 
     fn default_distance(&self) -> f32 {
-        if self.aircraft == ModelKind::Da62 {
-            18.6
-        } else {
-            DEFAULT_DISTANCE
+        match self.aircraft {
+            ModelKind::Da62 => 18.6,
+            ModelKind::Scout => 16.6,
+            ModelKind::Skyhawk => DEFAULT_DISTANCE,
         }
     }
 
@@ -126,6 +126,14 @@ impl Studio {
                     7 => (Vec3::new(0., 0.49, -1.50), -0.20),
                     8 => (Vec3::new(0., 0.52, -0.50), -0.30),
                     _ => (Vec3::new(0., 0.39, -0.32), -0.42),
+                };
+                camera.position = position.as_dvec3();
+                camera.pitch = pitch;
+            } else if self.aircraft == ModelKind::Scout {
+                let (position, pitch) = match self.view {
+                    8 => (Vec3::new(0., 0.67, 1.05), -0.40),
+                    9 => (Vec3::new(0., 0.53, 1.10), -0.51),
+                    _ => (aircraft_model::scout::PILOT_EYE, -aircraft_model::scout::PILOT_VIEW_DOWN),
                 };
                 camera.position = position.as_dvec3();
                 camera.pitch = pitch;
@@ -226,6 +234,8 @@ impl Studio {
                 time * 42.
             } else if self.aircraft == ModelKind::Da62 {
                 0.34
+            } else if self.aircraft == ModelKind::Scout {
+                0.
             } else {
                 0.51
             },
@@ -264,6 +274,7 @@ impl Studio {
                     ui.label(egui::RichText::new("Camera").strong());
                     ui.horizontal_wrapped(|ui| {
                         for (i, name) in VIEWS.iter().enumerate() {
+                            if self.aircraft == ModelKind::Scout && i == 7 { continue; }
                             if ui.selectable_label(self.view == i, *name).clicked() {
                                 self.view = i;
                                 self.pan = Vec3::ZERO;
@@ -322,9 +333,12 @@ impl Studio {
                     }
                     ui.separator();
                     ui.label(egui::RichText::new("Articulation").strong());
-                    for (value, label) in self.rig.doors.iter_mut().zip(["Left door", "Right door"])
-                    {
-                        ui.add(egui::Slider::new(value, 0.0..=1.).text(label));
+                    if self.aircraft == ModelKind::Scout {
+                        ui.add(egui::Slider::new(&mut self.rig.doors[0], 0.0..=1.).text("Canopy"));
+                    } else {
+                        for (value, label) in self.rig.doors.iter_mut().zip(["Left door", "Right door"]) {
+                            ui.add(egui::Slider::new(value, 0.0..=1.).text(label));
+                        }
                     }
                     if self.aircraft == ModelKind::Da62 {
                         ui.add(
@@ -349,11 +363,13 @@ impl Studio {
                         );
                     } else {
                         ui.add(egui::Slider::new(&mut self.power, 0.0..=1.).text("Throttle"));
-                        ui.add(egui::Slider::new(&mut self.mixture, 0.0..=1.).text("Mixture"));
+                        if self.aircraft == ModelKind::Skyhawk {
+                            ui.add(egui::Slider::new(&mut self.mixture, 0.0..=1.).text("Mixture"));
+                        }
                     }
                     ui.checkbox(&mut self.avionics, "Avionics powered");
                     ui.add(egui::Slider::new(&mut self.wheel, 0.0..=360.).text("Wheels"));
-                    if self.aircraft == ModelKind::Skyhawk {
+                    if self.aircraft != ModelKind::Da62 {
                         ui.add(
                             egui::Slider::new(&mut self.compression, 0.0..=0.13)
                                 .text("Strut travel (m)"),
@@ -393,7 +409,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             continue;
         }
         if key == "--help" {
-            println!("--model-preview [--aircraft skyhawk|da62] [--view orbit|front|side|rear|top|underside|pilot|rear-seat|panel|controls] [--capture FILE --width N --height N] [--inspect]\n\
+            println!("--model-preview [--aircraft skyhawk|da62|scout] [--view orbit|front|side|rear|top|underside|pilot|rear-seat|panel|controls] [--capture FILE --width N --height N] [--inspect]\n\
             Orbit: --yaw DEG --pitch DEG --distance M --orthographic --target X,Y,Z\n\
             Inspection: --isolate PART --cutaway left|right --no-glass --light DEG\n\
             Displays: --left-display and --right-display accept flight|terrain|weather|systems\n\
@@ -425,11 +441,8 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             .ok_or_else(|| format!("{key} requires a value"))?;
         match key.as_str() {
             "--aircraft" => {
-                studio.aircraft = match value.to_ascii_lowercase().as_str() {
-                    "skyhawk" => ModelKind::Skyhawk,
-                    "da62" => ModelKind::Da62,
-                    _ => return Err("aircraft requires skyhawk or da62".into()),
-                };
+                studio.aircraft = ModelKind::parse(&value.to_ascii_lowercase())
+                    .ok_or("aircraft requires skyhawk, da62 or scout")?;
             }
             "--capture" => capture = Some(value.into()),
             "--width" | "--height" => {

@@ -18,16 +18,20 @@ fn distant_sun_visibility(hit:vec3<f32>,sun:vec3<f32>)->f32 {
 }
 fn light(normal:vec3<f32>,visibility:f32)->vec3<f32>{
     var sun=normalize(vec3(-0.5,0.8,-0.3));if naadf.sun.w>0.5{sun=naadf.sun.xyz;}
+    if naadf.sun.w>.5 && naadf_native_outdoor() {
+        return native_outdoor_light(normal,sun,naadf.sky.x,visibility,1.,naadf.sky.yz);
+    }
     let sky=0.5+0.5*normal.y;
     let ambient=mix(vec3(0.12,0.145,0.075),vec3(0.25,0.33,0.43),sky)*(1.+naadf.sky.x*0.3);
-    let direct=outdoor_sun_color(sun.y)*max(dot(normal,sun),0.)*(1.-0.72*naadf.sky.x);
-    if naadf.sun.w>0.5{return ambient+direct*visibility;}
+    let direct=max(dot(normal,sun),0.)*(1.-0.72*naadf.sky.x)*visibility;
+    let sunlight=light_chroma(outdoor_sun_color(sun.y),naadf.sky.y);
+    if naadf.sun.w>0.5{return shaded_ambient_tint(ambient,direct,naadf.sky.z)+sunlight*direct;}
     return mix(vec3(0.12,0.105,0.085),vec3(0.28,0.33,0.40),sky)+vec3(0.78,0.70,0.58)*max(dot(normal,sun),0.)*visibility;
 }
 fn bounce_at(position:vec3<f32>,normal:vec3<f32>,visibility:f32)->vec3<f32> {
     if naadf.sun.w<0.5 {return vec3(0.);}
     return ground_irradiance(position-naadf.eye.xyz,normal,naadf.sun.xyz,
-        outdoor_sun_color(naadf.sun.y),naadf.sky.x,visibility);
+        light_chroma(outdoor_sun_color(naadf.sun.y),naadf.sky.y),naadf.sky.x,visibility);
 }
 fn shade_voxel(hit:vec3<f32>,h:VoxelHit,normal:vec3f,pigment:Pigment)->vec3<f32> {
     let sky=naadf_terrain_irradiance(hit);
@@ -44,6 +48,18 @@ fn shade_voxel(hit:vec3<f32>,h:VoxelHit,normal:vec3f,pigment:Pigment)->vec3<f32>
         visibility*=woodland_sun_visibility(hit-naadf.eye.xyz+h.normal*.04);
     }
     visibility*=aircraft_sun_visibility(hit-naadf.eye.xyz)*formation_sun_visibility(hit-naadf.eye.xyz);
+    if naadf_native_outdoor() && pigment.material==3u && ground_available() {
+        let rel=hit-naadf.eye.xyz;
+        let burial=smoothstep(1.25,4.,ground_sample(rel).a-rel.y);
+        if burial>0. {
+            let origin=(hit+h.normal*.012)*VOXELS_PER_METER;
+            if trace_voxels(origin,vec3f(0.,1.,0.),0.,true).found {
+                let shade=native_outdoor_light(h.normal,naadf.sun.xyz,naadf.sky.x,
+                    visibility*(1.-.93*burial),sky.y,naadf.sky.yz)*(1.-.65*burial);
+                return pigment.rgb*shade;
+            }
+        }
+    }
     let shade=light(normal,visibility);
     let ambient=light(normal,0.);
     if naadf.sun.w<0.5 || ground_light.origin_strength.z<=0. {
@@ -53,7 +69,7 @@ fn shade_voxel(hit:vec3<f32>,h:VoxelHit,normal:vec3f,pigment:Pigment)->vec3<f32>
     // Contact occlusion affects indirect light; the direct sun uses visibility.
     var indirect=ambient*sky.y+bounce_at(hit,normal,visibility);
     if woodland && leaf>0. && dot(normal,naadf.sun.xyz)<0. {
-        let sunlight=outdoor_sun_color(naadf.sun.y)*(1.-.72*naadf.sky.x);
+        let sunlight=light_chroma(outdoor_sun_color(naadf.sun.y),naadf.sky.y)*(1.-.72*naadf.sky.x);
         indirect+=leaf_transmitted_light(normalize(hit-naadf.eye.xyz),normal,naadf.sun.xyz,
             sunlight,leaf,visibility,sky.y);
     }
@@ -116,6 +132,18 @@ fn water_phase_position(p:vec3<f32>)->vec3<f32> {
     return p+vec3(naadf.water.x,0.,naadf.water.y);
 }
 
+fn water_trace_margin(position:vec3f)->f32 {
+    let size=vec3f(naadf.extent.xyz)*NATIVE_VOXEL_METERS;
+    let margin=min(position,size-position);
+    return smoothstep(NATIVE_VOXEL_METERS,max(1.25,NATIVE_VOXEL_METERS+.01),min(margin.x,min(margin.y,margin.z)));
+}
+
+fn water_hit_bed_color(hit:VoxelHit)->vec3f {
+    let pigment=palette[hit.pigment];
+    let soil=vec3f(.32,.22,.13);
+    return select(soil,pigment.rgb,water_bed_material(pigment.material)==pigment.material);
+}
+
 // One bounded bed ray and one bounded shore ray, only on visible water.
 fn shade_water(surface:vec3<f32>,normal:vec3<f32>,d:vec3<f32>,distance:f32)->vec3<f32> {
     let optics=naadf_water_optics(surface,normal,d,distance);
@@ -130,10 +158,11 @@ fn shade_water(surface:vec3<f32>,normal:vec3<f32>,d:vec3<f32>,distance:f32)->vec
             // Filter the lighting of subpixel bed risers, without moving the hit.
             let resolve=1.-.70*smoothstep(3.,18.,distance);
             let bed_light=mix(light(vec3(0.,1.,0.),.48),light(bed.normal,.48),resolve);
-            let color=palette[bed.pigment].rgb*(bed_light+bounce_at(bed_position,bed.normal,.48));
+            let color=water_hit_bed_color(bed)*(bed_light+bounce_at(bed_position,bed.normal,.48));
             let phase=sin(dot(p.xz,vec2(43.,-35.)*.049087385)-naadf.water.z)*1.9;
             let caustic=sin(dot(p.xz,vec2(183.,82.)*.049087385)+naadf.water.z*1.5+phase);
-            below=mix(below,water_medium(color*(1.+.065*caustic),bed.t*NATIVE_VOXEL_METERS),optics.detail);
+            let blend=optics.detail*water_trace_margin(bed_position);
+            below=mix(below,water_medium(color*(1.+.065*caustic),bed.t*NATIVE_VOXEL_METERS),blend);
         }
     }
 
@@ -143,8 +172,10 @@ fn shade_water(surface:vec3<f32>,normal:vec3<f32>,d:vec3<f32>,distance:f32)->vec
     if reflection_weight>0. && dot(mirror,normal)>0. {
         let bank=trace_water_optics(surface*VOXELS_PER_METER+normal*0.012,mirror,384.);
         if bank.found {
-            let color=palette[bank.pigment].rgb*(light(bank.normal,0.82)+bounce_at(surface+mirror*bank.t*NATIVE_VOXEL_METERS,bank.normal,0.82));
-            above=mix(above,color,reflection_weight*(1.-smoothstep(256.,384.,bank.t)));
+            let position=surface+mirror*bank.t*NATIVE_VOXEL_METERS;
+            let color=palette[bank.pigment].rgb*(light(bank.normal,0.82)+bounce_at(position,bank.normal,0.82));
+            let blend=reflection_weight*water_trace_margin(position)*(1.-smoothstep(256.,384.,bank.t));
+            above=mix(above,color,blend);
         }
     }
     return water_interface(d,n,below,above,naadf.sun.xyz,naadf.sky.x);
@@ -188,7 +219,7 @@ fn shade_submerged(o:vec3<f32>,d:vec3<f32>,cosine:f32)->Fragment {
     var travel=select(limit,bed.t,bed.found);
     var color=vec3(0.020,0.095,0.085);
     if bed.found {
-        color=palette[bed.pigment].rgb*(light(bed.normal,0.55)+bounce_at((o+ray*bed.t)*NATIVE_VOXEL_METERS,bed.normal,0.55));
+        color=water_hit_bed_color(bed)*(light(bed.normal,0.55)+bounce_at((o+ray*bed.t)*NATIVE_VOXEL_METERS,bed.normal,0.55));
     }
     if ray.y>0.02 {
         let boundary=submerged_exit(o,ray,travel);
@@ -210,7 +241,7 @@ fn shade_submerged(o:vec3<f32>,d:vec3<f32>,cosine:f32)->Fragment {
                 let floor_hit=trace_water_optics(point*VOXELS_PER_METER-outward*0.012,reflected,128.);
                 color=vec3(0.031,0.13,0.12);
                 if floor_hit.found {
-                    color=water_medium(palette[floor_hit.pigment].rgb*light(floor_hit.normal,0.6),floor_hit.t*NATIVE_VOXEL_METERS);
+                    color=water_medium(water_hit_bed_color(floor_hit)*light(floor_hit.normal,0.6),floor_hit.t*NATIVE_VOXEL_METERS);
                 }
             }
         }

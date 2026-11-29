@@ -10,14 +10,13 @@ struct AtmosphereUniform {
     celestial:vec4f,moon:vec4f,
     regional_origin:vec4f,regional_extent:vec4f,
     cloud_phase:vec4f,
+    tints:vec4f,
 };
 @group(0) @binding(0) var<uniform> atmosphere:AtmosphereUniform;
 // STORM_DEPTH_BINDING
-@group(0) @binding(2) var previous_cloud:texture_3d<f32>;
-@group(0) @binding(3) var current_cloud:texture_3d<f32>;
+@group(0) @binding(2) var storm_snapshots:texture_3d<f32>;
 @group(0) @binding(4) var storm_sampler:sampler;
-@group(0) @binding(5) var previous_regional:texture_3d<f32>;
-@group(0) @binding(6) var current_regional:texture_3d<f32>;
+@group(0) @binding(5) var regional_snapshots:texture_3d<f32>;
 struct VertexOutput {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>};
 @vertex fn vs_main(@builtin(vertex_index) i:u32)->VertexOutput {
     var p=array<vec2<f32>,3>(vec2(-1.,-1.),vec2(3.,-1.),vec2(-1.,3.));
@@ -25,8 +24,8 @@ struct VertexOutput {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<
 }
 fn condensate(p:vec3f)->vec2f {
     let uv=(p-atmosphere.storm_origin.xyz)/atmosphere.storm_extent.xyz;
-    let v=mix(textureSampleLevel(previous_cloud,storm_sampler,uv,0.).rg,
-              textureSampleLevel(current_cloud,storm_sampler,uv,0.).rg,atmosphere.storm_low.w);
+    let states=textureSampleLevel(storm_snapshots,storm_sampler,uv,0.);
+    let v=mix(states.rg,states.ba,atmosphere.storm_low.w);
     let edge=min(uv,1.-uv);
     return v*smoothstep(0.,.047,min(min(edge.x,1.-uv.y),edge.z));
 }
@@ -34,8 +33,8 @@ fn condensate(p:vec3f)->vec2f {
 fn distant_water(p:vec3f)->vec2f {
     let uv=(p-atmosphere.regional_origin.xyz)/atmosphere.regional_extent.xyz;
     if any(uv<vec3f(0.)) || any(uv>vec3f(1.)) { return vec2f(0.); }
-    let water=mix(textureSampleLevel(previous_regional,storm_sampler,uv,0.).rg,
-                  textureSampleLevel(current_regional,storm_sampler,uv,0.).rg,atmosphere.regional_origin.w);
+    let states=textureSampleLevel(regional_snapshots,storm_sampler,uv,0.);
+    let water=mix(states.rg,states.ba,atmosphere.regional_origin.w);
     return water*vec2f(smoothstep(250.,750.,p.y),1.);
 }
 
@@ -62,7 +61,15 @@ fn local_cloud_water(p:vec3f,water:f32,shape:vec4f,detail:f32)->f32 {
     // lower the pockets inside its padded bounds to break up flat layer tops.
     let relief=(.76*(shape.r-.52)+.24*(shape.g-.47))*790.;
     let shifted=condensate(p-vec3f(0.,relief,0.)).x;
-    return carved_condensate(mix(water,shifted,.88),shape,detail);
+    let body=carved_condensate(mix(water,shifted,.88),shape,detail);
+    if body<=.002 || body>.34 || detail<=.01 {return body;}
+    // Resolve smaller lobes only in visible fringes. Inside optically
+    // thick cells this scale cannot change the observed cloud surface.
+    let q=p*vec3f(.00118,.00144,.00126)+atmosphere.cloud_phase.xyz+vec3f(.37,.13,.78);
+    let fine=cloud_texture(q);
+    let fringe=detail*(1.-smoothstep(.094,.34,body));
+    let cut=(1.-smoothstep(.26,.69,.61*fine.g+.39*fine.b))*.016;
+    return max(0.,body-fringe*cut)*(1.+.28*fringe*(fine.r-.5));
 }
 
 fn weather_sun_color(sun_y:f32)->vec3f {
@@ -70,8 +77,8 @@ fn weather_sun_color(sun_y:f32)->vec3f {
 }
 
 fn sculpted_cloud_light(direct:f32,mu:f32,water:f32,sun_color:vec3f)->vec3f {
-    let ambient=mix(vec3f(.074,.132,.230),vec3f(.38,.48,.62),direct);
-    let forward=.48+.54*pow(mu,5.);
+    let ambient=mix(vec3f(.092,.146,.234),vec3f(.34,.424,.55),direct);
+    let forward=.43+.53*pow(mu,5.)+.20*pow(mu,16.);
     // Retain soft fill inside the body and let the illuminated surfaces
     // pick up warm directional light along their thinner edges.
     let fill=ambient*(.84+.16*(1.-exp(-water*4.)));
@@ -272,7 +279,8 @@ fn cloud_daylight()->vec3f {
     let eye_y=atmosphere.world_eye.y;
     let cloud_top=CLOUD_BASE+cloud_thickness();
     const MAX_DISTANCE:f32=19500.;
-    const STEPS:u32=28u;
+    const DEFAULT_STEPS:u32=28u;
+    const LANDSCAPE_STEPS:u32=24u;
     if atmosphere.weather.x<=.001 { return vec4(0.,0.,0.,1.); }
     if abs(ray.y)<1.e-6 && (eye_y<=CLOUD_BASE || eye_y>=cloud_top) {
         return vec4(0.,0.,0.,1.);
@@ -283,15 +291,24 @@ fn cloud_daylight()->vec3f {
     let start=max(min(bottom,top),0.);
     let end=min(max(bottom,top),MAX_DISTANCE);
     if end<=start { return vec4(0.,0.,0.,1.); }
-    // Integrate a continuous slab with fixed nodes. There are no angle-dependent
-    // step counts, slice-index changes, or early-opacity discontinuities.
-    let step=(end-start)/f32(STEPS);
+    let landscape=atmosphere.cloud_phase.w>.5;
+    let steps=select(DEFAULT_STEPS,LANDSCAPE_STEPS,landscape);
+    let step=(end-start)/f32(steps);
     var transmittance=1.;
     var light=vec3(0.);
-    let warm=1.-smoothstep(.04,.45,atmosphere.sun.y);
-    let sun_color=mix(vec3(1.12,1.08,1.00),vec3(1.15,.85,.58),warm*.7);
-    for(var k=0u;k<STEPS;k+=1u) {
-        let distance=start+(f32(k)+.5)*step;
+    // Offset the lattice with a smooth world-space field evaluated at
+    // cloud entry. This breaks up horizontal march bands without
+    // camera-locked noise or changing the sample count as the camera moves.
+    var phase=.5;
+    if landscape {
+        let entry=atmosphere.world_eye.xyz+ray*(start+.5*step);
+        phase=mix(.5,cloud_march_phase(entry),
+            mix(.84,1.,smoothstep(.06,.35,abs(ray.y))));
+    }
+    let warm=1.-smoothstep(.04,select(.45,.58,landscape),atmosphere.sun.y);
+    let sun_color=mix(vec3(1.12,1.08,1.00),vec3(1.18,.84,.56),warm*.82);
+    for(var k=0u;k<steps;k+=1u) {
+        let distance=start+(f32(k)+phase)*step;
         let position=atmosphere.world_eye.xyz+ray*distance;
         // Filter for both march spacing and the stretched footprint of an
         // angular pixel at a shallow intersection.
@@ -300,8 +317,15 @@ fn cloud_daylight()->vec3f {
         let octave_weights=1.-smoothstep(vec2f(.32,.22),vec2f(1.03,.67),footprint*frequency);
         // Let the remaining distant cloud contrast decay into the clear sky.
         let fade=1.-smoothstep(8500.,19000.,distance);
-        let rho=density(position,octave_weights)*fade;
+        var rho=density(position,octave_weights)*fade;
         if rho>0. {
+            let fringe=1.-smoothstep(.12,.52,rho);
+            let detail=1.-smoothstep(80.,270.,footprint);
+            if landscape && fringe*detail>.014 {
+                let detail_position=position*vec3f(.00120,.00137,.00125)+atmosphere.cloud_phase.xyz;
+                let erosion=cloud_texture(detail_position).b;
+                rho=max(0.,rho-.095*fringe*detail*(1.-erosion));
+            }
             var sun_density:f32;
             let h=clamp((position.y-CLOUD_BASE)/cloud_thickness(),0.,1.);
             var ambient=mix(vec3(.40,.48,.60),vec3(.88,.93,1.00),smoothstep(.12,.73,h));
@@ -311,14 +335,24 @@ fn cloud_daylight()->vec3f {
                 // Integrate light toward the top of the same cloud slab.
                 // Layer depth controls the contrast through the cloud body.
                 let to_top=clamp((cloud_top-position.y)/max(.20,atmosphere.sun.y),120.,1650.);
-                let middle=density(position+atmosphere.sun.xyz*(.36*to_top),octave_weights);
-                let far=density(position+atmosphere.sun.xyz*(.72*to_top),octave_weights*vec2f(1.,.48));
                 let near_light=density(position+atmosphere.sun.xyz*min(92.,.12*to_top),octave_weights);
-                sun_density=.0039*to_top*(.32*near_light+.43*middle+.25*far);
+                if landscape {
+                    let far=density(position+atmosphere.sun.xyz*(.46*to_top),octave_weights*vec2f(1.,.63));
+                    sun_density=.0039*to_top*(.33*near_light+.67*far);
+                } else {
+                    let middle=density(position+atmosphere.sun.xyz*(.36*to_top),octave_weights);
+                    let far=density(position+atmosphere.sun.xyz*(.72*to_top),octave_weights*vec2f(1.,.48));
+                    sun_density=.0039*to_top*(.32*near_light+.43*middle+.25*far);
+                }
                 ambient=mix(vec3f(.41,.49,.61),vec3f(.78,.862,.985),smoothstep(.06,.91,h));
                 let cosine=max(0.,dot(ray,atmosphere.sun.xyz));
                 scattering=.61+.59*cosine*cosine*cosine;
                 cloud_fill=1.+.23*exp(-.32*sun_density);
+                if landscape {
+                    let edge=exp(-.66*sun_density);
+                    ambient*=mix(vec3f(.82,.83,.91),vec3f(1.),edge);
+                    scattering+=.14*edge*cosine*cosine;
+                }
             } else {
                 sun_density=3.2*density(position+atmosphere.sun.xyz*155.,octave_weights);
             }

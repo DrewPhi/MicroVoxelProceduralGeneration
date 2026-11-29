@@ -450,7 +450,7 @@ fn pigment_sample(cell: vec2i, fine: bool) -> vec4f {
     return textureLoad(outer_pigment,address,0);
 }
 
-struct SurfacePigment { bed_and_depth: vec4f, coverage: f32, grove: f32 }
+struct SurfacePigment { bed_and_depth: vec4f, coverage: f32, grove: f32, wet_bed:vec3f }
 
 fn bilerp_channels(a:vec3f,b:vec3f,c:vec3f,d:vec3f,uv:vec2f)->vec3f {
     return mix(mix(a,b,uv.x),mix(c,d,uv.x),uv.y);
@@ -475,9 +475,18 @@ fn filtered_pigment(world: vec2f, grid: Grid) -> SurfacePigment {
     let d=pigment_sample(c+vec2i(0,1),grid.fine);
     let e=pigment_sample(c+1,grid.fine);
     let pigment=bilerp_channels(a.rgb,b.rgb,d.rgb,e.rgb,uv);
-    let channels=bilerp_channels(pigment_channels(a.a),pigment_channels(b.a),
-                                  pigment_channels(d.a),pigment_channels(e.a),uv);
-    return SurfacePigment(vec4f(pigment,channels.x),channels.y,channels.z);
+    let ac=pigment_channels(a.a);
+    let bc=pigment_channels(b.a);
+    let dc=pigment_channels(d.a);
+    let ec=pigment_channels(e.a);
+    let channels=bilerp_channels(ac,bc,dc,ec,uv);
+    var wet_bed=vec3f(0.);
+    if channels.y>0. {
+        // Premultiply by wet coverage before filtering, so dry green banks
+        // can contribute the shore color without bleeding into the riverbed.
+        wet_bed=bilerp_channels(a.rgb*ac.y,b.rgb*bc.y,d.rgb*dc.y,e.rgb*ec.y,uv);
+    }
+    return SurfacePigment(vec4f(pigment,channels.x),channels.y,channels.z,wet_bed);
 }
 
 fn cached_pigment(world: vec2f, fine: bool) -> SurfacePigment {
@@ -492,7 +501,8 @@ fn cached_pigment(world: vec2f, fine: bool) -> SurfacePigment {
     let coarse=filtered_pigment(world,outer_grid());
     let w=coarsen_terrain(smoothstep(limits.x,limits.y,distance),bias);
     return SurfacePigment(mix(amount.bed_and_depth,coarse.bed_and_depth,w),
-                          mix(amount.coverage,coarse.coverage,w),mix(amount.grove,coarse.grove,w));
+                          mix(amount.coverage,coarse.coverage,w),mix(amount.grove,coarse.grove,w),
+                          mix(amount.wet_bed,coarse.wet_bed,w));
 }
 
 fn rolling_water(ray:vec3f,normal:vec3f,below:vec3f)->vec3f {
@@ -596,7 +606,9 @@ fn distant_shade(depth: f32, direction: vec3f, fine: bool, detailed: bool) -> ve
             let relative=direction*depth;
             let n=rolling_water_normal(relative,vec3f(0.,1.,0.),ray,length(relative));
             let thickness=sampled.bed_and_depth.a/sampled.coverage;
-            water_color=rolling_water(ray,n,rolling_bed_transmission(ray,n,bed,thickness));
+            let wet_bed=sampled.wet_bed/sampled.coverage;
+            let below=rolling_bed_transmission(ray,n,wet_bed,thickness,relative,length(relative));
+            water_color=rolling_water(ray,n,below);
             if water>=.99 { return water_color; }
         }
     } else if p.z > -550. && p.z < 1500. {
@@ -640,7 +652,7 @@ fn distant_shade(depth: f32, direction: vec3f, fine: bool, detailed: bool) -> ve
             color = mix(color,pigment*rolling_light_irradiance(face.normal,light_share,irradiance.y),resolved*.86);
         }
     }
-    return mix(color,water_color,water);
+    return mix(color+roof*cached_ground_bounce(direction*depth,normal,irradiance.y),water_color,water);
 }
 
 fn rolling_clip(index:u32) -> vec4f {
@@ -712,6 +724,7 @@ fn rolling_fragment(@builtin(position) pixel: vec4f) -> RollingFragment {
         color = native_view.palette[u32(local.z)].rgb * rolling_light_irradiance(
             normal,sky_light.x*aircraft_sun_visibility(relative)*formation_sun_visibility(relative)
                 *woodland_sun_visibility(relative+normal*.04),sky_light.y);
+        color += native_view.palette[u32(local.z)].rgb*cached_ground_bounce(relative,normal,sky_light.y);
         if (native_view.source.w&4u)!=0u {
             color = vec3f(.38)*rolling_light_visible(normal,1.);
         } else if local.z == 7. {

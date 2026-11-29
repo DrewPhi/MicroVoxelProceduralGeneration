@@ -69,6 +69,7 @@ struct Uniform {
     regional_origin: [f32; 4],
     regional_extent: [f32; 4],
     cloud_phase: [f32; 4],
+    tints: [f32; 4],
 }
 
 /// Opt-in shader diagnostics; default presentation and legacy profile are unchanged.
@@ -129,8 +130,8 @@ pub(crate) struct Atmosphere {
     sky_pipeline: wgpu::RenderPipeline,
     cloud_shape: wgpu::Texture,
     cloud_shape_ready: std::cell::Cell<bool>,
-    storm_volumes: [wgpu::Texture; 2],
-    regional_volumes: [wgpu::Texture; 2],
+    storm_volume: wgpu::Texture,
+    regional_volume: wgpu::Texture,
     regional_stamp: std::cell::Cell<Option<f64>>,
     regional: std::cell::Cell<[[f32; 4]; 2]>,
     storm_stamp: std::cell::Cell<Option<(f64, DVec3)>>,
@@ -149,6 +150,37 @@ pub(crate) struct Atmosphere {
     height: u32,
     scale: f32,
     sample_count: u32,
+}
+
+fn write_weather_snapshots(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    previous: &[[u8; 2]],
+    current: &[[u8; 2]],
+) {
+    let size = texture.size();
+    let texels: Vec<_> = previous
+        .iter()
+        .zip(current)
+        .map(|(&[old_cloud, old_rain], &[new_cloud, new_rain])| {
+            [old_cloud, old_rain, new_cloud, new_rain]
+        })
+        .collect();
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: Default::default(),
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(&texels),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size.width * 4),
+            rows_per_image: Some(size.height),
+        },
+        size,
+    );
 }
 
 fn texture(
@@ -320,6 +352,7 @@ fn air_shader_source(samples: u32) -> String {
     let source = concat!(
         "const NAADF_GROUP:u32=1u;const NAADF_BASE:u32=3u;\n",
         include_str!("naadf/trace.wgsl"),
+        include_str!("outdoor_sun.wgsl"),
         include_str!("ground_light.wgsl"),
         include_str!("atmosphere_air.wgsl"),
     );
@@ -422,46 +455,34 @@ impl Atmosphere {
             view_formats: &[],
         });
         let moon_view = moon_volume.create_view(&Default::default());
-        let weather_size = frontier_runtime::weather::SIZE;
-        let storm_volumes = std::array::from_fn(|_| {
+        // Each texel carries the old and new condensate/rain pairs. The
+        // hardware filters the four unchanged 8-bit channels together.
+        let weather_volume = |label, [width, height, depth]: [usize; 3]| {
             device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("simulated cloud condensate and precipitation"),
+                label: Some(label),
                 size: wgpu::Extent3d {
-                    width: weather_size[0] as u32,
-                    height: weather_size[1] as u32,
-                    depth_or_array_layers: weather_size[2] as u32,
+                    width: width as u32,
+                    height: height as u32,
+                    depth_or_array_layers: depth as u32,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D3,
-                format: wgpu::TextureFormat::Rg8Unorm,
+                format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             })
-        });
-        let storm_views = storm_volumes
-            .each_ref()
-            .map(|volume| volume.create_view(&Default::default()));
-        let regional_size = frontier_runtime::weather::regional::SIZE;
-        let regional_volumes = std::array::from_fn(|_| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("regional cloud condensate and precipitation"),
-                size: wgpu::Extent3d {
-                    width: regional_size[0] as u32,
-                    height: regional_size[1] as u32,
-                    depth_or_array_layers: regional_size[2] as u32,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D3,
-                format: wgpu::TextureFormat::Rg8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        });
-        let regional_views = regional_volumes
-            .each_ref()
-            .map(|volume| volume.create_view(&Default::default()));
+        };
+        let storm_volume = weather_volume(
+            "local condensate and precipitation snapshots",
+            frontier_runtime::weather::SIZE,
+        );
+        let regional_volume = weather_volume(
+            "regional condensate and precipitation snapshots",
+            frontier_runtime::weather::regional::SIZE,
+        );
+        let storm_view = storm_volume.create_view(&Default::default());
+        let regional_view = regional_volume.create_view(&Default::default());
         let volumetric_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -583,9 +604,7 @@ impl Atmosphere {
                     count: None,
                 },
                 volumetric_entry(7),
-                volumetric_entry(8),
                 volumetric_entry(9),
-                volumetric_entry(10),
                 volumetric_entry(11),
                 shape_sampler_layout,
             ],
@@ -627,19 +646,11 @@ impl Atmosphere {
                     },
                     wgpu::BindGroupEntry {
                         binding: 7,
-                        resource: wgpu::BindingResource::TextureView(&storm_views[0]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::TextureView(&storm_views[1]),
+                        resource: wgpu::BindingResource::TextureView(&storm_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 9,
-                        resource: wgpu::BindingResource::TextureView(&regional_views[0]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: wgpu::BindingResource::TextureView(&regional_views[1]),
+                        resource: wgpu::BindingResource::TextureView(&regional_view),
                     },
                     shape_bindings[0].clone(),
                     shape_bindings[1].clone(),
@@ -672,7 +683,6 @@ impl Atmosphere {
                     },
                 },
                 volumetric_entry(2),
-                volumetric_entry(3),
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -680,7 +690,6 @@ impl Atmosphere {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 },
                 volumetric_entry(5),
-                volumetric_entry(6),
                 volumetric_entry(11),
                 shape_sampler_layout,
             ],
@@ -699,11 +708,7 @@ impl Atmosphere {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&storm_views[0]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&storm_views[1]),
+                    resource: wgpu::BindingResource::TextureView(&storm_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
@@ -711,11 +716,7 @@ impl Atmosphere {
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&regional_views[0]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&regional_views[1]),
+                    resource: wgpu::BindingResource::TextureView(&regional_view),
                 },
                 shape_bindings[0].clone(),
                 shape_bindings[1].clone(),
@@ -869,8 +870,8 @@ impl Atmosphere {
             sky_pipeline,
             cloud_shape,
             cloud_shape_ready: Default::default(),
-            storm_volumes,
-            regional_volumes,
+            storm_volume,
+            regional_volume,
             regional_stamp: Default::default(),
             regional: Default::default(),
             storm_stamp: Default::default(),
@@ -1047,61 +1048,29 @@ impl Atmosphere {
             frame.previous.time + (frame.current.time - frame.previous.time) * f64::from(fraction);
         self.storm_phase
             .set(Some((seconds * 1.55).rem_euclid(1024.) as f32));
-        use frontier_runtime::weather::{EXTENT, SIZE};
+        use frontier_runtime::weather::EXTENT;
         let stamp = (frame.current.time, frame.current.origin);
         if self.storm_stamp.get() != Some(stamp) {
-            let extent = wgpu::Extent3d {
-                width: SIZE[0] as u32,
-                height: SIZE[1] as u32,
-                depth_or_array_layers: SIZE[2] as u32,
-            };
-            for (volume, weather) in self.storm_volumes.iter().zip(&frame.packed_volume) {
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: volume,
-                        mip_level: 0,
-                        origin: Default::default(),
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    bytemuck::cast_slice(weather),
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(extent.width * 2),
-                        rows_per_image: Some(extent.height),
-                    },
-                    extent,
-                );
-            }
+            write_weather_snapshots(
+                queue,
+                &self.storm_volume,
+                &frame.packed_volume[0],
+                &frame.packed_volume[1],
+            );
             self.storm_stamp.set(Some(stamp));
         }
         if let Some(regional) = &frame.current.regional {
             use frontier_runtime::weather::regional;
-            let extent = wgpu::Extent3d {
-                width: regional::SIZE[0] as u32,
-                height: regional::SIZE[1] as u32,
-                depth_or_array_layers: regional::SIZE[2] as u32,
-            };
+            let extent = self.regional_volume.size();
             let visible = regional.current.weather_visible(eye, 120_000.)
                 || regional.previous.weather_visible(eye, 120_000.);
             if visible && self.regional_stamp.get() != Some(regional.current.time) {
-                let states = [&regional.previous, &regional.current];
-                for (volume, state) in self.regional_volumes.iter().zip(states) {
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: volume,
-                            mip_level: 0,
-                            origin: Default::default(),
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        bytemuck::cast_slice(state.volume()),
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(extent.width * 2),
-                            rows_per_image: Some(extent.height),
-                        },
-                        extent,
-                    );
-                }
+                write_weather_snapshots(
+                    queue,
+                    &self.regional_volume,
+                    regional.previous.volume(),
+                    regional.current.volume(),
+                );
                 self.regional_stamp.set(Some(regional.current.time));
             }
             self.regional.set([
@@ -1299,7 +1268,16 @@ impl Atmosphere {
             moon,
             regional_origin,
             regional_extent,
-            cloud_phase: settings.cloud_phase,
+            cloud_phase: [
+                settings.cloud_phase[0],
+                settings.cloud_phase[1],
+                settings.cloud_phase[2],
+                f32::from(settings.native_detail && !settings.visibility_benchmark && !context.submerged),
+            ],
+            tints: {
+                let [r, g, b] = [0.62_f32, 0.90, 1.19].map(|c| c.powf(settings.light_tints.aerial));
+                [r, g, b, settings.light_tints.sunlight]
+            },
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         queue.write_buffer(
@@ -1428,7 +1406,7 @@ mod tests {
     }
     #[test]
     fn atmosphere_uniform_contract() {
-        assert_eq!(std::mem::size_of::<super::Uniform>(), 512);
+        assert_eq!(std::mem::size_of::<super::Uniform>(), 528);
         assert_eq!(std::mem::offset_of!(super::Uniform, beauty), 144);
         let module =
             naga::front::wgsl::parse_str(&crate::voxel_shader(super::shader_source(1))).unwrap();
@@ -1443,7 +1421,7 @@ mod tests {
         assert_eq!(*span as usize, std::mem::size_of::<super::Uniform>());
         assert_eq!(
             members.last().unwrap().offset as usize,
-            std::mem::offset_of!(super::Uniform, cloud_phase)
+            std::mem::offset_of!(super::Uniform, tints)
         );
     }
 

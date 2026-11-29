@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 pub(super) type Voxels = HashMap<IVec3, [f32; 3]>;
 
-pub(super) fn rasterize(skin: &[Vertex]) -> Voxels {
+pub(super) fn rasterize_unpainted(skin: &[Vertex]) -> Voxels {
     let mut cells = HashMap::<IVec3, (f32, [f32; 3])>::new();
     for face in skin.chunks_exact(3) {
         let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(face[i].position) / EDGE);
@@ -57,6 +57,10 @@ pub(super) fn rasterize(skin: &[Vertex]) -> Voxels {
             }
         }
     }
+    cells.into_iter().map(|(cell, (_, paint))| (cell, paint)).collect()
+}
+
+pub(super) fn rasterize(skin: &[Vertex]) -> Voxels {
     // Paint the tapering rear fuselage on the occupied cells. Read the small
     // F7 identifier left-to-right from either side without floating decals.
     let paint = |p: IVec3, base| {
@@ -79,9 +83,9 @@ pub(super) fn rasterize(skin: &[Vertex]) -> Voxels {
         }
         base
     };
-    cells
+    rasterize_unpainted(skin)
         .into_iter()
-        .map(|(p, (_, color))| (p, paint(p, color)))
+        .map(|(p, color)| (p, paint(p, color)))
         .collect()
 }
 

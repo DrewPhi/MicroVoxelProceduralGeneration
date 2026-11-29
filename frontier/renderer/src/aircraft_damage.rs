@@ -1,5 +1,5 @@
 //! Aircraft structural description and its mapping to actual model-local voxels.
-use crate::aircraft_model::{da62, ModelKind};
+use crate::aircraft_model::{da62, scout, ModelKind};
 use crate::{
     aircraft,
     aircraft_model::{self, Part},
@@ -16,10 +16,10 @@ pub const REAR_DOOR: usize = 38;
 pub const COUNT: usize = 39;
 pub const INTACT: u64 = (1 << ENGINES) - 1;
 pub fn intact(kind: ModelKind) -> u64 {
-    if kind == ModelKind::Da62 {
-        (1 << COUNT) - 1
-    } else {
-        INTACT
+    match kind {
+        ModelKind::Da62 => (1 << COUNT) - 1,
+        ModelKind::Skyhawk => INTACT,
+        ModelKind::Scout => INTACT & !(1 << (DOOR_FIRST + 1)),
     }
 }
 pub const TAILCONE: usize = 17;
@@ -67,17 +67,23 @@ pub fn wing_flex(kind: ModelKind, structure: &Structure<COUNT>, active: u64) -> 
 }
 
 fn wing_span(kind: ModelKind) -> f32 {
-    if kind == ModelKind::Da62 {
-        da62::SPAN
-    } else {
-        WING.span
+    match kind {
+        ModelKind::Da62 => da62::SPAN,
+        ModelKind::Scout => scout::SPAN,
+        ModelKind::Skyhawk => WING.span,
     }
 }
 
 pub fn flex_point(kind: ModelKind, mut p: Vec3, x: f32, flex: [f32; 2]) -> Vec3 {
-    let span = ((x.abs() - 0.6) / (wing_span(kind) - 0.6)).clamp(0., 1.);
-    p.y += flex[usize::from(x < 0.)] * span * span;
+    p.y += flex_profile(kind, x, flex).0;
     p
+}
+
+pub(super) fn flex_profile(kind: ModelKind, x: f32, flex: [f32; 2]) -> (f32, f32) {
+    let width = wing_span(kind) - 0.6;
+    let span = ((x.abs() - 0.6) / width).clamp(0., 1.);
+    let tip = flex[usize::from(x < 0.)];
+    (tip * span * span, 2. * tip * span * x.signum() / width)
 }
 
 fn strip(p: Vec3, root: usize, count: usize, span: f32) -> usize {
@@ -126,7 +132,51 @@ pub(super) fn owner_for(kind: ModelKind, part: Part, cell: IVec3) -> usize {
     if kind == ModelKind::Skyhawk {
         return owner(part, cell);
     }
-    da62_owner(part, (cell.as_vec3() + 0.5) * EDGE)
+    owner_at(kind, part, (cell.as_vec3() + 0.5) * EDGE)
+}
+
+pub(super) fn owner_at(kind: ModelKind, part: Part, p: Vec3) -> usize {
+    match kind {
+        ModelKind::Da62 => da62_owner(part, p),
+        ModelKind::Skyhawk => owner(part, (p / EDGE).floor().as_ivec3()),
+        ModelKind::Scout => scout_owner(part, p),
+    }
+}
+
+fn scout_owner(part: Part, p: Vec3) -> usize {
+    let x = p.x.abs();
+    let wing = || strip(p, 1, 8, scout::SPAN);
+    let tail = || strip(p, TAIL_FIRST, 4, scout::TAIL_SPAN);
+    let fin = || FIN_FIRST + (((p.y - scout::FIN_ROOT) / scout::FIN_HEIGHT * 4.) as usize).min(3);
+    match part {
+        Part::Prop => NOSE,
+        Part::LeftDoor => DOOR_FIRST,
+        Part::LeftFlap | Part::RightFlap | Part::LeftAileron | Part::RightAileron => wing(),
+        Part::Elevator => tail(),
+        Part::Rudder => fin(),
+        Part::RightWheel | Part::RightStrut => GEAR_FIRST,
+        Part::LeftWheel | Part::LeftStrut => GEAR_FIRST + 1,
+        Part::NoseWheel | Part::NoseGear => GEAR_FIRST + 2,
+        Part::Body => {
+            let [lead, chord, y] = scout::surface(false, x / scout::SPAN);
+            if x > 0.625 && (lead - chord - EDGE..lead + EDGE).contains(&p.z) && (p.y - y).abs() < 0.23 {
+                return wing();
+            }
+            let [lead, chord, y] = scout::surface(true, x / scout::TAIL_SPAN);
+            if x > 0.16 && x < scout::TAIL_SPAN + EDGE && (lead - chord - EDGE..lead + EDGE).contains(&p.z)
+                && (p.y - y).abs() < 0.115 {
+                return tail();
+            }
+            let [lead, trailing, _] = scout::fin(p.y);
+            if x < 0.15 && p.y > scout::FIN_ROOT && (trailing - EDGE..lead + EDGE).contains(&p.z) {
+                return fin();
+            }
+            if p.z > 1.94 { return NOSE; }
+            if p.z < -1.92 { return TAILCONE; }
+            0
+        }
+        _ => 0,
+    }
 }
 
 pub(super) fn da62_owner(part: Part, p: Vec3) -> usize {
@@ -315,6 +365,33 @@ fn joint(kind: ModelKind, node: usize, p: Vec3) -> Option<Joint> {
             moments *= 2.15;
         }
     }
+    if kind == ModelKind::Scout {
+        match node {
+            1..17 => {
+                let u = ((node - 1) % 8) as f32 / 8.;
+                let [lead, chord, y] = scout::surface(false, u);
+                anchor = Vec3::new(p.x.signum() * (u * scout::SPAN).max(0.61), y, lead - 0.34 * chord);
+            }
+            TAILCONE => anchor = Vec3::new(0., -0.09, -1.92),
+            TAIL_FIRST..FIN_FIRST => {
+                let u = ((node - TAIL_FIRST) % 4) as f32 / 4.;
+                let [lead, chord, y] = scout::surface(true, u);
+                anchor = Vec3::new(p.x.signum() * u * scout::TAIL_SPAN, y, lead - 0.40 * chord);
+            }
+            FIN_FIRST..NOSE => {
+                let y = scout::FIN_ROOT + (node - FIN_FIRST) as f32 * scout::FIN_HEIGHT / 4.;
+                let [lead, rear, _] = scout::fin(y);
+                anchor = Vec3::new(0., y, 0.6 * lead + 0.4 * rear);
+            }
+            NOSE => anchor = Vec3::new(0., -0.05, 1.94),
+            GEAR_FIRST..DOOR_FIRST => anchor = Vec3::new(p.x * 0.4, -0.47, p.z),
+            DOOR_FIRST => anchor = Vec3::new(-0.43, 0.48, 1.17),
+            _ => {}
+        }
+        let strength = if node == DOOR_FIRST { 1. } else { 2.25 };
+        forces *= strength;
+        moments *= strength;
+    }
     Some(Joint {
         parent,
         anchor,
@@ -348,6 +425,18 @@ fn mass(kind: ModelKind, node: usize) -> f32 {
             _ => 12.,
         };
     }
+    if kind == ModelKind::Scout {
+        return match node {
+            0 => 0.,
+            1..17 => [26., 25., 23., 17., 14., 11., 7., 4.][(node - 1) % 8],
+            TAILCONE => 64.,
+            TAIL_FIRST..FIN_FIRST => 4.,
+            FIN_FIRST..NOSE => 5.,
+            NOSE => 247.,
+            GEAR_FIRST..DOOR_FIRST => 21.,
+            _ => 13.,
+        };
+    }
     match node {
         0 => 0.,
         1..17 => [11., 21., 17., 10., 7., 6., 5., 4.][(node - 1) % 8],
@@ -368,10 +457,11 @@ pub fn asset() -> &'static Asset {
 pub fn asset_for(kind: ModelKind) -> &'static Asset {
     static ASSET: OnceLock<Asset> = OnceLock::new();
     static DIAMOND: OnceLock<Asset> = OnceLock::new();
-    let cache = if kind == ModelKind::Da62 {
-        &DIAMOND
-    } else {
-        &ASSET
+    static SCOUT: OnceLock<Asset> = OnceLock::new();
+    let cache = match kind {
+        ModelKind::Skyhawk => &ASSET,
+        ModelKind::Da62 => &DIAMOND,
+        ModelKind::Scout => &SCOUT,
     };
     cache.get_or_init(|| {
         let solids = aircraft_model::structural_cells(kind);
@@ -476,7 +566,6 @@ pub struct Damage {
     pub fragments: Vec<destruction::Fragment>,
     pub impacts: Vec<destruction::Impact>,
     pub clearance: destruction::Clearance,
-    pub flex: [f32; 2],
     pub peak_seen: f32,
 }
 
@@ -489,7 +578,6 @@ impl Default for Damage {
             fragments: Vec::new(),
             impacts: Vec::new(),
             clearance: Default::default(),
-            flex: [0.; 2],
             peak_seen: 0.,
         }
     }

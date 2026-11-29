@@ -9,6 +9,7 @@ struct LatticeView {
     config:vec4u,
     eye_cell:vec4i,
     eye_fraction:vec4f,
+    plant_planes:vec4f,
 }
 @group(0) @binding(32) var<uniform> lattice_view:LatticeView;
 @group(0) @binding(33) var<storage,read> lattice_controls:array<vec2i>;
@@ -17,14 +18,17 @@ struct LatticeView {
 @group(0) @binding(36) var<storage,read> lattice_read_prefix:array<f32>;
 @group(0) @binding(37) var<storage,read_write> lattice_write_prefix:array<f32>;
 const LATTICE_BEAM_MAX_EXTENT=4096u;
-const LATTICE_COMPUTE_MAX_PIXELS=2097152u;
 override LATTICE_COMPUTE:bool = false;
+override LATTICE_COMPUTE_ONLY:bool = false;
+override LATTICE_AIRFRAME:bool = false;
 override LATTICE_BEAMS:bool = false;
 override LATTICE_BEAM_WIDTH:u32 = 8u;
 override LATTICE_LOCAL_LEAP:bool = false;
 override LATTICE_RELIEF_BOUNDS:bool = false;
 override LATTICE_DETAIL:bool = false;
 override LATTICE_FLORA:bool = false;
+override LATTICE_TIGHT_COVER:bool = false;
+override LATTICE_HABITAT_ROOFS:bool = false;
 override LATTICE_DETAIL_STEP:u32 = 1u;
 override LATTICE_DETAIL_TILE_X:u32 = 8u;
 override LATTICE_GROUP_THREADS:u32 = 64u;
@@ -32,6 +36,36 @@ override LATTICE_SPLIT:bool = false;
 @group(0) @binding(40) var lattice_detail:texture_2d_array<u32>;
 @group(0) @binding(38) var<storage,read> lattice_read_hits:array<vec2u>;
 @group(0) @binding(39) var<storage,read_write> lattice_write_hits:array<vec2u>;
+
+override LATTICE_DRY_TUNING:u32 = 0u;
+const DRY_REUSE_ENDPOINT:u32 = 1u;
+const DRY_SIGNED_RELIEF:u32 = 2u;
+const DRY_REJECT_COLUMN:u32 = 4u;
+const DRY_PACKED_CLASS:u32 = 8u;
+const DRY_SHELTERED_COVER:u32 = 32u;
+const DRY_HOMOGENEOUS:i32 = 1 << 28;
+const DRY_UNIFORM_HABITAT:i32 = 1 << 29;
+const WET_ROOF:i32 = -2147483648;
+
+override LATTICE_QUEUE_BUDGET:u32 = 0u;
+override LATTICE_RESUME:bool = false;
+const LATTICE_PENDING:f32 = -5.;
+
+struct LatticeContinuation {
+    pixel:u32,
+    far:f32,
+    tile_start:f32,
+    block_start:f32,
+    tile:vec2i,
+    cell:vec2i,
+    outer_iteration:u32,
+    block_iteration:u32,
+    tile_face:u32,
+    block_face:u32,
+}
+var<private> lattice_continuation:LatticeContinuation;
+var<private> lattice_work:u32;
+var<private> lattice_resume_patch:bool;
 
 struct LatticeRay {
     origin: vec2f,
@@ -87,7 +121,9 @@ fn flora_hash(pos:vec2i,seed:u32) -> u32 {
 }
 
 fn flora_active() -> bool {return LATTICE_FLORA && lattice_view.config.z!=0u;}
-const FLORA_BAND = .3125;
+const HEATH_COLD = 49;
+const WOODLAND_LITTER = 137;
+const FLORA_WET_MARGIN = 42;
 
 fn lattice_relief_band(cell: vec2i, power: u32, seed: u32) -> i32 {
     let base = cell >> vec2u(power);
@@ -98,6 +134,10 @@ fn lattice_relief_band(cell: vec2i, power: u32, seed: u32) -> i32 {
     return (a*(width-uv.y)+b*uv.y) >> (2u*power);
 }
 
+fn flora_community(cell:vec2i,seed:u32) -> i32 {
+    return lattice_relief_band(cell,9u,seed^0xc893a76du);
+}
+
 fn lattice_interpolate(corners: vec4i, local: vec2i) -> i32 {
     // Split the signed numerator so world-height units never need i64.
     let p = 2*local+1;
@@ -106,6 +146,14 @@ fn lattice_interpolate(corners: vec4i, local: vec2i) -> i32 {
     let integral = (a>>8u)*(256-p.y)+(b>>8u)*p.y;
     let residual = ((a&255)*(256-p.y)+(b&255)*p.y)>>8u;
     return (integral+residual)>>8u;
+}
+
+// Bilinear interpolation of bounded climate, cover or relief weights.
+fn lattice_small(c:vec4i,local:vec2i)->i32 {
+    let p=2*local+1;
+    let x=c.x*(256-p.x)+c.y*p.x;
+    let z=c.z*(256-p.x)+c.w*p.x;
+    return (x*(256-p.y)+z*p.y)>>16u;
 }
 
 fn lattice_control_heights(packed:vec4i) -> vec4i {
@@ -120,10 +168,153 @@ fn lattice_detail_top(tile:u32,local:vec2i,level:u32)->i32 {
     return (i32(lattice_detail_node(tile,local,level))<<24u)>>24u;
 }
 
-fn flora_upper(node:u32,cover:bool)->i32 {
-    return select((i32(node)<<24u)>>24u,(i32(node)<<8u)>>24u,cover);
+fn lattice_heads(tags:vec4i, heights:vec4i)->vec4i {
+    let wet=(tags&vec4i(1<<30))!=vec4i(0);
+    // Dry controls carry climate. Cap their virtual stage at the highest
+    // actual neighboring water stage, so a cliff cannot lift a shoreline.
+    let stage=heights+((tags<<vec4u(10u))>>vec4u(10u));
+    let levels=select(vec4i(-8388608),stage,wet);
+    let ceiling=max(max(levels.x,levels.y),max(levels.z,levels.w));
+    return select(min(heights-12,vec4i(ceiling)),stage,wet);
 }
 
+fn lattice_material_corner(local:vec2i,world:vec2i,materials:vec4u)->u32 {
+    var paint=local;
+    if LATTICE_DETAIL && any(materials!=vec4u(materials.x)) {
+        let seed=u32(lattice_view.origin.z);
+        // The shifted noise is between -16 and 15. Only these cells can
+        // cross the quadrant boundary at 64 and change the material.
+        if local.x>=49 && local.x<80 {
+            paint.x+=lattice_relief_band(world,5u,seed^0x6a719b3du)>>3u;
+        }
+        if local.y>=49 && local.y<80 {
+            paint.y+=lattice_relief_band(world,5u,seed^0xb43983f1u)>>3u;
+        }
+    }
+    return u32(paint.x>=64)+2u*u32(paint.y>=64);
+}
+
+fn lattice_relief_weights(tags:vec4i)->vec4i {
+    let material=(tags>>vec4u(22u))&vec4i(15);
+    var weight=select(vec4i(0),vec4i(12),(material==vec4i(1)) | (material==vec4i(9)));
+    weight=select(weight,vec4i(18),material==vec4i(2));
+    weight=select(weight,vec4i(64),material==vec4i(3));
+    weight=select(weight,vec4i(5),material==vec4i(8));
+    return select(weight,vec4i(0),(tags&vec4i(1<<30))!=vec4i(0));
+}
+
+fn lattice_relief_scale(height:i32,weight:i32)->i32 {
+    return (height*weight+32)>>6u;
+}
+
+fn lattice_detail_upper(node:u32,cover_cap:i32,weight:i32)->i32 {
+    let roof=max(0,(i32(node)<<24u)>>24u);
+    let max_blade=select(cover_cap,min(cover_cap,i32((node>>24u)&15u)),LATTICE_TIGHT_COVER);
+    return lattice_relief_scale(roof,weight)+max_blade;
+}
+
+
+fn lattice_woody_site(cell:vec2i)->vec2i {
+    return (cell-select(vec2i(0),vec2i(191),cell<vec2i(0)))/192;
+}
+
+fn lattice_woody_position(site:vec2i,hash:u32)->vec2i {
+    return site*192+vec2i(36)+vec2i(i32(((hash&255u)*120u)>>8u),
+        i32((((hash>>8u)&255u)*120u)>>8u));
+}
+
+fn lattice_woody_candidate(site:vec2i,hash:u32,seed:u32)->bool {
+    let p=site>>vec2u(4u);
+    let f=site&vec2i(15);
+    let salt=seed^0xf7baa127u;
+    let a=i32(flora_hash(p,salt)&255u);
+    let b=i32(flora_hash(p+vec2i(1,0),salt)&255u);
+    let c=i32(flora_hash(p+vec2i(0,1),salt)&255u);
+    let d=i32(flora_hash(p+1,salt)&255u);
+    let grove=((a*(16-f.x)+b*f.x)*(16-f.y)+(c*(16-f.x)+d*f.x)*f.y)>>8;
+    let threshold=19+((grove*255)>>8);
+    return (hash>>24u)<u32(select(threshold,clamp(2*threshold-146,0,256),SCALE_CUE_FLORA));
+}
+
+// Exact root height and dry/grass admission from the same controls used for
+// the terrain ray solver. This function never uses an interpolated display LOD.
+fn lattice_woody_root(root:vec2i) -> vec4i {
+    let rel=root-lattice_view.origin.xy;
+    let tile=rel>>vec2u(7u);
+    let width=i32(lattice_view.config.x);
+    if any(tile<vec2i(0)) || any(tile>=vec2i(width)) {return vec4i(0);}
+    let pitch=width+1;
+    let idx=tile.y*pitch+tile.x;
+    let a=lattice_controls[idx];
+    let b=lattice_controls[idx+1];
+    let c=lattice_controls[idx+pitch];
+    let d=lattice_controls[idx+pitch+1];
+    let local=rel&vec2i(127);
+    let tags=vec4i(a.y,b.y,c.y,d.y);
+    let materials=vec4u((tags>>vec4u(22u))&vec4i(15));
+    let corner=lattice_material_corner(local,root,materials);
+    let dry=(tags&vec4i(1<<30))==vec4i(0);
+    let ecology=select(vec4i(0),tags,dry);
+    let suitability=lattice_small(ecology&vec4i(255),local);
+    let arid=lattice_small((ecology>>vec4u(8u))&vec4i(127),local);
+    let cold=lattice_small((ecology>>vec4u(15u))&vec4i(127),local);
+
+    let heights=lattice_control_heights(vec4i(a.x,b.x,c.x,d.x));
+    let carrier=lattice_interpolate(heights,local);
+    var ground=carrier;
+    if a.y<0 {
+        ground+=lattice_relief_scale(lattice_detail_top(u32(a.x)>>24u,local,0u),
+            lattice_small(lattice_relief_weights(tags),local));
+    }
+    if ((a.y|b.y|c.y|d.y)&(1i<<30u))!=0 {
+        let head=lattice_interpolate(lattice_heads(tags,heights),local);
+        if head>carrier || head>ground {return vec4i(0);}
+    }
+    let wet_margin=lattice_small(select(vec4i(255),vec4i(0),dry),local);
+    return vec4i(ground,i32(materials[corner]),suitability,arid|(cold<<7u)|(wet_margin<<14u));
+}
+
+
+// The four adjacent site centers cover the entire support, including when
+// a crown crosses a site boundary. Each term fades to zero in world space.
+fn lattice_canopy_cover(location:vec2f,softness:f32)->f32 {
+    let local=fma(location,vec2f(16.),lattice_view.eye_fraction.xy);
+    let world=lattice_view.origin.xy+lattice_view.eye_cell.xy;
+    let site=lattice_woody_site(world+vec2i(floor(local))-vec2i(96));
+    let seed=u32(lattice_view.origin.z);
+    var cover=0.;
+    for(var i=0i;i<4;i+=1) {
+        let cell=site+vec2i(i&1,i>>1u);
+        let key=flora_hash(cell,seed^0x7e013e59u);
+        let kind=(key>>16u)&15u;
+        if kind>=11u {continue;}
+        let root=lattice_woody_position(cell,key);
+        let delta=(local-vec2f(root-world)-.5)*.0625;
+        let radius=length(delta);
+        if radius>6.7 || !lattice_woody_candidate(cell,key,seed) {continue;}
+        let column=lattice_woody_root(root);
+        if column.y!=1 || (flora_hash(root,seed^0x3226a851u)&255u)>=u32(column.z) {continue;}
+        let scale=select(4.3,6.7,kind==3u || kind==5u || kind==8u || kind==10u);
+        let inside=scale*softness;
+        let crown=(1.-smoothstep(inside,scale,radius));
+        cover=1.-(1.-cover)*(1.-crown);
+    }
+    return cover;
+}
+
+fn lattice_forest_floor(relative:vec3f,span:f32,woodland:f32)->vec2f {
+    if !flora_active() || woodland<.08 {return vec2f(0.);}
+    let base=smoothstep(.29,.66,woodland);
+    let details=1.-smoothstep(.36,1.3,span);
+    if details<=0. {return vec2f(.80,.43*(1.-woodland_shadow_coverage(relative)))*base;}
+    let sun=native_view.sun.xyz;
+    let penumbra_shift=sun.xz*(6.2/max(.24,sun.y+.13));
+    let litter=lattice_canopy_cover(relative.xz,.12);
+    let map=woodland_shadow_coverage(relative);
+    var shade=0.;
+    if map<.999 {shade=lattice_canopy_cover(relative.xz+penumbra_shift,.50);}
+    return vec2f(max(.80*base,litter*details),max(.43*base,shade*details)*(1.-map));
+}
 
 // The chord of a quadratic deviates from it by at most c*(b-a)^2/4
 // on the interval. This lower bound avoids a reciprocal per visited node.
@@ -224,8 +415,17 @@ fn lattice_find_edit(key:i32, first:i32, count:i32) -> vec4i {
 
 fn lattice_edit_hit(edit:vec4i,y:f32,end_y:f32,t:f32,end:f32,slope:f32,face:u32) -> LatticeHit {
     var hit=lattice_miss(-1.);
+    var prev=vec3i(0);
+    var packed_row=vec4i(0);
     for (var i=0;i<edit.z;i+=1) {
-        let run=lattice_edits[edit.y+i];
+        var run=vec3i(0);
+        if edit.w!=0 {
+            if (i&1)==0 {packed_row=lattice_edits[edit.y+(i>>1u)];}
+            let words=select(packed_row.xy,packed_row.zw,(i&1)!=0);
+            run=vec3i(words.x,(words.y<<8u)>>8u,i32(u32(words.y)>>24u));
+        } else {
+            run=lattice_edits[edit.y+i].xyz;
+        }
         let lo=f32(run.x)*.0625;
         let hi=f32(run.y)*.0625;
         var distance=-1.;
@@ -241,15 +441,31 @@ fn lattice_edit_hit(edit:vec4i,y:f32,end_y:f32,t:f32,end:f32,slope:f32,face:u32)
         }
         if distance>=0. && (hit.t<0. || distance<hit.t) {
             let mat=u32(run.z);
-            let below=select(run,lattice_edits[max(edit.y,edit.y+i-1)],i>0);
-            let bed=select(mat,u32(below.z),i>0 && below.y==run.x);
+            let bed=select(mat,u32(prev.z),i>0 && prev.y==run.x);
             hit=LatticeHit(distance,side|8u,mat,bed,hi-lo);
         }
+        prev=run;
     }
     return hit;
 }
 
-fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:f32,entry:u32,source_edited:bool,dry_only:bool) -> LatticeHit {
+// Exact 4-by-4 roof skips for patches with one material and one grass habitat.
+fn lattice_dry_upper(node:u32,cover_cap:i32,weight:i32,sheltered:bool,heath:bool) -> i32 {
+    let signed_height=(i32(node)<<24u)>>24u;
+    // The dry patch has one nonnegative relief weight. Thus the signed
+    // maximum stays conservative even if all columns have negative relief.
+    let height=select(max(0,signed_height),signed_height,(LATTICE_DRY_TUNING&DRY_SIGNED_RELIEF)!=0u);
+    var blade=i32((node>>24u)&15u);
+    if (LATTICE_DRY_TUNING&DRY_SHELTERED_COVER)!=0u && sheltered {
+        blade=i32(node>>28u);
+        if heath {
+            blade=min(4,(blade+1)>>1u);
+        }
+    }
+    return lattice_relief_scale(height,weight)+select(cover_cap,min(cover_cap,blade),LATTICE_TIGHT_COVER);
+}
+
+fn lattice_dry_patch(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:f32,entry:u32,patch_flags:i32) -> LatticeHit {
     let side=i32(lattice_view.config.x)+1;
     let p=lattice_real_cell(broad,tile_cell);
     let vertex_index=p.x+side*p.y;
@@ -261,17 +477,200 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
     let tile=u32(a.x)>>24u;
     let tags=vec4i(a.y,b.y,c.y,d.y);
     let materials=vec4u((tags>>vec4u(22u))&vec4i(15));
+
+    let relief=a.y<0;
+    let pure=materials.x;
+    let single_weight=lattice_relief_weights(tags).x;
+    let cold_bits=(tags>>vec4u(15))&vec4i(127);
+    let heath=all(cold_bits>=vec4i(HEATH_COLD));
+    let sheltered=heath || all((tags&vec4i(255))>=vec4i(WOODLAND_LITTER));
+    let plant=flora_active() && (pure==1u || (pure==2u && heath));
+    let cap=select(10,(patch_flags>>24u)&15,LATTICE_HABITAT_ROOFS);
+
+    // The grid origin differs by an integer multiple of a patch width.
+    // Keep the fine traversal and its integer crossings in patch coordinates.
+    let native=LatticeRay(broad.origin*128.,(broad.base-tile_cell)*128,broad.velocity*128.,broad.inverse/128.,broad.sign,128);
+    let first=vec2i(0);
+    let last=vec2i(127);
+    let base=p*128;
+    let h=vec4f(heights)*.0625;
+    let org=broad.origin+vec2f(broad.base-tile_cell);
+    let mirrored=clamp(fma(vec2f(lo),broad.velocity,org),vec2f(0),vec2f(1));
+    let uv=select(1.-mirrored,mirrored,broad.sign>vec2i(0));
+    let duration=hi-lo;
+    let coeff=vec3i(heights.y-heights.x,heights.z-heights.x,heights.w-heights.z-heights.y+heights.x);
+    let safe=all(abs(heights-heights.x)<vec4i(32768));
+    let curve=lattice_curve(h,uv,vec2f(broad.sign)*broad.velocity*duration);
+    let margin=lattice_margin(h);
+    let y0=fma(lo,direction.y,lattice_view.eye.y);
+    let cover_cap=select(0,cap,plant);
+    let weight=select(0,single_weight,relief);
+    let upper=lattice_dry_upper(lattice_detail_node(tile,vec2i(0),7u),cover_cap,weight,sheltered,heath);
+    let crossing=lattice_root_hit(curve+vec3f(margin+f32(upper)*.0625,0.,0.),y0,direction.y,duration);
+    if crossing<0. {return lattice_miss(-1.);}
+    if LATTICE_SCAN_PROOF {
+        // The broad scan needs only a conservative rejection. Native
+        // columns are still visited by the ordinary authoritative solver.
+        return LatticeHit(crossing,0u,0u,0u,0.);
+    }
+    var t=max(lo,fma(crossing,duration,lo)-.003);
+    var face=select(entry,0u,t>lo);
+    var cell=clamp(lattice_cell_at(native,t),first,last);
+    let diff=vec3f(y0,direction.y*duration,0.)-curve;
+    let inv=1./duration;
+    var initial_iteration=0u;
+    if LATTICE_RESUME && lattice_resume_patch {
+        initial_iteration=lattice_continuation.block_iteration;
+        t=lattice_continuation.block_start;
+        face=lattice_continuation.block_face;
+        cell=lattice_continuation.cell-tile_cell*128;
+    }
+    var last_u=0.;
+    var last_difference=0.;
+    if (LATTICE_DRY_TUNING&DRY_REUSE_ENDPOINT)!=0u {
+        last_u=clamp((t-lo)*inv,0.,1.);
+        last_difference=fma(fma(diff.z,last_u,diff.y),last_u,diff.x);
+    }
+    for(var it=initial_iteration;it<258u;it++) {
+        if LATTICE_QUEUE_BUDGET!=0u {
+            if lattice_work==LATTICE_QUEUE_BUDGET {
+                lattice_continuation.block_iteration=it;
+                lattice_continuation.block_start=t;
+                lattice_continuation.block_face=face;
+                lattice_continuation.cell=cell+tile_cell*128;
+                return lattice_miss(LATTICE_PENDING);
+            }
+            lattice_work+=1u;
+        }
+        let local=lattice_real_cell(native,cell);
+        let edge=((cell>>vec2u(2u))+1)<<vec2u(2u);
+        let exits=lattice_crossings(native,edge);
+        let end=max(t,min(hi,min(exits.x,exits.y)));
+        let node=lattice_detail_node(tile,local,2u);
+        let roof=lattice_dry_upper(node,cover_cap,weight,sheltered,heath);
+        let u=clamp((end-lo)*inv,0.,1.);
+        var lowest=0.;
+        if (LATTICE_DRY_TUNING&DRY_REUSE_ENDPOINT)!=0u {
+            let difference=fma(fma(diff.z,u,diff.y),u,diff.x);
+            let width=u-last_u;
+            lowest=min(last_difference,difference)-.25*max(0.,diff.z)*width*width;
+            last_u=u;
+            last_difference=difference;
+        } else {
+            lowest=lattice_interval_min(diff,clamp((t-lo)*inv,0.,1.),u);
+        }
+        if lowest<=margin+f32(roof)*.0625 {
+            for(var j=0u;j<10u;j++) {
+                let q=lattice_real_cell(native,cell);
+                let sides=lattice_crossings(native,cell+1);
+                let stop=max(t,min(end,min(sides.x,sides.y)));
+                if stop>t {
+                    let world=base+q+lattice_view.origin.xy;
+                    let code=lattice_detail_node(tile,q,0u);
+                    let sample_q=2*q+1;
+                    var bed=heights.x+(((coeff.x*sample_q.x+coeff.y*sample_q.y)*256+coeff.z*sample_q.x*sample_q.y)>>16u);
+                    if !safe {bed=lattice_interpolate(heights,q);}
+                    if relief {bed+=lattice_relief_scale((i32(code)<<24u)>>24u,single_weight);}
+                    let ground=f32(bed)*.0625;
+                    var blade=0u;
+                    if plant {
+                        blade=select(code>>24u,(code>>16u)&255u,sheltered);
+                    }
+                    var may_hit=true;
+                    if (LATTICE_DRY_TUNING&DRY_REJECT_COLUMN)!=0u && direction.y<0. {
+                        // Clumps and heath can only shorten the raw blade.
+                        let potential=ground+f32(blade&15u)*.0625;
+                        let y_end=fma(stop,direction.y,lattice_view.eye.y);
+                        // Bound rounding in the original subtract/divide test.
+                        let guard=max(.00001,(abs(lattice_view.eye.y)+abs(stop*direction.y)+abs(potential))*1e-6);
+                        may_hit=potential>=y_end-guard;
+                    }
+                    if may_hit {
+                        if plant {
+                            let n=blade&15u;
+                            if heath {blade=min(4u,(n+1u)>>1u);}
+                            else if !sheltered && n>2u && flora_community(world,u32(lattice_view.origin.z))<=32 {blade=min(2u,(n+1u)>>2u);}
+                        }
+                        let height=ground+f32(blade&15u)*.0625;
+                        let y=fma(t,direction.y,lattice_view.eye.y);
+                        let top=(height-lattice_view.eye.y)/direction.y;
+                        if (direction.y<0. && top<stop) || (direction.y>=0. && y<height) {
+                            let top_hit=direction.y<0. && top>=t;
+                            let hit_face=select(face,0u,top_hit);
+                            var material=pure;
+                            if blade!=0u && (hit_face==0u || y>=ground) {
+                                material=select(5u,6u,(blade&16u)!=0u && (hit_face==0u || y>=height-.0625));
+                            } else if hit_face!=0u {
+                                if y<ground-.75 {material=3u;}
+                                else if y<ground-.0625 {material=u32((tags[lattice_material_corner(q,world,materials)]>>26u)&15);}
+                            }
+                            return LatticeHit(select(t,top,top_hit),hit_face,material,pure,0.);
+                        }
+                    }
+                }
+                if stop>=end {break;}
+                cell=lattice_increment(cell,sides,stop);
+                face=lattice_face_at(native,sides);
+                t=stop;
+            }
+        }
+        if end>=hi {return lattice_miss(-1.);}
+        cell=lattice_advance(native,edge,exits,end);
+        if any(cell>last) {return lattice_miss(-1.);}
+        face=lattice_face_at(native,exits);
+        t=end;
+    }
+    return lattice_miss(-2.);
+}
+// The bilinear numerator of the height difference fits a signed word
+// when every corner differs from the first by less than 32768 cells.
+fn lattice_patch_bed(heights: vec4i, coefficients: vec3i, local: vec2i, fits: bool) -> i32 {
+    if !fits { return lattice_interpolate(heights, local); }
+    let p = 2 * local + 1;
+    let linear = (coefficients.x * p.x + coefficients.y * p.y) * 256;
+    return heights.x + ((linear + coefficients.z * p.x * p.y) >> 16u);
+}
+fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:f32,entry:u32,patch_flags:i32,dry_only:bool) -> LatticeHit {
+    if (LATTICE_DRY_TUNING&DRY_PACKED_CLASS)!=0u && dry_only {
+        if (patch_flags&(WET_ROOF|(1<<30u)))!=0 {
+            return LatticeHit(-3.,0u,0u,0u,lo);
+        }
+        if LATTICE_DETAIL && (patch_flags&select(DRY_HOMOGENEOUS,DRY_UNIFORM_HABITAT,flora_active()))!=0 {
+            return lattice_dry_patch(direction,broad,tile_cell,lo,hi,entry,patch_flags);
+        }
+    }
+    let side=i32(lattice_view.config.x)+1;
+    let p=lattice_real_cell(broad,tile_cell);
+    let vertex_index=p.x+side*p.y;
+    let a=lattice_controls[vertex_index];
+    let b=lattice_controls[vertex_index+1];
+    let c=lattice_controls[vertex_index+side];
+    let d=lattice_controls[vertex_index+side+1];
+    let heights=lattice_control_heights(vec4i(a.x,b.x,c.x,d.x));
+    let tile=u32(a.x)>>24u;
+    let tags=vec4i(a.y,b.y,c.y,d.y);
+    let materials=vec4u((tags>>vec4u(22u))&vec4i(15));
+    let relief_weights=lattice_relief_weights(tags);
+    let max_weight=max(max(relief_weights.x,relief_weights.y),max(relief_weights.z,relief_weights.w));
     let subsurface=vec4u((tags>>vec4u(26u))&vec4i(15));
     let source_wet=((a.y|b.y|c.y|d.y)&(1i<<30u))!=0;
-    if dry_only && (source_wet || source_edited) {
+    let source_edited=(patch_flags&(1i<<30u))!=0;
+    if (LATTICE_DRY_TUNING&DRY_PACKED_CLASS)==0u && dry_only && (source_wet || source_edited) {
         // Earlier intervals have already been proved empty. Preserve enough
         // lead-in for the general traversal to recover the entry face.
         return LatticeHit(-3.,0u,0u,0u,lo);
     }
+    let cbits=(tags>>vec4u(15))&vec4i(127);
+    let wbits=tags&vec4i(255);
+    let all_cold=all(cbits>=vec4i(HEATH_COLD));
+    let all_warm=all(cbits<vec4i(HEATH_COLD));
+    let single_habitat=all_cold || (all_warm && (all(wbits>=vec4i(WOODLAND_LITTER)) || all(wbits<vec4i(WOODLAND_LITTER))));
+    if (LATTICE_DRY_TUNING&DRY_PACKED_CLASS)==0u && dry_only && LATTICE_DETAIL && all(materials==vec4u(materials.x)) &&
+       (!flora_active() || (materials.x!=1u && materials.x!=2u) || single_habitat) {return lattice_dry_patch(direction,broad,tile_cell,lo,hi,entry,patch_flags);}
     let wet=!dry_only && source_wet;
     let edited=!dry_only && source_edited;
     let relief=a.y<0;
-    let heads=heights+((tags<<vec4u(10u))>>vec4u(10u));
+    let heads=lattice_heads(tags,heights);
     let h=vec4f(heights)*.0625;
     let relative_origin=broad.origin+vec2f(broad.base-tile_cell);
     let mirror=clamp(fma(vec2f(lo),broad.velocity,relative_origin),vec2f(0.),vec2f(1.));
@@ -280,6 +679,9 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
     let y=fma(lo,direction.y,lattice_view.eye.y);
     let line=vec3f(y,direction.y*duration,0.);
     let dh=vec2f(broad.sign)*broad.velocity*duration;
+    let delta=heights-heights.x;
+    let fast_bed=all(abs(delta)<vec4i(32768));
+    let coef=vec3i(delta.y,delta.z,delta.w-delta.z-delta.y);
     let carrier=lattice_curve(h,uv,dh);
     let carrier_margin=lattice_margin(h);
     let head_heights=vec4f(heads)*.0625;
@@ -290,7 +692,14 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
         head_margin=lattice_margin(head_heights);
     }
     let detailed=LATTICE_DETAIL && relief;
-    let cover=flora_active() && any(materials==vec4u(1u));
+    let wet_controls=(tags&vec4i(1<<30))!=vec4i(0);
+    let ecology=select(tags,vec4i(0),wet_controls);
+    let cold_controls=(ecology>>vec4u(15u))&vec4i(127);
+    let woodland_controls=ecology&vec4i(255);
+    let cold_tile=any(cold_controls>=vec4i(HEATH_COLD));
+    let cover=flora_active() && (any(materials==vec4u(1u)) ||
+        (cold_tile && any(materials==vec4u(2u))));
+    let cover_cap=select(0,select(10,(patch_flags>>24u)&15,LATTICE_HABITAT_ROOFS),cover);
 
     var t=lo;
     var face=entry;
@@ -298,9 +707,9 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
     if edited {
         edits=lattice_find_edit(p.x+p.y*(side-1),1,lattice_edits[0].x);
     } else {
-        var margin=carrier_margin+select(0.,.1875,relief)+select(0.,FLORA_BAND,cover);
+        var margin=carrier_margin+select(0.,.1875,relief)+f32(cover_cap)*.0625;
         if detailed {
-            margin=carrier_margin+f32(flora_upper(lattice_detail_node(tile,vec2i(0),7u),cover))*.0625;
+            margin=carrier_margin+f32(lattice_detail_upper(lattice_detail_node(tile,vec2i(0),7u),cover_cap,max_weight))*.0625;
         }
         var crossing=lattice_root_hit(carrier+vec3f(margin,0.,0.),y,direction.y,duration);
         if wet {
@@ -308,13 +717,14 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
             if water>=0. && (crossing<0. || water<crossing) {crossing=water;}
         }
         if crossing<0. {return lattice_miss(-1.);}
+        if LATTICE_SCAN_PROOF {return LatticeHit(crossing,0u,0u,0u,0.);}
         t=max(lo,fma(crossing,duration,lo)-.003);
         if t>lo {face=0u;}
     }
-    let native=LatticeRay(broad.origin*f32(LATTICE_WIDTH),broad.base*LATTICE_WIDTH,broad.velocity*f32(LATTICE_WIDTH),
-                   broad.inverse/f32(LATTICE_WIDTH),broad.sign,broad.limit*LATTICE_WIDTH);
-    let first=tile_cell*LATTICE_WIDTH;
-    let last=first+LATTICE_WIDTH-1;
+    let native=LatticeRay(broad.origin*f32(LATTICE_WIDTH),(broad.base-tile_cell)*LATTICE_WIDTH,broad.velocity*f32(LATTICE_WIDTH),
+                   broad.inverse/f32(LATTICE_WIDTH),broad.sign,LATTICE_WIDTH);
+    let first=vec2i(0);
+    let last=vec2i(LATTICE_WIDTH-1);
     let base=p*LATTICE_WIDTH;
     var cell=clamp(lattice_cell_at(native,t),first,last);
     var last_block=vec2i(-1);
@@ -345,7 +755,7 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
                     let s=clamp(fma(vec2f(t),broad.velocity,relative_origin),vec2f(0.),vec2f(1.));
                     let q=select(1.-s,s,broad.sign>vec2i(0));
                     let dir=vec2f(broad.sign)*broad.velocity;
-                    let roof=lattice_relief_cap(lattice_real_cell(native,cell)+lattice_view.origin.xy);
+                    let roof=lattice_relief_cap(base+lattice_real_cell(native,cell)+lattice_view.origin.xy);
                     let curve=lattice_curve(h,q,dir*span);
                     let height=fma(t,direction.y,lattice_view.eye.y);
                     let crossing=lattice_root_hit(curve+vec3f(lattice_margin(h)+roof,0.,0.),height,direction.y,span);
@@ -366,9 +776,7 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
                 }
             }
         }
-        let local=lattice_real_cell(native,cell)-base;
-        let corner=u32(local.x>=LATTICE_WIDTH/2)+2u*u32(local.y>=LATTICE_WIDTH/2);
-        let grass_here=cover && materials[corner]==1u;
+        let local=lattice_real_cell(native,cell);
         let edge=((cell>>vec2u(level))+1)<<vec2u(level);
         let outgoing=lattice_crossings(native,edge);
         let end=max(t,min(hi,min(outgoing.x,outgoing.y)));
@@ -376,7 +784,7 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
             let a=clamp((t-lo)*inverse_duration,0.,1.);
             let b=clamp((end-lo)*inverse_duration,a,1.);
             let node=lattice_detail_node(tile,local,level);
-            let upper=carrier_margin+f32(flora_upper(node,grass_here))*.0625;
+            let upper=carrier_margin+f32(lattice_detail_upper(node,cover_cap,max_weight))*.0625;
             let ground_possible=lattice_interval_min(difference,a,b)<=upper;
             var water_possible=false;
             if wet {
@@ -385,12 +793,6 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
             if ground_possible || water_possible {
                 if LATTICE_LOCAL_LEAP && !wet && direction.y < .25 {
                     let at_entry=fma(fma(difference.z,a,difference.y),a,difference.x);
-                    // Below the entire block, the entry cell already owns
-                    // the first hit. Decode only that cell.
-                    if grass_here && at_entry <= f32(i32(node)>>24u)*.0625-carrier_margin-.002 {
-                        level=0u;
-                        continue;
-                    }
                     // The quadratic's fastest descent on this subinterval
                     // bounds how far the ray can move before reaching its roof.
                     let gap=at_entry-upper;
@@ -419,64 +821,108 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
                 if hit.t>=0. {return hit;}
             } else {
                 let world=base+local+lattice_view.origin.xy;
-                var ground=0.;
-                var height=0.;
-                var water=0.;
-                var grass_code=0u;
-                if LATTICE_DETAIL {
-                    let base=lattice_interpolate(heights,local);
-                    var bed=base;
-                    if relief || grass_here {
-                        let sample=lattice_detail_node(tile,local,0u);
-                        if relief {bed+=(i32(sample)<<24u)>>24u;}
-                        if grass_here {grass_code=sample>>24u;}
+                var known_base=0;
+                var known_bed=0;
+                var known_sample=0u;
+                var possible=true;
+                if LATTICE_DETAIL && dry_only {
+                    known_base=lattice_patch_bed(heights,coef,local,fast_bed);
+                    known_bed=known_base;
+                    if relief || cover {
+                        known_sample=lattice_detail_node(tile,local,0u);
+                        if relief {known_bed+=lattice_relief_scale((i32(known_sample)<<24u)>>24u,lattice_small(relief_weights,local));}
                     }
-                    if wet {
-                        let head=lattice_interpolate(heads,local);
-                        if head>base {bed=min(bed,head-1);}
-                        water=f32(max(0,head-bed))*.0625;
-                    }
-                    ground=f32(bed)*.0625;
-                    height=ground+water;
-                } else {
-                    ground=lattice_exact_height(heights,local,world,y,min(y,end_y),relief);
-                    height=ground;
-                    if wet {
-                        ground=lattice_exact_height(heights,local,world,INF,-INF,relief);
-                        height=max(ground,f32(lattice_interpolate(heads,local))*.0625);
-                        water=height-ground;
-                    }
+                    // Material, habitat and community can only shorten the
+                    // taller of the two raw cover heights. Test that ceiling
+                    // with the same endpoint convention as the final hit.
+                    let max_blade=select(0u,max((known_sample>>16u)&15u,known_sample>>24u&15u),cover);
+                    let roof=f32(known_bed)*.0625+f32(max_blade)*.0625;
+                    if direction.y<0. {possible=((roof-lattice_view.eye.y)/direction.y)<end;}
+                    else {possible=y<roof;}
                 }
-                let bed=materials[corner];
-                if water>0. {grass_code=0u;}
-                height+=f32(grass_code&7u)*.0625;
-                var distance=-1.;
-                var hit_face=face;
-                if direction.y<0. {
-                    let crossing=(height-lattice_view.eye.y)/direction.y;
-                    if crossing<end {
-                        distance=max(t,crossing);
-                        hit_face=select(0u,face,crossing<t);
+                if possible {
+                    let corner=lattice_material_corner(local,world,materials);
+                    let heath=cover && cold_tile && lattice_small(cold_controls,local)>=HEATH_COLD;
+                    let grass_here=cover && (materials[corner]==1u || (heath && materials[corner]==2u));
+                    var ground=0.;
+                    var height=0.;
+                    var water=0.;
+                    var grass_code=0u;
+                    if LATTICE_DETAIL {
+                        var base=known_base;
+                        if !dry_only {base=lattice_patch_bed(heights,coef,local,fast_bed);}
+                        var bed=base;
+                        if relief || grass_here {
+                            var sample=known_sample;
+                            if !dry_only {sample=lattice_detail_node(tile,local,0u);}
+                            if dry_only {bed=known_bed;}
+                            else if relief {bed+=lattice_relief_scale((i32(sample)<<24u)>>24u,lattice_small(relief_weights,local));}
+                            if grass_here {
+                                let sheltered=heath || (any(woodland_controls>=vec4i(WOODLAND_LITTER)) &&
+                                    lattice_small(woodland_controls,local)>=WOODLAND_LITTER);
+                                grass_code=select(sample>>24u,(sample>>16u)&255u,sheltered);
+                                let blade_height=grass_code&15u;
+                                if heath {
+                                    grass_code=min(4u,(blade_height+1u)>>1u);
+                                } else if !sheltered && blade_height>2u
+                                    && min(y,end_y)<=f32(bed+i32(blade_height))*.0625 {
+                                    var wet_margin=0;
+                                    if wet {
+                                        wet_margin=lattice_small(select(vec4i(0),vec4i(255),wet_controls),local);
+                                    }
+                                    if wet_margin<FLORA_WET_MARGIN && flora_community(world,u32(lattice_view.origin.z))<=32 {
+                                        grass_code=min(2u,(blade_height+1u)>>2u);
+                                    }
+                                }
+                            }
+                        }
+                        if wet {
+                            let head=lattice_interpolate(heads,local);
+                            if head>base {bed=min(bed,head-1);}
+                            water=f32(max(0,head-bed))*.0625;
+                        }
+                        ground=f32(bed)*.0625;
+                        height=ground+water;
+                    } else {
+                        ground=lattice_exact_height(heights,local,world,y,min(y,end_y),relief);
+                        height=ground;
+                        if wet {
+                            ground=lattice_exact_height(heights,local,world,INF,-INF,relief);
+                            height=max(ground,f32(lattice_interpolate(heads,local))*.0625);
+                            water=height-ground;
+                        }
                     }
-                } else if y<height {
-                    distance=t;
-                }
-                if distance>=0. {
-                    if grass_code!=0u && (hit_face==0u || y>=ground) {
-                        let bloom=(grass_code&8u)!=0u && (hit_face==0u || y>=height-.0625);
-                        return LatticeHit(distance,hit_face,select(5u,6u,bloom),bed,0.);
+                    let bed=materials[corner];
+                    if water>0. {grass_code=0u;}
+                    height+=f32(grass_code&15u)*.0625;
+                    var distance=-1.;
+                    var hit_face=face;
+                    if direction.y<0. {
+                        let crossing=(height-lattice_view.eye.y)/direction.y;
+                        if crossing<end {
+                            distance=max(t,crossing);
+                            hit_face=select(0u,face,crossing<t);
+                        }
+                    } else if y<height {
+                        distance=t;
                     }
-                    var material=bed;
-                    if water>0. && (hit_face==0u || y>=height-water) {
-                        material=7u;
-                    } else if hit_face!=0u {
-                        var actual=ground;
-                        if !LATTICE_DETAIL && !wet {actual=lattice_exact_height(heights,local,world,INF,-INF,relief);}
-                        if y<actual-.75 {material=3u;}
-                        else if y<actual-.0625 {material=subsurface[corner];}
+                    if distance>=0. {
+                        if grass_code!=0u && (hit_face==0u || y>=ground) {
+                            let bloom=(grass_code&16u)!=0u && (hit_face==0u || y>=height-.0625);
+                            return LatticeHit(distance,hit_face,select(5u,6u,bloom),bed,0.);
+                        }
+                        var material=bed;
+                        if water>0. && (hit_face==0u || y>=height-water) {
+                            material=7u;
+                        } else if hit_face!=0u {
+                            var actual=ground;
+                            if !LATTICE_DETAIL && !wet {actual=lattice_exact_height(heights,local,world,INF,-INF,relief);}
+                            if y<actual-.75 {material=3u;}
+                            else if y<actual-.0625 {material=subsurface[corner];}
+                        }
+                        let depth=select(water,max(0.,y-(height-water)),hit_face!=0u);
+                        return LatticeHit(distance,hit_face,material,bed,depth);
                     }
-                    let depth=select(water,max(0.,y-(height-water)),hit_face!=0u);
-                    return LatticeHit(distance,hit_face,material,bed,depth);
                 }
             }
         }
@@ -488,7 +934,10 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
             let changed=u32((next.x^cell.x)|(next.y^cell.y));
             if changed==0u {return lattice_miss(-2.);}
             let sibling=firstLeadingBit(changed);
-            level=min(highest,((sibling+step-1u)/step)*step);
+            // The next dry cell may restart below its common ancestor.
+            // Its global DDA coordinates still visit every crossed native cell.
+            let rounding = select(step - 1u, 0u, dry_only);
+            level = min(highest, ((sibling + rounding) / step) * step);
         }
         face=lattice_face_at(native,outgoing);
         t=end;
@@ -497,9 +946,34 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
     return lattice_miss(-2.);
 }
 
-fn lattice_trace(direction:vec3f, start: f32, far: f32, dry_only:bool) -> LatticeHit {
+override LATTICE_BROAD_ONLY:bool=false;
+override LATTICE_BROAD_RESUME:bool=false;
+// The scan and refinement use the same hit buffer, so no additional
+// full-resolution allocation is needed. A positive intermediate word stores
+// the exact entry distance and a packed native-window address and face.
+var<private> lattice_broad_state:vec2u;
+
+override LATTICE_SCAN_PATCHES:bool=false;
+override LATTICE_SCAN_PROOF:bool=false;
+override LATTICE_LONG_SCAN_RESUME:bool=false;
+override LATTICE_CONTINUE_PATCHES:bool=false;
+var<private> lattice_patch_records:array<vec2u,2>;
+var<private> lattice_patch_count:u32;
+const LATTICE_PATCH_MARKER=0x80000000u;
+// The original visibility distances fit inside this consecutive span of
+// float bit patterns. Its offset takes 28 bits, leaving one extra counter
+// bit and a reserved tag. There is no distance rounding.
+const LATTICE_LONG_TAG=0xe0000000u;
+const LATTICE_DISTANCE_BASE=0x3c000000u;
+const LATTICE_DISTANCE_MASK=0x0fffffffu;
+// Keep the tagged word finite and negative for the candidate pass.
+const LATTICE_DISTANCE_LIMIT=0x0f800000u;
+var<private> lattice_long_scan_record:vec2u;
+var<private> lattice_long_resume:bool;
+var<private> lattice_resume_iteration_high:u32;
+
+fn lattice_broad_ray(direction:vec3f)->LatticeRay {
     let side=i32(lattice_view.config.x);
-    let root=lattice_view.config.y;
     let sign=select(vec2i(-1),vec2i(1),direction.xz>=vec2f(0.));
     let speed=abs(direction.xz)*(16./f32(LATTICE_WIDTH));
     // Subtract integer grid addresses before converting to f32. A window
@@ -509,14 +983,40 @@ fn lattice_trace(direction:vec3f, start: f32, far: f32, dry_only:bool) -> Lattic
     let fraction=(vec2f(lattice_view.eye_cell.xy%LATTICE_WIDTH)+lattice_view.eye_fraction.xy)/f32(LATTICE_WIDTH);
     let base=select(vec2i(side)-tile,tile,sign>vec2i(0));
     let origin=vec2f(sign)*fraction;
-    let ray=LatticeRay(origin,base,speed,select(1./speed,vec2f(INF),speed==vec2f(0.)),sign,side);
+    return LatticeRay(origin,base,speed,select(1./speed,vec2f(INF),speed==vec2f(0.)),sign,side);
+}
+
+fn lattice_trace(direction:vec3f,start:f32,far:f32,dry_only:bool)->LatticeHit {
+    let ray=lattice_broad_ray(direction);
+    let sign=ray.sign;
+    let side=ray.limit;
+    let root=lattice_view.config.y;
     var t=max(.025,start);
     if t>=far {return lattice_miss(-1.);}
     var leaf=clamp(lattice_cell_at(ray,t),vec2i(0),vec2i(side-1));
-    var mip=root;
+    var mip=4u;
     var entry=0u;
     let descending=direction.y<0.;
-    for (var i=0u;i<8192u;i+=1u) {
+    var initial_iteration=0u;
+    if LATTICE_BROAD_RESUME && bitcast<f32>(lattice_broad_state.x)>=0. {
+        let packed=lattice_broad_state.y;
+        t=bitcast<f32>(lattice_broad_state.x);
+        leaf=vec2i(i32(packed&2047u),i32((packed>>11u)&2047u));
+        mip=0u;
+        entry=(packed>>22u)&7u;
+        initial_iteration=(packed>>25u)|lattice_resume_iteration_high;
+    }
+    if LATTICE_RESUME {
+        initial_iteration=lattice_continuation.outer_iteration;
+        t=lattice_continuation.tile_start;
+        leaf=lattice_continuation.tile;
+        mip=0u;
+        entry=lattice_continuation.tile_face;
+        lattice_resume_patch=true;
+    }
+    let skip_tested_patch=LATTICE_CONTINUE_PATCHES && !lattice_long_resume
+        && bitcast<f32>(lattice_broad_state.x)>=0.;
+    for (var i=initial_iteration;i<8192u;i+=1u) {
         let edge=((leaf>>vec2u(mip))+1)<<vec2u(mip);
         let outgoing=lattice_crossings(ray,edge);
         let end=max(t,min(far,min(outgoing.x,outgoing.y)));
@@ -527,8 +1027,48 @@ fn lattice_trace(direction:vec3f, start: f32, far: f32, dry_only:bool) -> Lattic
         let roof=f32(select(packed,(packed<<8u)>>8u,mip==0u))*.0625+.003;
         if end>t && fma(select(t,end,descending),direction.y,lattice_view.eye.y)<=roof {
             if mip==0u {
-                let hit=lattice_patch_hit(direction,ray,leaf,t,end,entry,(packed&(1i<<30u))!=0i,dry_only);
-                if hit.t!=-1. {return hit;}
+                if LATTICE_BROAD_ONLY {
+                    // Longer sweeps retain the original iteration budget by
+                    // restarting from the original prefix in the second pass.
+                    if i>=128u {return lattice_miss(-5.);}
+                    return LatticeHit(t,entry,u32(leaf.x),u32(leaf.y),f32(i));
+                }
+                if LATTICE_SCAN_PATCHES {
+                    // Save the same grid state and iteration counter that
+                    // the complete traversal would have used at this leaf.
+                    // The same root test used by the native solver can
+                    // discard an empty patch before it consumes a candidate.
+                    // Water and edited columns keep their usual repair path.
+                    let empty=LATTICE_SCAN_PROOF && (packed&(WET_ROOF|(1<<30u)))==0 &&
+                        lattice_patch_hit(direction,ray,leaf,t,end,entry,packed,dry_only).t== -1.;
+                    if !empty {
+                        let state=u32(leaf.x)|(u32(leaf.y)<<11u)|(entry<<22u)|(i<<25u);
+                        if i>=64u {
+                            let offset=bitcast<u32>(t)-LATTICE_DISTANCE_BASE;
+                            if LATTICE_SCAN_PROOF && lattice_patch_count==0u && i<256u && offset<LATTICE_DISTANCE_LIMIT {
+                                // Everything before this patch was proved clear.
+                                // Preserve its exact distance and full counter.
+                                lattice_long_scan_record=vec2u(LATTICE_LONG_TAG|((i>>7u)<<28u)|offset,state);
+                            }
+                            return lattice_miss(-5.);
+                        }
+                        lattice_patch_records[lattice_patch_count]=vec2u(bitcast<u32>(t),state);
+                        lattice_patch_count+=1u;
+                        if lattice_patch_count==2u {return lattice_miss(-1.);}
+                    }
+                } else if !skip_tested_patch || i!=initial_iteration {
+                    let hit=lattice_patch_hit(direction,ray,leaf,t,end,entry,packed,dry_only);
+                    if LATTICE_RESUME {
+                        lattice_resume_patch=false;
+                    }
+                    if LATTICE_QUEUE_BUDGET!=0u && hit.t==LATTICE_PENDING {
+                        lattice_continuation.outer_iteration=i;
+                        lattice_continuation.tile_start=t;
+                        lattice_continuation.tile=leaf;
+                        lattice_continuation.tile_face=entry;
+                    }
+                    if hit.t!=-1. {return hit;}
+                }
             } else {
                 let low=edge-(1i<<mip);
                 mip-=min(mip,2u);
@@ -566,20 +1106,74 @@ fn lattice_prefix(pixel:vec2u) -> f32 {
 }
 
 fn lattice_compute_fits() -> bool {
-    return view.size.x*view.size.y<=LATTICE_COMPUTE_MAX_PIXELS;
+    return view.size.x*view.size.y<=u32(lattice_view.eye_fraction.z);
+}
+
+// For a moving cockpit, the opaque airframe is rasterized before traversal.
+@group(0) @binding(54) var airframe_depth:texture_depth_2d;
+
+@compute @workgroup_size(8,8)
+fn lattice_copy_airframe(@builtin(global_invocation_id) id:vec3u) {
+    let size=textureDimensions(airframe_depth);
+    if all(id.xy<size) {
+        lattice_write_hits[id.y*size.x+id.x]=vec2u(bitcast<u32>(textureLoad(airframe_depth,vec2i(id.xy),0)),0u);
+    }
+}
+
+fn lattice_trace_limit(pixel:vec2u,scale:f32)->f32 {
+    if !LATTICE_AIRFRAME {return view.eye.w;}
+    let prior=bitcast<f32>(lattice_write_hits[pixel.y*view.size.x+pixel.x].x);
+    if prior>=1. {return view.eye.w;}
+    let padded=min(1.,bitcast<f32>(bitcast<u32>(prior)+8u));
+    let metres=NEAR*view.eye.w/max(NEAR,view.eye.w-padded*(view.eye.w-NEAR));
+    return min(view.eye.w,(metres*1.0001+.01)*scale);
+}
+
+fn lattice_store_primary(pixel:vec2u,hit:LatticeHit,limit:f32) {
+    var result=lattice_encode_hit(hit);
+    if LATTICE_AIRFRAME && hit.t== -1. && limit<view.eye.w {
+        // Negative terrain distance. Plants can still use the opaque blocker.
+        result=vec2u(bitcast<u32>(-4.),bitcast<u32>(limit));
+    }
+    lattice_write_hits[pixel.y*view.size.x+pixel.x]=result;
 }
 
 @compute @workgroup_size(LATTICE_DETAIL_TILE_X,LATTICE_GROUP_THREADS/LATTICE_DETAIL_TILE_X)
 fn lattice_visibility(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=view.size.xy) {return;}
+    let idx=id.y*view.size.x+id.x;
+    if LATTICE_BROAD_RESUME {
+        lattice_broad_state=lattice_write_hits[idx];
+        let previous=bitcast<f32>(lattice_broad_state.x);
+        if LATTICE_CONTINUE_PATCHES {
+            if previous>=0. {return;}
+            if LATTICE_LONG_SCAN_RESUME && (lattice_broad_state.x&LATTICE_LONG_TAG)==LATTICE_LONG_TAG {
+                lattice_long_resume=true;
+                lattice_resume_iteration_high=((lattice_broad_state.x>>28u)&1u)<<7u;
+                lattice_broad_state.x=LATTICE_DISTANCE_BASE+(lattice_broad_state.x&LATTICE_DISTANCE_MASK);
+            } else if (lattice_broad_state.y&LATTICE_PATCH_MARKER)!=0u {
+                lattice_broad_state &= vec2u(~LATTICE_PATCH_MARKER);
+            } else if previous!= -5. {
+                // This pixel has a complete result, including the pending
+                // wet/edit marker consumed by the normal repair pass.
+                return;
+            }
+        } else if previous== -1. || previous== -2. {return;}
+    }
     let ray=screen_ray(id.xy);
     let scale=length(ray);
     var start=NEAR;
     if LATTICE_BEAMS && all(view.size.xy<=vec2u(LATTICE_BEAM_MAX_EXTENT)) {
         start=max(start,lattice_prefix(id.xy));
     }
-    let hit=lattice_trace(ray/scale,start*scale,view.eye.w,LATTICE_SPLIT);
-    lattice_write_hits[id.y*view.size.x+id.x]=lattice_encode_hit(hit);
+    let limit=lattice_trace_limit(id.xy,scale);
+    let hit=lattice_trace(ray/scale,start*scale,limit,LATTICE_SPLIT);
+    if LATTICE_BROAD_ONLY && hit.t>=0. {
+        let packed=hit.material | (hit.bed<<11u) | (hit.face<<22u) | (u32(hit.water_depth)<<25u);
+        lattice_write_hits[idx]=vec2u(bitcast<u32>(hit.t),packed);
+    } else {
+        lattice_store_primary(id.xy,hit,limit);
+    }
 }
 
 fn lattice_encode_hit(hit:LatticeHit)->vec2u {
@@ -601,28 +1195,54 @@ fn lattice_resolve(@builtin(global_invocation_id) id:vec3u) {
     lattice_write_hits[pixel]=lattice_encode_hit(hit);
 }
 
-// Project one pixel onto the local terrain plane. At grazing incidence a
-// pixel covers a long strip of terrain even when the hit is close by.
+// Use the area of the projected pixel. A grazing view stretches one
+// axis of the footprint, so its longest axis is a poor filter width.
 fn lattice_pixel_span(direction:vec3f, depth:f32, normal:vec3f) -> f32 {
-    let dx=2.*view.right.xyz/f32(view.size.x);
-    let dy=2.*view.up.xyz/f32(view.size.y);
-    let denominator=dot(normal,direction);
-    if abs(denominator)<1e-6 {return depth*2.;}
-    let tx=depth*(dx-direction*dot(normal,dx)/denominator);
-    let ty=depth*(dy-direction*dot(normal,dy)/denominator);
-    return max(length(tx.xz),length(ty.xz));
+    let inverse_length=inverseSqrt(max(1e-8,dot(direction,direction)));
+    let incidence=max(.11,abs(dot(normal,direction))*inverse_length);
+    return depth*view.up.w/incidence;
+}
+
+fn lattice_lighting_gradient(column:vec2i,uv:vec2f,h:vec4f,width:i32) -> vec2f {
+    let index=column.x+width*column.y;
+    var gradient=vec2f(mix(h.y-h.x,h.w-h.z,uv.y),mix(h.z-h.x,h.w-h.y,uv.x));
+    // Bilinear heights join at control edges, but their derivatives do
+    // not. Blend the one-sided derivatives to the same edge tangent.
+    let right=uv.x>.5;
+    let south=uv.y>.5;
+    if abs(uv.x-.5)>.25 && select(column.x>0,column.x<width-2,right) {
+        let neighbor=index+select(-1,2,right);
+        let side=vec2f(lattice_control_heights(vec4i(
+            lattice_controls[neighbor].x,lattice_controls[neighbor+width].x,0,0)).xy)*.0625;
+        let border=select(h.xz,h.yw,right);
+        let adjoining=select(border-side,side-border,right);
+        gradient.x=mix(.5*(gradient.x+mix(adjoining.x,adjoining.y,uv.y)),gradient.x,
+            smoothstep(0.,.25,min(uv.x,1.-uv.x)));
+    }
+    if abs(uv.y-.5)>.25 && select(column.y>0,column.y<width-2,south) {
+        let neighbor=index+select(-width,2*width,south);
+        let side=vec2f(lattice_control_heights(vec4i(
+            lattice_controls[neighbor].x,lattice_controls[neighbor+1].x,0,0)).xy)*.0625;
+        let border=select(h.xy,h.zw,south);
+        let adjoining=select(border-side,side-border,south);
+        gradient.y=mix(.5*(gradient.y+mix(adjoining.x,adjoining.y,uv.x)),gradient.y,
+            smoothstep(0.,.25,min(uv.y,1.-uv.y)));
+    }
+    return gradient*.125;
 }
 
 fn lattice_detail_average(sample:vec2i, level:u32, owner:vec2i, control:vec2i) -> f32 {
     let side=LATTICE_WIDTH>>level;
-    let tile=sample/side;
+    let last=i32(lattice_view.config.x)*side-1;
+    let clamped=clamp(sample,vec2i(0),vec2i(last));
+    let tile=clamped/side;
     var sample_control=control;
     if any(tile!=owner) {
         let width=i32(lattice_view.config.x)+1;
         sample_control=lattice_controls[tile.y*width+tile.x];
     }
     if sample_control.y>=0 {return 0.;}
-    let node=lattice_detail_node(u32(sample_control.x)>>24u,(sample%side)<<vec2u(level),level);
+    let node=lattice_detail_node(u32(sample_control.x)>>24u,(clamped%side)<<vec2u(level),level);
     return f32((i32(node)<<16u)>>24u);
 }
 
@@ -631,27 +1251,65 @@ fn lattice_detail_normal_gradient(position:vec2f,level:u32,owner:vec2i,control:v
     let q=position*(16./stride)-.5;
     let i=vec2i(floor(q));
     let uv=fract(q);
+    let dx=vec2i(1,0);
+    let dz=vec2i(0,1);
     let a=lattice_detail_average(i,level,owner,control);
-    let b=lattice_detail_average(i+vec2i(1,0),level,owner,control);
-    let c=lattice_detail_average(i+vec2i(0,1),level,owner,control);
+    let b=lattice_detail_average(i+dx,level,owner,control);
+    let c=lattice_detail_average(i+dz,level,owner,control);
     let d=lattice_detail_average(i+1,level,owner,control);
-    return vec2f(mix(b-a,d-c,uv.y),mix(c-a,d-b,uv.x))/stride;
+    var gradient=vec2f(mix(b-a,d-c,uv.y),mix(c-a,d-b,uv.x));
+    if abs(uv.x-.5)>.25 {
+        let right=uv.x>.5;
+        let base=i+dx*select(-1,2,right);
+        let side=vec2f(lattice_detail_average(base,level,owner,control),
+                       lattice_detail_average(base+dz,level,owner,control));
+        let border=select(vec2f(a,c),vec2f(b,d),right);
+        let adjoining=select(border-side,side-border,right);
+        gradient.x=mix(.5*(gradient.x+mix(adjoining.x,adjoining.y,uv.y)),gradient.x,
+            smoothstep(0.,.25,min(uv.x,1.-uv.x)));
+    }
+    if abs(uv.y-.5)>.25 {
+        let south=uv.y>.5;
+        let base=i+dz*select(-1,2,south);
+        let side=vec2f(lattice_detail_average(base,level,owner,control),
+                       lattice_detail_average(base+dx,level,owner,control));
+        let border=select(vec2f(a,b),vec2f(c,d),south);
+        let adjoining=select(border-side,side-border,south);
+        gradient.y=mix(.5*(gradient.y+mix(adjoining.x,adjoining.y,uv.x)),gradient.y,
+            smoothstep(0.,.25,min(uv.y,1.-uv.y)));
+    }
+    return gradient/stride;
 }
 
-fn lattice_screen_gradient(position:vec2f,footprint:f32,owner:vec2i,control:vec2i) -> vec2f {
-    let level=clamp(log2(max(1.,footprint*16.)),0.,7.);
-    let a=u32(floor(level));
-    let b=min(7u,a+1u);
-    let slope=lattice_detail_normal_gradient(position,a,owner,control);
-    if a==b {return slope*min(1.,8./max(footprint,.0625));}
-    return mix(slope,lattice_detail_normal_gradient(position,b,owner,control),fract(level));
+fn lattice_daylight(normal:vec3f,visibility:f32,openness:f32) -> vec3f {
+    if native_view.sun.w<.5 {return rolling_light_irradiance(normal,visibility,openness);}
+    return native_outdoor_light(normal,native_view.sun.xyz,native_view.sky.x,visibility,openness,native_view.tints.xy);
+}
+
+fn lattice_detail_light(slope:vec3f,face:vec3f,footprint:f32,visibility:f32,openness:f32) -> vec3f {
+    let base=lattice_daylight(slope,visibility,openness);
+    let face_light=lattice_daylight(face,visibility,openness);
+    // Retain the same face cues at every camera position. Pixel coverage
+    // contributes only a small extra contrast when a face is legible.
+    let contrast=clamp((face_light-base)/max(base,vec3f(.001)),vec3f(-1.),vec3f(1.));
+    let strength=.27*(1.-smoothstep(.042,.185,footprint));
+    return base*(1.+contrast*strength);
+}
+
+// Texture is attached to the integer voxel, including on its side faces.
+// Convert the horizontal offset before adding the window's world origin.
+fn lattice_material_cell(relative:vec3f,face:vec3f) -> vec3i {
+    let offset=fma(relative.xz,vec2f(16.),lattice_view.eye_fraction.xy)-face.xz*.016;
+    let xz=lattice_view.origin.xy+lattice_view.eye_cell.xy+vec2i(floor(offset));
+    let y=i32(floor(fma(relative.y,16.,lattice_view.eye.y*16.)-face.y*.016));
+    return vec3i(xz.x,y,xz.y);
 }
 
 fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:bool) -> vec4f {
     let scale=length(direction);
     let ray=direction/scale;
     var hit=lattice_miss(-1.);
-    if center_sample && LATTICE_COMPUTE && lattice_compute_fits() {
+    if LATTICE_COMPUTE_ONLY || (center_sample && LATTICE_COMPUTE && lattice_compute_fits()) {
         let stored=lattice_read_hits[pixel.y*view.size.x+pixel.x];
         let t=bitcast<f32>(stored.x);
         if t>far*scale {return vec4f(0.,0.,0.,-1.);}
@@ -671,92 +1329,233 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
     let relative=ray*hit.t;
     let p=view.eye.xyz+relative;
     let face=rolling_normal(i32(hit.face&7u));
+    let voxel=lattice_material_cell(relative,face);
+    let material_center=(vec3f(voxel)+.5)*.0625;
+    let local_cell=voxel.xz-lattice_view.origin.xy;
+    let material_relative=(vec2f(local_cell-lattice_view.eye_cell.xy)+.5-lattice_view.eye_fraction.xy)*.0625;
+    let center=vec3f(material_relative.x,material_center.y-lattice_view.eye.y,material_relative.y);
+    let center_depth=max(NEAR,dot(center,view.forward.xyz));
     if hit.material==7u && (native_view.source.w&4u)==0u {
         // Liquid keeps the exact stepped silhouette. Shading uses a rippled
         // fluid surface, avoiding dark bands at every quantized river level.
-        let normal=rolling_water_normal(relative,vec3f(0.,1.,0.),ray,hit.t);
-        let bed=native_view.palette[hit.bed].rgb;
-        return vec4f(rolling_water(ray,normal,rolling_bed_transmission(ray,normal,bed,hit.water_depth)),distance);
-    }
-    if flora_active() && (native_view.source.w&4u)==0u &&
-            (hit.material==1u || hit.material==5u || hit.material==6u) {
-        // At small projected coverage, filter leaf and ground normals toward
-        // the same supporting slope. Visibility and depth remain native.
-        let tile_position=(lattice_view.eye.xz+relative.xz)*.125;
-        let tile_cell=vec2i(floor(tile_position));
-        let uv=fract(tile_position);
-        let pitch=i32(lattice_view.config.x)+1;
-        let index=tile_cell.x+tile_cell.y*pitch;
-        let h=vec4f(lattice_control_heights(vec4i(
-            lattice_controls[index].x,lattice_controls[index+1].x,
-            lattice_controls[index+pitch].x,lattice_controls[index+pitch+1].x
-        )))*.0625;
-        let bend=h.w-h.z-h.y+h.x;
-        let slope=normalize(vec3f(-(h.y-h.x+bend*uv.y)*.125,1.,-(h.z-h.x+bend*uv.x)*.125));
-        let spread=hit.t*view.up.w/max(.045,-dot(ray,slope));
-        let support=min(1.,.0625/max(spread,.0001));
-        let normal=normalize(mix(slope,normalize(mix(face,vec3f(0.,1.,0.),.35)),support));
-        let base=vec3f(.118,.231,.058);
-        let near_color=select(vec3f(.135,.243,.075),vec3f(.097,.213,.045),hit.material==5u);
-        let blade=select(near_color,vec3f(.75,.56,.37),hit.material==6u);
-        let varies=.83+.32*pigment_noise(p.xz/47.,0x18a49375u);
-        let irradiance=broad_irradiance(p);
-        let sunlight=irradiance.x*aircraft_sun_visibility(relative)*formation_sun_visibility(relative);
-        return vec4f(mix(base,blade,support)*varies*rolling_light_irradiance(normal,sunlight,irradiance.y),distance);
+        let normal=rolling_water_normal(center,vec3f(0.,1.,0.),ray,hit.t);
+        let bed=native_view.palette[water_bed_material(hit.bed)].rgb;
+        let below=rolling_bed_transmission(ray,normal,bed,hit.water_depth,center,hit.t);
+        return vec4f(rolling_water(ray,normal,below),distance);
     }
     var slope=face;
-    var detail_footprint=.0625;
+    var detail_footprint=select(0.,.0625,NATIVE_SHADING_FILTER);
     var pigment=native_view.palette[hit.material].rgb;
+    var climate=vec2f(0.);
+    var woodland=0.;
+    var bank=0.;
+    var snow_cover=0.;
     let edited=(hit.face&8u)!=0u;
     if !edited {
-        let position_m=lattice_view.eye.xz+relative.xz;
+        let position_m=(vec2f(local_cell)+.5)*.0625;
         let tile=position_m*.125;
-        let column=vec2i(floor(tile));
-        let position=fract(tile);
         let side=i32(lattice_view.config.x)+1;
+        let column=clamp(vec2i(floor(tile)),vec2i(0),vec2i(side-2));
+        let position=clamp(tile-vec2f(column),vec2f(0.),vec2f(1.));
         let index=column.x+column.y*side;
         let a=lattice_controls[index];
         let b=lattice_controls[index+1];
         let c=lattice_controls[index+side];
         let d=lattice_controls[index+side+1];
         let h=vec4f(lattice_control_heights(vec4i(a.x,b.x,c.x,d.x)))*.0625;
-        let mixed=h.w-h.z-h.y+h.x;
-        let gradient=vec2f(h.y-h.x+mixed*position.y,h.z-h.x+mixed*position.x)*.125;
-        slope=normalize(vec3f(-gradient.x,1.,-gradient.y));
+        var gradient=lattice_lighting_gradient(column,position,h,side);
         if LATTICE_DETAIL {
-            detail_footprint=lattice_pixel_span(direction,distance,slope)*select(.5,1.,center_sample);
-            let relief=lattice_screen_gradient(position_m,detail_footprint,column,a);
-            let combined=gradient+relief;
-            slope=normalize(vec3f(-combined.x,1.,-combined.y));
+            let carrier=normalize(vec3f(-gradient.x,1.,-gradient.y));
+            if NATIVE_SHADING_FILTER {
+                detail_footprint=lattice_pixel_span(center,center_depth,carrier)
+                    *select(.5,1.,center_sample);
+            }
+            let passband=1.-smoothstep(.24,1.45,detail_footprint);
+            if passband>0. {
+                let tags=vec4i(a.y,b.y,c.y,d.y);
+                let cell=clamp(vec2i(position*128.),vec2i(0),vec2i(127));
+                let weight=f32(lattice_small(lattice_relief_weights(tags),cell))/64.;
+                gradient+=weight*passband*lattice_detail_normal_gradient(position_m,3u,column,a);
+            }
         }
+        slope=normalize(vec3f(-gradient.x,1.,-gradient.y));
         let materials=vec4u((vec4i(a.y,b.y,c.y,d.y)>>vec4u(22u))&vec4i(15));
         pigment=mix(mix(native_view.palette[materials.x].rgb,native_view.palette[materials.y].rgb,position.x),
                     mix(native_view.palette[materials.z].rgb,native_view.palette[materials.w].rgb,position.x),position.y);
+        if LATTICE_DETAIL {
+            let tags=vec4i(a.y,b.y,c.y,d.y);
+            let dry=(tags&vec4i(1<<30))==vec4i(0);
+            let warmth=f32(1.)/127.;
+            let arid=vec4f(select(vec4i(0),(tags>>vec4u(8u))&vec4i(127),dry));
+            let cold=vec4f(select(vec4i(0),(tags>>vec4u(15u))&vec4i(127),dry));
+            let weights=vec4f((1.-position.x)*(1.-position.y),position.x*(1.-position.y),
+                (1.-position.x)*position.y,position.x*position.y);
+            // Wet controls store water data in the climate bits. Renormalize
+            // over the dry samples so a pond does not tint its bank green.
+            let land_weight=dot(vec4f(select(vec4i(0),vec4i(1),dry)),weights);
+            climate=vec2f(dot(arid,weights),dot(cold,weights))*warmth/max(.20,land_weight);
+            woodland=dot(vec4f(select(vec4i(0),tags&vec4i(255),dry)),weights)/255.;
+            bank=1.-land_weight;
+            snow_cover=dot(vec4f(select(vec4i(0),vec4i(1),materials==vec4u(9u))),weights);
+        }
     }
-    var visibility_fraction=rolling_voxel_resolution(relative,ray,slope);
-    if LATTICE_DETAIL {visibility_fraction=min(1.,.0625/max(detail_footprint,.0001));}
-    let resolved=select(visibility_fraction,1.,edited);
-    let normal=normalize(mix(slope,face,resolved));
+    var resolved=1.;
+    var blend_normal=face;
+    if !LATTICE_DETAIL {
+        resolved=select(rolling_voxel_resolution(relative,ray,slope),1.,edited);
+        blend_normal=normalize(mix(slope,face,resolved));
+    }
     if (native_view.source.w&4u)!=0u {
-        return vec4f(vec3f(.38)*rolling_light_visible(normal,1.),distance);
+        if LATTICE_DETAIL {
+            return vec4f(vec3f(.38)*lattice_detail_light(slope,face,detail_footprint,1.,1.),distance);
+        }
+        return vec4f(vec3f(.38)*rolling_light_visible(blend_normal,1.),distance);
     }
     let irradiance=broad_irradiance(p);
     let visibility=irradiance.x*aircraft_sun_visibility(relative)*formation_sun_visibility(relative)
         *woodland_sun_visibility(relative+face*.04)*canopy_ground_light(relative);
-    let footprint=2.*native_view.voxel.w*distance/f32(view.size.y)
-        /max(.04,-dot(ray,slope));
-    let cover=pigment_noise(p.xz/120.,0xb5297a4du);
-    var grain_weight=1.-smoothstep(6.,35.,footprint);
-    if LATTICE_DETAIL {grain_weight=min(1.,24./max(detail_footprint,.0625));}
-    let grain=(pigment_noise(p.xz/24.,0x68e31da4u)-.5)*grain_weight;
-    var albedo=pigment*(.92+.16*cover+.19*grain);
+    let cover=pigment_noise(material_center.xz/120.,0xb5297a4du);
+    let grain=pigment_noise(material_center.xz/24.,0x68e31da4u)-.5;
+    if LATTICE_DETAIL {
+        let material=native_view.palette[hit.material].rgb;
+        if edited {
+            // Subterranean walls and excavated floors lose incident sky and
+            // direct light as the surface above them rises.
+            let cell=(vec2f(local_cell)+.5)/128.;
+            let side=i32(lattice_view.config.x)+1;
+            let column=clamp(vec2i(floor(cell)),vec2i(0),vec2i(side-2));
+            let k=column.x+side*column.y;
+            let h=vec4f(lattice_control_heights(vec4i(lattice_controls[k].x,
+                lattice_controls[k+1].x,lattice_controls[k+side].x,lattice_controls[k+side+1].x)))*.0625;
+            let frac=fract(cell);
+            let surface=mix(mix(h.x,h.y,frac.x),mix(h.z,h.w,frac.x),frac.y);
+            let burial=smoothstep(.16,3.3,surface-material_center.y);
+            let strata=sin((material_center.y+.028*material_center.x-.017*material_center.z)*1.23);
+            let bed=select(1.,.97+.12*strata,hit.material==3u);
+            let shaded=lattice_daylight(face,visibility*(1.-.93*burial),irradiance.y)*(1.-.65*burial);
+            return vec4f(bed*material*(shaded+cached_ground_bounce(relative,face,irradiance.y*(1.-burial))),distance);
+        }
+        let fine_weight=1.-smoothstep(.055,.20,detail_footprint);
+        var low_grain=0.;
+        if detail_footprint<4.0 {
+            low_grain=(pigment_noise(material_center.xz/3.2,0x20a90ab4u)-.5)
+                *(1.-smoothstep(1.1,4.0,detail_footprint));
+        }
+        var relief_grain=0.;
+        if detail_footprint<.67 {
+            relief_grain=(pigment_noise(material_center.xz/.52+vec2f(.28,-.39)*material_center.y,0x36b2848du)-.5)
+                *(1.-smoothstep(.21,.67,detail_footprint));
+        }
+        let ground_tint=pigment*(.88+.18*cover+.22*grain+.32*low_grain+.30*relief_grain);
+        var albedo=mix(ground_tint,material,.18);
+        if flora_active() && (hit.material==5u || hit.material==6u) {
+            let flora_patch=clamp(.58*cover+.42*(low_grain+.5),0.,1.);
+            let blade=mix(vec3f(.109,.195,.047),vec3f(.295,.412,.082),flora_patch);
+            var flower=vec3f(.80,.77,.58);
+            if hit.material==6u {
+                let petals=pigment_noise(material_center.xz*1.2,0xe1b574c9u);
+                let yellow=mix(vec3f(.69,.44,.061),flower,smoothstep(.34,.56,petals));
+                flower=mix(vec3f(.36,.171,.42),yellow,smoothstep(.22,.41,petals));
+            }
+            albedo=mix(ground_tint,select(blade,flower,hit.material==6u),
+                select(.55,.82,hit.material==6u));
+        }
+        let pigment_seed=flora_hash(voxel.xz,u32(voxel.y)*0x1b873593u+0xd57f13d1u);
+        let micro=vec2f(f32(pigment_seed&255u),f32((pigment_seed>>8u)&255u))/255.-.5;
+        let rock=hit.material==3u;
+        let snow_tint=mix(vec3f(.54,.61,.69),vec3f(.69,.70,.67),cover);
+        let arid=smoothstep(.13,.60,climate.x);
+        let tundra=smoothstep(.28,.46,climate.y);
+        if rock {
+            // Bedding changes with the position in the rock, and follows
+            // the same strata continuously across voxel and tile boundaries.
+            let bedding=material_center.y+.011*material_center.x-.006*material_center.z+16.0*(cover-.5);
+            let seam=fract(bedding/117.);
+            let cap=smoothstep(.37,.44,seam)*(1.-smoothstep(.83,.91,seam));
+            let oxide=smoothstep(.10,.14,seam)*(1.-smoothstep(.29,.41,seam));
+            let lamina=fract(bedding*.061+cover*.31);
+            let ledge_edge=smoothstep(.42,.52,lamina)*(1.-smoothstep(.60,.71,lamina));
+            let lamina_coverage=1.-smoothstep(1.7,8.2,detail_footprint);
+            let ledges=mix(mix(vec3f(.41,.210,.099),vec3f(.443,.123,.052),oxide),
+                vec3f(.54,.36,.182),cap)
+                *mix(vec3f(1.),vec3f(1.19,1.22,1.26),ledge_edge*lamina_coverage);
+            let rock_noise=pigment_noise(material_center.xz/33.+vec2f(.061,-.034)*material_center.y,0x2d915db8u);
+            let cool_rock=mix(vec3f(.184,.194,.201),vec3f(.341,.321,.278),rock_noise);
+            let headwall=mix(cool_rock,ledges,arid)*(.91+.29*low_grain+.16*grain+.31*relief_grain);
+            let lichen=smoothstep(.12,.39,low_grain+.18*cover+.53*relief_grain)*tundra;
+            albedo=mix(headwall,vec3f(.42,.405,.225),.67*lichen);
+            albedo=mix(albedo,snow_tint,.55*snow_cover*(1.-arid));
+            let fracture=abs(sin(dot(material_center,vec3f(.57,.17,.41))+grain*2.));
+            albedo*=1.-.14*(1.-smoothstep(.03,.22,fracture))*(1.-smoothstep(.45,1.5,detail_footprint));
+        } else if hit.material==8u {
+            let sand=mix(vec3f(.47,.36,.224),vec3f(.49,.275,.135),arid);
+            // Sand ripples are bands of different-colored cubes.
+            let strike=select(-.6,.6,lattice_view.origin.w==0);
+            let phase=17.*dot(material_center.xz,vec2f(-strike,.8))+8.*grain;
+            let ripple=cos(phase)*(1.-smoothstep(.115,.37,detail_footprint));
+            albedo=sand*(.91+.14*cover+.17*grain+.056*ripple);
+        } else if hit.material==9u {
+            let snow_depth=smoothstep(.08,.79,snow_cover)*(.92+.17*low_grain);
+            albedo=mix(pigment,snow_tint,clamp(snow_depth,0.,1.));
+        } else {
+            if tundra>0. {
+                let community=.5+f32(flora_community(voxel.xz,u32(lattice_view.origin.z)))/255.;
+                let plant_patch=community+.28*low_grain+.11*relief_grain;
+                let peat=vec3f(.178,.086,.039);
+                let rust=vec3f(.49,.111,.030);
+                let sedge=vec3f(.43,.261,.078);
+                let lichen=vec3f(.36,.359,.175);
+                let heath=mix(mix(peat,rust,smoothstep(.26,.44,plant_patch)),sedge,smoothstep(.48,.68,plant_patch));
+                let dry_cover=mix(heath,lichen,.65*(1.-smoothstep(.30,.51,plant_patch)));
+                let wet_cover=mix(vec3f(.104,.070,.043),vec3f(.335,.293,.103),
+                    smoothstep(.36,.64,plant_patch));
+                let mat=mix(dry_cover,wet_cover,smoothstep(.025,.29,bank));
+                let dry_leaf=select(1.,.86,hit.material==5u);
+                albedo=mix(albedo,mat*dry_leaf*(.91+.23*relief_grain+.25*low_grain),.95*tundra);
+            }
+            albedo*=mix(vec3f(1.),vec3f(1.15,.87,.62),arid*.62);
+            if hit.material==2u && arid>.05 {
+                let debris=.63+.46*low_grain+.40*relief_grain;
+                let oxidized=mix(vec3f(.248,.108,.052),vec3f(.55,.294,.125),debris);
+                albedo=mix(albedo,oxidized,.68*arid);
+            }
+            let grass=hit.material==1u || hit.material==5u;
+            let alpine=max(smoothstep(.09,.28,climate.y),.65*smoothstep(430.,980.,material_center.y));
+            let temperate=select(0.,(1.-tundra)*(1.-arid),grass);
+            // Cold exposed turf is darker and less saturated than sheltered meadow.
+            albedo*=mix(vec3f(1.),mix(vec3f(1.08,1.16,.98),vec3f(.86,.83,.72),alpine),
+                temperate);
+        }
+        let pigment_grain=vec3f(.23*micro.x+.12*micro.y,.20*micro.x,.22*micro.x-.10*micro.y);
+        albedo*=vec3f(1.)+pigment_grain*fine_weight;
+        let floor=lattice_forest_floor(center,detail_footprint,woodland);
+        let moss=smoothstep(.08,.26,low_grain+.32*relief_grain);
+        let humus=mix(vec3f(.107,.061,.034),vec3f(.229,.135,.069),.52+relief_grain);
+        let humus_grain=mix(humus,vec3f(.285,.151,.063),
+            .36*smoothstep(.19,.48,micro.y)*fine_weight);
+        let litter=mix(humus_grain,vec3f(.182,.251,.063),moss);
+        let ground_cover=hit.material==1u || hit.material==2u;
+        albedo=mix(albedo,litter,floor.x*select(.45,.98,ground_cover));
+        let dapple=.75+.45*(.5+low_grain);
+        let sun_visibility=visibility*(1.-.86*floor.y*dapple);
+        let sky=irradiance.y*(1.-.30*floor.x);
+        let bounce_normal=mix(slope,face,.54);
+        let bounce=cached_ground_bounce(relative,bounce_normal,sky);
+        let diffuse=lattice_detail_light(slope,face,detail_footprint,sun_visibility,sky)+bounce;
+        return vec4f(albedo*diffuse,distance);
+    }
+    let footprint=2.*native_view.voxel.w*center_depth/f32(view.size.y)
+        /max(.04,-dot(normalize(center),slope));
+    let grain_weight=1.-smoothstep(6.,35.,footprint);
+    var albedo=pigment*(.92+.16*cover+.19*grain*grain_weight);
     if native_view.owner_max.w>.5 && hit.t>570. {
-        let canopy=filtered_pigment(p.xz,outer_grid()).grove;
+        let canopy=filtered_pigment(material_center.xz,outer_grid()).grove;
         let reach=smoothstep(570.,1050.,hit.t);
         albedo*=mix(vec3f(1.),vec3f(.53,.71,.66),canopy*reach);
     }
     albedo=mix(albedo,native_view.palette[hit.material].rgb,resolved);
-    return vec4f(albedo*rolling_light_irradiance(normal,visibility,irradiance.y),distance);
+    let light=rolling_light_irradiance(blend_normal,visibility,irradiance.y);
+    return vec4f(albedo*(light+cached_ground_bounce(relative,blend_normal,irradiance.y)),distance);
 }
 
 fn lattice_screen_corner(pixel:vec2f) -> vec3f {
@@ -844,6 +1643,13 @@ fn lattice_terrain_msaa(pixel:LatticeSampleVertex) -> RollingFragment {
 }
 
 fn lattice_render(coordinate:vec2u,direction:vec3f,center_sample:bool) -> RollingFragment {
+    if CAPTURE_DISTANCE && lattice_view.config.w!=0u && center_sample && LATTICE_COMPUTE && lattice_compute_fits() {
+        let hit=lattice_read_hits[coordinate.y*view.size.x+coordinate.x];
+        let lo=hit.x&0x3fffffu;
+        let mid=(hit.x>>22u)|((hit.y&0xfffu)<<10u);
+        let hi=hit.y>>12u;
+        return RollingFragment(vec4f(f32(lo),f32(mid),f32(hi),1.),.00001);
+    }
     let far=view.eye.w;
     let scale=length(direction);
     let foreground=foreground_at(coordinate);
@@ -872,4 +1678,101 @@ fn lattice_render(coordinate:vec2u,direction:vec3f,center_sample:bool) -> Rollin
     let fade=select(1.,1.-smoothstep(.73,.996,t*scale/far),view.forward.w>.5);
     let color=select(surface.rgb,vec3f(0.,1.,0.),(native_view.source.w&1u)!=0u);
     return RollingFragment(vec4f(color,fade),candidate);
+}
+
+
+// The broad scan writes the first possible patch into the existing output
+// slot. Only the second patch (or the subsequent exact miss) needs storage.
+const LATTICE_SECOND_NO_HIT = 0xffffffffu;
+const LATTICE_SECOND_OUTSIDE = 0xfffffffeu;
+const LATTICE_SECOND_UNREPRESENTABLE = 0xfffffffdu;
+@group(0) @binding(70) var<storage,read_write> lattice_second_patch:array<u32>;
+
+fn lattice_second_distance(ray: LatticeRay, state: u32) -> f32 {
+    let cell=vec2i(i32(state&2047u),i32((state>>11u)&2047u));
+    let entry=(state>>22u)&7u;
+    let crossing=lattice_crossings(ray,cell);
+    return select(crossing.y,crossing.x,entry<=2u);
+}
+
+@compute @workgroup_size(LATTICE_DETAIL_TILE_X,LATTICE_GROUP_THREADS/LATTICE_DETAIL_TILE_X)
+fn lattice_scan_patches(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=view.size.xy) {return;}
+    let pixel=id.xy;
+    let index=pixel.y*view.size.x+pixel.x;
+    let ray=screen_ray(pixel);
+    let scale=length(ray);
+    var start=NEAR;
+    if LATTICE_BEAMS && all(view.size.xy<=vec2u(LATTICE_BEAM_MAX_EXTENT)) {
+        start=max(start,lattice_prefix(pixel));
+    }
+    let direction=ray/scale;
+    let terminal=lattice_trace(direction,start*scale,view.eye.w,LATTICE_SPLIT);
+    if lattice_long_scan_record.x!=0u {
+        lattice_write_hits[index]=lattice_long_scan_record;
+        return;
+    }
+    if terminal.t== -5. || lattice_patch_count==0u {
+        lattice_write_hits[index]=lattice_encode_hit(terminal);
+        return;
+    }
+    lattice_write_hits[index]=lattice_patch_records[0];
+    var state=select(LATTICE_SECOND_NO_HIT,LATTICE_SECOND_OUTSIDE,terminal.t== -2.);
+    if lattice_patch_count==2u {
+        let next=lattice_patch_records[1];
+        let entry=(next.y>>22u)&7u;
+        // A ceiling can move entry inside a patch. If the interval does not
+        // start on a recoverable grid edge, resume after the first test.
+        state=LATTICE_SECOND_UNREPRESENTABLE;
+        if entry!=0u && bitcast<u32>(lattice_second_distance(lattice_broad_ray(direction),next.y))==next.x {
+            state=next.y;
+        }
+    }
+    lattice_second_patch[index]=state;
+}
+
+@compute @workgroup_size(LATTICE_DETAIL_TILE_X,LATTICE_GROUP_THREADS/LATTICE_DETAIL_TILE_X)
+fn lattice_test_patches(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=view.size.xy) {return;}
+    let pixel=id.xy;
+    let index=pixel.y*view.size.x+pixel.x;
+    let first=lattice_write_hits[index];
+    if bitcast<f32>(first.x)<0. {return;}
+    let camera_ray=screen_ray(pixel);
+    let direction=camera_ray/length(camera_ray);
+    let ray=lattice_broad_ray(direction);
+    let side=ray.limit;
+    let offset=(side*side-1)/3;
+    var second:vec2u;
+    let state=lattice_second_patch[index];
+    if state==LATTICE_SECOND_NO_HIT || state==LATTICE_SECOND_OUTSIDE {
+        second=vec2u(bitcast<u32>(select(-1.,-2.,state==LATTICE_SECOND_OUTSIDE)),0u);
+    } else if state==LATTICE_SECOND_UNREPRESENTABLE {
+        // After the first test, continue from the first interval instead.
+        second=first|vec2u(LATTICE_PATCH_MARKER);
+    } else {
+        second=vec2u(bitcast<u32>(lattice_second_distance(ray,state)),state);
+    }
+    for(var i=0u;i<2u;i++) {
+        let record=select(first,second,i!=0u);
+        let lo=bitcast<f32>(record.x);
+        if lo<0. {
+            lattice_write_hits[index]=record;
+            return;
+        }
+        let leaf=vec2i(i32(record.y&2047u),i32((record.y>>11u)&2047u));
+        let entry=(record.y>>22u)&7u;
+        let outgoing=lattice_crossings(ray,leaf+1);
+        let hi=max(lo,min(view.eye.w,min(outgoing.x,outgoing.y)));
+        let cell=lattice_real_cell(ray,leaf);
+        let packed=lattice_roofs[offset+cell.y*side+cell.x];
+        let hit=lattice_patch_hit(direction,ray,leaf,lo,hi,entry,packed,LATTICE_SPLIT);
+        if hit.t!= -1. {
+            lattice_write_hits[index]=lattice_encode_hit(hit);
+            return;
+        }
+    }
+    // Both intervals were empty. Resume the hierarchy just after the
+    // tested second interval, with its original entry state and budget.
+    lattice_write_hits[index]=second | vec2u(LATTICE_PATCH_MARKER);
 }

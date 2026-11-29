@@ -123,3 +123,26 @@ For ablations, `FRONTIER_EXACT_VEGETATION_DEPTH=0` disables reuse of native
 terrain's center-sample hit buffer. Water, unresolved rays and fading terrain
 never shorten the vegetation ray. `FRONTIER_EXACT_VEGETATION_PALETTE=0` stores
 the same packed RGB values directly instead of using 16-bit palette indices.
+
+## Visibility during flight
+
+In the Eroded native-detail renderer, a plant uses its canonical occupied cells
+throughout the camera's view distance. Screen tiles are useful for testing
+visibility. An 8×8 tile records the *farthest* opaque terrain hit among its
+pixels. Placement can discard a whole plant only if its entire projected
+bounding box is behind the opaque hits in every tile it overlaps. Water, sky
+and fading terrain keep the tile open. Horizontal frustum culling includes the
+planting site's full extent and the largest rotated native template.
+
+The camera-local terrain cache stores one exact column per native cell. The
+64 m cache window determines where a query can reuse a column. Outside the
+window, or in an edited or wet patch, the renderer evaluates the native
+source. Upper bounds on 4×4 or 8×8 groups only skip empty ray intervals. The
+first occupied voxel supplies the material, face and depth.
+
+For a moving cockpit, the opaque aircraft draw supplies a conservative upper
+limit on each terrain ray. Glass and blurred propeller discs render later.
+Once the camera stops, the renderer restores a full terrain hit buffer that
+can be reused while cockpit controls and doors move. The `--benchmark-flight`
+option advances the normal flight model at the chosen `--route-step` without
+keyboard input. `FRONTIER_COCKPIT_OCCLUSION=0` gives a same-flight control.

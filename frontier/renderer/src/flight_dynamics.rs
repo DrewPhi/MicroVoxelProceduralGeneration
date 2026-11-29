@@ -1,8 +1,8 @@
-//! Six-degree-of-freedom dynamics for the Skyhawk. SI units throughout.
+//! Six-degree-of-freedom aircraft dynamics. SI units throughout.
 //! Local flow uses body +X left, +Y up and +Z forward.
 use super::airframe::*;
 use crate::aircraft_damage::{self, live, ENGINES};
-use crate::aircraft_model::{da62, ModelKind};
+use crate::aircraft_model::{da62, scout, ModelKind};
 use glam::{DVec3, Mat3, Quat, Vec3};
 use std::sync::OnceLock;
 
@@ -75,6 +75,13 @@ impl Loading {
             inertia,
             inverse_inertia: inertia.inverse(),
         }
+    }
+
+    fn scout() -> Self {
+        let mass = scout::LOAD_MASS;
+        let center = Vec3::new(0., -0.13, 0.15);
+        let inertia = Mat3::from_diagonal(Vec3::new(2760., 4830., 3030.));
+        Self { mass, center, inertia, inverse_inertia: inertia.inverse() }
     }
 
     pub fn remove(&mut self, kind: ModelKind, removed: u64) {
@@ -159,11 +166,13 @@ struct Section {
 fn sections(kind: ModelKind) -> &'static [Section; SECTIONS] {
     static SECTIONS_CACHE: OnceLock<[Section; SECTIONS]> = OnceLock::new();
     static DIAMOND_SECTIONS: OnceLock<[Section; SECTIONS]> = OnceLock::new();
+    static SCOUT_SECTIONS: OnceLock<[Section; SECTIONS]> = OnceLock::new();
     let twin = kind == ModelKind::Da62;
-    let cache = if twin {
-        &DIAMOND_SECTIONS
-    } else {
-        &SECTIONS_CACHE
+    let turboprop = kind == ModelKind::Scout;
+    let cache = match kind {
+        ModelKind::Skyhawk => &SECTIONS_CACHE,
+        ModelKind::Da62 => &DIAMOND_SECTIONS,
+        ModelKind::Scout => &SCOUT_SECTIONS,
     };
     cache.get_or_init(|| {
         let mut sections = std::array::from_fn(|i| {
@@ -171,12 +180,17 @@ fn sections(kind: ModelKind) -> &'static [Section; SECTIONS] {
                 let u = (i as f32 - (WING_SECTIONS + 8) as f32 + 0.5) / 4.;
                 let (root, height) = if twin {
                     (da62::FIN_ROOT, da62::FIN_HEIGHT)
+                } else if turboprop {
+                    (scout::FIN_ROOT, scout::FIN_HEIGHT)
                 } else {
                     (FIN_ROOT, FIN_HEIGHT)
                 };
                 let y = root + height * u;
                 let (front, rear) = if twin {
                     let [front, rear, _] = da62::fin(y);
+                    (front, rear)
+                } else if turboprop {
+                    let [front, rear, _] = scout::fin(y);
                     (front, rear)
                 } else {
                     fin_section(u)
@@ -190,7 +204,7 @@ fn sections(kind: ModelKind) -> &'static [Section; SECTIONS] {
                     chord,
                     area: height / 4. * chord,
                     incidence: 0.,
-                    control: if twin {
+                    control: if twin || turboprop {
                         0.28_f32.sqrt()
                     } else {
                         ((RUDDER_HINGE_Z - rear) / chord).clamp(0., 1.).sqrt()
@@ -212,12 +226,19 @@ fn sections(kind: ModelKind) -> &'static [Section; SECTIONS] {
                 let dy = da62::surface(!wing, (u + 0.025).min(1.))[2]
                     - da62::surface(!wing, (u - 0.025).max(0.))[2];
                 (chord, lead - chord * 0.5, y, span, dy / 0.05)
+            } else if turboprop {
+                let [lead, chord, y] = scout::surface(!wing, u);
+                let span = if wing { scout::SPAN } else { scout::TAIL_SPAN };
+                let rise = scout::surface(!wing, 1.)[2] - scout::surface(!wing, 0.)[2];
+                (chord, lead - chord * 0.5, y, span, rise)
             } else {
                 let (chord, center, y) = planform.section(u);
                 (chord, center, y, planform.span, planform.rise)
             };
             let rear = center - chord * 0.5;
             let span = Vec3::new(1., side * rise / span_m, 0.).normalize();
+            let x = u * span_m;
+            let scout_flap = wing && (0.79..4.13).contains(&x);
             Section {
                 surface: if wing { Surface::Wing } else { Surface::Tail },
                 center: Vec3::new(side * u * span_m, height, center + 0.25 * chord),
@@ -232,12 +253,24 @@ fn sections(kind: ModelKind) -> &'static [Section; SECTIONS] {
                     } else {
                         0.25_f32.sqrt()
                     }
+                } else if turboprop {
+                    if scout_flap || (wing && (4.35..6.17).contains(&x)) {
+                        0.28_f32.sqrt()
+                    } else if !wing && (0.16..1.79).contains(&x) {
+                        0.31_f32.sqrt()
+                    } else {
+                        0.
+                    }
                 } else if (planform.control_root..CONTROL_TIP).contains(&u) {
                     ((planform.hinge - rear) / chord).clamp(0., 1.).sqrt()
                 } else {
                     0.
                 },
-                flap: wing && u < if twin { 4.55 / da62::SPAN } else { FLAP_SPLIT },
+                flap: if turboprop {
+                    scout_flap
+                } else {
+                    wing && u < if twin { 4.55 / da62::SPAN } else { FLAP_SPLIT }
+                },
             }
         });
         if twin {
@@ -280,6 +313,7 @@ pub(super) struct Dynamics {
     pub loading: Loading,
     separation: [f32; SECTIONS],
     pub wing_separation: [f32; 2],
+    pub wing_flex: [f32; 2],
     pub stall_warning: bool,
     stall_sensor_aoa: f32,
     pub airspeed: f32,
@@ -302,6 +336,7 @@ impl Default for Dynamics {
             loading: Loading::default(),
             separation: [0.; SECTIONS],
             wing_separation: [0.; 2],
+            wing_flex: [0.; 2],
             stall_warning: false,
             stall_sensor_aoa: 0.,
             airspeed: 0.,
@@ -323,7 +358,7 @@ impl Dynamics {
         }
         Self {
             kind,
-            loading: Loading::diamond(),
+            loading: if kind == ModelKind::Scout { Loading::scout() } else { Loading::diamond() },
             attached: aircraft_damage::intact(kind),
             ..Self::default()
         }
@@ -365,7 +400,9 @@ impl Dynamics {
         use crate::aircraft_damage::{section_node, GEAR_FIRST, NOSE, TAILCONE};
         let twin = self.kind == ModelKind::Da62;
         let axial = air.z.max(0.);
-        let disk = 2. * rho * DISK_AREA;
+        let turboprop = self.kind == ModelKind::Scout;
+        let area = if turboprop { std::f32::consts::PI * scout::PROP_RADIUS.powi(2) } else { DISK_AREA };
+        let disk = 2. * rho * area;
         let mut loads = Forces::default();
         let mut slips = [0.; 2];
         self.engine_loads = [Forces::default(); 2];
@@ -376,6 +413,8 @@ impl Dynamics {
         {
             let mount = if twin {
                 da62::PROP.with_x(da62::ENGINE * if i == 0 { 1. } else { -1. })
+            } else if turboprop {
+                scout::PROP
             } else {
                 Vec3::new(0., -0.06, PROP_Z)
             };
@@ -388,16 +427,19 @@ impl Dynamics {
             } else {
                 axial
             };
-            let lapse = if twin {
+            let lapse = if turboprop {
+                (rho / SEA_LEVEL_DENSITY * 1.35).min(1.)
+            } else if twin {
                 (rho / SEA_LEVEL_DENSITY * 1.56).min(1.)
             } else {
                 (rho / SEA_LEVEL_DENSITY).min(1.)
             };
-            let power = POWER * throttle * lapse * f32::from(live(self.attached, node));
+            let rated_power = if turboprop { scout::POWER } else { POWER };
+            let power = rated_power * throttle * lapse * f32::from(live(self.attached, node));
             // Constant-speed propellers perform better at cruise advance
             // ratios. The momentum solver accounts for induced loss separately.
             let efficiency = 0.73
-                + if twin {
+                + if twin || turboprop {
                     0.072 * smooth(24., 74., local_axial)
                 } else {
                     0.
@@ -412,14 +454,14 @@ impl Dynamics {
             }
             slips[i] = slip;
             let thrust = Vec3::Z * (disk * slip * (local_axial + slip)).max(0.);
-            let torque = Vec3::NEG_Z * (power / 250.);
+            let torque = Vec3::NEG_Z * (power / if turboprop { scout::prop_speed(throttle) } else { 250. });
             self.engine_loads[i] = Forces {
                 force: thrust,
                 moment: torque,
             };
             loads.apply(thrust, mount - cg);
             loads.moment += torque;
-            if twin && power == 0. && live(self.attached, node) {
+            if (twin || turboprop) && power == 0. && live(self.attached, node) {
                 // A stopped installed propeller still creates drag.
                 let drag = Vec3::NEG_Z * (0.5 * rho * 0.12 * local_axial.powi(2));
                 loads.apply(drag, mount - cg);
@@ -474,13 +516,23 @@ impl Dynamics {
         let mut stall_sensor = None;
         let mut downwash = 0.;
         let wake = smooth(0.25, 0.80, self.alpha.abs());
-        for (i, section) in sections(self.kind).iter().enumerate() {
+        for (i, &rest) in sections(self.kind).iter().enumerate() {
             if !live(self.attached, section_node(i)) {
                 self.flow_samples[i] = SectionFlow {
-                    origin: section.center,
+                    origin: rest.center,
                     ..Default::default()
                 };
                 continue;
+            }
+            let mut section = rest;
+            if i < WING_SECTIONS && self.wing_flex != [0.; 2] {
+                // Use the same bending profile as the voxel airframe and
+                // contact probes. The tilted strip changes local flow and lift.
+                let (height, grade) =
+                    aircraft_damage::flex_profile(self.kind, rest.center.x, self.wing_flex);
+                section.center.y += height;
+                section.span = (rest.span + Vec3::Y * (rest.span.x * grade)).normalize();
+                section.normal = Vec3::Z.cross(section.span);
             }
             let r = section.center - cg;
             let local_wind = wind(origin + (body * section.center).as_dvec3());
@@ -493,13 +545,15 @@ impl Dynamics {
             let (delta, slope, profile_drag, aspect_factor, pressure) = match section.surface {
                 Surface::Wing => {
                     let delta = if section.flap {
-                        FLAP_TRAVEL * control.flaps
+                        let travel = if twin { da62::FLAP_TRAVEL } else { FLAP_TRAVEL };
+                        travel * control.flaps
                     } else {
-                        AILERON_TRAVEL * control.roll * section.center.x.signum()
+                        let travel = if twin { da62::AILERON_TRAVEL } else { AILERON_TRAVEL };
+                        travel * control.roll * section.center.x.signum()
                     };
                     // The DA62's span and area give AR ~12.4. With span
                     // efficiency ~0.78, 1/(pi*AR*e) is about 0.033.
-                    let induced = if twin { 0.033 } else { 0.060 };
+                    let induced = if twin { 0.033 } else if turboprop { 0.048 } else { 0.060 };
                     (delta, 5.45, 0.013, induced, 1.)
                 }
                 Surface::Tail => {
@@ -547,7 +601,7 @@ impl Dynamics {
             };
             let camber = delta * section.control * effectiveness;
             let effective = wrap(angle + camber);
-            let flap_lift = if twin && section.flap {
+            let flap_lift = if (twin || turboprop) && section.flap {
                 // Flaps raise lift and the maximum lift coefficient. Only part
                 // of that camber increase shifts the separation curve.
                 camber * (1. - DA62_FLAP_SEPARATION_SHIFT)
@@ -570,7 +624,10 @@ impl Dynamics {
                     stall_sensor = Some(sensor_aoa);
                 }
             }
-            let separation_target = smooth(0.225, 0.350, abs);
+            // Fixed leading-edge slats delay separation on the fitted wing panels.
+            let slat = if turboprop && matches!(section.surface, Surface::Wing)
+                && (1.02..5.98).contains(&section.center.x.abs()) { 0.075 } else { 0. };
+            let separation_target = smooth(0.225 + slat, 0.350 + slat, abs);
             let separation = &mut self.separation[i];
             // Relaxation scales with the chord transit time. It gives a
             // continuous stall break and delayed reattachment during recovery.
@@ -578,7 +635,7 @@ impl Dynamics {
             *separation += (separation_target - *separation) * (response / (1. + response));
 
             let (sin, cos) = effective.sin_cos();
-            let attached_lift = slope * effective.clamp(-0.29, 0.29 + flap_lift);
+            let attached_lift = slope * effective.clamp(-0.29, 0.29 + flap_lift + slat);
             let separated_lift = 2.04 * sin * cos;
             let lift = attached_lift + *separation * (separated_lift - attached_lift);
             let drag = profile_drag
@@ -608,7 +665,7 @@ impl Dynamics {
                 self.wing_separation[i / SECTIONS_PER_SIDE] +=
                     *separation / SECTIONS_PER_SIDE as f32;
                 if !twin {
-                    self.stall_warning |= abs > 0.216 && speed_sq > 64.;
+                    self.stall_warning |= abs > 0.216 + slat && speed_sq > 64.;
                 }
                 // Small nose-down moment about the aerodynamic center of a
                 // cambered wing. It diminishes as the attached flow separates.

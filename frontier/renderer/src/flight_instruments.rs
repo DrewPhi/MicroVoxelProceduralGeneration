@@ -102,7 +102,7 @@ pub(super) fn show(ctx: &egui::Context, flight: Instruments) {
                             ui.small(format!(
                                 "Flaps {:.0}°   Trim {:+.0}%",
                                 flight.flaps_degrees,
-                                400. * flight.pitch_trim
+                                100. * flight.pitch_trim
                             ));
                         }
                         if flight.grounded {
@@ -110,7 +110,7 @@ pub(super) fn show(ctx: &egui::Context, flight: Instruments) {
                         } else if flight.stall_warning {
                             ui.colored_label(
                                 Color32::from_rgb(255, 196, 86),
-                                "STALL · high angle of attack",
+                                "STALL WARNING",
                             );
                         } else {
                             ui.small(format!(

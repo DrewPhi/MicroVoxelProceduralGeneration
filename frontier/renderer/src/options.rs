@@ -1,5 +1,6 @@
 //! Command-line configuration for play and comparison scenes.
 use super::{Result, HEIGHT, SEED, WIDTH};
+use crate::settings::LightTints;
 use std::path::PathBuf;
 pub struct Options {
     pub live_water: bool,
@@ -74,6 +75,7 @@ pub struct Options {
     pub adaptive_disk_cache: Option<std::path::PathBuf>,
     pub adaptive_disk_mib: usize,
     pub benchmark_input_lock: bool,
+    pub benchmark_flight: bool,
     pub native_bins: bool,
 }
 pub fn parse() -> Result<Option<Options>> {
@@ -122,6 +124,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
             defaults.extend(["--seed", "random"]);
         }
     }
+    let naadf_configured = args.iter().any(|arg| arg.starts_with("--naadf-"))
+        || crate::naadf::capture_layer() != crate::naadf::CaptureLayer::Scene;
     let mut args = defaults.into_iter().map(str::to_owned).chain(args);
     use crate::settings::ResourceProfile;
     let mut live_water = false;
@@ -222,6 +226,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     let mut adaptive_disk_cache = None;
     let mut adaptive_disk_mib = 2048usize;
     let mut benchmark_input_lock = false;
+    let mut benchmark_flight = false;
     let mut native_bins = true;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -422,6 +427,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
             "--sun-elevation"
             | "--sun-azimuth"
             | "--exposure"
+            | "--aerial-tint"
+            | "--shadow-tint"
+            | "--sun-warmth"
             | "--ground-bounce"
             | "--edge-aa"
             | "--sunbeams"
@@ -439,6 +447,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
                     "--sun-elevation" => (&mut visual.sun_elevation, -5., 85.),
                     "--sun-azimuth" => (&mut visual.sun_azimuth, 0., 360.),
                     "--exposure" => (&mut visual.exposure, 0., 8.),
+                    "--aerial-tint" => (&mut visual.light_tints.aerial, 0., LightTints::AERIAL_MAX),
+                    "--shadow-tint" => (&mut visual.light_tints.shadow, 0., LightTints::SURFACE_MAX),
+                    "--sun-warmth" => (&mut visual.light_tints.sunlight, 0., LightTints::SURFACE_MAX),
                     "--ground-bounce" => (&mut visual.ground_bounce, 0., 2.),
                     "--edge-aa" => (&mut visual.edge_aa, 0., 1.),
                     "--sunbeams" => (&mut visual.sunbeams, 0., 2.),
@@ -617,6 +628,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
                 native_bins = parse_on_off(&mut args, &arg)?
             }
             "--benchmark-input-lock" => benchmark_input_lock = true,
+            "--benchmark-flight" => {
+                benchmark_input_lock = true;
+                benchmark_flight = true;
+            }
             "--adaptive-cache-mib" => {
                 adaptive_cache_mib = args
                     .next()
@@ -748,6 +763,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
             "--uncapped" => uncapped = true,
             "--voxel-filter" => {
                 voxel_filter = parse_on_off(&mut args, &arg)?
+            }
+            "--native-shading-filter" => {
+                visual.native_shading_filter = parse_on_off(&mut args, &arg)?;
             }
             "--capture-coverage-shift" => {
                 capture_coverage_shift = args
@@ -915,8 +933,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
             }
             "--airborne-radar" => airborne_radar = true,
             "--aircraft" => {
-                flight_aircraft=crate::aircraft_model::ModelKind::parse(&args.next().ok_or("--aircraft needs skyhawk or da62")?)
-                    .ok_or("--aircraft needs skyhawk or da62")?;
+                flight_aircraft=crate::aircraft_model::ModelKind::parse(&args.next().ok_or("--aircraft needs skyhawk, da62 or scout")?)
+                    .ok_or("--aircraft needs skyhawk, da62 or scout")?;
             },
             "--flight-parked" => flight_parked = true,
             "--flight-walkup" => { flight_walkup = true; flight_parked = true; },
@@ -944,12 +962,15 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
                 )
             }
             "--help" | "-h" => {
+                println!("Native shading: --native-shading-filter on|off (default off). Turning it on filters surface detail by its projected size and requires --native-detail or --module-flora.");
+                println!("Live lighting tints: --aerial-tint 0..8, --shadow-tint 0..3, --sun-warmth 0..3. Open Esc → Light & atmosphere to tune them in-game.");
                 println!("Default play: a random Eroded world with rolling terrain, procedural vegetation, regional weather, a day/night cycle and 1× MSAA. Use --seed INTEGER to revisit a world. --weather off selects the procedural sky. Explicit --preset, --terrain-recipe and --scene select alternate worlds with their own defaults. Use --packed-terrain for the previous mesh renderer. Live water, packed quality diagnostics, longer view distances and larger exact volumes use packed terrain.");
                 println!("--model-preview opens the aircraft studio. Run --model-preview --help for headless captures and pose controls.");
                 println!("--native-lattice selects the original Eroded voxel-column experiment. --native-detail selects the multiscale relief experiment. Both use 6.25 cm voxels and a 6 km maximum horizon.");
                 println!("Add --flight-view chase or --flight-view pilot to fly an aircraft over rolling terrain. Click to take control. Shift/Ctrl increase/decrease throttle, W/S pitch down/up, A/D roll, Q/E rudder and ground steering, Z/X extend/retract flaps, Page Up/Down pitch trim, Space brakes, C changes view.");
                 println!("--weather off|dynamic|regional|clear|rain|convective enables a world-space atmosphere. --weather-age SECONDS advances the simulation before spawn. --weather-day DAY --weather-hour HOUR choose the initial local time. --weather-center X,Z anchors the region. --weather-latitude DEG sets the regional Coriolis reference. --weather-save PATH resumes and saves regional weather. --weather-speed 0..64 sets the time multiplier. --day-length SECONDS sets the solar day. --day-night on|off controls celestial lighting (on with weather). F4 opens the live weather radar. In flight N/M cycle the left/right display, K cycles weather products, comma/period change range, semicolon/apostrophe change altitude or tilt. --airborne-radar adds the stabilized sweep and profile.");
-                println!("--aircraft skyhawk|da62 selects the aircraft. G cycles DA62 landing gear in flight. --flight-altitude METRES sets the airborne spawn height above terrain. --flight-heading DEGREES sets the spawn heading. --flight-wind X,Y,Z sets constant wind in world axes in m/s. --flight-parked starts seated on a flat dirt runway with rolling terrain. --flight-walkup starts beside the plane. V boards at either door or exits when stopped. O operates both doors while parked, L toggles freelook, Tab toggles the cockpit cursor, H toggles heading/altitude hold, and [ / ] tune COM.");
+                println!("--benchmark-flight advances the airborne aircraft with neutral controls at --route-step seconds per frame.");
+                println!("--aircraft skyhawk|da62|scout selects the aircraft. G cycles DA62 landing gear in flight. --flight-altitude METRES sets the airborne spawn height above terrain. --flight-heading DEGREES sets the spawn heading. --flight-wind X,Y,Z sets constant wind in world axes in m/s. --flight-parked starts seated on a flat dirt runway with rolling terrain. --flight-walkup starts beside the plane. V boards at either door or exits when stopped. O operates both doors while parked, L toggles freelook, Tab toggles the cockpit cursor, H toggles heading/altitude hold, and [ / ] tune COM.");
                 println!("Terrain detail: --preset eroded enables seed-wide dissected geological relief and denser middle coverage. --terrain-mid-detail on|off, --terrain-mid-cells 512|1024|2048, --terrain-mid-spacing 0.75|1|1.5|2|3|4 metres, --terrain-mid-strips on|off. Optional extra detail: --terrain-detail on --terrain-near-spacing 0.25|0.5|0.75|1|1.5 --terrain-near-cells 512|1024; --terrain-far-detail on|off. --terrain-depth-occlusion on|off reuses foreground depth before tracing the terrain. --natural-terrain-light on|off enables the shared terrain horizon and revised clouds. Experiments: --terrain-mid-error 0..4 pixels, --terrain-mid-tile-error 0..1 metres, --terrain-mid-boundary-ascent on|off, --terrain-gray, --formation-site X,Z (Landforms). For terrain-only captures, --capture-terrain-distance writes first-hit distance in metres to the float RGB readback.");
                 println!("--rolling-walk-frames DIR captures a deterministic Alpine trail walk. Use --route fly or bank-return with --eye and --target to capture flight and terrain ownership. The walking routes work with any terrain recipe.");
                 println!("--module-flora selects shared native trees and procedural native ground cover for the 6 km Eroded renderer.");
@@ -1324,6 +1345,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     if visual.module_flora && (!visual.native_detail || visual.exact_vegetation) {
         return Err("--module-flora requires native-detail terrain and its own vegetation path".into());
     }
+    if visual.native_shading_filter && !visual.native_detail {
+        return Err("--native-shading-filter on requires --native-detail or --module-flora".into());
+    }
     if visual.exact_vegetation
         && (!rolling_terrain
             || !visual.vegetation
@@ -1337,10 +1361,16 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
             || frontier_world::voxel_size() != frontier_world::VOXEL_SIZE
             || capture_far.is_some_and(|far| far > crate::native_lattice::MAX_FAR)
         {
-            return Err("--native-lattice requires rolling Eroded terrain, 6.25 cm voxels and a horizon of up to 6000 m".into());
+            let maximum = crate::native_lattice::MAX_FAR;
+            return Err(format!("--native-lattice requires rolling Eroded terrain, 6.25 cm voxels and a horizon of up to {maximum:.0} m").into());
         }
         if visual.terrain_detail || visual.terrain_mid_detail || visual.terrain_far_detail {
             return Err("--native-lattice uses one terrain source. Disable the terrain detail caches".into());
+        }
+        // The native lattice already renders the canonical ground and sparse
+        // edits. Keep one material shader across the whole ordinary landscape.
+        if !explicit_naadf && !naadf_configured && !live_water {
+            visual.naadf_enabled = false;
         }
     }
     if (flight_altitude.is_some() || flight_heading.is_some()) && (flight_parked || eye.is_some()) {
@@ -1354,7 +1384,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     {
         flight_chase = Some(false);
     }
-    if flight_aircraft == crate::aircraft_model::ModelKind::Da62
+    if flight_aircraft != crate::aircraft_model::ModelKind::Skyhawk
         && !flight_parked
         && flight_chase.is_none()
     {
@@ -1362,6 +1392,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     }
     if flight_parked && flight_chase.is_none() {
         flight_chase = Some(true);
+    }
+    if benchmark_flight && (flight_chase.is_none() || flight_walkup || flight_parked) {
+        return Err("--benchmark-flight requires an airborne aircraft".into());
     }
     if flight_chase.is_some() {
         if !rolling_terrain
@@ -1402,11 +1435,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
         && (!rolling_terrain
             || !capture_linear
             || visual.naadf_enabled
-            || visual.vegetation
+            || (visual.vegetation && !visual.module_flora)
             || flight_chase.is_some()
             || formation_site.is_some())
     {
-        return Err("--capture-terrain-distance requires a rolling --capture-linear with --naadf off and --vegetation off, without aircraft or formation sites".into());
+        return Err("--capture-terrain-distance requires a rolling --capture-linear with --naadf off and either --vegetation off or --module-flora, without aircraft or formation sites".into());
     }
     visual.day_night = day_night.unwrap_or(weather.is_some()) && !capture_linear;
     visual.clock_start = f64::from(weather_day) * frontier_runtime::weather::SOLAR_DAY_SECONDS
@@ -1495,6 +1528,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
         adaptive_disk_cache,
         adaptive_disk_mib,
         benchmark_input_lock,
+        benchmark_flight,
         native_bins,
     }))
 }
@@ -1732,6 +1766,29 @@ mod tests {
         assert_eq!(rolling.params, world.params);
         assert_eq!(rolling.visual.naadf_radius_voxels, 128);
     }
+    #[test]
+    fn exact_world_uses_one_ground_shader_with_naadf_available_on_request() {
+        let parse = |overrides: &[&str]| {
+            parse_args(
+                ["--preset", "eroded", "--seed", "19", "--module-flora", "--start-xz", "0,0"]
+                    .into_iter()
+                    .chain(overrides.iter().copied())
+                    .map(str::to_owned),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let world = parse(&[]);
+        assert!(world.visual.native_lattice && world.visual.module_flora);
+        assert!(!world.visual.naadf_enabled);
+        assert!(!world.visual.native_shading_filter);
+        assert_eq!(world.msaa, 1);
+        assert!(parse(&["--native-shading-filter", "on"]).visual.native_shading_filter);
+        assert!(parse(&["--naadf", "on"]).visual.naadf_enabled);
+        assert!(parse(&["--naadf-radius", "8"]).visual.naadf_enabled);
+        assert!(parse(&["--naadf-budget-mib", "128"]).visual.naadf_enabled);
+    }
+
     #[test]
     fn adaptive_defaults_to_rolling_with_packed_overrides() {
         let parse = |args: &[&str]| parse_args(args.iter().map(|s| s.to_string()));

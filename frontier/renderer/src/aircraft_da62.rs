@@ -4,7 +4,10 @@ use super::{
     voxels::{self, Voxels},
     Geometry, Pane, Part, Rig,
 };
-use crate::aircraft::{airframe::elevator_deflection, Presentation};
+use crate::aircraft::{
+    airframe::{elevator_deflection, nose_wheel_steering, trimmed_pitch, RUDDER_TRAVEL},
+    Presentation,
+};
 use glam::{IVec3, Mat4, Vec2, Vec3};
 use std::sync::OnceLock;
 
@@ -304,6 +307,10 @@ pub(crate) const MAINS: [Vec3; 2] = [
     Vec3::new(1.38, -1.359375, -0.165),
 ];
 pub(crate) const TREAD_NOSE: Vec3 = Vec3::new(0., -1.359375, 1.72);
+pub(crate) const MAIN_TIRE_RADIUS: f32 = 0.221;
+pub(crate) const NOSE_TIRE_RADIUS: f32 = 0.190;
+pub(crate) const AILERON_TRAVEL: f32 = 0.28;
+pub(crate) const FLAP_TRAVEL: f32 = 0.48;
 
 fn lift_surfaces(solids: &mut Parts, fine: &mut Parts) {
     // Molded tip lenses and the fin cap extend fractions of an airframe cell.
@@ -581,21 +588,21 @@ fn gear(fine: &mut Parts) {
             Part::NoseWheel,
             NOSE_WHEEL,
             NOSE_STRUT,
-            0.190,
+            NOSE_TIRE_RADIUS,
         ),
         (
             Part::LeftStrut,
             Part::LeftWheel,
             Vec3::new(1.38, -1.139, -0.165),
             Vec3::new(1.32, -0.30, -0.14),
-            0.221,
+            MAIN_TIRE_RADIUS,
         ),
         (
             Part::RightStrut,
             Part::RightWheel,
             Vec3::new(-1.38, -1.139, -0.165),
             Vec3::new(-1.32, -0.30, -0.14),
-            0.221,
+            MAIN_TIRE_RADIUS,
         ),
     ] {
         if foot.x != 0. {
@@ -1224,11 +1231,11 @@ pub(super) fn joints(pose: Presentation, rig: Rig) -> [Mat4; Part::COUNT] {
         );
         result[aileron as usize] = turn(
             Vec3::new(side * 5.72, 0.24, -0.80),
-            Mat4::from_rotation_x(-0.28 * side * roll),
+            Mat4::from_rotation_x(-AILERON_TRAVEL * side * roll),
         );
         result[flap as usize] = turn(
             Vec3::new(side * 2.59, -0.087, -0.94),
-            Mat4::from_rotation_x(-0.48 * rig.flaps),
+            Mat4::from_rotation_x(-FLAP_TRAVEL * rig.flaps),
         );
         let pivot = Vec3::new(1.32 * side, -0.30, -0.14);
         let tuck = rig.gear.powi(3);
@@ -1251,12 +1258,12 @@ pub(super) fn joints(pose: Presentation, rig: Rig) -> [Mat4; Part::COUNT] {
     result[Part::Elevator as usize] = turn(
         Vec3::new(0., 1.42, -5.65),
         Mat4::from_rotation_x(elevator_deflection(
-            (pitch + pose.instruments.pitch_trim).clamp(-1., 1.),
+            trimmed_pitch(pitch, pose.instruments.pitch_trim),
         )),
     );
     result[Part::Rudder as usize] = turn(
         Vec3::new(0., 0.82, -5.60),
-        Mat4::from_rotation_y(0.27 * pose.rudder),
+        Mat4::from_rotation_y(RUDDER_TRAVEL * pose.rudder),
     );
     for (part, side) in [(Part::LeftPedal, 1.), (Part::RightPedal, -1.)] {
         result[part as usize] = Mat4::from_translation(Vec3::Z * (0.036 * side * pose.rudder));
@@ -1265,7 +1272,7 @@ pub(super) fn joints(pose: Presentation, rig: Rig) -> [Mat4; Part::COUNT] {
         * turn(NOSE_STRUT, Mat4::from_rotation_x(-1.45 * rig.gear))
         * turn(
             NOSE_WHEEL,
-            Mat4::from_rotation_y(pose.rudder * 0.45 * (1. - rig.gear)),
+            Mat4::from_rotation_y(nose_wheel_steering(pose.rudder) * (1. - rig.gear)),
         );
     let nose = nose * Mat4::from_translation(Vec3::Y * pose.gear_compression[2] * (1. - rig.gear));
     result[Part::NoseGear as usize] = nose;

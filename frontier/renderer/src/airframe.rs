@@ -7,10 +7,20 @@ pub(crate) const RUDDER_HINGE_Z: f32 = -5.19;
 pub(crate) const FLAP_SPLIT: f32 = 0.57;
 pub(crate) const CONTROL_TIP: f32 = 0.96;
 pub(crate) const AILERON_TRAVEL: f32 = 0.32;
+pub(crate) fn trimmed_pitch(pitch: f32, trim: f32) -> f32 {
+    // Trim moves the stick's neutral point. Either full stick command
+    // still reaches its corresponding elevator stop.
+    let pitch = pitch.clamp(-1., 1.);
+    pitch + trim * (1. - pitch.abs())
+}
+
 pub(crate) fn elevator_deflection(pitch: f32) -> f32 {
     pitch * if pitch >= 0. { 0.47 } else { 0.35 }
 }
 pub(crate) const RUDDER_TRAVEL: f32 = 0.46;
+pub(crate) fn nose_wheel_steering(rudder: f32) -> f32 {
+    -0.52 * rudder
+}
 pub(crate) const FLAP_TRAVEL: f32 = std::f32::consts::FRAC_PI_6;
 pub(crate) const PROP_Z: f32 = 2.60;
 

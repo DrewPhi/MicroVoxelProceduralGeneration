@@ -3,6 +3,7 @@
 const ADAPTIVE_SHADER: &str = concat!(
     "const NAADF_GROUP:u32=2u;const NAADF_BASE:u32=3u;\n",
     include_str!("naadf/trace.wgsl"),
+    include_str!("outdoor_sun.wgsl"),
     include_str!("ground_light.wgsl"),
     include_str!("water.wgsl"),
     include_str!("adaptive.wgsl")
@@ -36,6 +37,7 @@ const WARM_CACHE_MAX_CLUSTERS: usize = 1024;
 const WARM_CACHE_TTL: Duration = Duration::from_secs(12);
 pub(crate) const MAX_CLUSTERS: usize = 16384;
 const UNIFORM_STRIDE: u64 = 256;
+const CAMERA_DATA_BYTES: usize = 224;
 pub(crate) const CAMERA_UNIFORM_BYTES: u64 = UNIFORM_STRIDE * MAX_CLUSTERS as u64;
 const CLUSTER_CAPACITY_ERROR: &str = "adaptive cluster count budget exhausted";
 const POOL_CAPACITY_ERROR: &str = "adaptive GPU pool budget exhausted";
@@ -534,6 +536,7 @@ pub struct AdaptiveGpu {
     gpu_profiles: Option<GpuOrderedProfiles>,
     gpu_profile_stats: GpuProfileStats,
     lighting: [f32; 12],
+    light_tints: [f32; 4],
     near_detail: bool,
     visible_vertical_bound: bool,
     near_beauty: bool,
@@ -611,7 +614,7 @@ impl AdaptiveGpu {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: std::num::NonZeroU64::new(208),
+                        min_binding_size: std::num::NonZeroU64::new(CAMERA_DATA_BYTES as u64),
                     },
                     count: None,
                 },
@@ -904,6 +907,7 @@ impl AdaptiveGpu {
                 ..Default::default()
             },
             lighting: [0.; 12],
+            light_tints: [1., 1., 0., 0.],
             near_beauty: false,
             near_detail: false,
             visible_vertical_bound: crate::adaptive_stream::visible_vertical_bound_for_alpine(
@@ -1048,8 +1052,10 @@ impl AdaptiveGpu {
             crate::appearance_method::voxel_grain().unwrap_or(-1.),
             if settings.beauty { 1. } else { 0. },
         ];
-        if value != self.lighting {
+        let tints = [settings.light_tints.sunlight, settings.light_tints.shadow, 0., 0.];
+        if value != self.lighting || tints != self.light_tints {
             self.lighting = value;
+            self.light_tints = tints;
             self.prepared_view = None;
         }
     }
@@ -1764,7 +1770,7 @@ impl AdaptiveGpu {
                 } else {
                     Mat4::look_to_rh(local_eye, direction, Vec3::Y)
                 };
-            let mut bytes = [0u8; 208];
+            let mut bytes = [0u8; CAMERA_DATA_BYTES];
             bytes[..64].copy_from_slice(bytemuck::cast_slice(&matrix.to_cols_array()));
             bytes[64..80].copy_from_slice(bytemuck::cast_slice(&local_eye.extend(1.).to_array()));
             let paint = [
@@ -1783,10 +1789,11 @@ impl AdaptiveGpu {
             bytes[144..208].copy_from_slice(bytemuck::cast_slice(
                 &light_frame.matrix(c.origin).to_cols_array(),
             ));
+            bytes[208..].copy_from_slice(bytemuck::cast_slice(&self.light_tints));
             let offset = self.camera_upload.len();
             self.camera_upload
                 .resize(offset + UNIFORM_STRIDE as usize, 0);
-            self.camera_upload[offset..offset + 208].copy_from_slice(&bytes);
+            self.camera_upload[offset..offset + CAMERA_DATA_BYTES].copy_from_slice(&bytes);
             // A receiver box swept towards the sun can be rejected only if
             // every possible ray misses the full exact volume. Use actual
             // resident vertex bounds, not a sampled terrain height estimate.
@@ -2380,7 +2387,7 @@ fn profile_bind(
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: uniform,
                     offset: 0,
-                    size: std::num::NonZeroU64::new(208),
+                    size: std::num::NonZeroU64::new(CAMERA_DATA_BYTES as u64),
                 }),
             },
             wgpu::BindGroupEntry {
@@ -2554,7 +2561,7 @@ mod tests {
         for i in [0, super::MAX_CLUSTERS - 1] {
             let offset = i as u64 * super::UNIFORM_STRIDE;
             assert_eq!(offset % 256, 0);
-            assert!(offset + 208 <= super::CAMERA_UNIFORM_BYTES);
+            assert!(offset + super::CAMERA_DATA_BYTES as u64 <= super::CAMERA_UNIFORM_BYTES);
             assert!(offset <= u32::MAX as u64);
         }
         assert_eq!(super::MAX_BYTES, 512 * 1024 * 1024);

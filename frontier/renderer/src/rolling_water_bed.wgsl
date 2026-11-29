@@ -12,6 +12,7 @@ struct NativeView {
     horizon_grid: vec4f,
     world_eye: vec4f,
     palette: array<vec4f, 10>,
+    tints: vec4f, // sunlight and shadow chroma strengths
 }
 @group(ROLLING_WATER_GROUP) @binding(9) var<uniform> native_view: NativeView;
 @group(ROLLING_WATER_GROUP) @binding(11) var native_columns: texture_2d<i32>;
@@ -70,24 +71,32 @@ fn rolling_light_irradiance(normal:vec3f,visibility:f32,openness:f32)->vec3f {
     let cosine=max(dot(normal,native_view.sun.xyz),0.);
     if native_view.sun.w>.5 {
         let ambient=mix(vec3f(.12,.145,.075),vec3f(.25,.33,.43),sky)*(1.+native_view.sky.x*.3);
-        return ambient*openness+outdoor_sun_color(native_view.sun.y)*cosine*(1.-.72*native_view.sky.x)*visibility;
+        let direct=cosine*(1.-.72*native_view.sky.x)*visibility;
+        let sunlight=light_chroma(outdoor_sun_color(native_view.sun.y),native_view.tints.x);
+        return shaded_ambient_tint(ambient,direct,native_view.tints.y)*openness+sunlight*direct;
     }
     return mix(vec3f(.12,.105,.085),vec3f(.28,.33,.40),sky)+vec3f(.78,.70,.58)*cosine*visibility;
 }
 
+fn rolling_water_footprint(ray:vec3f,face:vec3f,distance:f32)->f32 {
+    return 2.*distance*native_view.voxel.w*native_view.water.w/max(.035,abs(dot(ray,face)));
+}
+
 fn rolling_water_normal(relative:vec3f,face:vec3f,ray:vec3f,distance:f32)->vec3f {
-    let footprint=2.*distance*native_view.voxel.w*native_view.water.w/max(.12,abs(dot(ray,face)));
-    let amount=.023*(1.-smoothstep(.065,.28,footprint))*(1.-smoothstep(22.,78.,distance));
-    if amount<=0. { return face; }
-    let phase=relative.xz+native_view.water.xy;
-    let ripple=water_ripple(vec3f(phase.x,0.,phase.y),face,native_view.water.z,amount);
+    let footprint=rolling_water_footprint(ray,face,distance);
+    let ripple=water_resolved_ripple(relative.xz+native_view.water.xy,face,native_view.water.z,footprint);
     return select(face,ripple,dot(ray,ripple)<-.002);
 }
 
-fn rolling_bed_transmission(ray:vec3f,normal:vec3f,bed:vec3f,depth:f32)->vec3f {
+fn rolling_bed_transmission(ray:vec3f,normal:vec3f,bed:vec3f,depth:f32,relative:vec3f,distance:f32)->vec3f {
     let transmitted=refract(ray,normal,1./1.333);
     let path=depth/max(.05,-transmitted.y);
-    let color=bed*rolling_light_visible(vec3f(0.,1.,0.),.48);
+    let phase=relative.xz+native_view.water.xy+transmitted.xz*path;
+    let cell_pitch=native_view.voxel.x;
+    let bed_center=(floor(phase/cell_pitch)+.5)*cell_pitch;
+    let footprint=rolling_water_footprint(ray,vec3f(0.,1.,0.),distance+path);
+    let variation=water_bed_pattern(bed_center,native_view.water.z,footprint,path);
+    let color=bed*rolling_light_visible(vec3f(0.,1.,0.),.48)*variation;
     return water_medium(color,path);
 }
 
@@ -102,6 +111,6 @@ fn rolling_column_optics(relative:vec3f,face:vec3f,ray:vec3f,distance:f32)->Wate
     let column=textureLoad(native_columns,cell,0);
     let ground=f32(column.x)*native_view.voxel.x;
     let depth=(native_view.voxel.z-ground)+native_view.sky.y+relative.y;
-    let bed=native_view.palette[u32(column.y&255)].rgb;
-    return WaterOptics(normal,rolling_bed_transmission(ray,normal,bed,max(0.,depth)),1.);
+    let bed=native_view.palette[water_bed_material(u32(column.y&255))].rgb;
+    return WaterOptics(normal,rolling_bed_transmission(ray,normal,bed,max(0.,depth),relative,distance),1.);
 }

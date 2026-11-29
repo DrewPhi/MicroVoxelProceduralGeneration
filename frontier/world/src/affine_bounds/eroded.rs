@@ -3,7 +3,7 @@
 //! displacements in terrain::seeded_world::eroded_relief.
 use super::{fade_i, fp_pad, gradient_pair, Aa, Context, I};
 use crate::alpine::Value;
-use crate::terrain::seeded_world::eroded_relief::{BEDROCK_HEIGHT_BOUND, PROVINCE_HEIGHT_BOUND};
+use crate::terrain::seeded_world::eroded_relief::{BEDROCK_HEIGHT_BOUND, ESCARPMENT_RANGE, PROVINCE_HEIGHT_BOUND};
 
 pub(super) trait RangeField: Value {
     fn lift(range: I) -> Self;
@@ -253,6 +253,13 @@ pub(super) fn land<F: RangeField>(
             PROVINCE_HEIGHT_BOUND,
         )));
     }
+    let dry = ramp(moisture.scale(-1.), 0.13, 0.25).mul(ramp(h, 10., 45.));
+    let coast = ramp(h, -0.75, 1.5).mul(complement(ramp(h, 38., 72.)));
+    if dry.hi + coast.hi > 0. {
+        let steps = dry.mul(I { lo: -19., hi: 105. });
+        let extra = steps.add(coast.mul(I { lo: 0., hi: 36. }));
+        base = base.add(F::lift(clamp(extra, ESCARPMENT_RANGE[0], ESCARPMENT_RANGE[1])));
+    }
     let h = base.range();
     if h.hi <= 4. {
         return base;
@@ -344,11 +351,16 @@ pub(super) fn land<F: RangeField>(
         .mul(ramp(h, 4., 26.))
         .mul(complement(ramp(h, 155., 185.)));
     let folds = lowland.mul(fan.scale(13.).add(branch.scale(4.)));
+    let alpine = square(uplift).mul(ramp(h, 270., 350.));
+    let buttress = alpine.mul(I { lo: -35.5, hi: 23.5 });
     let mut displacement = clamp(
-        ledges.add(relief).add(folds),
+        ledges.add(relief).add(folds).add(buttress),
         -BEDROCK_HEIGHT_BOUND,
         BEDROCK_HEIGHT_BOUND,
     );
+    if dry.hi > 0. {
+        displacement = displacement.mul(I { lo: 0.11, hi: 1. });
+    }
     if h.lo <= 4. {
         displacement.lo = displacement.lo.min(0.);
         displacement.hi = displacement.hi.max(0.);

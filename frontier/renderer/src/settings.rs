@@ -2,6 +2,28 @@
 use crate::development_resources::ResourceBudgets;
 pub use crate::development_resources::{MemorySnapshot, ResourceProfile};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LightTints {
+    pub aerial: f32,
+    pub shadow: f32,
+    pub sunlight: f32,
+}
+
+impl LightTints {
+    pub const AERIAL_MAX: f32 = 8.;
+    pub const SURFACE_MAX: f32 = 3.;
+}
+
+impl Default for LightTints {
+    fn default() -> Self {
+        Self {
+            aerial: 5.,
+            shadow: 3.,
+            sunlight: 2.1,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct VisualSettings {
     pub beauty: bool,
@@ -37,6 +59,7 @@ pub struct VisualSettings {
     pub plant_gpu_mib: usize,
     pub triangle_budget: usize,
     pub voxel_filter: bool,
+    pub(crate) native_shading_filter: bool,
     pub terrain_detail: bool,
     pub native_lattice: bool,
     pub native_detail: bool,
@@ -62,6 +85,7 @@ pub struct VisualSettings {
     pub cloud_phase: [f32; 4],
     pub edge_aa: f32,
     pub fog_density: f32,
+    pub(crate) light_tints: LightTints,
     pub ground_bounce: f32,
     pub sunbeams: f32,
     pub streaming_haze: f32,
@@ -120,6 +144,7 @@ impl Default for VisualSettings {
             plant_gpu_mib: 256,
             triangle_budget: 1_000_000,
             voxel_filter: true,
+            native_shading_filter: false,
             terrain_detail: false,
             native_lattice: false,
             native_detail: false,
@@ -144,6 +169,7 @@ impl Default for VisualSettings {
             cloud_phase: [0.; 4],
             edge_aa: 0.,
             fog_density: 0.000035,
+            light_tints: LightTints::default(),
             ground_bounce: 0.65,
             sunbeams: 0.8,
             streaming_haze: 0.32,
@@ -179,6 +205,7 @@ pub struct SettingsStats {
     pub plant_instances: usize,
     pub plant_pending: usize,
     pub plant_gpu_mib: f64,
+    pub module_flora_gpu_mib: Option<f64>,
     pub frame_ms: f64,
     pub gpu_ms: Option<f64>,
     pub gpu_full_ms: Option<f64>,

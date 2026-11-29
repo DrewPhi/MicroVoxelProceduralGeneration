@@ -1,6 +1,6 @@
 //! World-aligned sampled height and material windows for canonical CPU sources.
 use super::{reduce_maxima, upload};
-use crate::Result;
+use crate::{native_lattice::Window as NativeWindow, Result};
 use bytemuck::Pod;
 use frontier_world::{voxel_grid, voxel_size, FbmTerrain, Material};
 use glam::{DVec2, IVec2};
@@ -148,7 +148,13 @@ struct StagedWindow {
     window: Window,
     heights: Vec<f32>,
     colors: Vec<[u8; 4]>,
-    bounds: Bounds,
+    bounds: Option<Bounds>,
+}
+
+#[derive(Clone)]
+pub(super) enum Sampling {
+    Surface,
+    Horizon(Option<Arc<NativeWindow>>),
 }
 
 enum Bounds {
@@ -157,8 +163,11 @@ enum Bounds {
 }
 
 impl StagedWindow {
-    fn new(window: Window, side: usize, need_errors: bool) -> Self {
+    fn new(window: Window, side: usize, need_errors: bool, height_only: bool) -> Self {
         let heights = window.samples.iter().map(|s| s.height).collect::<Vec<_>>();
+        if height_only {
+            return Self { window, heights, colors: Vec::new(), bounds: None };
+        }
         let colors = window.samples.iter().map(|s| s.pigment).collect();
         let width = side + 1;
         // Each rendered bilinear patch is bounded by its four corners.
@@ -197,7 +206,7 @@ impl StagedWindow {
             window,
             heights,
             colors,
-            bounds,
+            bounds: Some(bounds),
         }
     }
 }
@@ -295,6 +304,7 @@ impl SampledLayer {
         maxima: &wgpu::Texture,
         pigments: &wgpu::Texture,
         eye: DVec2,
+        sampling: Sampling,
     ) -> Result<IVec2> {
         let snapped = (eye / (self.pitch * f64::from(STRIP))).floor() * f64::from(STRIP);
         let bound = f64::from(i32::MAX - self.side as i32);
@@ -331,6 +341,7 @@ impl SampledLayer {
                         prior,
                         self.error_bounds,
                         self.tile_error_m,
+                        &sampling,
                     )?
                 }
             };
@@ -359,6 +370,7 @@ impl SampledLayer {
                     previous.as_deref(),
                     need_errors,
                     tile_error_m,
+                    &sampling,
                 )
             }));
         }
@@ -399,25 +411,19 @@ impl SampledLayer {
                 true,
                 &window.heights,
             );
-            upload_scrolled(
-                queue,
-                pigments,
-                0,
-                self.side as i32,
-                base,
-                previous,
-                true,
-                &window.colors,
-            );
+            if !window.colors.is_empty() {
+                upload_scrolled(queue, pigments, 0, self.side as i32, base, previous, true, &window.colors);
+            }
         } else {
             upload(queue, heights, 0, width, &window.heights);
-            upload(queue, pigments, 0, width, &window.colors);
+            if !window.colors.is_empty() {
+                upload(queue, pigments, 0, width, &window.colors);
+            }
         }
         match &window.bounds {
-            Bounds::Heights(mips) => self.publish_bounds(queue, maxima, base, previous, mips),
-            Bounds::HeightsAndError(mips) => {
-                self.publish_bounds(queue, maxima, base, previous, mips)
-            }
+            Some(Bounds::Heights(mips)) => self.publish_bounds(queue, maxima, base, previous, mips),
+            Some(Bounds::HeightsAndError(mips)) => self.publish_bounds(queue, maxima, base, previous, mips),
+            None => {}
         }
         if self.current.is_some() {
             self.max_moving_upload_ms = self
@@ -472,9 +478,10 @@ fn build_staged_window(
     previous: Option<&Window>,
     need_errors: bool,
     tile_error_m: f32,
+    sampling: &Sampling,
 ) -> BuildResult<StagedWindow> {
-    let window = build_window(terrain, side, pitch, base, previous, tile_error_m)?;
-    Ok(StagedWindow::new(window, side as usize, need_errors))
+    let window = build_window(terrain, side, pitch, base, previous, tile_error_m, sampling)?;
+    Ok(StagedWindow::new(window, side as usize, need_errors, matches!(sampling, Sampling::Horizon(_))))
 }
 
 fn build_window(
@@ -484,6 +491,7 @@ fn build_window(
     base: IVec2,
     previous: Option<&Window>,
     tile_error_m: f32,
+    sampling: &Sampling,
 ) -> BuildResult<Window> {
     let width = side as usize + 1;
     let mut samples = vec![Sample::default(); width * width];
@@ -491,6 +499,7 @@ fn build_window(
         terrain,
         pitch,
         landscapes: terrain.params().recipe.has_landscape_relief(),
+        sampling,
     };
     let Some(error) = (tile_error_m > 0.).then_some(tile_error_m) else {
         // A cold Eroded window has enough independent work to use six cores.
@@ -575,6 +584,7 @@ struct ColumnSource<'a> {
     terrain: &'a FbmTerrain,
     pitch: f64,
     landscapes: bool,
+    sampling: &'a Sampling,
 }
 
 impl ColumnSource<'_> {
@@ -596,6 +606,12 @@ impl ColumnSource<'_> {
 
     fn sample(&self, point: IVec2) -> BuildResult<Sample> {
         let cell = self.native_cell(point)?;
+        if let Sampling::Horizon(native) = self.sampling {
+            let top = || self.terrain.column_cells(cell.x, cell.z).visible_top;
+            let visible = native.as_ref().and_then(|window| window.tops([cell.x, cell.z]).map(|tops| tops[1]))
+                .unwrap_or_else(top);
+            return Ok(Sample { height: (visible as f64 * voxel_size()) as f32, pigment: [0; 4] });
+        }
         let (column, cover) = self.terrain.column_with_tree_cover(cell.x, cell.z);
         let [r, g, b] = column
             .ground_surface
@@ -838,10 +854,10 @@ mod tests {
         )
         .unwrap();
         let base = IVec2::new(1344, 1024);
-        let old = build_window(&terrain, 64, 0.75, base, None, 0.1).unwrap();
+        let old = build_window(&terrain, 64, 0.75, base, None, 0.1, &Sampling::Surface).unwrap();
         let next = base + IVec2::new(32, -32);
-        let reused = build_window(&terrain, 64, 0.75, next, Some(&old), 0.1).unwrap();
-        let fresh = build_window(&terrain, 64, 0.75, next, None, 0.1).unwrap();
+        let reused = build_window(&terrain, 64, 0.75, next, Some(&old), 0.1, &Sampling::Surface).unwrap();
+        let fresh = build_window(&terrain, 64, 0.75, next, None, 0.1, &Sampling::Surface).unwrap();
         for (a, b) in reused.samples.iter().zip(&fresh.samples) {
             assert_eq!(a.height.to_bits(), b.height.to_bits());
             assert_eq!(a.pigment, b.pigment);

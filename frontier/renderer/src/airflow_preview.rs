@@ -1,7 +1,7 @@
 //! Aircraft debug tracers. The sampled forces are from the flight model.
 //! Passive tracers use local relative wind and an approximate obstacle/wake field.
 use crate::aircraft::{airframe, Airflow, WING_SECTIONS};
-use crate::aircraft_model::{da62, ModelKind};
+use crate::aircraft_model::{da62, scout, ModelKind};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use std::time::Instant;
@@ -174,33 +174,46 @@ fn deflect(v: Vec3, point: Vec3, radii: Vec3) -> Vec3 {
 
 fn velocity(p: Vec3, flow: &Airflow<'_>, direction: Vec3, time: f32) -> Vec3 {
     let mut v = flow.relative_air - flow.angular_velocity.cross(p - flow.center_of_gravity);
-    let twin = flow.kind == ModelKind::Da62;
-    let mounts = if twin {
-        [da62::PROP, da62::PROP.with_x(-da62::ENGINE)]
-    } else {
-        [Vec3::new(0., -0.06, airframe::PROP_Z), Vec3::ZERO]
+    let (mounts, radius, span, tail_span) = match flow.kind {
+        ModelKind::Da62 => (
+            [da62::PROP, da62::PROP.with_x(-da62::ENGINE)],
+            0.92,
+            da62::SPAN,
+            da62::TAIL_SPAN,
+        ),
+        ModelKind::Scout => (
+            [scout::PROP, Vec3::ZERO],
+            scout::PROP_RADIUS,
+            scout::SPAN,
+            scout::TAIL_SPAN,
+        ),
+        ModelKind::Skyhawk => (
+            [Vec3::new(0., -0.06, airframe::PROP_Z), Vec3::ZERO],
+            0.92,
+            airframe::WING.span,
+            airframe::TAIL.span,
+        ),
+    };
+    let surface = |tail: bool, u: f32| {
+        let [lead, chord, y] = match flow.kind {
+            ModelKind::Da62 => da62::surface(tail, u),
+            ModelKind::Scout => scout::surface(tail, u),
+            ModelKind::Skyhawk => {
+                return if tail { airframe::TAIL } else { airframe::WING }.section(u)
+            }
+        };
+        (chord, lead - 0.5 * chord, y)
     };
     for (mount, wash) in mounts.into_iter().zip(flow.engine_wash) {
         let behind = mount.z - p.z;
         if behind > 0. {
-            let radial = (p - mount).truncate().length() / (0.92 + 0.035 * behind);
+            let radial = (p - mount).truncate().length() / (radius + 0.035 * behind);
             v.z -= wash * (1. - radial).clamp(0., 1.);
         }
     }
-    let u = (p.x
-        / if twin {
-            da62::SPAN
-        } else {
-            airframe::WING.span
-        })
-    .abs();
+    let u = (p.x / span).abs();
     if u < 1. {
-        let (chord, center, height) = if twin {
-            let [lead, chord, y] = da62::surface(false, u);
-            (chord, lead - 0.5 * chord, y)
-        } else {
-            airframe::WING.section(u)
-        };
+        let (chord, center, height) = surface(false, u);
         let around = p - Vec3::new(p.x, height, center);
         v = deflect(v, around, Vec3::new(1., 0.16, chord * 0.57));
         let per_side = WING_SECTIONS / 2;
@@ -216,20 +229,9 @@ fn velocity(p: Vec3, flow: &Airflow<'_>, direction: Vec3, time: f32) -> Vec3 {
             v.y += eddy * 4. * sample.separation * strength;
         }
     }
-    let tail_x = (p.x
-        / if twin {
-            da62::TAIL_SPAN
-        } else {
-            airframe::TAIL.span
-        })
-    .abs();
+    let tail_x = (p.x / tail_span).abs();
     if tail_x < 1. {
-        let (chord, center, height) = if twin {
-            let [lead, chord, y] = da62::surface(true, tail_x);
-            (chord, lead - 0.5 * chord, y)
-        } else {
-            airframe::TAIL.section(tail_x)
-        };
+        let (chord, center, height) = surface(true, tail_x);
         v = deflect(
             v,
             Vec3::new(0., p.y - height, p.z - center),

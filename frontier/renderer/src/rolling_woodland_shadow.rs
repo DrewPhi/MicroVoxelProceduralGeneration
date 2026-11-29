@@ -1,12 +1,20 @@
 //! Bounded, world-snapped shadows from streamed tree geometry.
-use crate::{aircraft_shadow::AircraftShadow, settings::VisualSettings, Camera};
+use crate::{Camera, aircraft_shadow::AircraftShadow, settings::VisualSettings};
 use glam::{DVec3, Mat4, Vec3};
 use std::cell::RefCell;
 
 pub(crate) const BINDING: u32 = 25;
 const RESOLUTION: u32 = 1024;
+const NATIVE_RESOLUTION: u32 = 512;
 const HALF_SPAN_M: f32 = 54.;
-const DEPTH_M: f32 = 240.;
+pub(crate) const DEPTH_M: f32 = 240.;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ShadowProjection {
+    pub center: DVec3,
+    pub light: Vec3,
+    pub matrix: Mat4,
+}
 
 struct Caster {
     uniform: wgpu::Buffer,
@@ -24,13 +32,21 @@ struct ShadowKey {
 pub(crate) struct WoodlandShadow {
     pub receiver: AircraftShadow,
     caster: Option<Caster>,
+    resolution: u32,
 }
 
 impl WoodlandShadow {
-    pub(crate) fn new(device: &wgpu::Device, living_woods: bool) -> Self {
-        let enabled =
-            crate::woodland_volume::render_option("FRONTIER_ROLLING_PLANT_SHADOWS", living_woods);
-        let receiver = AircraftShadow::with_size(device, if enabled { RESOLUTION } else { 1 });
+    pub(crate) fn new(device: &wgpu::Device, living_woods: bool, native: bool) -> Self {
+        let enabled = crate::woodland_volume::render_option(
+            "FRONTIER_ROLLING_PLANT_SHADOWS",
+            living_woods || native,
+        );
+        let resolution = if native {
+            NATIVE_RESOLUTION
+        } else {
+            RESOLUTION
+        };
+        let receiver = AircraftShadow::with_size(device, if enabled { resolution } else { 1 });
         let caster = enabled.then(|| {
             let uniform = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("rolling woodland caster projection"),
@@ -52,15 +68,89 @@ impl WoodlandShadow {
                 last: RefCell::new(None),
             }
         });
-        Self { receiver, caster }
+        Self {
+            receiver,
+            caster,
+            resolution,
+        }
     }
 
     pub(crate) fn gpu_bytes(&self) -> usize {
         if self.caster.is_some() {
-            4 * RESOLUTION as usize * RESOLUTION as usize
+            4 * self.resolution as usize * self.resolution as usize
         } else {
             4
         }
+    }
+
+    fn projection(
+        &self,
+        camera: Camera,
+        ground_y: f64,
+        settings: &VisualSettings,
+        native: bool,
+    ) -> Option<ShadowProjection> {
+        self.caster.as_ref()?;
+        let light = settings.terrain_light_direction();
+        if !settings.terrain_shadows
+            || !settings.beauty
+            || settings.visibility_benchmark
+            || settings.terrain_gray
+            || light.y < 0.13
+            || (camera.position.y - ground_y).abs() > 78.
+        {
+            return None;
+        }
+        // Daylight ticks smaller than a fraction of a tree texel do not
+        // invalidate the world-space depth map.
+        let light = ((light * 2048.).round() / 2048.).normalize();
+        let up = if light.y > 0.97 { Vec3::Z } else { Vec3::Y };
+        let right = up.cross(light).normalize();
+        let vertical = light.cross(right);
+        let texel = f64::from(2. * HALF_SPAN_M / self.resolution as f32);
+        // Keep the native canopy map fixed in world space for several meters.
+        let step = if native { 16. * texel } else { texel };
+        let origin = DVec3::new(camera.position.x, ground_y + 10., camera.position.z);
+        let snap = |axis: Vec3, step: f64| {
+            let axis = axis.as_dvec3();
+            axis * ((origin.dot(axis) / step).round() * step)
+        };
+        let center =
+            snap(right, step) + snap(vertical, step) + snap(light, if native { 4. } else { 1. });
+        let projection = Mat4::orthographic_rh(
+            -HALF_SPAN_M,
+            HALF_SPAN_M,
+            -HALF_SPAN_M,
+            HALF_SPAN_M,
+            0.,
+            DEPTH_M,
+        ) * Mat4::look_to_rh(light * (DEPTH_M * 0.5), -light, up)
+            * Mat4::from_translation((camera.position - center).as_vec3());
+        Some(ShadowProjection {
+            center,
+            light,
+            matrix: projection,
+        })
+    }
+
+    pub(crate) fn prepare_native(
+        &self,
+        queue: &wgpu::Queue,
+        camera: Camera,
+        ground_y: f64,
+        settings: &VisualSettings,
+    ) -> Option<ShadowProjection> {
+        let state = self.projection(camera, ground_y, settings, true);
+        let altitude = ((camera.position.y - ground_y).abs() - 48.) / 30.;
+        let distance = (altitude as f32).clamp(0., 1.);
+        let sunlight = ((settings.terrain_light_direction().y - 0.13) / 0.1).clamp(0., 1.);
+        self.receiver.set_receiver_with_strength(
+            queue,
+            state.map(|s| s.matrix),
+            0.20 / DEPTH_M,
+            sunlight * (1. - distance * distance * (3. - 2. * distance)),
+        );
+        state
     }
 
     pub(crate) fn prepare(
@@ -72,44 +162,20 @@ impl WoodlandShadow {
         tree_casters: impl FnOnce() -> Vec<(crate::vegetation::MeshKey, Vec<u8>)>,
     ) -> Option<&wgpu::BindGroup> {
         let caster = self.caster.as_ref()?;
-        let light = settings.terrain_light_direction();
-        if !settings.terrain_shadows
-            || !settings.beauty
-            || settings.visibility_benchmark
-            || settings.terrain_gray
-            || light.y < 0.13
-            || (camera.position.y - ground_y).abs() > 78.
-        {
+        let Some(ShadowProjection {
+            center,
+            light,
+            matrix: projection,
+        }) = self.projection(camera, ground_y, settings, false)
+        else {
             self.receiver.set_receiver(queue, None, 0.);
             return None;
-        }
+        };
         let casters = tree_casters();
         if casters.is_empty() {
             self.receiver.set_receiver(queue, None, 0.);
             return None;
         }
-        // Daylight ticks smaller than a fraction of a tree texel do not
-        // invalidate the world-space depth map.
-        let light = ((light * 2048.).round() / 2048.).normalize();
-        let up = if light.y > 0.97 { Vec3::Z } else { Vec3::Y };
-        let right = up.cross(light).normalize();
-        let vertical = light.cross(right);
-        let texel = f64::from(2. * HALF_SPAN_M / RESOLUTION as f32);
-        let origin = DVec3::new(camera.position.x, ground_y + 10., camera.position.z);
-        let snap = |axis: Vec3, step: f64| {
-            let axis = axis.as_dvec3();
-            axis * ((origin.dot(axis) / step).round() * step)
-        };
-        let center = snap(right, texel) + snap(vertical, texel) + snap(light, 1.);
-        let projection = Mat4::orthographic_rh(
-            -HALF_SPAN_M,
-            HALF_SPAN_M,
-            -HALF_SPAN_M,
-            HALF_SPAN_M,
-            0.,
-            DEPTH_M,
-        ) * Mat4::look_to_rh(light * (DEPTH_M * 0.5), -light, up)
-            * Mat4::from_translation((camera.position - center).as_vec3());
         self.receiver
             .set_receiver(queue, Some(projection), 0.16 / DEPTH_M);
         let key = ShadowKey {

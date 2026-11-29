@@ -1,6 +1,6 @@
 //! Aircraft controls, terrain contacts and camera presentation. All distances and rates use metres,
 //! seconds and radians independently of the native voxel size.
-use crate::aircraft_model::{da62, pick_cockpit_control, CockpitControl, ModelKind};
+use crate::aircraft_model::{da62, pick_cockpit_control, scout, CockpitControl, ModelKind};
 use crate::flight_feedback::Feedback;
 use crate::Camera;
 use crate::{aircraft_damage, destruction};
@@ -40,6 +40,9 @@ fn apply_frame(pose: &mut Camera, frame: Mat3) {
 
 /// Local collision volumes for an on-foot player around the stationary aircraft.
 pub(crate) fn parked_solid(kind: ModelKind, p: Vec3) -> bool {
+    if kind == ModelKind::Scout {
+        return scout::parked_solid(p);
+    }
     if kind == ModelKind::Da62 {
         let [lead, chord, y] = da62::surface(false, p.x.abs() / da62::SPAN);
         return da62::hull(p, 0.)
@@ -102,17 +105,17 @@ const DIAMOND_HULL: [Vec3; 7] = [
     Vec3::new(7.25, 0.53, -0.56),
 ];
 fn wheel_points(kind: ModelKind) -> [Vec3; 3] {
-    if kind == ModelKind::Da62 {
-        [da62::MAINS[0], da62::MAINS[1], da62::TREAD_NOSE]
-    } else {
-        [WHEELS[0], WHEELS[1], NOSE_WHEEL]
+    match kind {
+        ModelKind::Da62 => [da62::MAINS[0], da62::MAINS[1], da62::TREAD_NOSE],
+        ModelKind::Scout => scout::TREAD,
+        ModelKind::Skyhawk => [WHEELS[0], WHEELS[1], NOSE_WHEEL],
     }
 }
 fn hull_points(kind: ModelKind) -> [Vec3; 7] {
-    if kind == ModelKind::Da62 {
-        DIAMOND_HULL
-    } else {
-        BODY
+    match kind {
+        ModelKind::Da62 => DIAMOND_HULL,
+        ModelKind::Scout => scout::HULL_PROBES,
+        ModelKind::Skyhawk => BODY,
     }
 }
 const CRUISE_SPEED: f32 = 56.;
@@ -295,16 +298,20 @@ pub(crate) struct FlightInput {
     pub keyboard: bool,
 }
 
-fn slew_control(current: f32, target: f32, travel_seconds: f32, return_seconds: f32) -> f32 {
-    // Reversing direction first brings the surface back through neutral.
-    let target = if current * target < 0. { 0. } else { target };
-    let seconds = if target == 0. {
-        return_seconds
-    } else {
-        travel_seconds
-    };
-    let max_change = STEP / seconds;
-    current + (target - current).clamp(-max_change, max_change)
+fn slew_keyboard_surface(current: f32, target: f32, travel: f32) -> f32 {
+    // Use the same travel rate and easing toward either stop or neutral.
+    let max_step = STEP / travel;
+    let step = (target - current) * (1. - (-STEP / 0.10).exp());
+    let next = current + step.clamp(-max_step, max_step);
+    if (target - next).abs() < 0.001 { target } else { next }
+}
+
+fn diamond_keyboard_pitch(input: f32, body_pitch_rate: f32) -> f32 {
+    // A held key has no stick travel to ease as the nose starts moving.
+    // Feed back rotation rate while pressed, leaving trim and the neutral
+    // return independent. The pilot still supplies the pitch command.
+    let rotation_rate = 10.5_f32.to_radians();
+    input * (1. + body_pitch_rate * input.signum() / rotation_rate).clamp(0., 1.)
 }
 
 pub(crate) struct Airflow<'a> {
@@ -348,7 +355,7 @@ pub(crate) struct Aircraft {
     grounded: bool,
     flap_detent: u8,
     flaps: f32,
-    pitch_trim: f32,
+    pitch_trim_steps: i8,
     wind: Vec3,
     sampled_wind: Vec3,
     pub(super) feedback: Feedback,
@@ -393,7 +400,7 @@ impl Default for Aircraft {
             grounded: false,
             flap_detent: 0,
             flaps: 0.,
-            pitch_trim: 0.,
+            pitch_trim_steps: 0,
             wind: Vec3::ZERO,
             sampled_wind: Vec3::ZERO,
             feedback: Feedback::default(),
@@ -509,10 +516,10 @@ impl Aircraft {
     }
 
     fn pilot_eye(&self) -> Vec3 {
-        if self.kind() == ModelKind::Da62 {
-            da62::PILOT_EYE
-        } else {
-            PILOT_EYE
+        match self.kind() {
+            ModelKind::Da62 => da62::PILOT_EYE,
+            ModelKind::Scout => scout::PILOT_EYE,
+            ModelKind::Skyhawk => PILOT_EYE,
         }
     }
 
@@ -562,7 +569,7 @@ impl Aircraft {
         gear: &GearContact,
         impact: Option<destruction::Impact>,
     ) {
-        use aircraft_damage::{asset_for, live, section_node, ENGINES, GEAR_FIRST};
+        use aircraft_damage::{asset_for, live, section_node, ENGINES, GEAR_FIRST, NOSE};
         use frontier_runtime::structure::Load;
         let pose = self.presentation(camera);
         let kind = self.kind();
@@ -608,6 +615,11 @@ impl Aircraft {
                 loads[node].moment += thrust.moment;
             }
         }
+        if kind == ModelKind::Scout {
+            let thrust = self.dynamics.engine_loads[0];
+            loads[NOSE].apply(thrust.force, scout::PROP - asset.structure[NOSE].center);
+            loads[NOSE].moment += thrust.moment;
+        }
         if let Some(hit) = impact {
             let group = hit.contact.node;
             let world_force = hit.impulse / STEP;
@@ -630,13 +642,16 @@ impl Aircraft {
             asset.order.iter().copied(),
         );
         let target = aircraft_damage::wing_flex(kind, &damage.structure, damage.active);
-        damage.flex = std::array::from_fn(|i| damage.flex[i] + (target[i] - damage.flex[i]) * 0.18);
+        let flex = &mut self.dynamics.wing_flex;
+        for (tip, target) in flex.iter_mut().zip(target) {
+            *tip += (target - *tip) * 0.18;
+        }
         damage.peak_seen = damage.peak_seen.max(damage.structure.peak_utilization);
         if !changed {
             return;
         }
         let pose = Presentation {
-            wing_flex: damage.flex,
+            wing_flex: *flex,
             ..pose
         };
         for &mask in &components[1..] {
@@ -666,12 +681,12 @@ impl Aircraft {
             world,
             from.position,
             to.position,
-            if kind == ModelKind::Da62 { 7.8 } else { 6.3 },
+            match kind { ModelKind::Da62 => 7.8, ModelKind::Scout => 7.0, ModelKind::Skyhawk => 6.3 },
         ) {
             return None;
         }
         let shape = asset_for(kind);
-        let flex = self.damage.as_ref().unwrap().flex;
+        let flex = self.dynamics.wing_flex;
         let hull = shape
             .probes
             .iter()
@@ -710,6 +725,9 @@ impl Aircraft {
             plane.throttle = 0.72;
             plane.right_power = 0.72;
             plane.controls.z = 0.72;
+        } else if kind == ModelKind::Scout {
+            plane.throttle = 0.40;
+            plane.controls.z = 0.40;
         }
         if let Some(y) = runway_height(world, *camera, kind) {
             let level = Camera {
@@ -729,10 +747,10 @@ impl Aircraft {
         if !plane.grounded {
             // Begin a cruise spawn with a small positive incidence on the wing
             // and a velocity along the requested view direction.
-            let speed = if kind == ModelKind::Da62 {
-                82.
-            } else {
-                CRUISE_SPEED
+            let speed = match kind {
+                ModelKind::Da62 => 82.,
+                ModelKind::Scout => 66.,
+                ModelKind::Skyhawk => CRUISE_SPEED,
             };
             if kind == ModelKind::Da62 {
                 plane.gear = 1.;
@@ -772,7 +790,7 @@ impl Aircraft {
             } else {
                 -1.
             };
-        camera.position = center - forward * (DirtRunway::HALF_LENGTH_M - 22.) + DVec3::Y * 1.65;
+        camera.position = center - forward * (DirtRunway::HALF_LENGTH_M - 22.) + DVec3::Y * if kind == ModelKind::Scout { 2.15 } else { 1.65 };
         camera.yaw = forward.x.atan2(forward.z) as f32;
         camera.pitch = 0.;
         camera.roll = 0.;
@@ -940,9 +958,14 @@ impl Aircraft {
         let offset = (self.cockpit_eye_offset + self.feedback.eye())
             .clamp(COCKPIT_OFFSET_MIN, COCKPIT_OFFSET_MAX);
         pose.position += (body * (self.pilot_eye() + offset)).as_dvec3();
+        let down = if self.kind() == ModelKind::Scout {
+            scout::PILOT_VIEW_DOWN
+        } else {
+            PILOT_VIEW_DOWN
+        };
         let head = self.feedback.frame(body)
             * Mat3::from_rotation_y(self.look[0])
-            * Mat3::from_rotation_x(PILOT_VIEW_DOWN + self.look[1]);
+            * Mat3::from_rotation_x(down + self.look[1]);
         apply_frame(&mut pose, head);
         pose
     }
@@ -997,6 +1020,9 @@ impl Aircraft {
             self.right_power = (self.right_power + delta).clamp(0., 1.);
             return;
         }
+        if self.kind() == ModelKind::Scout {
+            return;
+        }
         self.mixture = (self.mixture + delta).clamp(0., 1.);
         if self.mixture <= FUEL_CUTOFF {
             self.engine_running = false;
@@ -1033,8 +1059,15 @@ impl Aircraft {
             ]
         } else {
             [
-                engine_speed_rad_s(self.effective_throttle(altitude, 1.))
-                    * f32::from(self.engine_running),
+                {
+                    let throttle = self.effective_throttle(altitude, 1.);
+                    let rate = if self.kind() == ModelKind::Scout {
+                        scout::prop_speed(throttle)
+                    } else {
+                        engine_speed_rad_s(throttle)
+                    };
+                    rate * f32::from(self.engine_running)
+                },
                 0.,
             ]
         }
@@ -1049,7 +1082,7 @@ impl Aircraft {
         let air = dynamics::density(altitude) * density_ratio / dynamics::SEA_LEVEL_DENSITY;
         let rich = (0.87 * air).clamp(0.42, 0.87);
         let fuel = ((self.mixture - FUEL_CUTOFF) / (rich - FUEL_CUTOFF)).clamp(0., 1.);
-        if self.kind() == ModelKind::Da62 {
+        if self.kind() != ModelKind::Skyhawk {
             self.throttle
         } else {
             self.throttle * fuel * fuel * (3. - 2. * fuel)
@@ -1084,7 +1117,7 @@ impl Aircraft {
             home_relative_radians: -(offset.x.atan2(offset.z) as f32 - pose.yaw),
             home_distance_km: offset.x.hypot(offset.z) as f32 / 1_000.,
             hold: self.hold.is_some(),
-            wing_flex: self.damage.as_ref().map_or([0.; 2], |damage| damage.flex),
+            wing_flex: self.dynamics.wing_flex,
         }
     }
     pub(crate) fn instruments(&self, pose: Camera) -> Instruments {
@@ -1113,7 +1146,7 @@ impl Aircraft {
             heading_degrees: (180. - pose.yaw.to_degrees()).rem_euclid(360.),
             stall_warning: !self.grounded && self.dynamics.stall_warning,
             flaps_degrees: self.flaps * airframe::FLAP_TRAVEL.to_degrees(),
-            pitch_trim: self.pitch_trim,
+            pitch_trim: self.pitch_trim(),
             angle_of_attack: self.dynamics.alpha.to_degrees(),
             wind: self.sampled_wind,
             show_airflow: self.show_airflow,
@@ -1133,7 +1166,8 @@ impl Aircraft {
         let pose = self.pilot.unwrap_or(camera);
         let basis = axes(pose);
         for side in [1., -1.] {
-            let doorstep = pose.position + (basis * Vec3::new(2.05 * side, 0., -0.38)).as_dvec3();
+            let station = if self.kind() == ModelKind::Scout { 1.04 } else { -0.38 };
+            let doorstep = pose.position + (basis * Vec3::new(2.05 * side, 0., station)).as_dvec3();
             let hit = frontier_world::raycast_solid(
                 world,
                 (doorstep + DVec3::Y * 0.65).to_array(),
@@ -1193,10 +1227,10 @@ impl Aircraft {
                     * Vec3::new(
                         side * 0.71,
                         0.34,
-                        if self.kind() == ModelKind::Da62 {
-                            0.04
-                        } else {
-                            -0.35
+                        match self.kind() {
+                            ModelKind::Da62 => 0.04,
+                            ModelKind::Scout => 1.04,
+                            ModelKind::Skyhawk => -0.35,
                         },
                     ))
                 .as_dvec3();
@@ -1271,9 +1305,15 @@ impl Aircraft {
         }
     }
 
-    /// Return false when the swept flight path meets a blocking native cell.
-    pub(crate) fn adjust_pitch_trim(&mut self, direction: f32) {
-        self.pitch_trim = (self.pitch_trim + 0.025 * direction).clamp(-0.25, 0.25);
+    pub(crate) fn adjust_pitch_trim(&mut self, direction: i8) {
+        self.pitch_trim_steps = self
+            .pitch_trim_steps
+            .saturating_add(direction)
+            .clamp(-100, 100);
+    }
+
+    fn pitch_trim(&self) -> f32 {
+        f32::from(self.pitch_trim_steps) / 100.
     }
 
     pub(crate) fn aerodynamic_state(&self) -> ([f32; 2], [f32; 3]) {
@@ -1406,8 +1446,10 @@ impl Aircraft {
         self.flaps += flap_change.clamp(-0.31 * STEP, 0.31 * STEP);
         let brake = f32::from(input.brake);
         if input.keyboard {
-            self.rudder = slew_control(self.rudder, input.rudder, 0.9, 0.25);
-            self.brake_pressure = slew_control(self.brake_pressure, brake, 0.4, 0.16);
+            self.rudder = slew_keyboard_surface(self.rudder, input.rudder, 0.9);
+            let brake_step = STEP / if input.brake { 0.4 } else { 0.16 };
+            self.brake_pressure +=
+                (brake - self.brake_pressure).clamp(-brake_step, brake_step);
         } else {
             self.rudder += (input.rudder - self.rudder) * (1. - (-10. * STEP).exp());
             self.brake_pressure = brake;
@@ -1416,6 +1458,8 @@ impl Aircraft {
         if self.engine_running {
             let rate = if twin {
                 da62_engine_rate(effective_throttle)
+            } else if self.kind() == ModelKind::Scout {
+                scout::prop_speed(effective_throttle)
             } else {
                 engine_speed_rad_s(effective_throttle)
             };
@@ -1443,8 +1487,14 @@ impl Aircraft {
         };
         let follow = 1. - (-12. * STEP).exp();
         if input.keyboard && self.hold.is_none() {
-            self.controls.x = slew_control(self.controls.x, bank, 0.82, 0.22);
-            self.controls.y = slew_control(self.controls.y, pitch, 1.0, 0.25);
+            self.controls.x = slew_keyboard_surface(self.controls.x, bank, 0.82);
+            let pitch = if twin {
+                let damped = diamond_keyboard_pitch(pitch, self.dynamics.angular_velocity.x);
+                damped + (pitch - damped) * self.gear
+            } else {
+                pitch
+            };
+            self.controls.y = slew_keyboard_surface(self.controls.y, pitch, 1.0);
         } else {
             self.controls.x += (bank - self.controls.x) * follow;
             self.controls.y += (pitch - self.controls.y) * follow;
@@ -1460,7 +1510,7 @@ impl Aircraft {
         let body = axes(start);
         let deflection = Deflection {
             roll: self.controls.x,
-            pitch: (self.controls.y + self.pitch_trim).clamp(-1., 1.),
+            pitch: airframe::trimmed_pitch(self.controls.y, self.pitch_trim()),
             rudder: self.rudder,
             flaps: self.flaps,
             throttle: effective_throttle,
@@ -1568,14 +1618,25 @@ impl Aircraft {
             return contact;
         }
         let twin = self.kind() == ModelKind::Da62;
-        let weight_scale = if twin { 1.9 } else { 1. };
+        let weight_scale = match self.kind() {
+            ModelKind::Da62 => 1.9,
+            ModelKind::Scout => scout::LOAD_MASS / 1000.,
+            ModelKind::Skyhawk => 1.,
+        };
         for (i, wheel) in wheel_points(self.kind()).into_iter().enumerate() {
             if !aircraft_damage::live(self.attached(), aircraft_damage::GEAR_FIRST + i) {
                 continue;
             }
             let nose = i == 2;
-            let radius: f32 = if nose { 0.18 } else { 0.25 };
-            let steer = if nose { -self.rudder * 0.52 } else { 0. };
+            let radius = match (self.kind(), nose) {
+                (ModelKind::Da62, true) => da62::NOSE_TIRE_RADIUS,
+                (ModelKind::Da62, false) => da62::MAIN_TIRE_RADIUS,
+                (ModelKind::Scout, true) => scout::NOSE_RADIUS,
+                (ModelKind::Scout, false) => scout::MAIN_RADIUS,
+                (ModelKind::Skyhawk, true) => 0.18,
+                (ModelKind::Skyhawk, false) => 0.25,
+            };
+            let steer = if nose { airframe::nose_wheel_steering(self.rudder) } else { 0. };
             let (sin, cos) = steer.sin_cos();
             let track = body * Vec3::new(sin, 0., cos);
             let forward = Vec3::new(track.x, 0., track.z).normalize_or_zero();
@@ -1620,15 +1681,27 @@ impl Aircraft {
             } else {
                 (85_000., 7_000.)
             };
-            let normal = (spring * compression - damper * velocity.y).max(0.) * weight_scale;
+            let damping = if twin { (compression / 0.025).min(1.) } else { 1. };
+            let normal =
+                (spring * compression - damping * damper * velocity.y).max(0.) * weight_scale;
             if normal == 0. {
                 continue;
             }
             let sideways = Vec3::Y.cross(forward);
             let rolling_speed = velocity.dot(forward);
             let side_speed = velocity.dot(sideways);
-            let lateral = -sideways * (3_800. * side_speed * weight_scale);
-            let rolling = -0.027 * normal * (rolling_speed / 0.45).clamp(-1., 1.);
+            let lateral_force = if twin {
+                // Tire force follows slip angle and decreases as the wheel
+                // unloads. A small pedal tap at speed should not command
+                // the full friction limit as soon as the wheel turns.
+                let slip = side_speed.atan2(rolling_speed.abs().max(1.5));
+                11. * normal * slip
+            } else {
+                3_800. * side_speed * weight_scale
+            };
+            let lateral = -sideways * lateral_force;
+            let rolling_resistance = if twin { 0.019 } else { 0.027 };
+            let rolling = -rolling_resistance * normal * (rolling_speed / 0.45).clamp(-1., 1.);
             let free = (forward * rolling + lateral).clamp_length_max(normal * 0.58);
             let friction = if self.brake_pressure > 0. {
                 let braking = if nose {
@@ -1685,6 +1758,46 @@ mod tests {
     }
 
     #[test]
+    fn scout_takes_off_from_the_runway_on_its_own_flight_model() {
+        let (world, mut pose) = runway();
+        pose.position.y += 0.50;
+        let mut plane = Aircraft::enter_as(&world, &mut pose, ModelKind::Scout);
+        assert!(plane.on_ground());
+        plane.enable_damage();
+        assert!(plane.step_out(&world, pose).is_some());
+        plane.door_open = false;
+        plane.door = 0.;
+        let start = pose.position;
+        let mut rotate = false;
+        let mut has_lifted = false;
+        for _ in 0..3600 {
+            rotate |= plane.airspeed_mps() > 33.;
+            let controls = FlightInput {
+                roll: (-2. * pose.roll - plane.dynamics.angular_velocity.z).clamp(-0.7, 0.7),
+                pitch: if rotate {
+                    (0.42 + 2.8 * (0.14 - pose.pitch) + plane.dynamics.angular_velocity.x)
+                        .clamp(-0.25, 0.72)
+                } else {
+                    0.
+                },
+                rudder: (2. * pose.yaw + 0.85 * plane.dynamics.angular_velocity.y).clamp(-0.5, 0.5),
+                throttle_rate: 1.,
+                ..Default::default()
+            };
+            assert!(plane.advance(&mut pose, &world, controls, STEP));
+            if !plane.on_ground() && pose.position.y - start.y > 6. {
+                has_lifted = true;
+                break;
+            }
+        }
+        eprintln!("Scout departure at {:.1} m/s, displacement {:?}, pitch {:.1} degrees",
+            plane.airspeed_mps(), pose.position - start, pose.pitch.to_degrees());
+        assert!(has_lifted);
+        assert!((pose.position - start).with_y(0.).length() < 360.);
+        assert_eq!(plane.attached(), aircraft_damage::intact(ModelKind::Scout));
+    }
+
+    #[test]
     fn off_center_cockpit_click_uses_the_display_camera() {
         use crate::aircraft_model::{Part, Rig};
         use glam::Vec2;
@@ -1737,6 +1850,86 @@ mod tests {
             let elevator = joints[Part::Elevator as usize].transform_point3(trailing_edge);
             assert!((elevator.y - trailing_edge.y) * pitch > 0.06);
         }
+    }
+
+    #[test]
+    fn pitch_trim_reaches_both_elevator_stops_and_allows_full_override() {
+        use crate::aircraft_model::{Part, Rig};
+
+        let (world, start) = runway();
+        for kind in [ModelKind::Skyhawk, ModelKind::Da62] {
+            for direction in [-1, 1] {
+                let mut pose = start;
+                let mut plane = Aircraft::enter_as(&world, &mut pose, kind);
+                let elevator_track = |plane: &Aircraft| {
+                    let pose = plane.presentation(pose);
+                    let joints = plane.kind().joints(pose, Rig::flight(pose));
+                    joints[Part::Elevator as usize].transform_vector3(Vec3::Z)
+                };
+                let at = |pitch| Mat3::from_rotation_x(airframe::elevator_deflection(pitch)) * Vec3::Z;
+                let stop = f32::from(direction);
+
+                plane.adjust_pitch_trim(direction);
+                assert_eq!(plane.pitch_trim(), stop * 0.01);
+                assert!(elevator_track(&plane).abs_diff_eq(at(stop * 0.01), 1e-5));
+                for _ in 0..120 {
+                    plane.adjust_pitch_trim(direction);
+                }
+                assert_eq!(plane.pitch_trim(), stop);
+                assert!(elevator_track(&plane).abs_diff_eq(at(stop), 1e-5));
+
+                plane.controls.y = -stop;
+                assert!(elevator_track(&plane).abs_diff_eq(at(-stop), 1e-5));
+                plane.adjust_pitch_trim(-direction);
+                assert_eq!(plane.pitch_trim(), stop * 0.99);
+            }
+        }
+    }
+
+    #[test]
+    fn da62_pedal_tap_turns_the_nosewheel_with_proportional_tire_force() {
+        use crate::aircraft_model::{Part, Rig};
+
+        let (world, mut pose) = runway();
+        let mut plane = Aircraft::enter_as(&world, &mut pose, ModelKind::Da62);
+        plane.dynamics.velocity = Vec3::Z * 38.;
+        plane.rudder = 0.035;
+        let contacts = plane.gear_loads(&world, pose, axes(pose), &mut Forces::default());
+        let nose_force = contacts.forces[2];
+        assert!(nose_force.x < 0. && nose_force.y > 0.);
+        assert!(nose_force.x.abs() < nose_force.y * 0.30);
+        let pose = plane.presentation(pose);
+        let joints = plane.kind().joints(pose, Rig::flight(pose));
+        let track = joints[Part::NoseWheel as usize].transform_vector3(Vec3::Z);
+        assert!(track.abs_diff_eq(
+            Mat3::from_rotation_y(airframe::nose_wheel_steering(plane.rudder)) * Vec3::Z,
+            0.001,
+        ));
+    }
+
+    #[test]
+    fn da62_keyboard_elevator_tap_eases_back_to_neutral() {
+        let (world, mut pose) = runway();
+        pose.position.y += 500.;
+        let mut plane = Aircraft::enter_as(&world, &mut pose, ModelKind::Da62);
+        let mut controls = FlightInput {
+            pitch: 1.,
+            keyboard: true,
+            ..Default::default()
+        };
+        for _ in 0..6 {
+            assert!(plane.advance(&mut pose, &world, controls, STEP));
+        }
+        assert!((0.045..0.055).contains(&plane.controls.y));
+        controls.pitch = 0.;
+        for _ in 0..6 {
+            assert!(plane.advance(&mut pose, &world, controls, STEP));
+        }
+        assert!((0.025..0.035).contains(&plane.controls.y));
+        for _ in 0..60 {
+            assert!(plane.advance(&mut pose, &world, controls, STEP));
+        }
+        assert_eq!(plane.controls.y, 0.);
     }
 
     #[test]
@@ -1868,6 +2061,197 @@ mod tests {
         flight.rudder =
             (1.6 * yaw_error + 0.85 * plane.dynamics.angular_velocity.y).clamp(-0.45, 0.45);
         flight
+    }
+
+    #[test]
+    fn da62_keyboard_takeoff_tracks_the_runway() {
+        let (world, mut pose) = runway();
+        let mut plane = Aircraft::enter_as(&world, &mut pose, ModelKind::Da62);
+        let initial = pose.position;
+        plane.enable_damage();
+        plane.select_flap(1);
+        let mut max_heading = 0.0_f32;
+        let mut max_pitch_step = 0.0_f32;
+        let mut rotation = false;
+        let mut liftoff_speed = None;
+        for _ in 0..3600 {
+            rotation |= plane.airspeed_mps() >= 38.8;
+            let old_pitch = pose.pitch;
+            let controls = FlightInput {
+                pitch: f32::from(rotation && pose.pitch < 0.13),
+                throttle_rate: 1.,
+                keyboard: true,
+                ..Default::default()
+            };
+            assert!(plane.advance(&mut pose, &world, controls, STEP));
+            max_pitch_step = max_pitch_step.max((pose.pitch - old_pitch).abs());
+            max_heading = max_heading.max(pose.yaw.abs());
+            if rotation && !plane.grounded && pose.position.y > initial.y + 0.68 {
+                liftoff_speed = Some(plane.airspeed_mps());
+                break;
+            }
+        }
+        eprintln!(
+            "keyboard takeoff: {liftoff_speed:?} m/s, yaw {:.2} deg, pitch step {:.3} deg, pos {:?}",
+            max_heading.to_degrees(),
+            max_pitch_step.to_degrees(),
+            pose.position,
+        );
+        assert!(liftoff_speed.is_some());
+        assert!(max_heading.to_degrees() < 3.);
+        assert!(max_pitch_step.to_degrees() < 0.5);
+        assert_eq!(plane.attached(), aircraft_damage::intact(ModelKind::Da62));
+    }
+
+    #[test]
+    fn da62_held_keyboard_rotation_on_starting_runway() {
+        let available = 2. * frontier_world::DirtRunway::HALF_LENGTH_M - 22.;
+        let mut results = Vec::new();
+        for takeoff_flaps in [false, true] {
+            let terrain = frontier_world::FbmTerrain::new(
+                7,
+                FbmParams {
+                    recipe: frontier_world::FbmRecipe::Eroded,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .with_native_detail();
+            let runway = find_dirt_runway(&terrain, [4096., 3072.]).unwrap();
+            let world = World::from_fbm_terrain(terrain.with_dirt_runway(runway))
+                .with_vegetation()
+                .with_module_flora(true);
+            let mut pose = Camera::fixture();
+            let mut plane =
+                Aircraft::park_on_runway(&world, &mut pose, runway, ModelKind::Da62).unwrap();
+            plane.enable_damage();
+            if takeoff_flaps {
+                plane.select_flap(1);
+            }
+            let initial = pose;
+            let forward = initial.direction().as_dvec3();
+            let mut rotation = None;
+            let mut max_pitch = 0.0_f32;
+            let mut max_separation = 0.0_f32;
+            let mut tail_hit = false;
+            let mut first_horn = None;
+            let mut liftoff_distance = None;
+            for tick in 0..4100 {
+                let vr = if takeoff_flaps { 76. } else { 80. };
+                if plane.dynamics.equivalent_airspeed * 1.94384 >= vr {
+                    rotation.get_or_insert(tick);
+                }
+                let hold = rotation.is_some();
+                let controls = FlightInput {
+                    pitch: f32::from(hold),
+                    throttle_rate: 1.,
+                    keyboard: true,
+                    ..Default::default()
+                };
+                assert!(plane.advance(&mut pose, &world, controls, STEP));
+                let travel = (pose.position - initial.position).dot(forward);
+                max_pitch = max_pitch.max(pose.pitch.to_degrees());
+                max_separation = max_separation.max(
+                    plane.dynamics.wing_separation[0].max(plane.dynamics.wing_separation[1]),
+                );
+                if plane.dynamics.stall_warning {
+                    first_horn.get_or_insert(travel);
+                }
+                let damage = plane.damage.as_ref().unwrap();
+                tail_hit |= damage.impacts.iter().any(|hit| {
+                    hit.contact.node == aircraft_damage::TAILCONE
+                });
+                if !plane.grounded && pose.position.y > initial.position.y + 0.3 {
+                    liftoff_distance.get_or_insert(travel);
+                }
+                if rotation.is_some_and(|start| tick - start >= 420) {
+                    let climb = pose.position.y - initial.position.y;
+                    let cross_track = (pose.position - initial.position).dot(axes(initial).x_axis.as_dvec3());
+                    eprintln!(
+                        "flaps {takeoff_flaps}, pitch {max_pitch:.1} deg, separation {max_separation:.2}, tail hit {tail_hit}, horn {first_horn:?}, lift {liftoff_distance:?}, travel {travel:.1} m, climb {climb:.1} m, cross-track {cross_track:.1} m"
+                    );
+                    break;
+                }
+            }
+            results.push((takeoff_flaps, tail_hit, max_separation, liftoff_distance,
+                pose.position.y - initial.position.y, plane.attached()));
+        }
+        for (flaps, tail_hit, separation, liftoff, climb, attached) in results {
+            assert!(!tail_hit, "tail strike with takeoff flaps {flaps}");
+            assert!(separation < 0.35, "stall with takeoff flaps {flaps}: {separation}");
+            assert!(liftoff.is_some_and(|m| m < available), "runway overrun with takeoff flaps {flaps}");
+            assert!(climb > 2., "flight did not climb with takeoff flaps {flaps}");
+            assert_eq!(attached, aircraft_damage::intact(ModelKind::Da62));
+        }
+    }
+
+    #[test]
+    fn da62_wing_loads_flex_and_separate_through_the_flight_model() {
+        let (mut world, mut pose) = runway();
+        pose.position.y += 1200.;
+        let mut plane = Aircraft::enter_as(&world, &mut pose, ModelKind::Da62);
+        plane.enable_damage();
+        let intact = plane.attached();
+        plane.dynamics.velocity = pose.direction() * 92.;
+        let wings = (0..WING_SECTIONS).fold(0, |mask, i| {
+            mask | (1 << aircraft_damage::section_node(i))
+        });
+        let initial = pose;
+        let run_gust = |plane: &mut Aircraft,
+                        pose: &mut Camera,
+                        across_both_wings: bool,
+                        gust: f32,
+                        ticks| {
+            let start = pose.position.x;
+            for _ in 0..ticks {
+                assert!(plane.advance_in_weather(
+                    pose,
+                    &world,
+                    FlightInput::default(),
+                    STEP,
+                    |point| {
+                        let x = (point.x - start) as f32;
+                        let distance = if across_both_wings { x.abs() - 2. } else { x };
+                        Vec3::Y * (distance / 1.5).clamp(0., 1.) * gust
+                    },
+                    1.,
+                ));
+                if plane.attached() & wings != wings {
+                    break;
+                }
+            }
+        };
+        run_gust(&mut plane, &mut pose, false, 7., 21);
+        let damage = plane.damage.as_ref().unwrap();
+        let [left, right] = plane.dynamics.wing_flex;
+        eprintln!("DA62 gust: flex {left:.3}/{right:.3} m, peak {}", damage.peak_seen);
+        assert_eq!(plane.attached(), intact);
+        assert!((left - right).abs() > 0.008);
+        assert!(left.max(right) > 0.05);
+
+        pose = initial;
+        pose.pitch = 0.;
+        let mut plane = Aircraft::enter_as(&world, &mut pose, ModelKind::Da62);
+        plane.enable_damage();
+        plane.dynamics.velocity = pose.direction() * 115.;
+        run_gust(&mut plane, &mut pose, true, 47., 90);
+        let lost: Vec<_> = (0..WING_SECTIONS)
+            .filter(|&i| !aircraft_damage::live(plane.attached(), aircraft_damage::section_node(i)))
+            .collect();
+        let damage = plane.damage.as_mut().unwrap();
+        eprintln!(
+            "DA62 overload: peak {:.2}, released {} voxel bodies, lost wing sections {lost:?}",
+            damage.peak_seen,
+            damage.fragments.len(),
+        );
+        assert!(!lost.is_empty());
+        assert!(damage.fragments.iter().any(|body| body.shape.mass > 5.
+            && !body.shape.vertices.is_empty()));
+        let mut debris = destruction::Scene::default();
+        debris.receive(&mut world, damage);
+        assert!(!debris.bodies.is_empty());
+        assert!(plane.advance(&mut pose, &world, FlightInput::default(), STEP));
+        assert!(lost.into_iter().all(|i| plane.dynamics.flow_samples[i].lift == Vec3::ZERO));
     }
 
     #[test]
@@ -2166,47 +2550,54 @@ mod tests {
 
     #[test]
     fn keyboard_taps_hold_and_release_move_the_flight_controls_proportionally() {
-        let (world, mut camera) = runway();
-        camera.position.y += 1000.;
-        let mut plane = Aircraft::enter(&world, &mut camera);
-        let pressed = FlightInput {
-            roll: -1.,
-            pitch: 1.,
-            rudder: -1.,
-            brake: true,
-            keyboard: true,
-            ..Default::default()
-        };
-        for _ in 0..6 {
-            assert!(plane.advance(&mut camera, &world, pressed, STEP));
-        }
-        let pose = plane.presentation(camera);
-        assert!((0.045..0.055).contains(&pose.controls.y));
-        assert!((-0.07..-0.05).contains(&pose.controls.x));
-        assert!((-0.07..-0.05).contains(&pose.rudder));
-        assert!((0.12..0.13).contains(&plane.brake_pressure()));
+        for kind in [ModelKind::Skyhawk, ModelKind::Da62] {
+            let (world, mut camera) = runway();
+            camera.position.y += 1000.;
+            let mut plane = Aircraft::enter_as(&world, &mut camera, kind);
+            let pressed = FlightInput {
+                roll: -1.,
+                pitch: 1.,
+                rudder: -1.,
+                brake: true,
+                keyboard: true,
+                ..Default::default()
+            };
+            let released = FlightInput {
+                keyboard: true,
+                ..Default::default()
+            };
+            let surfaces =
+                |plane: &Aircraft| Vec3::new(plane.controls.x, plane.controls.y, plane.rudder);
+            for _ in 0..6 {
+                assert!(plane.advance(&mut camera, &world, pressed, STEP));
+            }
+            let tap = surfaces(&plane);
+            assert!((0.045..0.055).contains(&tap.y));
+            assert!((-0.07..-0.05).contains(&tap.x));
+            assert!((-0.07..-0.05).contains(&tap.z));
+            assert!((0.12..0.13).contains(&plane.brake_pressure()));
 
-        for _ in 0..120 {
-            assert!(plane.advance(&mut camera, &world, pressed, STEP));
-        }
-        let pose = plane.presentation(camera);
-        assert_eq!(pose.controls.truncate().to_array(), [-1., 1.]);
-        assert_eq!(pose.rudder, -1.);
-        assert_eq!(plane.brake_pressure(), 1.);
+            for _ in 6..30 {
+                assert!(plane.advance(&mut camera, &world, pressed, STEP));
+            }
+            let outward = surfaces(&plane);
+            for _ in 30..180 {
+                assert!(plane.advance(&mut camera, &world, pressed, STEP));
+            }
+            let full = surfaces(&plane);
+            assert_eq!(full, Vec3::new(-1., 1., -1.));
+            assert_eq!(plane.brake_pressure(), 1.);
 
-        let released = FlightInput {
-            keyboard: true,
-            ..Default::default()
-        };
-        assert!(plane.advance(&mut camera, &world, released, STEP));
-        assert!(plane.presentation(camera).controls.y > 0.9);
-        for _ in 0..30 {
-            assert!(plane.advance(&mut camera, &world, released, STEP));
+            for _ in 0..30 {
+                assert!(plane.advance(&mut camera, &world, released, STEP));
+            }
+            assert!((full - surfaces(&plane)).abs_diff_eq(outward, 1e-5));
+            assert_eq!(plane.brake_pressure(), 0.);
+            for _ in 30..180 {
+                assert!(plane.advance(&mut camera, &world, released, STEP));
+            }
+            assert_eq!(surfaces(&plane), Vec3::ZERO);
         }
-        let pose = plane.presentation(camera);
-        assert_eq!(pose.controls.truncate().to_array(), [0., 0.]);
-        assert_eq!(pose.rudder, 0.);
-        assert_eq!(plane.brake_pressure(), 0.);
     }
     #[test]
     fn walkup_seed_boards_and_takes_off_from_natural_terrain() {

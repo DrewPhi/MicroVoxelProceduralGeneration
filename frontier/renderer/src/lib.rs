@@ -109,7 +109,7 @@ const SHADER: &str = include_str!("voxel.wgsl");
 const NATIVE_CAMERA_BYTES: u64 = 112;
 /// Specialize the shared cell/meter conversions once per shader module.
 fn voxel_shader<'a>(source: impl Into<std::borrow::Cow<'a, str>>) -> std::borrow::Cow<'a, str> {
-    let source = source.into();
+    let source = terrain_light::specialize_shader(source.into());
     if !source.contains("NATIVE_VOXEL_METERS") && !source.contains("VOXELS_PER_METER") {
         return source;
     }
@@ -333,6 +333,7 @@ struct Gpu {
     vegetation_background_paused: bool,
     naadf: Option<naadf::Experiment>,
     naadf_gpu_stages: Option<std::sync::Arc<naadf::gpu_stages::Profiler>>,
+    naadf_pipelines: naadf::PipelineCache,
     naadf_serial: u64,
     naadf_raster_restored: bool,
     vegetation_stats: vegetation::VegetationStats,
@@ -576,6 +577,7 @@ impl Gpu {
         let naadf_gpu_stages = naadf::gpu_stages::Profiler::new(&device, &queue);
         Ok(Self {
             naadf_gpu_stages,
+            naadf_pipelines: Default::default(),
             visual_settings: None,
             regional_appearance: false,
             alpine_appearance: false,
@@ -848,7 +850,9 @@ impl Gpu {
                 &self.queue,
                 aircraft.and_then(aircraft::Aircraft::airflow),
             );
-            model.update_chart(world, &self.queue, pose.pose.position);
+            let controls = self.rolling.as_ref().and_then(|r| r.lattice.as_ref())
+                .and_then(|lattice| lattice.controls_for_chart(world));
+            model.update_chart(world, &self.queue, pose.pose.position, controls);
         }
     }
 
@@ -1020,6 +1024,9 @@ impl Gpu {
         if let Some(plants) = &self.vegetation {
             plants.encode_culling(encoder, &self.bind_group);
         }
+        let native_plant_shadows = self.rolling.is_some()
+            && self.visual_settings.as_ref().is_some_and(|s| s.module_flora);
+        let streamed_plant_timings = plant_timings.as_ref().filter(|_| !native_plant_shadows);
         if let Some(adaptive) = &self.adaptive {
             adaptive.encode_coarse_cull(encoder);
             adaptive.draw_shadows(encoder);
@@ -1033,14 +1040,14 @@ impl Gpu {
                     );
                 }
             }
-            if let Some(t) = &plant_timings {
+            if let Some(t) = streamed_plant_timings {
                 t.shadow_start(encoder);
             }
             if let Some(rolling) = &self.rolling {
                 let shadow = rolling.woodland_shadow();
                 let canopy = rolling.canopy_ground_shade();
                 if let (Some(settings), Some(vegetation)) =
-                    (&self.visual_settings, &self.vegetation)
+                    (self.visual_settings.as_ref().filter(|s| !s.module_flora), &self.vegetation)
                 {
                     if let Some((view, bind)) = canopy.prepare(
                         &self.queue,
@@ -1071,7 +1078,7 @@ impl Gpu {
                             bind,
                         );
                     }
-                } else {
+                } else if !native_plant_shadows {
                     shadow.receiver.set_receiver(&self.queue, None, 0.);
                     canopy.reset(&self.queue);
                 }
@@ -1091,10 +1098,10 @@ impl Gpu {
                     }
                 }
             }
-            if let Some(t) = &plant_timings {
+            if let Some(t) = streamed_plant_timings {
                 t.shadow_end(encoder);
             }
-        } else if let Some(t) = &plant_timings {
+        } else if let Some(t) = streamed_plant_timings {
             t.shadow_start(encoder);
             t.shadow_end(encoder);
         }
@@ -1109,7 +1116,32 @@ impl Gpu {
                 None
             }
         });
+        let capture_layer = naadf::capture_layer();
+        let mut cockpit_drawn = false;
+        let sky_clear = wgpu::Color { r: 0.34, g: 0.57, b: 0.80, a: 1. };
         if let (Some(rolling), Some(settings)) = (&self.rolling, &self.visual_settings) {
+            if let Some(lattice) = &rolling.lattice {
+                let in_cabin = self.airframe_pose.is_some_and(|p| p.pose.position.distance(camera.position) < 4.);
+                let size = [width, height];
+                if lattice.select_airframe(in_cabin && self.airframe.is_some() && capture_layer == naadf::CaptureLayer::Scene, *camera, size) {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("opaque cockpit before native terrain"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view, resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(sky_clear), store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.), store: wgpu::StoreOp::Store }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None, occlusion_query_set: None,
+                    });
+                    self.airframe.as_ref().unwrap().draw_solid_part(&mut pass, None);
+                    drop(pass);
+                    lattice.copy_airframe(&self.device, encoder, depth, size);
+                    cockpit_drawn = true;
+                }
+            }
             rolling.prepare(
                 &self.queue,
                 *camera,
@@ -1121,8 +1153,26 @@ impl Gpu {
                 self.rolling_probe_depth.get().is_some(),
                 self.vegetation_stats.tree_radius_m,
             );
-            rolling.encode_native_visibility(encoder, width, height);
-            rolling.encode_module_flora(encoder, camera.far);
+            if native_plant_shadows {
+                if let Some(timing) = &plant_timings {
+                    timing.shadow_start(encoder);
+                }
+                rolling.encode_module_flora_shadows(
+                    encoder, &self.queue, *camera, f64::from(self.medium_ground_height), settings,
+                );
+                if let Some(timing) = &plant_timings {
+                    timing.shadow_end(encoder);
+                }
+            }
+        }
+        if let Some(timing) = &plant_timings {
+            timing.native_visibility_start(encoder);
+        }
+        if let Some(rolling) = &self.rolling {
+            rolling.encode_native_visibility(encoder, width, height, plant_timings.as_ref());
+        }
+        if let Some(timing) = &plant_timings {
+            timing.native_visibility_end(encoder);
         }
         if let Some(adaptive) = &self.adaptive {
             adaptive.set_naadf_mask(
@@ -1134,7 +1184,6 @@ impl Gpu {
                     .is_some_and(|s| s.visibility_benchmark),
             );
         }
-        let capture_layer = naadf::capture_layer();
         if naadf_bounds.is_some() {
             if let Some(t) = &plant_timings {
                 t.naadf_compute_start(encoder);
@@ -1188,19 +1237,14 @@ impl Gpu {
                 view,
                 resolve_target: if foreground.is_some() { None } else { resolve },
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.34,
-                        g: 0.57,
-                        b: 0.80,
-                        a: 1.,
-                    }),
+                    load: if cockpit_drawn { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(sky_clear) },
                     store: wgpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.),
+                    load: if cockpit_drawn { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(1.) },
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -1306,7 +1350,11 @@ impl Gpu {
                 .as_ref()
                 .filter(|_| self.airframe_pose.is_some())
             {
-                model.draw(&mut pass);
+                if cockpit_drawn {
+                    model.draw_transparent_part(&mut pass, None);
+                } else {
+                    model.draw(&mut pass);
+                }
             }
             return;
         }
@@ -1383,16 +1431,23 @@ impl Gpu {
         if !settings.beauty || settings.visibility_benchmark {
             return;
         }
+        let rolling_bounce = self.rolling.is_some() && terrain_light::study_enabled();
+        if self.adaptive.is_none() && self.naadf.is_none() && !rolling_bounce {
+            return;
+        }
         let field = self
             .ground_field
             .borrow_mut()
-            .prepare(world, camera, settings.ground_bounce);
-        let data = bytemuck::bytes_of(&field);
+            .prepare(world, camera, settings);
+        let data = field.upload_bytes();
         if let Some(adaptive) = &self.adaptive {
             adaptive.prepare_ground_light(&self.queue, data);
         }
         if let Some(native) = &self.naadf {
             native.prepare_ground_light(&self.queue, data);
+        }
+        if let Some(rolling) = &self.rolling {
+            rolling.prepare_ground_light(&self.queue, data);
         }
     }
 
@@ -1400,6 +1455,18 @@ impl Gpu {
         self.camera_submerged
             .set(world.material(Cell::from_meters(camera.position.to_array())) == Material::Water);
         self.water_time.set(elapsed);
+    }
+
+    fn capture_viewport(
+        &mut self, world: &World, camera: Camera, display: Camera, path: &Path, width: u32, height: u32,
+    ) -> Result<()> {
+        // A capture can arrive between the resize event and the first redraw.
+        if self.rolling.as_mut().and_then(|r| r.lattice.as_mut())
+            .is_some_and(|lattice| lattice.reserve_screen(&self.device, [width, height]))
+        {
+            self.update_rolling(world, camera)?;
+        }
+        self.capture(world, &display, path, width, height)
     }
 
     fn capture(
@@ -1747,9 +1814,13 @@ impl Gpu {
             ));
             metadata.pop();
             metadata.push_str(&format!(
-                ",\"beauty\":{},\"scene_color_format\":{:?}}}",
+                ",\"beauty\":{},\"scene_color_format\":{:?},\"native_shading_filter\":{},\"light_tints\":{{\"aerial\":{},\"shadow\":{},\"sun_warmth\":{}}}}}",
                 settings.beauty,
-                format!("{:?}", self.scene_format)
+                format!("{:?}", self.scene_format),
+                settings.native_shading_filter,
+                settings.light_tints.aerial,
+                settings.light_tints.shadow,
+                settings.light_tints.sunlight,
             ));
             let atmosphere_debug = match std::env::var("FRONTIER_ATMOSPHERE_DEBUG").as_deref() {
                 Ok("air") => 1,
@@ -2014,6 +2085,7 @@ struct Viewer {
     adaptive_wait_quality: bool,
     last_preparation_present: Option<Instant>,
     benchmark_input_lock: bool,
+    benchmark_flight: bool,
     route_frame_origin: u64,
     renderer: String,
     surface_layout: String,
@@ -2735,7 +2807,7 @@ impl Viewer {
         }
         let weather_frame = self.world_weather.as_ref().map(|weather| weather.frame());
         self.weather_clock.tick(
-            interval.as_secs_f64().min(0.25),
+            if self.benchmark_flight { self.route_step } else { interval.as_secs_f64().min(0.25) },
             self.visual_settings.time_speed,
             self.visual_settings.day_length,
             weather_frame.as_ref().map(|frame| frame.current.time),
@@ -2770,9 +2842,9 @@ impl Viewer {
         let clicking_cockpit = self.cockpit_cursor
             && self.aircraft.is_some()
             && self.settings_ui.as_ref().is_none_or(|ui| !ui.owns_cursor());
-        if !self.benchmark_input_lock
-            && (self.grabbed || clicking_cockpit || watching_weather && self.aircraft.is_some())
-            && self.pending_teleport.is_none()
+        let piloting = !self.benchmark_input_lock
+            && (self.grabbed || clicking_cockpit || watching_weather && self.aircraft.is_some());
+        if (piloting || self.benchmark_flight) && self.pending_teleport.is_none()
         {
             if let Some(plane) = &mut self.aircraft {
                 let axis = |positive, negative| {
@@ -2794,6 +2866,7 @@ impl Viewer {
                     brake: self.keys.contains(&KeyCode::Space),
                     keyboard: true,
                 };
+                let dt = if self.benchmark_flight { self.route_step as f32 } else { dt };
                 let flying = if let Some(frame) = &weather_frame {
                     let position = plane.exterior_pose().unwrap_or(self.camera).position;
                     let density = frame.density_ratio(position, weather_fraction);
@@ -3066,11 +3139,14 @@ impl Viewer {
                 let time = self.weather_clock.seconds;
                 model.update_weather_radar(&gpu.queue, image, time);
             }
-            gpu.update_rolling(&self.world, self.camera)?;
             let (width, height) = self
                 .atmosphere
                 .as_ref()
                 .map_or((self.width, self.height), |a| a.dimensions());
+            if let Some(lattice) = gpu.rolling.as_mut().and_then(|r| r.lattice.as_mut()) {
+                lattice.reserve_screen(&gpu.device, [width, height]);
+            }
+            gpu.update_rolling(&self.world, self.camera)?;
             gpu.update_vegetation(
                 self.live_water
                     .as_ref()
@@ -3569,6 +3645,11 @@ impl ApplicationHandler for Viewer {
                         .with_inner_size(winit::dpi::PhysicalSize::new(self.width, self.height)),
                 )?,
             );
+            let initial = if self.rolling_terrain {
+                native_lattice::start_initial_window(&self.world, self.camera, &self.visual_settings)
+            } else {
+                None
+            };
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
             let surface = instance.create_surface(window.clone())?;
             let mut gpu = pollster::block_on(Gpu::new(
@@ -3578,29 +3659,30 @@ impl ApplicationHandler for Viewer {
                 self.mesh.as_ref().unwrap(),
                 self.sample_count,
                 self.voxel_filter,
-                self.world
-                    .fbm_terrain()
-                    .is_some_and(|s| s.params().recipe == frontier_world::FbmRecipe::Alpine),
+                self.visual_settings.module_flora
+                    || self.world.fbm_terrain()
+                        .is_some_and(|s| s.params().recipe == frontier_world::FbmRecipe::Alpine),
             ))?;
             gpu.init_summary_contention(&self.world)?;
             if let Some(snapshot) = self.brick_initial.take() {
                 gpu.install_bricks(&snapshot, brick_skip_mode(&self.renderer))?;
             }
             gpu.configure_visuals(&self.world, &self.visual_settings);
-            gpu.set_aircraft_pose(
-                &self.world,
-                self.aircraft.as_ref(),
-                self.parked_aircraft.as_ref(),
-                self.camera,
-            );
             if self.rolling_terrain {
-                gpu.init_rolling(&self.world, self.camera)?;
+                let extent = window.inner_size();
+                gpu.init_rolling_primed(&self.world, self.camera, initial, [extent.width, extent.height])?;
                 window.set_title("Frontier — rolling terrain");
                 if self.benchmark_input_lock {
                     gpu.settle_naadf(&self.world, self.camera)?;
                     gpu.settle_vegetation(&self.world, self.camera, self.width, self.height)?;
                 }
             }
+            gpu.set_aircraft_pose(
+                &self.world,
+                self.aircraft.as_ref(),
+                self.parked_aircraft.as_ref(),
+                self.camera,
+            );
             self.gpu_probe = gpu_probe::GpuProbe::new(&gpu.device, &gpu.queue);
             if let Some(view) = &mut self.adaptive_view {
                 view.poll(&mut gpu, self.camera, self.width, self.height)?;
@@ -3861,8 +3943,8 @@ impl ApplicationHandler for Viewer {
                                     plane.radar.adjust_vertical(-1)
                                 }
                                 KeyCode::Quote if !event.repeat => plane.radar.adjust_vertical(1),
-                                KeyCode::PageUp => plane.adjust_pitch_trim(1.),
-                                KeyCode::PageDown => plane.adjust_pitch_trim(-1.),
+                                KeyCode::PageUp => plane.adjust_pitch_trim(1),
+                                KeyCode::PageDown => plane.adjust_pitch_trim(-1),
                                 KeyCode::BracketLeft => plane.tune_radio(-1),
                                 KeyCode::BracketRight => plane.tune_radio(1),
                                 _ => {}
@@ -3901,10 +3983,12 @@ impl ApplicationHandler for Viewer {
                                 self.capture_number
                             ));
                             self.capture_number += 1;
-                            if let (Some(gpu), Some(config)) = (&self.gpu, &self.config) {
-                                if let Err(error) = gpu.capture(
+                            let display = self.display_camera();
+                            if let (Some(gpu), Some(config)) = (&mut self.gpu, &self.config) {
+                                if let Err(error) = gpu.capture_viewport(
                                     &self.world,
-                                    &self.display_camera(),
+                                    self.camera,
+                                    display,
                                     &path,
                                     config.width,
                                     config.height,
@@ -4050,6 +4134,7 @@ pub fn run() -> Result<()> {
         adaptive_disk_cache,
         adaptive_disk_mib,
         benchmark_input_lock,
+        benchmark_flight,
         native_bins,
     }) = options::parse()?
     else {
@@ -4684,6 +4769,11 @@ pub fn run() -> Result<()> {
         {
             return Err("diagnostic capture set requires normal view, --capture-linear --msaa 1, atmosphere/shadows off".into());
         }
+        let initial = if rolling_terrain {
+            native_lattice::start_initial_window(&world, camera, &visual_settings)
+        } else {
+            None
+        };
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let mut gpu = pollster::block_on(Gpu::new(
             &instance,
@@ -4692,7 +4782,7 @@ pub fn run() -> Result<()> {
             &mesh,
             msaa,
             voxel_filter,
-            !capture_linear && params.recipe == frontier_world::FbmRecipe::Alpine,
+            !capture_linear && (visual_settings.module_flora || params.recipe == frontier_world::FbmRecipe::Alpine),
         ))?;
         gpu.init_summary_contention(&world)?;
         gpu.volume_owner = world.topology_base_cells().is_some();
@@ -4750,7 +4840,7 @@ pub fn run() -> Result<()> {
             gpu.weather_fraction = 1.;
         }
         if rolling_terrain {
-            gpu.init_rolling(&world, camera)?;
+            gpu.init_rolling_primed(&world, camera, initial, [width, height])?;
             gpu.settle_naadf(&world, camera)?;
         }
         if let Some(view) = &mut adaptive_view {
@@ -4916,6 +5006,7 @@ pub fn run() -> Result<()> {
         adaptive_wait_quality,
         last_preparation_present: None,
         benchmark_input_lock: benchmark_input_lock || adaptive_wait_quality,
+        benchmark_flight,
         route_frame_origin: 0,
         renderer,
         surface_layout,
@@ -5045,7 +5136,7 @@ pub fn run() -> Result<()> {
                     }
                 }
             }
-            gpu.capture(&viewer.world, &display, &path, config.width, config.height)?;
+            gpu.capture_viewport(&viewer.world, viewer.camera, display, &path, config.width, config.height)?;
             if let Some(adaptive) = &viewer.adaptive_view {
                 let metadata_path = path.with_extension("capture.json");
                 let mut metadata = std::fs::read_to_string(&metadata_path)?;
@@ -5289,14 +5380,28 @@ pub fn run() -> Result<()> {
             .map(|p| p.full_stats.summary());
         json.pop();
         json.push_str(&format!(
-            ",\"lighting\":{{\"ground_bounce\":{},\"sunbeams\":{},\"streaming_haze\":{},\"peak_haze_regions\":{}}}",
+            ",\"lighting\":{{\"ground_bounce\":{},\"sunbeams\":{},\"streaming_haze\":{},\"peak_haze_regions\":{},\"aerial_tint\":{},\"shadow_tint\":{},\"sun_warmth\":{}}}",
             visual.ground_bounce,
             visual.sunbeams,
             visual.streaming_haze,
             viewer.atmosphere.as_ref().map_or(0, |a| a.peak_haze_regions()),
+            visual.light_tints.aerial,
+            visual.light_tints.shadow,
+            visual.light_tints.sunlight,
         ));
         json.push_str(&format!(",\"gpu_full_render\":{{\"supported\":{},\"samples\":{},\"p50_ms\":{},\"p95_ms\":{},\"p99_ms\":{},\"scope\":\"GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps\"}}}}",
             full.is_some(),full.as_ref().map_or(0,|s|s.sample_count),number(full.as_ref().and_then(|s|s.p50_ms)),number(full.as_ref().and_then(|s|s.p95_ms)),number(full.as_ref().and_then(|s|s.p99_ms))));
+        if let Some(probe) = viewer.gpu_probe.as_ref().filter(|p| p.vegetation_supported) {
+            for (name, stage) in ["beam", "trace", "repair", "placement"].iter().zip(&probe.native_stages) {
+                let stats = stage.summary();
+                json.pop();
+                json.push_str(&format!(",\"native_{name}_gpu\":{{\"samples\":{},\"p50_ms\":{},\"p95_ms\":{}}}}}", stats.sample_count,number(stats.p50_ms),number(stats.p95_ms)));
+            }
+            let native = probe.native_visibility_stats.summary();
+            json.pop();
+            json.push_str(&format!(",\"native_visibility_gpu\":{{\"samples\":{},\"p50_ms\":{},\"p95_ms\":{},\"p99_ms\":{},\"scope\":\"native terrain traversal and vegetation placement; excludes draw and shadows\"}}}}",
+                native.sample_count, number(native.p50_ms), number(native.p95_ms), number(native.p99_ms)));
+        }
         if let Some(probe) = &viewer.gpu_probe {
             let color = probe.plant_color_stats.summary();
             let shadow = probe.plant_shadow_stats.summary();
@@ -5363,13 +5468,13 @@ pub fn run() -> Result<()> {
             ",\"destruction\":{}}}",
             viewer.destruction.report()
         ));
-        if let Some(damage) = viewer
+        if let Some((plane, damage)) = viewer
             .aircraft
             .as_ref()
-            .and_then(|plane| plane.damage.as_ref())
+            .and_then(|plane| plane.damage.as_ref().map(|damage| (plane, damage)))
         {
             json.pop();
-            json.push_str(&format!(",\"airframe_structure\":{{\"connected_mask\":{},\"peak_utilization\":{},\"wing_deflection_m\":{:?}}}}}", damage.active, damage.peak_seen, damage.flex));
+            json.push_str(&format!(",\"airframe_structure\":{{\"connected_mask\":{},\"peak_utilization\":{},\"wing_deflection_m\":{:?}}}}}", damage.active, damage.peak_seen, plane.presentation(viewer.camera).wing_flex));
         }
         json.pop();
         json.push_str(&format!(",\"world_clock\":{{\"seconds\":{},\"solar_day\":{},\"day_length_s\":{},\"speed\":{},\"day_night\":{},\"radar_open\":{}}}}}",

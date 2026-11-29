@@ -6,7 +6,8 @@ use std::sync::OnceLock;
 const SIDE: usize = PITCH_CELLS as usize;
 const TILES: usize = 256;
 pub const NODES: usize = (4 * SIDE * SIDE - 1) / 3;
-const AMPLITUDE: [i32; 7] = [16, 14, 9, 6, 4, 2, 1];
+const AMPLITUDE: [i32; 7] = [16, 12, 6, 3, 0, 0, 0];
+const HEIGHT_PRECISION: i32 = 256;
 pub const HEIGHT_LIMIT: i64 = 55;
 
 pub fn tile_index([x, z]: [i64; 2], seed: u32) -> usize {
@@ -49,7 +50,7 @@ fn offset(side: usize) -> usize {
 }
 
 fn displaced(value: i32, amplitude: i32, seed: u32, x: usize, z: usize) -> i32 {
-    value + (hash(x as i64, z as i64, seed) * amplitude + 64).div_euclid(128)
+    value + hash(x as i64, z as i64, seed) * amplitude * (HEIGHT_PRECISION / 128)
 }
 
 fn edge_curve(code: usize, vertical: bool) -> [i32; SIDE + 1] {
@@ -128,7 +129,9 @@ fn fill_tile(id: usize, nodes: &mut [u16]) {
             let i = z * width + x;
             let avg = (points[i] + points[i + 1] + points[i + width] + points[i + width + 1])
                 .div_euclid(4);
-            let height = displaced(avg, 3, seed ^ 0x3a08_c8bb, x, z);
+            // Round once when emitting native columns. Subdivision retains
+            // fractional heights and shares the same edge curves across tiles.
+            let height = (avg + HEIGHT_PRECISION / 2).div_euclid(HEIGHT_PRECISION);
             debug_assert!(i64::from(height.abs()) <= HEIGHT_LIMIT);
             sums[z * SIDE + x] = height;
             nodes[offset(SIDE) + z * SIDE + x] = pack(height, height);
@@ -193,6 +196,35 @@ mod tests {
                 let c = tile_index([x, z + 1], 72);
                 assert_eq!(a >> 6, (b >> 4) & 3);
                 assert_eq!((a >> 2) & 3, c & 3);
+            }
+        }
+    }
+
+    #[test]
+    fn native_relief_has_small_steps_inside_and_between_tiles() {
+        for tile in 0..TILES {
+            for z in 0..SIDE {
+                for x in 0..SIDE {
+                    let height = column(tile, x, z);
+                    if x > 0 {
+                        assert!(height.abs_diff(column(tile, x - 1, z)) <= 2);
+                    }
+                    if z > 0 {
+                        assert!(height.abs_diff(column(tile, x, z - 1)) <= 2);
+                    }
+                }
+            }
+            for neighbor in 0..TILES {
+                if tile >> 6 == (neighbor >> 4) & 3 {
+                    for z in 0..SIDE {
+                        assert!(column(tile, SIDE - 1, z).abs_diff(column(neighbor, 0, z)) <= 1);
+                    }
+                }
+                if (tile >> 2) & 3 == neighbor & 3 {
+                    for x in 0..SIDE {
+                        assert!(column(tile, x, SIDE - 1).abs_diff(column(neighbor, x, 0)) <= 1);
+                    }
+                }
             }
         }
     }

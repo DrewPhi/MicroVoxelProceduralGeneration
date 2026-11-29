@@ -105,13 +105,23 @@ impl AircraftShadow {
     }
 
     pub(crate) fn set_receiver(&self, queue: &wgpu::Queue, projection: Option<Mat4>, bias: f32) {
+        self.set_receiver_with_strength(queue, projection, bias, 1.);
+    }
+
+    pub(crate) fn set_receiver_with_strength(
+        &self,
+        queue: &wgpu::Queue,
+        projection: Option<Mat4>,
+        bias: f32,
+        strength: f32,
+    ) {
         if let Some(projection) = projection {
             queue.write_buffer(
                 &self.receiver,
                 0,
                 bytemuck::bytes_of(&Receiver {
                     projection: projection.to_cols_array_2d(),
-                    parameters: [1., bias, 0., 0.],
+                    parameters: [1., bias, strength, 0.],
                 }),
             );
             self.active.set(true);

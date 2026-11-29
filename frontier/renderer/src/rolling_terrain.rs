@@ -35,7 +35,9 @@ pub(crate) const MAX_NAADF_RADIUS: u32 = 512;
 // Both outer caches cover this radius even immediately before a recenter.
 pub(crate) const MAX_FAR: f32 = 9000.;
 const SOURCE: &str = concat!(include_str!("bin/cached_heightfield.wgsl"),
-    "\nfn outdoor_sun_color(elevation:f32)->vec3f {return mix(vec3f(2.12,1.44,.83),vec3f(2.,1.78,1.46),smoothstep(.06,.64,elevation));}\n",
+    include_str!("outdoor_sun.wgsl"),
+    "\nconst NAADF_GROUP:u32=0u; const NAADF_BASE:u32=46u;\n",
+    include_str!("ground_light.wgsl"),
     include_str!("water.wgsl"), "\nconst ROLLING_WATER_GROUP = 0u;\n",
     include_str!("terrain_horizon_sample.wgsl"),
     include_str!("rolling_water_bed.wgsl"),
@@ -71,6 +73,7 @@ struct NativeView {
     horizon_grid: [f32; 4],
     world_eye: [f32; 4],
     palette: [[f32; 4]; 10],
+    tints: [f32; 4],
 }
 use crate::lod_curve::{LodCurve, TERRAIN_DISTANCES};
 
@@ -209,18 +212,19 @@ impl Layer {
         pitch: f64,
         terrain: &FbmTerrain,
         alpine: bool,
+        horizon_only: bool,
     ) -> Self {
         let heights = texture(device, side + 1, 1, wgpu::TextureFormat::R32Float, alpine);
         let maxima = texture(
             device,
-            side,
-            side.ilog2() + 1,
+            if horizon_only { 1 } else { side },
+            if horizon_only { 1 } else { side.ilog2() + 1 },
             wgpu::TextureFormat::R32Float,
             alpine,
         );
         let pigments = texture(
             device,
-            if alpine { 1 } else { side + 1 },
+            if alpine || horizon_only { 1 } else { side + 1 },
             1,
             wgpu::TextureFormat::Rgba8Unorm,
             false,
@@ -252,7 +256,8 @@ impl Layer {
             pitch,
         }
     }
-    fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, eye: DVec2) -> Result<()> {
+    fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, eye: DVec2,
+              sampling: rolling_cache::Sampling) -> Result<()> {
         self.base = match &mut self.source {
             Source::Alpine(stream) => {
                 let base = stream.target(eye);
@@ -261,7 +266,7 @@ impl Layer {
             }
             Source::Sampled(layer) => {
                 let [heights, maxima, pigments] = &self.cache_textures;
-                layer.update(queue, heights, maxima, pigments, eye)?
+                layer.update(queue, heights, maxima, pigments, eye, sampling)?
             }
         };
         Ok(())
@@ -601,6 +606,7 @@ impl ExactColumns {
 
 pub(crate) struct RollingTerrain {
     outer: Layer,
+    horizon_only: bool,
     inner: Layer,
     detail: Option<Layer>,
     profile_detail: Option<Layer>,
@@ -610,8 +616,9 @@ pub(crate) struct RollingTerrain {
     curve_signs: [f32; 2],
     curve_negative_start: f32,
     curve_uniform: wgpu::Buffer,
+    ground_bounce: wgpu::Buffer,
     exact: ExactColumns,
-    lattice: Option<NativeLattice>,
+    pub(super) lattice: Option<NativeLattice>,
     view: wgpu::Buffer,
     native_view: wgpu::Buffer,
     water_layout: wgpu::BindGroupLayout,
@@ -625,6 +632,7 @@ pub(crate) struct RollingTerrain {
     pub foreground: Option<ForegroundDepth>,
     landscapes: bool,
     pipeline: wgpu::RenderPipeline,
+    cached_shading: Option<wgpu::RenderPipeline>,
     source: [u32; 4],
     bind: Option<wgpu::BindGroup>,
 }
@@ -649,7 +657,7 @@ fn horizon_bindings<'a>(
 }
 
 impl RollingTerrain {
-    pub fn new(gpu: &Gpu, world: &World, settings: &VisualSettings) -> Result<Self> {
+    pub fn new(gpu: &Gpu, world: &World, settings: &VisualSettings, extent: [u32; 2]) -> Result<Self> {
         let device = &gpu.device;
         let terrain = world
             .fbm_terrain()
@@ -699,12 +707,13 @@ impl RollingTerrain {
         };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rolling terrain composition"),
-            source: wgpu::ShaderSource::Wgsl(
+            source: wgpu::ShaderSource::Wgsl(crate::terrain_light::specialize_shader(
                 format!(
-                    "{SOURCE}\n{foreground_source}\n{lattice_source}\n{}",
+                    "const NATIVE_SHADING_FILTER:bool={};\n{SOURCE}\n{foreground_source}\n{lattice_source}\n{}",
+                    settings.native_shading_filter,
                     if settings.module_flora { module_flora::SHADER } else { "" },
                 ).into(),
-            ),
+            )),
         });
         let bindings = [0, 1, 2, 6, 7, 9, 10, 11, 12, 13, 14, 18, 19, 31].map(|binding| {
             wgpu::BindGroupLayoutEntry {
@@ -754,6 +763,16 @@ impl RollingTerrain {
         ];
         let shadow_layout = AircraftShadow::layout_entries();
         let mut rolling_layout = bindings.to_vec();
+        rolling_layout.push(wgpu::BindGroupLayoutEntry {
+            binding: 55,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        });
         rolling_layout.extend(shadow_layout);
         rolling_layout.extend(AircraftShadow::layout_entries_at(formation_shadow::BINDING));
         rolling_layout.extend(AircraftShadow::layout_entries_at(
@@ -782,96 +801,110 @@ impl RollingTerrain {
         } else {
             HashMap::new()
         };
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("meshless terrain and voxel column depth"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some(if use_lattice && settings.msaa > 1 {
-                    "lattice_sample_triangle"
+        let make_pipeline = |cached: bool| {
+            let mut lattice_constants = lattice_constants.clone();
+            if cached {
+                lattice_constants.insert("LATTICE_COMPUTE_ONLY".to_owned(), 1.);
+            }
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(if cached {
+                    "shade cached exact terrain"
                 } else {
-                    "rolling_triangle"
+                    "meshless terrain and voxel column depth"
                 }),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some(if use_lattice && settings.msaa > 1 {
-                    "lattice_terrain_msaa"
-                } else if use_lattice {
-                    "lattice_terrain_fragment"
-                } else {
-                    "rolling_fragment"
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(if use_lattice && settings.msaa > 1 {
+                        "lattice_sample_triangle"
+                    } else {
+                        "rolling_triangle"
+                    }),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(if use_lattice && settings.msaa > 1 {
+                        "lattice_terrain_msaa"
+                    } else if use_lattice {
+                        "lattice_terrain_fragment"
+                    } else {
+                        "rolling_fragment"
+                    }),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &HashMap::from_iter(lattice_constants.into_iter().chain([
+                            (
+                                "METHOD".into(),
+                                if settings.terrain_mid_boundary_ascent {
+                                    1.
+                                } else {
+                                    2.
+                                },
+                            ),
+                            ("BILINEAR".into(), 1.),
+                            ("STREAM".into(), f64::from(u8::from(alpine))),
+                            ("CANONICAL_PIGMENT".into(), f64::from(u8::from(!alpine))),
+                            ("NESTED".into(), 1.),
+                            ("LANDSCAPES".into(), f64::from(u8::from(landscapes))),
+                            (
+                                "FOREST_AERIAL_LIGHT".into(),
+                                f64::from(u8::from(
+                                    settings.natural_terrain_light
+                                        && !alpine
+                                        && crate::woodland_volume::render_option(
+                                            "FRONTIER_WOODLAND_AERIAL_LIGHT",
+                                            living_woods,
+                                        ),
+                                )),
+                            ),
+                            (
+                                "NATURAL_TERRAIN_LIGHT".into(),
+                                f64::from(u8::from(settings.natural_terrain_light && !alpine)),
+                            ),
+                            ("PROJECTED_DETAIL".into(), f64::from(u8::from(detail))),
+                            (
+                                "PROJECTED_MID".into(),
+                                f64::from(u8::from(settings.terrain_mid_detail)),
+                            ),
+                            ("DISTANCE_LOD_CURVE".into(), 1.),
+                            (
+                                "SCROLLED_OUTER".into(),
+                                f64::from(u8::from(settings.terrain_far_detail)),
+                            ),
+                            (
+                                "REFINE_MID".into(),
+                                f64::from(u8::from(settings.terrain_mid_error_px > 0.)),
+                            ),
+                            (
+                                "CAPTURE_DISTANCE".into(),
+                                f64::from(u8::from(settings.capture_terrain_distance)),
+                            ),
+                        ])),
+                        ..Default::default()
+                    },
+                    targets: &[Some(gpu.scene_format.into())],
                 }),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &HashMap::from_iter(lattice_constants.into_iter().chain([
-                        (
-                            "METHOD".into(),
-                            if settings.terrain_mid_boundary_ascent {
-                                1.
-                            } else {
-                                2.
-                            },
-                        ),
-                        ("BILINEAR".into(), 1.),
-                        ("STREAM".into(), f64::from(u8::from(alpine))),
-                        ("CANONICAL_PIGMENT".into(), f64::from(u8::from(!alpine))),
-                        ("NESTED".into(), 1.),
-                        ("LANDSCAPES".into(), f64::from(u8::from(landscapes))),
-                        (
-                            "FOREST_AERIAL_LIGHT".into(),
-                            f64::from(u8::from(
-                                settings.natural_terrain_light
-                                    && !alpine
-                                    && crate::woodland_volume::render_option(
-                                        "FRONTIER_WOODLAND_AERIAL_LIGHT",
-                                        living_woods,
-                                    ),
-                            )),
-                        ),
-                        (
-                            "NATURAL_TERRAIN_LIGHT".into(),
-                            f64::from(u8::from(settings.natural_terrain_light && !alpine)),
-                        ),
-                        ("PROJECTED_DETAIL".into(), f64::from(u8::from(detail))),
-                        (
-                            "PROJECTED_MID".into(),
-                            f64::from(u8::from(settings.terrain_mid_detail)),
-                        ),
-                        ("DISTANCE_LOD_CURVE".into(), 1.),
-                        (
-                            "SCROLLED_OUTER".into(),
-                            f64::from(u8::from(settings.terrain_far_detail)),
-                        ),
-                        (
-                            "REFINE_MID".into(),
-                            f64::from(u8::from(settings.terrain_mid_error_px > 0.)),
-                        ),
-                        (
-                            "CAPTURE_DISTANCE".into(),
-                            f64::from(u8::from(settings.capture_terrain_distance)),
-                        ),
-                    ])),
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: settings.msaa,
                     ..Default::default()
                 },
-                targets: &[Some(gpu.scene_format.into())],
-            }),
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: settings.msaa,
-                ..Default::default()
-            },
-            multiview: None,
-            cache: None,
-        });
+                multiview: None,
+                cache: None,
+            })
+        };
+        let cached_shading = (use_lattice && lattice_config.compute
+            && std::env::var_os("FRONTIER_NATIVE_CACHED_SHADING").is_none_or(|v|v != "0"))
+            .then(|| make_pipeline(true));
+        let pipeline = make_pipeline(false);
         let uniform = |contents: &[u8]| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
@@ -896,7 +929,7 @@ impl RollingTerrain {
             .get(1)
             .map(|rock| DVec3::from_array(rock.center_m()));
         let formation_shadow = FormationShadow::new(device, formation_center);
-        let woodland_shadow = WoodlandShadow::new(device, living_woods);
+        let woodland_shadow = WoodlandShadow::new(device, living_woods, settings.module_flora);
         let canopy_ground_shade = CanopyGroundShade::new(
             device,
             crate::woodland_volume::render_option("FRONTIER_WOODLAND_WIDE_SHADOWS", living_woods),
@@ -946,6 +979,7 @@ impl RollingTerrain {
             inner_pitch,
             terrain,
             alpine,
+            false,
         );
         if let Source::Sampled(layer) = &mut inner.source {
             layer.strip_uploads = settings.terrain_mid_strips;
@@ -962,8 +996,12 @@ impl RollingTerrain {
             );
             inner.maxima = inner.cache_textures[1].create_view(&Default::default());
         }
+        // With native terrain and horizon lighting, the outer window supplies
+        // irradiance heights. Its old surface pigments and maxima are unused.
+        let horizon_only = use_lattice && terrain.native_detail_enabled()
+            && settings.natural_terrain_light && !alpine;
         let mut outer = if alpine {
-            Layer::new(device, OUTER, 10., terrain, true)
+            Layer::new(device, OUTER, 10., terrain, true, false)
         } else {
             Layer::new(
                 device,
@@ -985,6 +1023,7 @@ impl RollingTerrain {
                 },
                 terrain,
                 false,
+                horizon_only,
             )
         };
         if let Source::Sampled(layer) = &mut outer.source {
@@ -1007,6 +1046,7 @@ impl RollingTerrain {
         });
         Ok(Self {
             outer,
+            horizon_only,
             inner,
             detail: detail.then(|| {
                 Layer::new(
@@ -1014,6 +1054,7 @@ impl RollingTerrain {
                     settings.terrain_near_cells,
                     close_pitch,
                     terrain,
+                    false,
                     false,
                 )
             }),
@@ -1027,12 +1068,14 @@ impl RollingTerrain {
             exact,
             lattice: use_lattice.then(|| {
                 NativeLattice::new(
-                    device, &gpu.queue, &module, world.seed(), lattice_config,
+                    device, &gpu.queue, &module, world.seed(), lattice_config, extent,
                     settings.module_flora.then(|| ModuleFlora::new(
-                        device, &module, gpu.scene_format, settings.msaa, lattice_config.compute, settings.capture_terrain_distance
+                        device, &module, gpu.scene_format, settings.msaa, lattice_config.compute,
+                        settings.capture_terrain_distance, extent, settings.view_distance,
                     )),
                 )
             }),
+            ground_bounce: crate::terrain_light::buffer(device),
             view: uniform(bytemuck::bytes_of(&View::zeroed())),
             native_view,
             water_layout,
@@ -1046,6 +1089,7 @@ impl RollingTerrain {
             foreground,
             landscapes,
             pipeline,
+            cached_shading,
             source: [world.seed() as u32, (world.seed() >> 32) as u32, 0, 0],
             bind: None,
         })
@@ -1059,16 +1103,24 @@ impl RollingTerrain {
         curve: &LodCurve,
     ) -> Result<()> {
         let eye = DVec2::new(camera.position.x, camera.position.z);
-        self.outer.update(device, queue, eye)?;
+        if !self.horizon_only {
+            self.outer.update(device, queue, eye, rolling_cache::Sampling::Surface)?;
+        }
         if let Some(lattice) = &mut self.lattice {
-            if lattice.update(device, world, camera, &self.view, &self.native_view)? {
+            if lattice.update(
+                device, queue, world, camera, &self.view, &self.native_view, &self.woodland_shadow.receiver,
+            )? {
                 self.bind = None;
             }
         } else {
-            self.inner.update(device, queue, eye)?;
+            self.inner.update(device, queue, eye, rolling_cache::Sampling::Surface)?;
+        }
+        if self.horizon_only {
+            let native = self.lattice.as_ref().and_then(NativeLattice::controls_for_horizon);
+            self.outer.update(device, queue, eye, rolling_cache::Sampling::Horizon(native))?;
         }
         if let Some(detail) = &mut self.detail {
-            detail.update(device, queue, eye)?;
+            detail.update(device, queue, eye, rolling_cache::Sampling::Surface)?;
         }
         if self.lattice.is_none() && &self.terrain_curve != curve {
             self.terrain_curve = curve.clone();
@@ -1090,7 +1142,7 @@ impl RollingTerrain {
             if self.profile_detail.is_none() {
                 let terrain = world.fbm_terrain().expect("rolling procedural terrain");
                 let mut detail =
-                    Layer::new(device, CURVE_NEAR_SIDE, CURVE_NEAR_PITCH, terrain, false);
+                    Layer::new(device, CURVE_NEAR_SIDE, CURVE_NEAR_PITCH, terrain, false, false);
                 if let Source::Sampled(source) = &mut detail.source {
                     source.defer_initial = true;
                 }
@@ -1098,7 +1150,7 @@ impl RollingTerrain {
                 self.bind = None;
             }
             let detail = self.profile_detail.as_mut().unwrap();
-            detail.update(device, queue, eye)?;
+            detail.update(device, queue, eye, rolling_cache::Sampling::Surface)?;
             if matches!(&detail.source, Source::Sampled(source) if source.ready()) {
                 self.profile_detail_ready_at
                     .get_or_insert_with(Instant::now);
@@ -1174,6 +1226,10 @@ impl RollingTerrain {
                     resource: self.curve_uniform.as_entire_binding(),
                 },
             ]);
+            resources.push(wgpu::BindGroupEntry {
+                binding: 55,
+                resource: self.ground_bounce.as_entire_binding(),
+            });
             resources.extend(self.aircraft_shadow.bindings());
             resources.extend(
                 self.formation_shadow
@@ -1324,6 +1380,12 @@ impl RollingTerrain {
             .map(|field| (&field.view, &self.horizon_sampler))
     }
 
+    pub fn prepare_ground_light(&self, queue: &wgpu::Queue, data: &[u8]) {
+        if crate::terrain_light::study_enabled() {
+            queue.write_buffer(&self.ground_bounce, 0, data);
+        }
+    }
+
     pub fn terrain_horizon_grid(&self) -> [f32; 4] {
         self.horizon.as_ref().map_or([0.; 4], |_| self.outer.grid())
     }
@@ -1403,7 +1465,7 @@ impl RollingTerrain {
         };
         queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&view));
         if let Some(lattice) = &self.lattice {
-            lattice.prepare(queue, camera, settings.vegetation);
+            lattice.prepare(queue, camera, [width, height], settings.vegetation);
         }
         let [lo, hi] = owner
             .unwrap_or([[0.; 3]; 2])
@@ -1443,7 +1505,8 @@ impl RollingTerrain {
                         self.landscapes && settings.voxel_filter && self.exact.revision == Some(0),
                     ) << 1)
                     | (u32::from(settings.terrain_gray) << 2)
-                    | (u32::from(self.lattice.is_some()) << 3),
+                    | (u32::from(self.lattice.is_some()) << 3)
+                    | (u32::from(settings.native_detail && self.lattice.is_some()) << 4),
             ],
             horizon_grid: self.terrain_horizon_grid(),
             world_eye: camera
@@ -1464,12 +1527,16 @@ impl RollingTerrain {
                 Material::Snow,
             ]
             .map(|m| Vec3::from_array(m.color()).extend(1.).to_array()),
+            tints: [settings.light_tints.sunlight, settings.light_tints.shadow, 0., 0.],
         };
         queue.write_buffer(&self.native_view, 0, bytemuck::bytes_of(&native));
     }
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, visibility: Option<&wgpu::BindGroup>) {
         if let Some(bind) = &self.bind {
-            pass.set_pipeline(&self.pipeline);
+            let pipeline = self.cached_shading.as_ref()
+                .filter(|_| self.lattice.as_ref().is_some_and(NativeLattice::using_center_hits))
+                .unwrap_or(&self.pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind, &[]);
             if let Some(foreground) = &self.foreground {
                 pass.set_bind_group(1, visibility.unwrap_or_else(|| foreground.fallback()), &[]);
@@ -1482,9 +1549,22 @@ impl RollingTerrain {
         self.lattice.as_ref()?.center_hits(width, height)
     }
 
-    pub fn encode_module_flora(&self, encoder: &mut wgpu::CommandEncoder, far: f32) {
-        if let Some(flora) = self.lattice.as_ref().and_then(|lattice| lattice.flora.as_ref()) {
-            flora.encode(encoder, far);
+    pub fn encode_module_flora_shadows(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        camera: Camera,
+        ground: f64,
+        settings: &VisualSettings,
+    ) {
+        if let Some(flora) = self.lattice.as_ref().and_then(|lattice| lattice.flora.as_ref())
+            .filter(|flora| settings.vegetation && flora.has_shadow_casters())
+        {
+            if let Some(projection) = self.woodland_shadow.prepare_native(queue, camera, ground, settings) {
+                flora.encode_shadow(queue, encoder, projection, &self.woodland_shadow.receiver);
+            }
+        } else {
+            self.woodland_shadow.receiver.set_receiver(queue, None, 0.);
         }
     }
 
@@ -1498,15 +1578,30 @@ impl RollingTerrain {
         self.lattice.as_ref()?.flora.as_ref().map(ModuleFlora::json)
     }
 
-    pub fn encode_native_visibility(&self, encoder: &mut wgpu::CommandEncoder, width: u32, height: u32) {
+    pub fn module_flora_gpu_bytes(&self) -> Option<u64> {
+        self.lattice.as_ref()?.flora.as_ref()?.active_gpu_bytes()
+    }
+
+    pub fn encode_native_visibility(&self, encoder: &mut wgpu::CommandEncoder, width: u32, height: u32, timing: Option<&crate::gpu_probe::VegetationTiming>) {
         if let Some(lattice) = &self.lattice {
-            lattice.encode_visibility(encoder, width, height);
+            lattice.encode_frame(encoder, width, height, timing);
         }
     }
 }
 
 impl Gpu {
     pub(super) fn init_rolling(&mut self, world: &World, camera: Camera) -> Result<()> {
+        let initial = native_lattice::start_initial_window(world, camera, self.visual_settings.as_ref().unwrap());
+        self.init_rolling_primed(world, camera, initial, [0, 0])
+    }
+
+    pub(super) fn init_rolling_primed(
+        &mut self,
+        world: &World,
+        camera: Camera,
+        initial: Option<std::thread::JoinHandle<native_lattice::PreparedInitialWindow>>,
+        extent: [u32; 2],
+    ) -> Result<()> {
         // The existing vegetation and NAADF pipelines share these shadow
         // layouts. No adaptive geometry jobs or mesh draws run in this mode.
         self.adaptive = Some(crate::adaptive_gpu::AdaptiveGpu::new(
@@ -1514,7 +1609,10 @@ impl Gpu {
             self.scene_format,
             self.sample_count,
         ));
-        let rolling = RollingTerrain::new(self, world, self.visual_settings.as_ref().unwrap())?;
+        let mut rolling = RollingTerrain::new(self, world, self.visual_settings.as_ref().unwrap(), extent)?;
+        if let (Some(initial), Some(lattice)) = (initial, &mut rolling.lattice) {
+            lattice.initial_window = Some(initial.join().map_err(|_| "first terrain window worker panicked")?);
+        }
         self.vegetation = None; // The plant pipeline samples resources owned by this rolling cache.
         self.rolling = Some(rolling);
         self.update_rolling(world, camera)

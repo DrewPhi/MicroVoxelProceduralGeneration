@@ -1,5 +1,8 @@
 // Greenfield analytical exponential-height fog and a single world-anchored cloud
 // sheet. Fog is independent of geometry availability. Distances are metres.
+const DEPTH_LIGHTING:bool=false;
+const SCALE_CUES:bool=false;
+
 struct AtmosphereUniform {
     inverse_view_projection: mat4x4<f32>,
     relative_eye: vec4<f32>, // camera position, projected cloud shadows enabled
@@ -14,7 +17,8 @@ struct AtmosphereUniform {
     storm_origin:vec4f,storm_extent:vec4f,storm_low:vec4f,storm_high:vec4f,
     celestial:vec4f,moon:vec4f,
     regional_origin:vec4f,regional_extent:vec4f,
-    cloud_phase:vec4f,
+    cloud_phase:vec4f, // cloud seed offset, native landscape lighting
+    tints:vec4f, // RGB aerial scattering multiplier, sunlight warmth strength
 };
 @group(0) @binding(0) var<uniform> atmosphere: AtmosphereUniform;
 // SCENE_BINDINGS
@@ -22,10 +26,8 @@ struct AtmosphereUniform {
 @group(0) @binding(4) var cloud_lighting:texture_2d<f32>;
 @group(0) @binding(5) var cloud_sampler:sampler;
 @group(0) @binding(6) var lunar_voxels:texture_3d<f32>;
-@group(0) @binding(7) var previous_shadow_cloud:texture_3d<f32>;
-@group(0) @binding(8) var current_shadow_cloud:texture_3d<f32>;
-@group(0) @binding(9) var previous_shadow_regional:texture_3d<f32>;
-@group(0) @binding(10) var current_shadow_regional:texture_3d<f32>;
+@group(0) @binding(7) var storm_snapshots:texture_3d<f32>;
+@group(0) @binding(9) var regional_snapshots:texture_3d<f32>;
 
 struct VertexOutput { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
@@ -83,8 +85,10 @@ fn sky(ray: vec3<f32>) -> vec3<f32> {
 // positions and actual depth alone drive fog; no clip distance/LOD inputs exist.
 fn beauty_sky(ray: vec3<f32>, solar_disc: f32) -> vec3<f32> {
     let elevation = max(ray.y, 0.0);
-    let dusk = 1.0 - smoothstep(0.02, 0.40, atmosphere.sun.y);
     let forward = max(dot(ray, atmosphere.sun.xyz), 0.0);
+    let landscape=atmosphere.cloud_phase.w>.5;
+    let dusk_end=select(.40,.57,landscape);
+    let dusk = 1.0 - smoothstep(0.02, dusk_end, atmosphere.sun.y);
     let sun_color = mix(vec3(1.0, 0.91, 0.74), vec3(1.0, 0.55, 0.29), dusk);
     let natural = atmosphere.sun.w > .5;
     let horizon = mix(select(vec3f(.48,.63,.76),vec3f(.44,.61,.76),natural), vec3(.72,.52,.40), dusk*.65);
@@ -96,6 +100,11 @@ fn beauty_sky(ray: vec3<f32>, solar_disc: f32) -> vec3<f32> {
     // Broad low-energy Mie lobe plus a correctly small angular solar disc.
     color += sun_color * (pow(forward, 12.0) * 0.055 + pow(forward, 96.0) * 0.17);
     color += sun_color * smoothstep(0.999975, 0.999989, forward) * solar_disc;
+    if landscape {
+        let horizon_bloom=exp(-12.*abs(ray.y));
+        let solar_haze=(.10+.90*pow(forward,5.))*dusk*horizon_bloom;
+        color+=vec3f(.26,.097,.023)*solar_haze;
+    }
     if atmosphere.storm_origin.w>.5 && atmosphere.regional_extent.w>.5 {
         let warmth=dusk*dusk*smoothstep(-.10,.015,atmosphere.sun.y);
         let sunlight=.19+.81*pow(forward,4.);
@@ -222,10 +231,15 @@ fn bounded_height_integral(start: f32, end: f32, distance: f32, falloff: f32) ->
     return distance * (below + (1.0 - below) * average);
 }
 fn beauty_finish(color: vec3<f32>) -> vec3<f32> {
-    let exposed = max(color * atmosphere.fog.z, vec3(0.0));
+    var exposed = max(color * atmosphere.fog.z, vec3(0.0));
     // Luminance-only shoulder preserves hues and native voxel edge contrast.
     // Midtones stay unchanged; the sun/cloud highlights roll off without clips.
-    let luminance = dot(exposed, vec3(0.2126, 0.7152, 0.0722));
+    let luma=vec3f(.2126,.7152,.0722);
+    if atmosphere.cloud_phase.w>.5 {
+        let midtones=smoothstep(.021,.34,dot(exposed,luma));
+        exposed*=mix(.968,1.067,midtones);
+    }
+    let luminance = dot(exposed, luma);
     if luminance <= 0.65 { return exposed; }
     let mapped = 0.65 + 0.35 * (1.0 - exp(-(luminance - 0.65) / 0.35));
     return exposed * (mapped / luminance);
@@ -233,6 +247,47 @@ fn beauty_finish(color: vec3<f32>) -> vec3<f32> {
 fn reconstruct(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     let p = atmosphere.inverse_view_projection * vec4(uv.x*2.0-1.0,1.0-uv.y*2.0,depth,1.0);
     return (p.xyz - atmosphere.relative_eye.xyz * p.w) / p.w;
+}
+
+fn receiver_inverse_depth(ndc:f32)->f32 {
+    return fma(atmosphere.inverse_view_projection[2].w,ndc,
+        atmosphere.inverse_view_projection[3].w);
+}
+
+fn contact_neighbor(pixel:vec2i,size:vec2i,center:f32,metric:f32)->f32 {
+    if any(pixel<vec2i(0)) || any(pixel>=size) {return 0.;}
+    let d=textureLoad(depth,pixel,0);
+    if d>=1. {return 0.;}
+    let gap=(receiver_inverse_depth(d)-center)*metric;
+    // The sample must be close enough to share the receiver's surroundings.
+    return gap*(1.-smoothstep(.30,.70,abs(gap)));
+}
+
+fn contact_axis(a:f32,b:f32)->f32 {
+    // Reciprocal depth is linear on a plane. Opposite taps cancel its slope,
+    // while a nearby branch, stone or concave corner leaves a positive gap.
+    return smoothstep(.013,.17,max(0.,a+b));
+}
+
+fn landscape_contact(uv:vec2f,d:f32,distance:f32)->f32 {
+    if atmosphere.cloud_phase.w<.5 || distance>=24. || d>=1. {return 1.;}
+    let center=receiver_inverse_depth(d);
+    if center<=0. {return 1.;}
+    let size=vec2i(textureDimensions(depth));
+    let pixel=vec2i(uv*vec2f(size));
+    let projection=length(atmosphere.inverse_view_projection[1].xyz);
+    let spread=i32(clamp(round(.23*center*f32(size.y)/max(.01,2.*projection)),1.,19.));
+    let sx=vec2i(spread,0);
+    let sy=vec2i(0,spread);
+    let metric=1./(center*center);
+    let a=contact_neighbor(pixel-sx,size,center,metric);
+    let b=contact_neighbor(pixel+sx,size,center,metric);
+    let c=contact_neighbor(pixel-sy,size,center,metric);
+    let e=contact_neighbor(pixel+sy,size,center,metric);
+    let contact=.5*(contact_axis(a,b)+contact_axis(c,e));
+    let reach=1.-smoothstep(12.,24.,distance);
+    let strength=select(.30,.46,DEPTH_LIGHTING || SCALE_CUES);
+    return 1.-strength*contact*reach;
 }
 fn fog_transmittance(distance: f32, direction_y: f32) -> f32 {
     let falloff = atmosphere.fog.y;
@@ -288,16 +343,18 @@ fn cloud_shadow_density(p:vec3f) -> f32 {
     if atmosphere.regional_extent.w > 1.5 {
         let uv = (p-atmosphere.regional_origin.xyz)/atmosphere.regional_extent.xyz;
         if all(uv>=vec3f(0.)) && all(uv<=vec3f(1.)) {
-            let previous = textureSampleLevel(previous_shadow_regional,cloud_sampler,uv,0.).r;
-            let current = textureSampleLevel(current_shadow_regional,cloud_sampler,uv,0.).r;
+            let states = textureSampleLevel(regional_snapshots,cloud_sampler,uv,0.);
+            let previous = states.r;
+            let current = states.b;
             regional = max(0.,mix(previous,current,atmosphere.regional_origin.w)-.045);
         }
     }
     if atmosphere.storm_high.w > .5 {
         let uv = (p-atmosphere.storm_origin.xyz)/atmosphere.storm_extent.xyz;
         if all(uv>=vec3f(0.)) && all(uv<=vec3f(1.)) {
-            let previous = textureSampleLevel(previous_shadow_cloud,cloud_sampler,uv,0.).r;
-            let current = textureSampleLevel(current_shadow_cloud,cloud_sampler,uv,0.).r;
+            let states = textureSampleLevel(storm_snapshots,cloud_sampler,uv,0.);
+            let previous = states.r;
+            let current = states.b;
             let edge = min(min(uv.x,1.-uv.x),min(uv.z,1.-uv.z));
             let vertical = smoothstep(0.,.07,uv.y)*(1.-smoothstep(.91,1.,uv.y));
             return mix(regional,max(0.,mix(previous,current,atmosphere.storm_low.w)-.035),
@@ -329,7 +386,15 @@ fn cloud_ground_light(p:vec3f) -> f32 {
         }
     }
     let direct = smoothstep(.08,.28,sun.y)*(1.-.65*atmosphere.weather.z);
-    return 1.-direct*.55*(1.-exp(-min(4.,optical_depth/max(.30,sun.y))));
+    let contrast=select(.55,.77,SCALE_CUES);
+    return 1.-direct*contrast*(1.-exp(-min(4.,optical_depth/max(.30,sun.y))));
+}
+
+fn aerial_scattering_color(sky_color:vec3f)->vec3f {
+    if all(atmosphere.tints.rgb==vec3f(1.)) {return sky_color;}
+    let clear_day=atmosphere.celestial.x*(1.-atmosphere.weather.z);
+    let daylight=clear_day*smoothstep(.16,.55,atmosphere.sun.y);
+    return sky_color*mix(vec3f(1.),atmosphere.tints.rgb,daylight);
 }
 
 fn composite(sample_color: vec4f, depth: f32, uv: vec2<f32>) -> vec3<f32> {
@@ -358,15 +423,33 @@ fn composite(sample_color: vec4f, depth: f32, uv: vec2<f32>) -> vec3<f32> {
             // Nearly neutral aerosol follows the height layer. The weaker
             // molecular term tints long paths without an extra fog cutoff.
             let aerosol=integrated*.77;
-            let molecular=distance*vec3f(.126,.224,.382);
+            // A little more high-air scattering separates the skyline
+            // without obscuring the midslope or fogging the player.
+            let clear_air=select(vec3f(.126,.224,.382),vec3f(.25,.42,.66),
+                atmosphere.cloud_phase.w>.5);
+            let molecular=distance*clear_air;
             path_extinction=atmosphere.fog.x*(vec3f(aerosol)+molecular);
         }
+        if SCALE_CUES {
+            // Use the existing optical path through the lower air. Overcast days
+            // retain stronger separation, with less veiling over high ridges.
+            let lower_air=integrated/max(distance,1.);
+            let moisture=clamp(.25+.74*lower_air+.40*atmosphere.weather.z,.25,1.26);
+            let separation=smoothstep(35.,1200.,distance)*moisture;
+            path_extinction+=atmosphere.fog.x*separation*vec3f(3600.,4700.,6100.);
+        } else if DEPTH_LIGHTING {
+            // Give the middle ground more aerial perspective. The contribution
+            // levels off so distant silhouettes retain contrast.
+            let separation=smoothstep(45.,1250.,distance);
+            path_extinction+=atmosphere.fog.x*separation*vec3f(3600.,4700.,6100.);
+        }
         let transmittance = exp(-path_extinction)*refinement_transmittance(offset,distance);
-        let haze = beauty_sky(ray,0.);
+        let haze = aerial_scattering_color(beauty_sky(ray,0.));
         let darkness=vec3f(.045,.072,.125)*(1.+atmosphere.celestial.z*1.22)+atmosphere.celestial.y*.13;
         let irradiance=mix(darkness,vec3f(1.),atmosphere.celestial.x);
         let cloud_light_at_surface = cloud_ground_light(atmosphere.world_eye.xyz + offset);
-        let terrain = mix(haze, color*irradiance*cloud_light_at_surface, transmittance)
+        let contact=landscape_contact(uv,depth,distance);
+        let terrain = mix(haze, color*irradiance*cloud_light_at_surface*contact, transmittance)
             + meadow_scattering(uv,distance);
         let horizon = horizon_extinction(sample_color.a);
         if atmosphere.storm_origin.w>.5 {
@@ -382,7 +465,7 @@ fn composite(sample_color: vec4f, depth: f32, uv: vec2<f32>) -> vec3<f32> {
     if depth >= 1.0 { return sky(ray)*atmosphere.fog.z; }
     let transmittance = fog_transmittance(distance,ray.y);
     // Aerial perspective uses the distant sky's scattered-light hue.
-    let terrain=mix(clear_sky(ray),color,transmittance);
+    let terrain=mix(aerial_scattering_color(clear_sky(ray)),color,transmittance);
     let horizon=horizon_extinction(sample_color.a);
     if horizon>0. { return mix(terrain,sky(ray),horizon)*atmosphere.fog.z; }
     return terrain*atmosphere.fog.z;

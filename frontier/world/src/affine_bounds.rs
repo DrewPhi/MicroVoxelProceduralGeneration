@@ -1120,7 +1120,7 @@ fn seeded_land_elevation<F: eroded::RangeField>(t: &FbmTerrain, x: F, z: F, c: &
     let p = t.params();
     let sx = x.scale(1800.).div_scalar(p.horizontal_scale);
     let sz = z.scale(1800.).div_scalar(p.horizontal_scale);
-    let mut band = |wavelength: f64, count: u32, gain: f64, salt: u64| {
+    let mut band_at = |sx: F, sz: F, wavelength: f64, count: u32, gain: f64, salt: u64| {
         let (mut weight, mut frequency, mut sum, mut norm) =
             (1., 1. / wavelength, F::point(0.), 0.);
         for octave in 0..count {
@@ -1137,11 +1137,20 @@ fn seeded_land_elevation<F: eroded::RangeField>(t: &FbmTerrain, x: F, z: F, c: &
         }
         sum.div_scalar(norm)
     };
+    let strike = if t.seed() & 2 == 0 { 0.6 } else { -0.6 };
+    let ridge = if p.recipe == FbmRecipe::Eroded {
+        let along = sx.scale(0.8).add(sz.scale(strike)).div_scalar(3.1);
+        let across = sx.scale(-strike).add(sz.scale(0.8));
+        band_at(along, across, 3600., 4, 0.48, 0x5105)
+    } else {
+        band_at(sx, sz, 3600., 4, 0.48, 0x5105)
+    };
+    let mut band = |wavelength, count, gain, salt| band_at(sx, sz, wavelength, count, gain, salt);
     let continent = band(48_000., 3, 0.45, 0x5101);
     let province = band(22_000., 3, 0.45, 0x5102);
     let m = province.add(F::point(0.08)).div_scalar(0.48).clamp01();
     let mountain = m.smooth_unit();
-    let ridge = F::point(1.).sub(band(3600., 4, 0.48, 0x5105).absolute());
+    let ridge = F::point(1.).sub(ridge.absolute());
     let hills = band(1800., 3, 0.45, 0x5106);
     let fine = band(90., p.octaves, 0.65 * p.roughness, 0x5107);
     let authored = if p.recipe.has_watershed_drainage() {
@@ -1164,12 +1173,12 @@ fn seeded_land_elevation<F: eroded::RangeField>(t: &FbmTerrain, x: F, z: F, c: &
                 let rock = base.add(jointed_relief(ridge, mountain, strata, joints, debris));
                 if p.recipe == FbmRecipe::Eroded && tight {
                     eroded::land(t.seed(), sx, sz, rock, mountain, strata, moisture, c)
-                } else if p.recipe == FbmRecipe::Eroded && rock.range().hi > 1. {
+                } else if p.recipe == FbmRecipe::Eroded && rock.range().hi > -0.75 {
                     use crate::terrain::seeded_world::eroded_relief::{
-                        BEDROCK_HEIGHT_BOUND, PROVINCE_HEIGHT_BOUND,
+                        BEDROCK_HEIGHT_BOUND, ESCARPMENT_RANGE, PROVINCE_HEIGHT_BOUND,
                     };
                     let bound = BEDROCK_HEIGHT_BOUND + PROVINCE_HEIGHT_BOUND;
-                    rock.add(F::lift(I {lo:-bound,hi:bound}))
+                    rock.add(F::lift(I { lo: -bound + ESCARPMENT_RANGE[0], hi: bound + ESCARPMENT_RANGE[1] }))
                 } else {
                     rock
                 }
@@ -1286,10 +1295,22 @@ fn primary_surface(base: Aa, t: &FbmTerrain, x: Aa, z: Aa, ground_only: bool) ->
         let outer_profile = |d: I| {
             let t = d.sub(width).div(I::point(outer).sub(width));
             let q = if p.recipe == FbmRecipe::Eroded {
-                smooth(t)
+                let terrace = smooth(t)
                     .scale(0.56)
                     .add(smooth(t.sub(I::point(0.10)).div(I::point(0.14))).scale(0.19))
-                    .add(smooth(t.sub(I::point(0.57)).div(I::point(0.36))).scale(0.25))
+                    .add(smooth(t.sub(I::point(0.57)).div(I::point(0.36))).scale(0.25));
+                if r.lake || stage.hi <= 0. {
+                    terrace
+                } else {
+                    let gorge = smooth(t)
+                        .scale(0.12)
+                        .add(smooth(t.sub(I::point(0.20)).div(I::point(0.093))).scale(0.78))
+                        .add(smooth(t.sub(I::point(0.56)).div(I::point(0.37))).scale(0.10));
+                    let mut incised = smooth(base_range.sub(stage).div(I::point(amplitude))
+                        .sub(I::point(29.)).div(I::point(74.)));
+                    if stage.lo <= 0. { incised.lo = 0.; }
+                    terrace.add(gorge.sub(terrace).mul(incised))
+                }
             } else {
                 smooth(t)
             };

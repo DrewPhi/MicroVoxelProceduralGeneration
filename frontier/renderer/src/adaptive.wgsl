@@ -20,8 +20,9 @@ fn terrain_lighting(normal:vec3<f32>, visibility:f32) -> vec3<f32> {
             ambient=mix(vec3(0.12,0.145,0.075),vec3(0.25,0.33,0.43),sky);
             sun_color=outdoor_sun_color(camera.sun.y);
         }
-        let direct=sun_color*max(dot(n,camera.sun.xyz),0.);
-        return ambient*(1.+overcast*0.3)+direct*(1.-0.72*overcast)*visibility;
+        let direct=max(dot(n,camera.sun.xyz),0.)*(1.-0.72*overcast)*visibility;
+        let shade=shaded_ambient_tint(ambient,direct,camera.tints.y);
+        return shade*(1.+overcast*0.3)+light_chroma(sun_color,camera.tints.x)*direct;
     }
     return legacy_terrain_lighting(normal);
 }
@@ -50,7 +51,7 @@ fn terrain_tint(cell:vec3<u32>, grain:f32) -> vec3<f32> {
                      1.+broad*0.15+local*0.08+speckle,
                      1.+broad*0.07+local*0.06+speckle);
 }
-struct Camera { view_projection: mat4x4<f32>, eye:vec4<f32>, paint_origin:vec4<u32>, sun:vec4<f32>, sky:vec4<f32>, paint:vec4<f32>, shadow_projection:mat4x4<f32> };
+struct Camera { view_projection: mat4x4<f32>, eye:vec4<f32>, paint_origin:vec4<u32>, sun:vec4<f32>, sky:vec4<f32>, paint:vec4<f32>, shadow_projection:mat4x4<f32>,tints:vec4f };
 // Optional grain is a display override, independent of canonical tint parity.
 fn display_terrain_tint(cell:vec3<u32>,grain:f32)->vec3<f32> {
     let original=terrain_tint(cell,grain);
@@ -61,7 +62,7 @@ fn display_terrain_tint(cell:vec3<u32>,grain:f32)->vec3<f32> {
     return original+vec3<f32>(brightness-old_grain+hue,brightness-old_grain,brightness-old_grain-hue);
 }
 @group(0) @binding(0) var<uniform> draw_camera: Camera;
-struct CameraSlot { value: Camera, padding: array<vec4<f32>, 3> };
+struct CameraSlot { value: Camera, padding: array<vec4<f32>, 2> };
 @group(0) @binding(3) var<storage, read> batch_cameras: array<CameraSlot>;
 var<private> camera: Camera;
 @group(1) @binding(0) var shadow_depth: texture_depth_2d;
@@ -444,7 +445,7 @@ fn shade(in: VertexOut) -> vec4<f32> {
     var indirect=vec3(0.);
     if camera.sun.w>0.5 {
         indirect=ground_irradiance(in.local-camera.eye.xyz,normalize(in.normal),camera.sun.xyz,
-            outdoor_sun_color(camera.sun.y),camera.sky.x,visibility);
+            light_chroma(outdoor_sun_color(camera.sun.y),camera.tints.x),camera.sky.x,visibility);
     }
     let light=terrain_lighting(in.normal,visibility)+indirect;
     var tint=vec3<f32>(1.);

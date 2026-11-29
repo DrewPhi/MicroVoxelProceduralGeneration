@@ -211,7 +211,12 @@ impl FbmTerrain {
 
     /// Sample a control vertex of the native-column generator. A runway's
     /// flat grade extends to the first enclosing lattice vertices.
-    pub fn lattice_control(&self, [x, z]: [i64; 2]) -> TerrainColumn {
+    pub fn lattice_control(&self, point: [i64; 2]) -> TerrainColumn {
+        self.lattice_control_ecology(point).0
+    }
+
+    /// Column, woodland suitability and arid/cold weights at one control sample.
+    pub fn lattice_control_ecology(&self, [x, z]: [i64; 2]) -> (TerrainColumn, i64, [i64; 2]) {
         if let Some(runway) = self.runway.filter(|_| self.native_lattice_enabled()) {
             let center = runway.center_m();
             let extents = runway.half_extents_m();
@@ -221,15 +226,33 @@ impl FbmTerrain {
                 point[i] >= ((center[i] - extents[i]) / pitch).floor() * pitch
                     && point[i] <= ((center[i] + extents[i]) / pitch).ceil() * pitch
             }) {
-                return TerrainColumn {
+                return (TerrainColumn {
                     ground_top: runway.top_cells(),
                     visible_top: runway.top_cells(),
                     ground_surface: Material::Soil,
                     ground_subsurface: Material::Soil,
-                };
+                }, 0, [0; 2]);
             }
         }
-        self.raw_column_and_cover(x, z, false).0
+        let (column, cover) = self.raw_column_and_cover(x, z, self.native_detail);
+        let climate = if self.native_detail && column.visible_top == column.ground_top {
+            self.lattice_pigment_climate([x, z], column.ground_top)
+        } else {
+            [0; 2]
+        };
+        (column, (cover.clamp(0., 1.) * 255.).round() as i64, climate)
+    }
+
+    /// Display-only pigmentation follows the same climate and temperature
+    /// lapse as the canonical cover rules.
+    fn lattice_pigment_climate(&self, [x, z]: [i64; 2], ground: i64) -> [i64; 2] {
+        let [x, _, z] = Cell { x, y: 0, z }.center_m();
+        let [temperature, moisture] = seeded_world::climate(self.seed, self.params, x, z);
+        let temperature = temperature - 0.00019 * (ground as f64 * voxel_size()).max(0.);
+        let warm_dry = ((0.45 - moisture) / 0.19).clamp(0., 1.)
+            * ((temperature - 0.34) / 0.26).clamp(0., 1.);
+        let cold = ((0.36 - temperature) / 0.18).clamp(0., 1.);
+        [warm_dry, cold].map(|v| (v * 127.).round() as i64)
     }
 
     pub fn lattice_relief_at(&self, origin: [i64; 2]) -> bool {
@@ -237,6 +260,26 @@ impl FbmTerrain {
         let min = origin.map(|c| c as f64 * voxel_size());
         let max = min.map(|m| m + native_lattice::PITCH_CELLS as f64 * voxel_size());
         !runway.intersects(min, max)
+    }
+
+    pub(crate) fn native_flora_ecology(&self, x: i64, z: i64) -> (TerrainColumn, i64, [i64; 2], i64) {
+        native_lattice::sample(self, self.lattice_identity, [x, z])
+    }
+
+    pub(crate) fn natural_rock_at(&self, x: i64, z: i64) -> Option<crate::rock_formation::NaturalRock> {
+        if !self.native_detail || self.params.amplitude < 100. {
+            return None;
+        }
+        crate::rock_formation::NaturalRock::at(self, self.lattice_identity, x, z)
+    }
+
+    pub fn natural_rocks_in_columns(
+        &self, lo: [i64; 2], hi: [i64; 2],
+    ) -> Vec<crate::rock_formation::NaturalRock> {
+        if !self.native_detail || self.params.amplitude < 100. || (0..2).any(|i| lo[i] >= hi[i]) {
+            return Vec::new();
+        }
+        crate::rock_formation::NaturalRock::in_columns(self, self.lattice_identity, lo, hi)
     }
 
     pub fn dirt_runway(&self) -> Option<DirtRunway> {
@@ -254,12 +297,12 @@ impl FbmTerrain {
     /// source/cache identity. Elevation and material recipes evolve separately.
     pub fn source_version(&self) -> u32 {
         if self.native_lattice_enabled() {
-            return if self.native_detail { 0x1_0009 } else { 0x1_0008 };
+            return if self.native_detail { 0x1_000e } else { 0x1_000c };
         }
         match self.params.recipe {
             FbmRecipe::SeededWorld => SEEDED_WORLD_SOURCE_VERSION,
             FbmRecipe::Watershed | FbmRecipe::Landscapes | FbmRecipe::Landforms => 1,
-            FbmRecipe::Eroded => 8,
+            FbmRecipe::Eroded => 13,
             FbmRecipe::Legacy => FBM_SOURCE_VERSION,
             FbmRecipe::Alpine => ALPINE_FBM_SOURCE_VERSION,
             FbmRecipe::Regional | FbmRecipe::RegionalUnwarped => REGIONAL_FBM_SOURCE_VERSION,
@@ -270,7 +313,7 @@ impl FbmTerrain {
             FbmRecipe::SeededWorld => SEEDED_WORLD_APPEARANCE_VERSION,
             FbmRecipe::Watershed => 2,
             FbmRecipe::Landscapes | FbmRecipe::Landforms => 1,
-            FbmRecipe::Eroded => 5,
+            FbmRecipe::Eroded => 10,
             FbmRecipe::Legacy => 0,
             FbmRecipe::Alpine => ALPINE_APPEARANCE_VERSION,
             FbmRecipe::Regional | FbmRecipe::RegionalUnwarped => REGIONAL_APPEARANCE_VERSION,
@@ -985,8 +1028,17 @@ impl Field {
     }
 }
 
-/// Derivative of the same clamped gradient noise used by canonical height.
+/// Value and derivatives of the canonical clamped gradient noise.
 pub(crate) fn noise_gradient(x: f64, z: f64, seed: u64) -> [f64; 3] {
+    #[cfg(target_arch = "x86_64")]
+    if terrain_noise_simd_enabled() {
+        // Safety: the feature check covers the four-lane integer hash and floating-point operations.
+        return unsafe { noise_gradient_simd(x, z, seed) };
+    }
+    noise_gradient_scalar(x, z, seed)
+}
+
+fn noise_gradient_scalar(x: f64, z: f64, seed: u64) -> [f64; 3] {
     let (ix, iz) = (x.floor() as i64, z.floor() as i64);
     let u = Field {
         v: x - x.floor(),
@@ -997,15 +1049,6 @@ pub(crate) fn noise_gradient(x: f64, z: f64, seed: u64) -> [f64; 3] {
         v: z - z.floor(),
         dx: 0.0,
         dz: 1.0,
-    };
-    let fade = |t: Field| {
-        let f = t.v * t.v * t.v * (t.v * (t.v * 6.0 - 15.0) + 10.0);
-        let d = 30.0 * t.v * t.v * (t.v - 1.0) * (t.v - 1.0);
-        Field {
-            v: f,
-            dx: d * t.dx,
-            dz: d * t.dz,
-        }
     };
     let grad = |dx: i64, dz: i64| {
         let a = u.offset(-(dx as f64));
@@ -1021,10 +1064,23 @@ pub(crate) fn noise_gradient(x: f64, z: f64, seed: u64) -> [f64; 3] {
             _ => a.add(b).scale(-std::f64::consts::FRAC_1_SQRT_2),
         }
     };
+    interpolate_gradient(u, v, [grad(0, 0), grad(1, 0), grad(0, 1), grad(1, 1)])
+}
+
+fn interpolate_gradient(u: Field, v: Field, corners: [Field; 4]) -> [f64; 3] {
+    let fade = |t: Field| {
+        let f = t.v * t.v * t.v * (t.v * (t.v * 6.0 - 15.0) + 10.0);
+        let d = 30.0 * t.v * t.v * (t.v - 1.0) * (t.v - 1.0);
+        Field {
+            v: f,
+            dx: d * t.dx,
+            dz: d * t.dz,
+        }
+    };
     let lerp = |a: Field, b: Field, t: Field| a.add(b.add(a.scale(-1.0)).mul(t));
     let n = lerp(
-        lerp(grad(0, 0), grad(1, 0), fade(u)),
-        lerp(grad(0, 1), grad(1, 1), fade(u)),
+        lerp(corners[0], corners[1], fade(u)),
+        lerp(corners[2], corners[3], fade(u)),
         fade(v),
     )
     .scale(1.6);
@@ -1044,6 +1100,130 @@ pub(crate) fn hash(x: i64, z: i64, seed: u64) -> u64 {
     h ^ (h >> 31)
 }
 pub(crate) fn noise(x: f64, z: f64, seed: u64) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if terrain_noise_simd_enabled() {
+        // Safety: the running CPU supports the requested features.
+        return unsafe { noise_simd(x, z, seed) };
+    }
+    noise_scalar(x, z, seed)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn terrain_noise_simd_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::env::var_os("FRONTIER_SIMD_TERRAIN_NOISE").is_none_or(|v| v != "0")
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512dq,avx512vl")]
+unsafe fn noise_corner_indices(xf: f64, zf: f64, seed: u64) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+
+    // Signed coordinates deliberately wrap exactly as they do in the scalar
+    // hash, including those in the octave nearest the equator.
+    let ix = ((xf as i64) as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    let iz = ((zf as i64) as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+    let xp = ix.wrapping_add(0x9e3779b97f4a7c15);
+    let zp = iz.wrapping_add(0xbf58476d1ce4e5b9);
+    let initial = _mm256_setr_epi64x(
+        (ix ^ iz ^ seed) as i64,
+        (xp ^ iz ^ seed) as i64,
+        (ix ^ zp ^ seed) as i64,
+        (xp ^ zp ^ seed) as i64,
+    );
+    let a = _mm256_mullo_epi64(
+        _mm256_xor_si256(initial, _mm256_srli_epi64::<30>(initial)),
+        _mm256_set1_epi64x(0xbf58476d1ce4e5b9u64 as i64),
+    );
+    let b = _mm256_mullo_epi64(
+        _mm256_xor_si256(a, _mm256_srli_epi64::<27>(a)),
+        _mm256_set1_epi64x(0x94d049bb133111ebu64 as i64),
+    );
+    _mm256_and_si256(
+        _mm256_xor_si256(b, _mm256_srli_epi64::<31>(b)),
+        _mm256_set1_epi64x(7),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512dq,avx512vl")]
+unsafe fn noise_corner_dots(
+    g: std::arch::x86_64::__m256i,
+    xs: std::arch::x86_64::__m256d,
+    zs: std::arch::x86_64::__m256d,
+) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::*;
+
+    let low_sign = _mm256_castsi256_pd(_mm256_slli_epi64::<63>(g));
+    let high_sign = _mm256_castsi256_pd(_mm256_slli_epi64::<63>(_mm256_srli_epi64::<1>(g)));
+    let diagonal = _mm256_mul_pd(
+        _mm256_add_pd(_mm256_xor_pd(xs, high_sign), _mm256_xor_pd(zs, low_sign)),
+        _mm256_set1_pd(std::f64::consts::FRAC_1_SQRT_2),
+    );
+    let swap_axis = _mm256_castsi256_pd(_mm256_cmpgt_epi64(
+        _mm256_and_si256(g, _mm256_set1_epi64x(2)),
+        _mm256_setzero_si256(),
+    ));
+    let cardinal = _mm256_xor_pd(_mm256_blendv_pd(xs, zs, swap_axis), low_sign);
+    let is_diagonal = _mm256_castsi256_pd(_mm256_cmpgt_epi64(g, _mm256_set1_epi64x(3)));
+    _mm256_blendv_pd(cardinal, diagonal, is_diagonal)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512dq,avx512vl")]
+unsafe fn noise_simd(x: f64, z: f64, seed: u64) -> f64 {
+    use std::arch::x86_64::*;
+
+    let xf = x.floor();
+    let zf = z.floor();
+    let u = x - xf;
+    let v = z - zf;
+    let g = noise_corner_indices(xf, zf, seed);
+    let xs = _mm256_setr_pd(u, u - 1., u, u - 1.);
+    let zs = _mm256_setr_pd(v, v, v - 1., v - 1.);
+    let values: [f64; 4] = std::mem::transmute(noise_corner_dots(g, xs, zs));
+    let fade = |t: f64| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    let fu = fade(u);
+    (1.6 * lerp(
+        lerp(values[0], values[1], fu),
+        lerp(values[2], values[3], fu),
+        fade(v),
+    ))
+    .clamp(-1.0, 1.0)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512dq,avx512vl")]
+unsafe fn noise_gradient_simd(x: f64, z: f64, seed: u64) -> [f64; 3] {
+    use std::arch::x86_64::*;
+
+    let xf = x.floor();
+    let zf = z.floor();
+    let u = x - xf;
+    let v = z - zf;
+    let g = noise_corner_indices(xf, zf, seed);
+    let xs = _mm256_setr_pd(u, u - 1., u, u - 1.);
+    let zs = _mm256_setr_pd(v, v, v - 1., v - 1.);
+    // Each corner is a linear function. Evaluating its same gradient along
+    // the two unit axes gives its exact derivatives without hashing it again.
+    let values: [f64; 4] = std::mem::transmute(noise_corner_dots(g, xs, zs));
+    let dx: [f64; 4] = std::mem::transmute(noise_corner_dots(g, _mm256_set1_pd(1.), _mm256_setzero_pd()));
+    let dz: [f64; 4] = std::mem::transmute(noise_corner_dots(g, _mm256_setzero_pd(), _mm256_set1_pd(1.)));
+    let corners = std::array::from_fn(|i| Field { v: values[i], dx: dx[i], dz: dz[i] });
+    interpolate_gradient(
+        Field { v: u, dx: 1., dz: 0. },
+        Field { v, dx: 0., dz: 1. },
+        corners,
+    )
+}
+
+fn noise_scalar(x: f64, z: f64, seed: u64) -> f64 {
     let ix = x.floor() as i64;
     let iz = z.floor() as i64;
     let u = x - x.floor();
@@ -1076,6 +1256,35 @@ pub(crate) fn noise(x: f64, z: f64, seed: u64) -> f64 {
 mod tests {
     use super::*;
     use crate::{raycast, World};
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn simd_gradient_noise_matches_scalar() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx512vl"))
+        {
+            return;
+        }
+        for seed in [7, 19, 83, u64::MAX] {
+            for x in [-16788., -17., -1., 0., 1., 17., 8196.] {
+                for z in [-8233., -32., -1., 0., 1., 32., 16372.] {
+                    for fraction in [-1e-9, 0., 1e-9, 0.249, 0.499, 0.899] {
+                        let (x, z) = (x + fraction, z - fraction);
+                        let exact = noise_scalar(x, z, seed);
+                        // Safety: the running CPU supports the requested features.
+                        assert_eq!(exact, unsafe { noise_simd(x, z, seed) });
+                        let gradient = noise_gradient_scalar(x, z, seed);
+                        assert_eq!(
+                            gradient.map(f64::to_bits),
+                            unsafe { noise_gradient_simd(x, z, seed) }.map(f64::to_bits),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
 
     #[test]
     fn legacy_frozen_default_samples() {

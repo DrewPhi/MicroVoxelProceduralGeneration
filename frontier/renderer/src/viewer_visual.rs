@@ -83,6 +83,9 @@ impl Viewer {
             stats.quality_ready = view.quality_ready;
         } else if let Some(rolling) = &gpu.rolling {
             stats.gpu_mib = rolling.gpu_bytes() as f64 / 1048576.;
+            stats.module_flora_gpu_mib = rolling
+                .module_flora_gpu_bytes()
+                .map(|bytes| bytes as f64 / 1048576.);
             stats.quality_ready = true;
         }
         if let Some(experiment) = &gpu.naadf {
@@ -256,7 +259,11 @@ impl Viewer {
             .as_ref()
             .is_some_and(|rolling| self.sample_count != s.msaa || !rolling.fits_settings(s))
         {
-            let mut replacement = rolling_terrain::RollingTerrain::new(gpu, &self.world, s)?;
+            let mut replacement = rolling_terrain::RollingTerrain::new(
+                gpu, &self.world, s, self.config.as_ref().map_or([self.width, self.height], |surface| {
+                    [surface.width, surface.height]
+                }),
+            )?;
             replacement.update(
                 &gpu.device,
                 &gpu.queue,

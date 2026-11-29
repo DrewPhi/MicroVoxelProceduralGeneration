@@ -42,12 +42,15 @@ fn density(p:vec3<f32>, octave_weights:vec2f)->f32 {
             // Cumulus grows from the advected moisture column. Give the 3D
             // billows approximately the same wavelength in each axis, and
             // concentrate smaller eroded lobes toward the upper boundary.
-            let axis=horizontal*1.57+vec2f(shear,-.49*shear);
+            let form=select(.0,.076,atmosphere.cloud_phase.w>.5);
+            let drift=form*vec2f(weather_band.g-.5,weather_band.b-.5);
+            let axis=horizontal*1.57+vec2f(shear,-.49*shear)+drift;
             let q=vec3f(axis.x,.141*height+.21,axis.y)+phase;
             let shape=cloud_texture(q);
             let billows=mix(shape.r-.49,shape.g-.44,.72)*octave_weights.y;
             let pocket=(.48-.80*shape.b-.20*shape.a)*octave_weights.y;
-            let depth=clamp(.13+.85*buoyancy+.39*billows-.21*pocket,.14,1.);
+            let tower=select(.0,(column.g-.47)*.27,atmosphere.cloud_phase.w>.5);
+            let depth=clamp(.13+.85*buoyancy+.39*billows-.21*pocket+tower,.14,1.);
             let base=.015+.10*(1.-weather_band.r);
             let column=smoothstep(base,base+.092,height);
             let top=1.-smoothstep(.78*depth,depth,height);

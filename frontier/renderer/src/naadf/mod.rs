@@ -44,6 +44,7 @@ const SHADER: &str = concat!(
     "const NAADF_GROUP:u32=0u;const NAADF_BASE:u32=0u;\n",
     include_str!("trace.wgsl"),
     include_str!("../water.wgsl"),
+    include_str!("../outdoor_sun.wgsl"),
     include_str!("../ground_light.wgsl"),
     include_str!("ray.wgsl")
 );
@@ -591,7 +592,7 @@ impl Pending {
         };
         let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("NAADF snapshot"),
-            layout: &layout,
+            layout: &pipeline.get_bind_group_layout(0),
             entries: &resources.entries(0),
         });
         let scatter = upload::scatter_allowance().map(|allowance| {
@@ -1645,8 +1646,8 @@ impl Experiment {
                 sun: [sun.x, sun.y, sun.z, if s.beauty { 1. } else { 0. }],
                 sky: [
                     s.overcast,
-                    0.,
-                    0.,
+                    s.light_tints.sunlight,
+                    s.light_tints.shadow,
                     if s.visibility_benchmark { 1. } else { 0. },
                 ],
                 far_matrix: gpu
@@ -2047,6 +2048,7 @@ fn woodland_shadow_active()->bool {return false;}
 fn woodland_sun_visibility(relative:vec3f)->f32 {return 1.;}
 fn naadf_terrain_lighting_normal(hit:vec3f,face:vec3f,ray:vec3f)->vec3f {return face;}
 fn naadf_gray_enabled() -> bool {return false;}
+fn naadf_native_outdoor() -> bool {return false;}
 fn naadf_terrain_irradiance(hit:vec3f)->vec2f {return vec2f(1.);}
 fn naadf_water_optics(surface:vec3f,normal:vec3f,d:vec3f,distance:f32)->WaterOptics {
     let ripple=water_ripple(water_phase_position(surface),normal,naadf.water.z,.023*(1.-smoothstep(22.,78.,distance)));
@@ -2056,6 +2058,19 @@ fn naadf_water_optics(surface:vec3f,normal:vec3f,d:vec3f,distance:f32)->WaterOpt
     }
 }
 
+#[derive(PartialEq)]
+struct PipelineKey {
+    target: wgpu::TextureFormat,
+    samples: u32,
+    rolling_water: Option<wgpu::BindGroupLayout>,
+    options: traversal::Options,
+    voxel_format: [u32; 3],
+    diagnostic_steps: bool,
+}
+
+#[derive(Default)]
+pub(super) struct PipelineCache(std::cell::RefCell<Vec<(PipelineKey, wgpu::RenderPipeline)>>);
+
 fn make_pipeline(
     gpu: &Gpu,
     layout: &wgpu::BindGroupLayout,
@@ -2064,6 +2079,23 @@ fn make_pipeline(
     format: [u32; 3],
 ) -> wgpu::RenderPipeline {
     let rolling_water = gpu.rolling.as_ref().map(|rolling| rolling.water_layout());
+    let cache_enabled = std::env::var_os("FRONTIER_NAADF_REUSE_PIPELINES")
+        .is_none_or(|value| value != "0");
+    let key = PipelineKey {
+        target: gpu.scene_format,
+        samples: gpu.sample_count,
+        rolling_water: rolling_water.cloned(),
+        options,
+        voxel_format: if options.specialize_format { format } else { [0; 3] },
+        diagnostic_steps: capture_layer() == CaptureLayer::Steps,
+    };
+    if cache_enabled {
+        if let Some((_, pipeline)) = gpu.naadf_pipelines.0.borrow().iter().find(|(k, _)| *k == key) {
+            return pipeline.clone();
+        }
+    }
+    let trace = std::env::var_os("FRONTIER_NAADF_PIPELINE_TIMING").is_some_and(|v| v == "1");
+    let started = trace.then(Instant::now);
     let shader = gpu
         .device
         .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2093,7 +2125,7 @@ fn make_pipeline(
         u8::from(capture_layer() == CaptureLayer::Steps).into(),
     );
     constants.insert("traversal_beam".into(), u8::from(options.beam).into());
-    gpu.device
+    let pipeline = gpu.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("NAADF exact native voxel pass"),
             layout: Some(&pl),
@@ -2130,7 +2162,18 @@ fn make_pipeline(
             },
             multiview: None,
             cache: None,
-        })
+        });
+    if let Some(started) = started {
+        eprintln!("NAADF primary pipeline creation: {:.3} ms", started.elapsed().as_secs_f64() * 1000.);
+    }
+    if cache_enabled {
+        let mut entries = gpu.naadf_pipelines.0.borrow_mut();
+        if entries.len() == 8 {
+            entries.remove(0);
+        }
+        entries.push((key, pipeline.clone()));
+    }
+    pipeline
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

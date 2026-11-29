@@ -143,8 +143,9 @@ fn terrain_lighting(normal:vec3<f32>,visibility:f32,ao:f32)->vec3<f32> {
         let sky=0.5+0.5*n.y;
         let overcast=lighting.sky.x;
         let ambient=mix(vec3(0.15,0.14,0.115),vec3(0.29,0.36,0.44),sky);
-        let direct=vec3(0.83,0.75,0.60)*max(dot(n,lighting.sun.xyz),0.);
-        return ambient*(1.+overcast*0.3)*ao+direct*(1.-0.72*overcast)*visibility;
+        let direct=max(dot(n,lighting.sun.xyz),0.)*(1.-0.72*overcast)*visibility;
+        let sunlight=light_chroma(vec3f(.83,.75,.60),lighting.sky.z);
+        return shaded_ambient_tint(ambient,direct,lighting.sky.w)*(1.+overcast*0.3)*ao+sunlight*direct;
     }
     let sun=normalize(vec3<f32>(-0.5,0.8,-0.3));
     let sky=0.5+0.5*n.y;
@@ -160,15 +161,17 @@ fn beauty_plant_lighting(i:Out,visibility:f32,ao:f32)->vec3<f32> {
     let overcast=clamp(lighting.sky.x,0.,1.);
     let sky=0.5+0.5*n.y;
     let ambient=mix(vec3(0.12,0.145,0.075),vec3(0.25,0.33,0.43),sky);
-    let sunlight=outdoor_sun_color(sun.y)*(1.-0.72*overcast);
-    let direct=sunlight*max(dot(n,sun),0.)*visibility;
+    let sun_color=light_chroma(outdoor_sun_color(sun.y),lighting.sky.z);
+    let sunlight=sun_color*(1.-0.72*overcast);
+    let direct=max(dot(n,sun),0.)*visibility;
     // Forward scattering is strongest when the observer faces the sun through
     // the leaf. A small residual represents leaf thickness below shadow texels;
     // this is artistic single scattering, not a volume transport solution.
     let transmitted=leaf_transmitted_light(normalize(i.local-camera.eye.xyz),n,sun,
         sunlight,i.transmission,visibility,ao);
-    let bounce=ground_irradiance(i.local-camera.eye.xyz,n,sun,outdoor_sun_color(sun.y),overcast,visibility)*ao;
-    return ambient*(1.+overcast*0.3)*ao+direct+transmitted+bounce;
+    let bounce=ground_irradiance(i.local-camera.eye.xyz,n,sun,sun_color,overcast,visibility)*ao;
+    let shade=shaded_ambient_tint(ambient,direct*(1.-.72*overcast),lighting.sky.w);
+    return shade*(1.+overcast*0.3)*ao+sunlight*direct+transmitted+bounce;
 }
 @fragment fn fs_main(i:Out)->@location(0) vec4<f32> {
     // Ownership follows the occupied native cell, including faces on box edges.

@@ -1,6 +1,8 @@
 struct GroundLight {
     origin_strength: vec4<f32>,
     nodes: array<vec4<f32>,169>,
+    bounce_settings: vec4f,
+    reflected: array<vec4f,169>,
 };
 @group(NAADF_GROUP) @binding(NAADF_BASE+9u) var<uniform> ground_light: GroundLight;
 
@@ -19,9 +21,25 @@ fn ground_sample(position:vec3<f32>) -> vec4<f32> {
     return mix(low,high,weight.y);
 }
 
-// Daylight warms as its path through the atmosphere gets longer.
-fn outdoor_sun_color(elevation:f32)->vec3<f32> {
-    return mix(vec3(2.12,1.44,0.83),vec3(2.,1.78,1.46),smoothstep(.06,.64,elevation));
+const CACHED_GROUND_BOUNCE:bool=false;
+fn cached_ground_bounce(position:vec3f,normal:vec3f,openness:f32)->vec3f {
+    if !CACHED_GROUND_BOUNCE {return vec3f(0.);}
+    let strength=ground_light.bounce_settings.x;
+    if strength<=0. {return vec3f(0.);}
+    let grid=(position.xz-ground_light.origin_strength.xy)/ground_light.origin_strength.w;
+    let border=min(grid,12.-grid);
+    let coverage=smoothstep(0.,2.,min(border.x,border.y));
+    if coverage<=0. {return vec3f(0.);}
+    let cell=vec2u(min(floor(grid),vec2f(11.)));
+    let f=grid-vec2f(cell);
+    let i=cell.x+cell.y*13u;
+    let a=mix(ground_light.reflected[i],ground_light.reflected[i+1u],f.x);
+    let b=mix(ground_light.reflected[i+13u],ground_light.reflected[i+14u],f.x);
+    let source=mix(a,b,f.y);
+    let height=position.y-source.a;
+    let receive=(.5-.5*normal.y);
+    let height_weight=(1.-smoothstep(4.,18.,height))*smoothstep(-7.,-1.,height);
+    return source.rgb*(strength*receive*openness*coverage*height_weight*.72);
 }
 
 fn leaf_transmitted_light(
@@ -39,6 +57,9 @@ fn leaf_transmitted_light(
 // sky/shadow inputs drive all receivers, and only diffuse illumination changes.
 fn ground_irradiance(position:vec3<f32>,normal:vec3<f32>,sun:vec3<f32>,
     sunlight:vec3<f32>,overcast:f32,ground_visibility:f32) -> vec3<f32> {
+    if CACHED_GROUND_BOUNCE && ground_light.bounce_settings.x>0. {
+        return cached_ground_bounce(position,normal,1.);
+    }
     let strength=ground_light.origin_strength.z;
     if strength<=0. || normal.y>0.98 || max(abs(position.x),abs(position.z))>66. {
         return vec3(0.);

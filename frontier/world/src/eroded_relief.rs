@@ -99,9 +99,9 @@ pub(super) fn bedrock(
     upland: f64,
     strata: f64,
     moisture: f64,
-) -> (f64, f64) {
+) -> (f64, f64, f64) {
     if base <= 4. {
-        return (0., 0.);
+        return (0., 0., 0.);
     }
     let exposure = noise(x / 930., z / 960., seed ^ 0x5171);
     let fractures = noise(x / 93. + z / 190., z / 350. - x / 270., seed ^ 0x5172);
@@ -161,8 +161,22 @@ pub(super) fn bedrock(
     let lowland =
         (1. - upland * upland) * smooth((base - 4.) / 26.) * (1. - smooth((base - 155.) / 185.));
     let folds = lowland * (13. * fan + 4. * branch);
-    let displacement = (ledges + relief + folds).clamp(-BEDROCK_HEIGHT_BOUND, BEDROCK_HEIGHT_BOUND);
-    (displacement, hard_face)
+    let alpine = upland * upland * smooth((base - 270.) / 350.);
+    let (buttress, mined_face, snow_chute) = if alpine > 0. {
+        let spur = noise(along / 62. + 0.65 * fan, across / 186., seed ^ 0x51a8);
+        let flute = noise(along / 24. - 0.22 * branch, across / 57., seed ^ 0x51a9);
+        let groove = smooth((0.24 - (spur + 0.28 * flute).abs()) / 0.21);
+        (
+            alpine * (17. * spur + 6.5 * flute - 12. * groove),
+            alpine * (0.055 + 0.53 * smooth((spur + 0.04) / 0.57)),
+            alpine * groove,
+        )
+    } else {
+        (0., 0., 0.)
+    };
+    let displacement = (ledges + relief + folds + buttress)
+        .clamp(-BEDROCK_HEIGHT_BOUND, BEDROCK_HEIGHT_BOUND);
+    (displacement, hard_face.max(mined_face), snow_chute)
 }
 
 pub(super) fn province_relief(
@@ -200,6 +214,86 @@ pub(super) fn province_relief(
     let coast_relief = (13. * spine + 5. * fork) * arid.mul_add(0.35, 0.65);
     (mountain * mountain_relief + coastal * coast_relief)
         .clamp(-PROVINCE_HEIGHT_BOUND, PROVINCE_HEIGHT_BOUND)
+}
+
+/// Additional Eroded landforms. The compact height masks let plateaus,
+/// dune basins, rocky shores and rolling lowlands meet in one watershed.
+pub(crate) const ESCARPMENT_RANGE: [f64; 2] = [-22., 105.];
+
+pub(super) fn escarpment_and_sand(
+    seed: u64, x: f64, z: f64, base: f64, uplift: f64, rain: f64,
+) -> [f64; 4] {
+    let dry = smooth((-rain - 0.13) / 0.25);
+    let coast = smooth((base + 0.75) / 1.5) * (1. - smooth((base - 38.) / 72.));
+    if coast == 0. && dry == 0. {
+        return [0.; 4];
+    }
+    let strike = if seed & 2 == 0 { 0.6 } else { -0.6 };
+    let u = 0.8 * x + strike * z;
+    let v = -strike * x + 0.8 * z;
+    let coastal_rock = if coast > 0. {
+        let headland = noise(u / 1750., v / 1100., seed ^ 0x51c0);
+        36. * coast * smooth((headland + 0.11) / 0.36)
+    } else {
+        0.
+    };
+    let dry_land = dry * smooth((base - 10.) / 45.);
+    if dry_land == 0. {
+        return [coastal_rock, 0., smooth((coastal_rock - 12.) / 18.), 0.];
+    }
+    let foundation = noise(u / 3800., v / 1900., seed ^ 0x51c1);
+    let breaks = noise(u / 460., v / 680., seed ^ 0x51c2);
+    let bed = foundation + 0.11 * breaks;
+    // Jointed caprock recedes into notches. The softer intermediate bed
+    // spreads downslope into a fan, so the three contacts erode differently.
+    let joints = noise(u / 95., v / 195., seed ^ 0x51c5);
+    let trunks = noise(u / 255., v / 116., seed ^ 0x51c6);
+    let chute = 1. - smooth((joints.abs() - 0.03) / 0.23);
+    let apron = smooth((trunks + 0.25) / 0.64);
+    let lower = smooth((bed + 0.055 - 0.015 * chute) / 0.033);
+    let middle = smooth((bed - 0.108 + 0.022 * apron) / (0.028 + 0.017 * apron));
+    let upper = smooth((bed - 0.25 - 0.012 * joints) / 0.055);
+    let foot = smooth((bed + 0.153 + 0.029 * apron) / (0.086 + 0.049 * apron));
+    let spread = 0.38 + 0.48 * apron;
+    let step = 56. * lower + 9. * (middle * (1. - spread) + foot * spread) + 31. * upper - 12.;
+    let rubble = dry_land * foot * (1. - lower) * (0.57 + 0.43 * apron);
+    let basin = (1. - smooth((bed + 0.36) / 0.24)) * (1. - smooth((uplift - 0.34) / 0.34));
+    let dune = if basin > 0. {
+        let spacing = noise(u / 1250., v / 480., seed ^ 0x51c3);
+        let drift = noise(u / 1700., v / 1040., seed ^ 0x51c4);
+        let wave = v / 153. + 0.54 * spacing + 0.22 * drift;
+        let phase = wave.rem_euclid(1.);
+        let crest = 0.80 + 0.035 * drift;
+        let profile = if phase < crest {
+            ((phase - 0.13).max(0.) / (crest - 0.13)).powi(2)
+        } else {
+            let slip = (1. - phase) / (1. - crest);
+            slip * (0.53 + 0.47 * slip)
+        };
+        // Shorter dunes overlap the shoulders. Keep them subordinate on
+        // the slip face and use a convex blend to preserve the height roof.
+        let waves = (2.45 * wave + 0.66 * spacing).rem_euclid(1.);
+        let toe = smooth((phase - 0.16) / 0.30) * (1. - smooth((profile - 0.26) / 0.49))
+            * (0.12 + 0.06 * trunks);
+        let secondary = if waves < 0.83 {
+            (waves / 0.83).powi(2)
+        } else {
+            (1. - waves) / 0.17
+        };
+        let profile = profile * (1. - toe) + secondary * toe;
+        basin * (28. * profile - 7.) * (0.81 + 0.19 * breaks)
+    } else {
+        0.
+    };
+    let exposure = smooth((coastal_rock - 12.) / 18.)
+        .max(dry_land * 4. * (
+            lower * (1. - lower) + middle * (1. - middle) + upper * (1. - upper)));
+    [
+        (coastal_rock + dry_land * (step + dune)).clamp(ESCARPMENT_RANGE[0], ESCARPMENT_RANGE[1]),
+        dry_land * basin,
+        exposure,
+        rubble,
+    ]
 }
 
 #[derive(Clone, Copy)]

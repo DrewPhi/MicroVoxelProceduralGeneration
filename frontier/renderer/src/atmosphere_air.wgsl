@@ -10,6 +10,7 @@ struct AtmosphereUniform {
     celestial:vec4f,moon:vec4f,
     regional_origin:vec4f,regional_extent:vec4f,
     cloud_phase:vec4f,
+    tints:vec4f,
 };
 @group(0) @binding(0) var<uniform> atmosphere:AtmosphereUniform;
 // DEPTH_BINDING
@@ -99,7 +100,7 @@ fn visibility(p:vec3<f32>,distance:f32,forward:f32)->f32 {
     if atmosphere.beauty.z>1.5 && atmosphere.beauty.z<2.5 {
         return vec4(vec3(lit/max(integrated,.000001)),endpoint);
     }
-    let warm=outdoor_sun_color(atmosphere.sun.y)*.5;
+    let warm=light_chroma(outdoor_sun_color(atmosphere.sun.y),atmosphere.tints.w)*.5;
     let light=warm*(min(phase,9.)*atmosphere.lighting.x*(1.-atmosphere.weather.z*.8));
     return vec4(light*lit*.65,endpoint);
 }
