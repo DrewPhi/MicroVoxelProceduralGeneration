@@ -1129,26 +1129,40 @@ impl MovingWater {
     /// Native-role reservoirs use explicit spatial capacity 4096. Dry digging
     /// never edits a stale coarse stage table or fabricates displaced water.
     pub fn set_solid(&mut self, world: &World, c: Cell, solid: bool) -> Result<(), String> {
+        self.set_solids(world, [(c, solid)])
+    }
+
+    /// Apply a single structural event to active and dormant native fluid history.
+    pub fn set_solids(&mut self, world: &World, cells: impl IntoIterator<Item=(Cell,bool)>) -> Result<(), String> {
         let mut next = self.clone();
+        for (c, solid) in cells { next.edit_cell_solid(c, solid)?; }
+        next.configure_ports(world, false)?;
+        next.environment_cache = None;
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    fn edit_cell_solid(&mut self, c: Cell, solid: bool) -> Result<(), String> {
         let key = TileKey::containing(c);
-        if !next.blocks.contains_key(&key) {
+        if !self.blocks.contains_key(&key) {
             return Err("edit outside materialized water history".into());
         }
-        if next.simulation().contains(c) {
+        if self.simulation().contains(c) {
             if solid {
-                let ids: Vec<_> = next
+                let ids: Vec<_> = self
                     .simulation()
                     .boundaries()
                     .filter(|(_, p)| p.cell == c)
                     .map(|(id, _)| id)
                     .collect();
                 for id in ids {
-                    next.coupled.remove_port(id);
+                    self.coupled.remove_port(id);
                 }
             }
-            next.coupled.set_solid(c, solid)?;
+            self.coupled.set_solid(c, solid)?;
         } else {
-            let cell = Arc::make_mut(next.blocks.get_mut(&key).unwrap())
+            let cell = Arc::make_mut(self.blocks.get_mut(&key).unwrap())
                 .cell_mut(c)
                 .ok_or("dormant edit bounds")?;
             if solid && cell.water {
@@ -1160,13 +1174,9 @@ impl MovingWater {
             cell.momentum_mps = [0.; 3];
             cell.positive_faces = [NativeFaceState::default(); 3];
             if was_solid && !solid {
-                next.enqueue(RelaxEvent::ImportVacancy(c), RelaxPending::UnknownBoundary)?;
+                self.enqueue(RelaxEvent::ImportVacancy(c), RelaxPending::UnknownBoundary)?;
             }
         }
-        next.configure_ports(world, false)?;
-        next.environment_cache = None;
-        next.validate()?;
-        *self = next;
         Ok(())
     }
     pub fn native_state(&self, c: Cell) -> Option<NativeCellState> {

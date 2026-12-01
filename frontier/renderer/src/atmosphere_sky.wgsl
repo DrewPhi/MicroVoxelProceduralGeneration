@@ -11,6 +11,7 @@ struct AtmosphereUniform {
     regional_origin:vec4f,regional_extent:vec4f,
     cloud_phase:vec4f,
     tints:vec4f,
+    camera_projection:mat4x4f,
 };
 @group(0) @binding(0) var<uniform> atmosphere:AtmosphereUniform;
 // STORM_DEPTH_BINDING
@@ -142,13 +143,18 @@ fn regional_clouds(eye:vec3f,ray:vec3f,scene_range:f32,angular:f32)->vec4f {
     return vec4f(rgb*cloud_daylight(),trans);
 }
 
-fn simulated_clouds(ray:vec3f,uv:vec2f,angular:f32)->vec4f {
-    let eye=atmosphere.world_eye.xyz;
+fn cloud_scene_range(uv:vec2f,limit:f32)->f32 {
     let pixel=clamp(vec2i(uv*vec2f(textureDimensions(scene_depth))),vec2i(0),vec2i(textureDimensions(scene_depth))-1);
     let depth=STORM_DEPTH_LOAD;
+    if depth>=1. {return limit;}
     let scene=atmosphere.inverse_view_projection*vec4f(uv.x*2.-1.,1.-uv.y*2.,depth,1.);
+    return min(limit,length(scene.xyz/max(abs(scene.w),1.e-6)-atmosphere.relative_eye.xyz));
+}
+
+fn simulated_clouds(ray:vec3f,uv:vec2f,angular:f32)->vec4f {
+    let eye=atmosphere.world_eye.xyz;
     let limit=select(20000.,120000.,atmosphere.regional_extent.w>1.5);
-    let scene_range=select(min(limit,length(scene.xyz/max(abs(scene.w),1.e-6)-atmosphere.relative_eye.xyz)),limit,depth>=1.);
+    let scene_range=cloud_scene_range(uv,limit);
     if atmosphere.storm_high.w<.5 {return regional_clouds(eye,ray,scene_range,angular);}
     let lo=atmosphere.storm_origin.xyz+atmosphere.storm_extent.xyz*atmosphere.storm_low.xyz;
     let hi=atmosphere.storm_origin.xyz+atmosphere.storm_extent.xyz*atmosphere.storm_high.xyz;
@@ -289,7 +295,9 @@ fn cloud_daylight()->vec3f {
     let bottom=(CLOUD_BASE-eye_y)/slope;
     let top=(cloud_top-eye_y)/slope;
     let start=max(min(bottom,top),0.);
-    let end=min(max(bottom,top),MAX_DISTANCE);
+    let slab_end=min(max(bottom,top),MAX_DISTANCE);
+    if slab_end<=start { return vec4(0.,0.,0.,1.); }
+    let end=cloud_scene_range(i.uv,slab_end);
     if end<=start { return vec4(0.,0.,0.,1.); }
     let landscape=atmosphere.cloud_phase.w>.5;
     let steps=select(DEFAULT_STEPS,LANDSCAPE_STEPS,landscape);

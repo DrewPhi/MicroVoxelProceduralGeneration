@@ -124,16 +124,17 @@ enum Occupancy {
     Bricks(Map<[i64; 3], [u64; 8]>),
 }
 impl Occupancy {
-    fn new(groups: &[Group], cancel: &impl Fn() -> bool) -> Option<Self> {
-        let mut min = groups[0].cell;
+    fn new<T>(groups: &[T], coords: impl Fn(&T) -> [i64; 3], cancel: &impl Fn() -> bool) -> Option<Self> {
+        let mut min = coords(&groups[0]);
         let mut max = min;
         for (i, g) in groups.iter().enumerate() {
             if i % 1024 == 0 && cancel() {
                 return None;
             }
+            let c = coords(g);
             for d in 0..3 {
-                min[d] = min[d].min(g.cell[d]);
-                max[d] = max[d].max(g.cell[d]);
+                min[d] = min[d].min(c[d]);
+                max[d] = max[d].max(c[d]);
             }
         }
         let size = (0..3)
@@ -151,7 +152,8 @@ impl Occupancy {
                         if i % 1024 == 0 && cancel() {
                             return None;
                         }
-                        let p = std::array::from_fn::<_, 3, _>(|d| (g.cell[d] - min[d]) as usize);
+                        let c = coords(g);
+                        let p = std::array::from_fn::<_, 3, _>(|d| (c[d] - min[d]) as usize);
                         bits[(p[0] * size[1] + p[1]) * size[2] + p[2]] = 1;
                     }
                     return Some(Self::Dense { min, size, bits });
@@ -163,7 +165,7 @@ impl Occupancy {
             if i % 1024 == 0 && cancel() {
                 return None;
             }
-            let c = g.cell;
+            let c = coords(g);
             let key = c.map(|v| v.div_euclid(8));
             let bit =
                 ((c[0].rem_euclid(8) * 8 + c[1].rem_euclid(8)) * 8 + c[2].rem_euclid(8)) as usize;
@@ -297,19 +299,35 @@ pub(crate) fn mesh_colored_cells(
         p.add(color);
     }
     drop(lookup);
+    mesh_groups(groups, |g| g.cell, Group::paint, steps, cell_size, &cancel)
+}
+
+/// Model solids already have exactly one paint value per native cell.
+/// Use the same face, occlusion and rectangle extraction as general cells.
+pub(crate) fn mesh_native_model(cells: std::collections::HashMap<glam::IVec3, [f32; 3]>, pitch: f32) -> VegetationMesh {
+    mesh_groups(
+        cells.into_iter().collect(), |(cell, _)| cell.as_i64vec3().to_array(),
+        |(_, color)| Paint { material: Material::Stone as u8, color: color.map(f32::to_bits), ao: 255 },
+        [1; 3], pitch, &|| false,
+    )
+}
+
+fn mesh_groups<T>(groups: Vec<T>, coords: impl Fn(&T) -> [i64; 3], paint_of: impl Fn(T) -> Paint,
+                  steps: [i64; 3], cell_size: f32, cancel: &impl Fn() -> bool) -> VegetationMesh {
     if groups.is_empty() || cancel() {
         return VegetationMesh::default();
     }
-    let Some(blocks) = Occupancy::new(&groups, &cancel) else {
+    let Some(blocks) = Occupancy::new(&groups, &coords, cancel) else {
         return VegetationMesh::default();
     };
+    let step = steps[0];
     let mut faces = Vec::new();
     for (i, group) in groups.into_iter().enumerate() {
         if i % 1024 == 0 && cancel() {
             return VegetationMesh::default();
         }
-        let c = group.cell;
-        let paint = group.paint();
+        let c = coords(&group);
+        let paint = paint_of(group);
         for d in 0..3 {
             for sign in [-1, 1] {
                 let mut neighbor = c;
@@ -334,6 +352,7 @@ pub(crate) fn mesh_colored_cells(
     let mut first = 0;
     let mut plane_lookup = Map::default();
     let mut consumed = Vec::new();
+    let mut grid = Vec::<u32>::new();
     while first < faces.len() {
         if cancel() {
             return VegetationMesh::default();
@@ -344,9 +363,40 @@ pub(crate) fn mesh_colored_cells(
         plane_lookup.clear();
         consumed.clear();
         consumed.resize(plane_faces.len(), false);
-        for (i, f) in plane_faces.iter().enumerate() {
-            plane_lookup.insert(f.start, i);
+        // Greedy rectangles probe the same bounded face plane many times.
+        // A dense native plane needs a single indexed load per probe. Keep
+        // the sparse path for distant or irregularly distributed cells.
+        let u0 = plane_faces[0].start[0];
+        let u1 = plane_faces.last().unwrap().start[0];
+        let (v0, v1) = plane_faces.iter().map(|f| f.start[1])
+            .fold((i64::MAX, i64::MIN), |(a, b), v| (a.min(v), b.max(v)));
+        let extent = |a: i64, b: i64| b.checked_sub(a)?.checked_add(1)?.try_into().ok();
+        let width: Option<usize> = extent(u0, u1);
+        let height: Option<usize> = extent(v0, v1);
+        let area = width.zip(height).and_then(|(w, h)| w.checked_mul(h));
+        let dense = area.is_some_and(|n| n <= 65536 && n <= plane_faces.len().saturating_mul(8));
+        let pitch = height.unwrap_or(0);
+        if dense {
+            grid.clear();
+            grid.resize(area.unwrap(), 0);
+            for (i, face) in plane_faces.iter().enumerate() {
+                let [u, v] = face.start;
+                grid[(u-u0) as usize*pitch+(v-v0) as usize] = i as u32 + 1;
+            }
+        } else {
+            for (i, face) in plane_faces.iter().enumerate() {
+                plane_lookup.insert(face.start, i);
+            }
         }
+        let index_of = |pos: [i64; 2]| {
+            if dense {
+                let [u, v] = pos;
+                if u < u0 || u > u1 || v < v0 || v > v1 { return None; }
+                grid[(u-u0) as usize*pitch+(v-v0) as usize].checked_sub(1).map(|i| i as usize)
+            } else {
+                plane_lookup.get(&pos).copied()
+            }
+        };
         for (i, face) in plane_faces.iter().enumerate() {
             if i % 1024 == 0 && cancel() {
                 return VegetationMesh::default();
@@ -357,9 +407,7 @@ pub(crate) fn mesh_colored_cells(
             let start = face.start;
             let paint = face.paint;
             let matches = |p: [i64; 2], consumed: &[bool]| {
-                plane_lookup
-                    .get(&p)
-                    .is_some_and(|&i| !consumed[i] && plane_faces[i].paint == paint)
+                index_of(p).is_some_and(|i| !consumed[i] && plane_faces[i].paint == paint)
             };
             let mut w = 1;
             while matches([start[0] + w, start[1]], &consumed) {
@@ -376,7 +424,7 @@ pub(crate) fn mesh_colored_cells(
             }
             for y in 0..h {
                 for x in 0..w {
-                    consumed[plane_lookup[&[start[0] + x, start[1] + y]]] = true;
+                    consumed[index_of([start[0] + x, start[1] + y]).unwrap()] = true;
                 }
             }
             let (d, sign, plane) = plane_key;

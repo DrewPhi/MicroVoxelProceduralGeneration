@@ -25,11 +25,32 @@ fn site_padding_metres() -> f64 {
     }).fold(0., f64::max)
 }
 
+/// Two frustum plane inequalities can bound a horizontal coordinate. Cancel
+/// their other coordinate with a positive weighted sum. A coefficient >= 1/8
+/// bounds the rejected half by eight times the per-site padding.
+fn site_dispatch(far: f32, padding: f64, planes: [f32; 4], clip: bool) -> [u32; 2] {
+    let radius = ((far + padding as f32) / SITE_METRES as f32).ceil() as u32 + 1;
+    let full = 2 * radius + 1;
+    let pad = (8. * padding as f32 / SITE_METRES as f32).ceil() as u32 + 2;
+    let [a, b, c, d] = planes.map(f64::from);
+    let count = |a: f64, b: f64, c: f64, d: f64| {
+        let sum = b.abs() + d.abs();
+        let cancel = b * d <= 0. && sum > 0. && (a * d.abs() + c * b.abs()).abs() >= sum * 0.126;
+        let sites = if clip && cancel {
+            full.min(radius + 1 + pad)
+        } else {
+            full
+        };
+        sites.div_ceil(8)
+    };
+    [count(a, b, c, d), count(b, a, d, c)]
+}
+
 fn address(p: [usize; 3], dims: [usize; 3]) -> usize {
     p[0] + dims[0] * (p[2] + dims[2] * p[1])
 }
 
-fn atlas() -> Vec<u32> {
+fn build_atlas() -> Vec<u32> {
     let mut data = vec![0; HEADER * module_flora::TEMPLATE_COUNT];
     for (kind, tree) in module_flora::templates().iter().enumerate() {
         let min = [tree.min.x, tree.min.y, tree.min.z];
@@ -112,6 +133,68 @@ fn atlas() -> Vec<u32> {
     data
 }
 
+// Static plant templates share many identical groups of occupied native
+// voxels. Only the immutable storage address changes. Masks and overrides
+// continue to identify individual world voxels and individual instances.
+fn compact_atlas(source: &[u32]) -> Vec<u32> {
+    use std::collections::HashMap;
+    let headers = HEADER * module_flora::TEMPLATE_COUNT;
+    let mut output = source[..headers].to_vec();
+    let mut leaves = HashMap::<[u32; 4], u32>::new();
+    let mut directories = HashMap::<[u32; 64], u32>::new();
+    for index in (0..headers).step_by(HEADER) {
+        let header = &source[index..index + HEADER];
+        let tiles = header[3] as usize;
+        let count = header[4..7].iter().map(|&v| v as usize).product::<usize>();
+        output[index + 7] = output.len() as u32;
+        output.extend_from_slice(&source[header[7] as usize..tiles]);
+        let new_tiles = output.len();
+        output[index + 3] = new_tiles as u32;
+        output.resize(new_tiles + count, 0);
+        for (i, &tile) in source[tiles..tiles + count].iter().enumerate() {
+            if tile == 0 { continue; }
+            let start = (tile & TILE_ADDRESS_MASK) as usize;
+            let mut directory = [0; 64];
+            for (j, &brick) in source[start..start + 64].iter().enumerate() {
+                if brick == 0 { continue; }
+                let address = (brick & TILE_ADDRESS_MASK) as usize;
+                let words = source[address..address + 4].try_into().unwrap();
+                let ptr = leaves.entry(words).or_insert_with(|| {
+                    let ptr = output.len() as u32;
+                    output.extend_from_slice(&words);
+                    ptr
+                });
+                directory[j] = (brick & !TILE_ADDRESS_MASK) | *ptr;
+            }
+            let ptr = directories.entry(directory).or_insert_with(|| {
+                let ptr = output.len() as u32;
+                output.extend_from_slice(&directory);
+                ptr
+            });
+            output[new_tiles + i] = (tile & !TILE_ADDRESS_MASK) | *ptr;
+        }
+    }
+    output
+}
+
+#[path = "flora_empty_tiles.rs"]
+mod empty_tiles;
+
+fn empty_boxes() -> bool {
+    crate::woodland_volume::render_option("FRONTIER_FLORA_EMPTY_BOXES", false)
+}
+
+fn atlas() -> Vec<u32> {
+    let words = build_atlas();
+    let mut output = if std::env::var_os("FRONTIER_FLORA_SHARED_BRICKS").is_some_and(|s| s == "1") {
+        compact_atlas(&words)
+    } else {
+        words
+    };
+    if empty_boxes() { empty_tiles::encode(&mut output); }
+    output
+}
+
 pub(crate) const SHADER: &str = concat!(
     include_str!("module_flora.wgsl"),
     include_str!("flora_visibility.wgsl"),
@@ -119,6 +202,8 @@ pub(crate) const SHADER: &str = concat!(
 
 #[path = "flora_visibility.rs"]
 mod visibility;
+#[path = "native_flora_edits.rs"]
+mod edits;
 use visibility::FloraVisibility;
 
 const SHADOW_SITES: u32 = 31;
@@ -145,6 +230,7 @@ impl FloraShadows {
     fn new(device: &wgpu::Device, shader: &wgpu::ShaderModule, cache_enabled: bool) -> Self {
         let constants = std::collections::HashMap::from([
             ("FLORA_SHADOW".to_owned(), 1.),
+            ("FLORA_EMPTY_BOXES".to_owned(), f64::from(empty_boxes())),
             ("FLORA_CACHE".to_owned(), f64::from(cache_enabled)),
         ]);
         let place = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -240,10 +326,10 @@ pub(crate) struct ModuleFlora {
     enabled: bool,
     placement: Option<wgpu::BindGroup>,
     rendering: Option<wgpu::BindGroup>,
-    edits: Option<wgpu::Buffer>,
-    edit_count: usize,
+    edits: edits::FloraEdits,
     compute_terrain_depth: bool,
     site_padding: f64,
+    clip_site_dispatch: bool,
     site_cache: wgpu::Buffer,
     cache_enabled: bool,
     cache_needs_clear: std::cell::Cell<bool>,
@@ -328,7 +414,10 @@ impl ModuleFlora {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let clip_site_dispatch = crate::woodland_volume::render_option("FRONTIER_FLORA_SITE_CLIP", false);
         let place_constants = std::collections::HashMap::from([
+            ("FLORA_SITE_CLIP".to_owned(),f64::from(clip_site_dispatch)),
+            ("FLORA_SITE_EMPTY".to_owned(),f64::from(crate::woodland_volume::render_option("FRONTIER_FLORA_SITE_EMPTY", false))),
             ("FLORA_TILE_CULL".to_owned(), f64::from(tile_cull)),
             ("FLORA_DEPTH_PARENTS".to_owned(), f64::from(reduce_parents)),
             ("FLORA_DEPTH_TILE_CAPACITY".to_owned(), f64::from(DEPTH_TILE_CAPACITY)),
@@ -345,6 +434,9 @@ impl ModuleFlora {
         });
         let constants = std::collections::HashMap::from([
             ("FLORA_MSAA".to_owned(), f64::from(samples > 1)),
+            ("FLORA_EMPTY_BOXES".to_owned(), f64::from(empty_boxes())),
+            ("FLORA_POINTER_CACHE".to_owned(), f64::from(std::env::var("FRONTIER_FLORA_POINTER_CACHE")
+                .ok().and_then(|value| value.parse::<u32>().ok()).unwrap_or(0) & 3)),
             ("CAPTURE_DISTANCE".to_owned(), f64::from(capture_distance)),
             (
                 "FLORA_TERRAIN_DEPTH".to_owned(),
@@ -408,7 +500,7 @@ impl ModuleFlora {
         let instances = instance_buffer(device, slots);
         let visibility = (samples == 1
             && compute_terrain_depth
-            && !capture_distance
+            && (!capture_distance || crate::woodland_volume::render_option("FRONTIER_FLORA_POOLED", true))
             && capacity < (1 << 22) - 1
             && FloraVisibility::supported(device)
             && std::env::var_os("FRONTIER_FLORA_TILED").is_none_or(|v| v != "0"))
@@ -435,6 +527,7 @@ impl ModuleFlora {
         Self {
             depth_tiles,
             site_padding,
+            clip_site_dispatch,
             depth_reduce,
             depth_reduce_bind: None,
             depth_parents,
@@ -452,8 +545,7 @@ impl ModuleFlora {
             enabled: false,
             placement: None,
             rendering: None,
-            edits: None,
-            edit_count: 0,
+            edits: Default::default(),
             compute_terrain_depth,
             visibility,
             reserved_far,
@@ -465,34 +557,31 @@ impl ModuleFlora {
     pub fn publish(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         world: &World,
         view: &wgpu::Buffer,
         lattice: &wgpu::Buffer,
         controls: &wgpu::Buffer,
+        roofs: &wgpu::Buffer,
+        terrain_edits: &wgpu::Buffer,
         detail: &wgpu::TextureView,
         hits: &wgpu::Buffer,
         native_view: &wgpu::Buffer,
         receiver: &AircraftShadow,
-    ) {
-        let mut edits: Vec<[i32; 4]> = world
-            .terrain_edits()
-            .filter_map(|(p, _)| {
-                Some([
-                    i32::try_from(p.x).ok()?,
-                    i32::try_from(p.y).ok()?,
-                    i32::try_from(p.z).ok()?,
-                    0,
-                ])
-            })
-            .collect();
-        edits.sort_unstable();
-        self.edit_count = edits.len();
-        edits.insert(0, [self.edit_count as i32, 0, 0, 0]);
-        let edits = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("native woody edit tombstones"),
-            contents: bytemuck::cast_slice(&edits),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        reuse_edits: bool,
+        retain_sites: bool,
+        terrain_bindings_changed: bool,
+    ) -> crate::Result<()> {
+        self.enabled = world.module_flora_enabled();
+        let replaced = if reuse_edits && self.edits.ready() {
+            false
+        } else {
+            self.edits.publish(device, queue, world)?
+        };
+        if !reuse_edits || !retain_sites { self.shadow.last.set(None); }
+        if !retain_sites { self.cache_needs_clear.set(self.cache_enabled); }
+        if !terrain_bindings_changed && !replaced { return Ok(()); }
+        let edits = self.edits.buffer();
         self.depth_reduce_bind = self.depth_reduce.as_ref().map(|pipeline| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("reduce native hits for plant occlusion"),
@@ -513,6 +602,8 @@ impl ModuleFlora {
                 buffer(0, view),
                 buffer(32, lattice),
                 buffer(33, controls),
+                buffer(34, roofs),
+                buffer(35, terrain_edits),
                 wgpu::BindGroupEntry {
                     binding: 40,
                     resource: wgpu::BindingResource::TextureView(detail),
@@ -541,13 +632,10 @@ impl ModuleFlora {
                 buffer(32, lattice),
                 buffer(41, &self.atlas),
                 buffer(43, &shadow.instances),
-                buffer(45, &edits),
+                buffer(45, edits),
                 buffer(46, &shadow.uniform),
             ],
         }));
-        shadow.last.set(None);
-        self.cache_needs_clear.set(self.cache_enabled);
-        self.enabled = world.module_flora_enabled();
         let hits = if self.compute_terrain_depth {
             hits
         } else {
@@ -560,7 +648,7 @@ impl ModuleFlora {
             buffer(32, lattice),
             buffer(41, &self.atlas),
             buffer(43, &self.instances),
-            buffer(45, &edits),
+            buffer(45, edits),
         ];
         resources.extend(receiver.bindings_at(crate::rolling_woodland_shadow::BINDING));
         self.rendering = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -570,9 +658,9 @@ impl ModuleFlora {
         }));
         if let Some(visibility) = &mut self.visibility {
             visibility.publish(device, view, lattice, hits, native_view, &self.instances,
-                &self.indirect, &self.atlas, &edits, receiver, &self.depth_tiles);
+                &self.indirect, &self.atlas, edits, receiver, &self.depth_tiles);
         }
-        self.edits = Some(edits);
+        Ok(())
     }
 
     pub(super) fn reserve_distance(&mut self, device: &wgpu::Device, far: f32) -> bool {
@@ -599,7 +687,14 @@ impl ModuleFlora {
         &self.instances
     }
 
-    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, far: f32, size: [u32; 2]) {
+    pub fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        far: f32,
+        size: [u32; 2],
+        planes: [f32; 4],
+        timing: Option<&crate::gpu_probe::VegetationTiming>,
+    ) {
         if !self.enabled {
             return;
         }
@@ -628,16 +723,22 @@ impl ModuleFlora {
                 pass.dispatch_workgroups(nx.div_ceil(16),ny.div_ceil(16),1);
             }
         }
+        if let Some(t) = timing {
+            encoder.write_timestamp(t.query, t.first + 11);
+        }
         encoder.clear_buffer(&self.indirect, 4, Some(4));
-        let side = 2 * ((f64::from(far) + self.site_padding) / SITE_METRES).ceil() as u32 + 3;
+        let [x, z] = site_dispatch(far, self.site_padding, planes, self.clip_site_dispatch);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("native woody projection cull"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.place);
         pass.set_bind_group(0, bind, &[]);
-        pass.dispatch_workgroups(side.div_ceil(8), side.div_ceil(8), 1);
+        pass.dispatch_workgroups(x, z, 1);
         drop(pass);
+        if let Some(t) = timing {
+            encoder.write_timestamp(t.query, t.first + 12);
+        }
         if let Some(visibility) = &self.visibility {
             visibility.encode(encoder, size);
         }
@@ -679,11 +780,12 @@ impl ModuleFlora {
         encoder: &mut wgpu::CommandEncoder,
         projection: ShadowProjection,
         receiver: &AircraftShadow,
-    ) {
+        force: bool,
+    ) -> bool {
         let shadow = &self.shadow;
         let key = Some((projection.center, projection.light));
-        if shadow.last.replace(key) == key {
-            return;
+        if shadow.last.replace(key) == key && !force {
+            return false;
         }
         shadow.shadow_updates.set(shadow.shadow_updates.get() + 1);
         self.prepare_site_cache(encoder);
@@ -691,7 +793,7 @@ impl ModuleFlora {
         data[..16].copy_from_slice(&projection.matrix.to_cols_array());
         data[16..32].copy_from_slice(&projection.matrix.inverse().to_cols_array());
         data[32..].copy_from_slice(&projection.light.extend(crate::rolling_woodland_shadow::DEPTH_M).to_array());
-        queue.write_buffer(&shadow.uniform, 0, bytemuck::bytes_of(&data));
+        queue.write_buffer(&shadow.uniform, 0, bytemuck::cast_slice(&data));
         encoder.clear_buffer(&shadow.indirect, 4, Some(4));
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -719,6 +821,7 @@ impl ModuleFlora {
         pass.set_pipeline(&shadow.draw);
         pass.set_bind_group(0, shadow.rendering.as_ref().unwrap(), &[]);
         pass.draw_indirect(&shadow.indirect, 0);
+        true
     }
 
     fn gpu_bytes(&self) -> u64 {
@@ -728,7 +831,7 @@ impl ModuleFlora {
             + self.shadow.instances.size()
             + self.shadow.indirect.size()
             + self.shadow.uniform.size()
-            + self.edits.as_ref().map_or(0, wgpu::Buffer::size)
+            + self.edits.bytes()
             + self.visibility.as_ref().map_or(0, FloraVisibility::bytes)
     }
 
@@ -736,19 +839,27 @@ impl ModuleFlora {
         self.enabled.then(|| self.gpu_bytes())
     }
 
+    pub(crate) fn bin_report(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<String> {
+        self.visibility.as_ref()?.report_bins(device, queue)
+    }
+
     pub fn json(&self) -> String {
         format!(
-            r#""vegetation":{{"mode":"shared_native_modules","enabled":{},"gpu_bytes":{},"atlas_bytes":{},"templates":{},"edit_count":{},"grass_band_cells":{},"shadow_map_updates":{}}}"#,
+            r#""vegetation":{{"mode":"shared_native_modules","enabled":{},"gpu_bytes":{},"atlas_bytes":{},"templates":{},"edit_count":{},"edit_buffer_bytes":{},"last_edit_upload_bytes":{},"last_edit_device_copy_bytes":{},"grass_band_cells":{},"shadow_map_updates":{}}}"#,
             self.enabled,
             self.gpu_bytes(),
             self.atlas.size(),
             module_flora::TEMPLATE_COUNT,
-            self.edit_count,
+            self.edits.count(),self.edits.bytes(),self.edits.last_upload,self.edits.last_copy,
             module_flora::GRASS_HEIGHT,
             self.shadow.shadow_updates.get(),
         )
     }
 }
+
+#[cfg(test)]
+#[path = "far_flora_replay.rs"]
+mod far_rays;
 
 #[cfg(test)]
 mod tests {
@@ -758,6 +869,75 @@ mod tests {
         native_lattice::relief_seed, raycast, Cell, FbmParams, FbmRecipe, FbmTerrain,
     };
     use glam::DVec3;
+
+    #[test]
+    fn site_dispatch_contains_every_frustum_and_distance_candidate() {
+        let padding = 26.781;
+        for far in [15., 120., 6000.] {
+            let radius = ((far + padding) / 12f32).ceil() as i32 + 1;
+            let full = (2 * radius + 1) as u32;
+            for (yaw, half) in [
+                (0., 0.25),
+                (0.01, 1.2),
+                (0.78, 0.9),
+                (1.57, 1.53),
+                (2.35, 0.25),
+                (3.13, 0.93),
+                (4.6, 1.0),
+                (5.5, 0.72),
+                (0., 0.),
+            ] {
+                let a = glam::Vec2::from_angle(yaw - half + std::f32::consts::FRAC_PI_2);
+                let b = glam::Vec2::from_angle(yaw + half - std::f32::consts::FRAC_PI_2);
+                let planes = if half == 0. {
+                    [0.; 4]
+                } else {
+                    [a.x, a.y, b.x, b.y]
+                };
+                let [a, b, c, d] = planes;
+                let groups = site_dispatch(far, f64::from(padding), planes, true);
+                let pad = (8. * padding / 12.).ceil() as i32 + 2;
+                let axis = [a * d.abs() + c * b.abs(), b * c.abs() + d * a.abs()];
+                let starts = std::array::from_fn::<_, 2, _>(|i| {
+                    if groups[i] < full.div_ceil(8) && axis[i] > 0. {
+                        -pad
+                    } else {
+                        -radius
+                    }
+                });
+                for x in -radius..=radius {
+                    for z in -radius..=radius {
+                        if [x, z]
+                            .into_iter()
+                            .enumerate()
+                            .all(|(i, v)| v >= starts[i] && v < starts[i] + 8 * groups[i] as i32)
+                        {
+                            continue;
+                        }
+                        // A six-metre center offset on either axis covers every
+                        // possible fractional eye placement inside its site.
+                        let offset = glam::Vec2::new(x as f32, z as f32) * 12.;
+                        for eye in [
+                            glam::Vec2::new(-6., -6.),
+                            glam::Vec2::new(-6., 6.),
+                            glam::Vec2::new(6., -6.),
+                            glam::Vec2::new(6., 6.),
+                        ] {
+                            let d0 = offset + eye;
+                            assert!(
+                                d0.length() > far + padding
+                                    || d0
+                                        .dot(glam::Vec2::new(a, b))
+                                        .min(d0.dot(glam::Vec2::new(c, d)))
+                                        < -padding,
+                                "missing site ({x},{z}); far={far}, yaw={yaw}, half={half}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn brick_occupancy_bits_match_every_native_material() {
@@ -802,8 +982,198 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "production Vulkan cut-tree readback"]
+    fn felled_trunk_and_stump_match_native_depth() {
+        use frontier_world::vegetation::{PlantRecord, Species};
+        let terrain = FbmTerrain::new(
+            6401777571733596131,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail();
+        let root = Cell {
+            x: -2408,
+            y: terrain.column_cells(-2408, -1780).ground_top - 4,
+            z: -1780,
+        };
+        let record = PlantRecord {
+            root,
+            rotation: 0,
+            species: Species::Rowan,
+            seed: 0,
+            variant: 0,
+        };
+        let mut world = World::from_fbm_terrain(terrain)
+            .with_vegetation()
+            .with_module_flora(true);
+        let cut_y = 38;
+        let cuts: Vec<_> = module_flora::templates()[10]
+            .voxels
+            .iter()
+            .filter(|v| v.cell.y == cut_y && v.material == Material::Wood)
+            .map(|v| record.world_cell(v.cell))
+            .collect();
+        let eye = DVec3::from_array(
+            record
+                .world_cell(Cell {
+                    x: 31,
+                    y: cut_y + 4,
+                    z: 0,
+                })
+                .center_m(),
+        );
+        let camera = Camera {
+            position: eye,
+            yaw: -std::f32::consts::FRAC_PI_2,
+            pitch: 0.,
+            roll: 0.,
+            far: 16.,
+            fov_y: 53.,
+        };
+        let settings = VisualSettings {
+            view_distance: camera.far,
+            native_lattice: true,
+            native_detail: true,
+            module_flora: true,
+            vegetation: true,
+            capture_terrain_distance: true,
+            msaa: 1,
+            ..Default::default()
+        };
+        let mesh = mesh::Mesh {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            origin: Cell::default(),
+            exposed_native_faces: 0,
+        };
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..Default::default()
+        });
+        let mut gpu = pollster::block_on(Gpu::new(
+            &instance,
+            None,
+            Some(wgpu::TextureFormat::Rgba32Float),
+            &mesh,
+            1,
+            false,
+            false,
+        ))
+        .unwrap();
+        gpu.configure_visuals(&world, &settings);
+        gpu.init_rolling(&world, camera).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("frontier-felled-stump-{}.png", std::process::id()));
+        const S: u32 = 25;
+        let forward = camera.direction();
+        let right = forward.cross(camera.view_up()).normalize();
+        let up = right.cross(forward).normalize();
+        let scale = (camera.fov_y.to_radians() * 0.5).tan();
+        let mut prior = Vec::new();
+        let mut cleared = 0;
+        let mut stump = 0;
+        for felled in [false, true] {
+            if felled {
+                world.set_batch(cuts.iter().map(|&c| (c, Material::Air)));
+                let pieces = world.detach_cut_trees(&cuts);
+                assert!(pieces.iter().any(|p| p.voxels.len() > 100_000));
+                gpu.update_rolling(&world, camera).unwrap();
+            }
+            gpu.capture(&world, &camera, &path, S, S).unwrap();
+            let depths = std::fs::read(path.with_extension("linear_rgb.f32")).unwrap();
+            let coverage = std::fs::read(path.with_extension("coverage.f32")).unwrap();
+            for y in 0..S {
+                for x in 0..S {
+                    let i = (y * S + x) as usize;
+                    let u = ((2 * x + 1) as f32 / S as f32 - 1.) * scale;
+                    let v = ((2 * y + 1) as f32 / S as f32 - 1.) * scale;
+                    let ray = forward + right * u - up * v;
+                    let hit = raycast(
+                        &world,
+                        eye.to_array(),
+                        ray.as_dvec3().to_array(),
+                        camera.far.into(),
+                    );
+                    let present =
+                        f32::from_le_bytes(coverage[i * 4..i * 4 + 4].try_into().unwrap()) == 1.;
+                    let depth = f32::from_le_bytes(depths[i * 12..i * 12 + 4].try_into().unwrap());
+                    if !felled {
+                        prior.push(hit);
+                    }
+                    if let Some(before) =
+                        prior[i].filter(|h| h.material == Material::Wood && h.distance < 3.)
+                    {
+                        assert_eq!(present, hit.is_some(), "pixel {x},{y} felled={felled}");
+                        if let Some(now) = hit {
+                            assert!(
+                                (f64::from(depth) - now.distance).abs() < 0.025,
+                                "pixel {x},{y} felled={felled}: GPU {depth}, CPU {now:?}"
+                            );
+                        }
+                        if felled {
+                            if before.cell.y > root.y + cut_y
+                                && hit.is_none_or(|now| now.distance > before.distance + 0.25)
+                            {
+                                cleared += 1;
+                            }
+                            if before.cell.y < root.y + cut_y
+                                && hit.is_some_and(|now| now.cell == before.cell)
+                            {
+                                stump += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            cleared > 4 && stump > 4,
+            "{cleared} freed trunk rays, {stump} surviving stump rays"
+        );
+        eprintln!("Felling GPU depth matched on {cleared} freed trunk rays and {stump} surviving stump rays.");
+        for ext in [
+            "png",
+            "linear_rgb.f32",
+            "coverage.f32",
+            "depth.f32",
+            "capture.json",
+        ] {
+            let _ = std::fs::remove_file(path.with_extension(ext));
+        }
+    }
+
+    #[test]
     #[ignore = "requires a Vulkan GPU for production tree and ground cover ray readback"]
     fn modular_flora_depth_and_cut_cells_match_world_raycast() {
+        compare_production_flora_depth(FloraDepthSite::Trunk, false);
+    }
+
+    #[test]
+    #[ignore = "production Vulkan seeded understory and terrain readback"]
+    fn rooted_understory_matches_native_depth_on_a_slope() {
+        compare_production_flora_depth(FloraDepthSite::Fern, false);
+    }
+
+    #[test]
+    #[ignore = "production Vulkan natural cavity and suppressed floating flora readback"]
+    fn natural_cavity_disallows_plants_above_its_opening() {
+        compare_production_flora_depth(FloraDepthSite::Cavity, false);
+    }
+
+    #[test]
+    #[ignore = "Vulkan native grove render with one million preexisting edits, before and after mining"]
+    fn million_archive_grove_matches_native_depth_after_a_live_stroke() {
+        compare_production_flora_depth(FloraDepthSite::Trunk, true);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FloraDepthSite { Trunk, Fern, Cavity }
+
+    fn compare_production_flora_depth(site: FloraDepthSite, archived: bool) {
+        let understory = site == FloraDepthSite::Fern;
         const SEED: u64 = 6401777571733596131;
         let terrain = FbmTerrain::new(
             SEED,
@@ -817,7 +1187,43 @@ mod tests {
         let mut world = World::from_fbm_terrain(terrain.clone())
             .with_vegetation()
             .with_module_flora(true);
-        let (eye, look) = (-13..-3)
+        if archived {
+            world.replay_terrain_edits((0..1_000_000).map(|i| (
+                Cell { x: 600_000 + i / 1000, y: 2048 + i / 100 % 10, z: 2 * (i % 100) },
+                frontier_world::Material::Air,
+            )));
+        }
+        let fern = understory.then(|| (0i64..32).find_map(|radius| {
+            (-radius..=radius).flat_map(|x| (-radius..=radius).map(move |z| [x,z]))
+                .filter(|&[x,z]| x.abs().max(z.abs()) == radius)
+                .find_map(|[x,z]| {
+                    let center = Cell { x:192*x+96, z:192*z+96, y:0 };
+                    module_flora::nearby_plants(&terrain, center).find_map(|(kind, record)| {
+                        if kind != 21 { return None; }
+                        // Ground under one of this species' former peripheral
+                        // buds lay at least 0.625 m below its planting plane.
+                        let steep = [(-26,-6), (25,-14), (-4,-10)].into_iter().any(|(x,z)| {
+                            let p = record.world_cell(Cell { x, y:0, z });
+                            p.y-world.column(p.x,p.z).ground_height_cells() >= 10
+                                && world.material(p)==Material::Air
+                        });
+                        steep.then_some(record)
+                    })
+                })
+        }).expect("seeded woodland has a sloped fern site"));
+        let old_rock_root = Cell { x:-55996, z:-170808,
+            y:terrain.column_cells(-55996,-170808).ground_top - 6 };
+        let (eye, look) = if site == FloraDepthSite::Cavity {
+            let target = DVec3::from_array(old_rock_root.center_m());
+            let offset = DVec3::new(0.23,3.5,0.32);
+            (target+offset, -offset.normalize())
+        } else if understory {
+            // The earlier unrooted patch had five individual ferns here.
+            // Frame the planted crown with the formerly floating downhill patch.
+            let target = DVec3::from_array(fern.as_ref().unwrap().root.center_m()) + DVec3::new(-0.35,0.15,-0.45);
+            let offset = DVec3::new(-1.8,2.0,-2.5);
+            (target + offset, -offset.normalize())
+        } else { (-13..-3)
             .flat_map(|x| (-13..-3).map(move |z| [x, z]))
             .filter_map(|site| module_flora::woody_site(site, relief_seed(SEED)))
             .filter(|(_, kind, _)| *kind < 11)
@@ -859,7 +1265,7 @@ mod tests {
                     (hit.material == Material::Wood && hit.distance > 1.4).then_some((eye, look))
                 })
             })
-            .expect("woodland fixture has a visible trunk");
+            .expect("woodland fixture has a visible trunk") };
         let camera = Camera {
             position: eye,
             yaw: look.x.atan2(look.z) as f32,
@@ -902,7 +1308,7 @@ mod tests {
         gpu.init_rolling(&world, camera).unwrap();
 
         let path =
-            std::env::temp_dir().join(format!("frontier-module-audit-{}.png", std::process::id()));
+            std::env::temp_dir().join(format!("frontier-module-audit-{}-{site:?}-{archived}.png", std::process::id()));
         let width = 65u32;
         let height = 49u32;
         let forward = camera.direction();
@@ -919,6 +1325,8 @@ mod tests {
             let mut cuts = Vec::new();
             let mut hits = 0;
             let mut wood = 0;
+            let mut fern_hits = 0;
+            let mut cleared_rock = 0;
             let mut plants = 0;
             let mut differences = 0;
             let mut worst = 0f64;
@@ -943,12 +1351,33 @@ mod tests {
                         expected.is_some(),
                         "module flora coverage at ({x},{y}), edited={edited}"
                     );
+                    if site == FloraDepthSite::Cavity {
+                        // An opaque boulder used to cover the opening here.
+                        // A ray passes through its previous volume before
+                        // reaching terrain on the cave floor or walls.
+                        let ray = ray.as_dvec3().normalize();
+                        let rock_y = old_rock_root.center_m()[1]+0.375;
+                        let t = (rock_y-eye.y)/ray.y;
+                        let crossing = frontier_world::Cell::from_meters((eye+ray*t).to_array());
+                        let record = frontier_world::vegetation::PlantRecord {
+                            root: old_rock_root, rotation:1, seed:0, variant:0,
+                            species:frontier_world::vegetation::Species::Rowan
+                        };
+                        if t>0. && expected.is_none_or(|h| h.distance>t+0.125)
+                            && module_flora::templates()[26].voxel(record.local_cell(crossing)).is_some() {
+                            cleared_rock+=1;
+                        }
+                    }
                     if let Some(hit) = expected {
                         hits += 1;
                         let error = (f64::from(distance) - hit.distance).abs();
                         worst = worst.max(error);
                         assert!(error < 0.025, "module flora distance at ({x},{y}), edited={edited}: GPU {distance} CPU {hit:?}");
                         wood += usize::from(hit.material == Material::Wood);
+                        if hit.material == Material::Leaf && fern.as_ref().is_some_and(|record|
+                            module_flora::templates()[21].voxel(record.local_cell(hit.cell)).is_some()) {
+                            fern_hits += 1;
+                        }
                         if matches!(
                             hit.material,
                             Material::Wood | Material::Leaf | Material::Flower
@@ -967,13 +1396,20 @@ mod tests {
                 }
             }
             eprintln!("edited={edited}: {hits} hits, {plants} plant, {wood} wood, {differences} changed pixels, {worst:.6} m maximum error");
+            if site == FloraDepthSite::Cavity {
+                assert!(cleared_rock>20, "expected rays crossing the previous floating boulder, got {cleared_rock}");
+                eprintln!("GPU/CPU depths agree on {cleared_rock} formerly obstructed rays");
+                break;
+            }
             if !edited {
                 assert!(
-                    plants > 30 && wood > 0,
-                    "fixture must exercise ground and woody visibility"
+                    plants > 30 && (if understory { fern_hits > 10 } else { wood > 0 }),
+                    "site must exercise plant visibility: {plants} plant, {wood} wood, {fern_hits} fern"
                 );
                 world.set_batch(cuts);
                 gpu.update_rolling(&world, camera).unwrap();
+
+                if understory { continue; }
 
                 // Force a published recenter before comparing edited rays.
                 // The grove and its tombstones are still within the shifted cache.

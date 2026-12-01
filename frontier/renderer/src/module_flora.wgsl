@@ -30,6 +30,11 @@ override FLORA_SHADOW:bool = false;
 const FLORA_SHADOW_SITE_RADIUS:i32 = 15;
 
 override FLORA_SUBBRICKS: bool = true;
+override FLORA_PROFILE_WORK: bool = false;
+var<private> flora_work_sample:bool;
+var<private> flora_work:vec3u;
+override FLORA_EMPTY_BOXES:bool=false;
+override FLORA_POINTER_CACHE:u32 = 0u;
 override FLORA_MSAA:bool = false;
 override FLORA_TERRAIN_DEPTH:bool = false;
 
@@ -164,6 +169,8 @@ var<workgroup> flora_group_far:atomic<u32>;
 override FLORA_TILE_CULL:bool=false;
 override FLORA_SITE_PADDING:f32=0.;
 override FLORA_CACHE:bool=false;
+override FLORA_SITE_CLIP:bool=false;
+override FLORA_SITE_EMPTY:bool=false;
 @group(0) @binding(56) var<storage,read_write> flora_site_cache:array<vec2u>;
 
 
@@ -173,7 +180,7 @@ fn flora_reduce_depth(@builtin(global_invocation_id) id:vec3u,
     if all(id.xy<view.size.xy) {
         let hit=lattice_read_hits[id.y*view.size.x+id.x];
         let t=bitcast<f32>(hit.x);
-        let opaque=t>0. && ((hit.y>>4u)&15u)!=7u && (view.forward.w<.5 || t<.73*view.eye.w);
+        let opaque=flora_ground_blocks(t,(hit.y>>4u)&15u,view.eye.w);
         atomicMax(&flora_group_far,select(bitcast<u32>(select(view.eye.w,t,opaque)),hit.y,t== -4.));
     }
     workgroupBarrier();
@@ -278,31 +285,46 @@ fn flora_field_kind(h:vec4i,key:u32,community_value:i32)->u32 {
             if roll<=13u {return 17u;}
             return select(16u,24u,alternate);
         }
-        if community_value>17 {
+        if community_value>9+(cold-HEATH_COLD)/3 {
             if roll<=10u {return select(16u,24u,alternate);}
             if roll<=13u {return 17u;}
             return select(18u,26u,alternate);
         }
-        if roll<6u {return select(18u,26u,alternate);}
-        return select(0u,17u,roll<9u);
+        if roll<4u {return select(18u,26u,alternate);}
+        return select(0u,17u,roll<7u);
+    }
+    if (ground==1 || ground==2) && h.z>=158 && cold<46 && arid<40
+        && i32((key>>8u)&255u)<clamp(2*(h.z-158)+2*community_value,0,218) {
+        if wet_margin {return select(9u,10u,alternate);}
+        if cold>=28 {return select(2u,3u,alternate);}
+        return select(29u,31u,alternate);
     }
     if (ground==1 || ground==2) && h.z>108 {
+        if community_value< -16 {
+            if roll<=2u && wet_margin {return 21u;}
+            if roll<=3u {return 14u;}
+            if roll<=5u && h.z>=WOODLAND_LITTER {return 15u;}
+            return select(0u,18u,roll==6u);
+        }
         if roll<=3u {return select(14u,21u,h.z<178 || wet_margin);}
-        if roll<=6u {return select(28u,11u,h.z<178);}
+        if roll<=6u {return select(28u,11u,h.z<178 || community_value>=24);}
         if roll<=10u {return 14u;}
         if roll<=12u && h.z>=WOODLAND_LITTER {return 15u;}
+        if roll>=14u && h.z>=180 && cold<28 && arid<38 && community_value>6 {return select(29u,31u,alternate);}
         return select(0u,18u,roll==13u);
     }
     if ground==1 {
         if SCALE_CUE_FLORA && roll<5u && community_value>18 {return select(18u,26u,alternate);}
-        if roll<3u {return select(18u,22u,SCALE_CUE_FLORA && roll!=0u);}
+        if roll<3u {return select(18u,22u,community_value<=13 || (SCALE_CUE_FLORA && roll!=0u));}
         return select(0u,22u,roll<14u && (community_value>8 || wet_margin));
     }
     if ground==3 && roll<11u {
         return select(select(18u,26u,alternate),select(19u,27u,alternate),arid>=30);
     }
     if ground==8 && arid>=30 && roll==0u && community_value>17 {return 23u;}
-    if ground==2 && arid>=30 && roll<9u {return select(23u,select(19u,27u,alternate),roll<6u);}
+    if ground==2 && arid>=30 && (wet_margin || community_value>5) && roll<9u {
+        return select(23u,select(19u,27u,alternate),roll<5u);
+    }
     return 0u;
 }
 
@@ -313,6 +335,20 @@ fn flora_log_supported(xz:vec2i,height:i32,rotation:u32)->bool {
     return a.y!=0 && b.y!=0 && max(abs(a.x-height),abs(b.x-height))<=9;
 }
 
+// This immutable bit is set only where a natural cave removed the native
+// substrate. A subsequent mining cut uses the separate component masks.
+fn flora_has_ground(xz:vec2i)->bool {
+    let rel=xz-lattice_view.origin.xy;
+    let tile=rel>>vec2u(7u);
+    let side=i32(lattice_view.config.x);
+    if any(tile<vec2i(0)) || any(tile>=vec2i(side)) {return false;}
+    let key=tile.y*side+tile.x;
+    if (lattice_roofs[(side*side-1)/3+key]&(1i<<30u))==0 {return true;}
+    let section=lattice_find_edit(key,1,lattice_edits[0].x);
+    let local=rel&vec2i(127);
+    return lattice_edit_column(section,local.x+128*local.y).w>=0;
+}
+
 // World-space root generation is independent of the camera and light.
 fn flora_site_plan(site:vec2i,seed:u32,hash:u32,root:vec2i,key:u32,xz:vec2i)->vec4i {
     var result=vec4i(0,-1,0,-1);
@@ -321,7 +357,7 @@ fn flora_site_plan(site:vec2i,seed:u32,hash:u32,root:vec2i,key:u32,xz:vec2i)->ve
         if lattice_woodland_soil(h) && (flora_hash(root,seed^0x3226a851u)&255u)<u32(h.z) {
             let kind=lattice_woodland_kind((hash>>16u)&15u,h);
             let rotation=(hash>>20u)&3u;
-            if kind!=15u || flora_log_supported(root,h.x,rotation) {
+            if (kind!=15u || flora_log_supported(root,h.x,rotation)) && flora_has_ground(root) {
                 result=vec4i(h.x-select(0,4,lattice_mature_tree(kind)),i32(kind|(rotation<<5u)),0,-1);
             }
         }
@@ -330,7 +366,7 @@ fn flora_site_plan(site:vec2i,seed:u32,hash:u32,root:vec2i,key:u32,xz:vec2i)->ve
     let h=lattice_woody_root(xz);
     if h.y==0 {return result;}
     let kind=flora_field_kind(h,key,flora_community(xz,seed));
-    if kind==0u {return result;}
+    if kind==0u || !flora_has_ground(xz) {return result;}
     let rock=kind==18u || kind==19u || kind==26u || kind==27u;
     if rock {
         let sides=array<vec2i,4>(vec2i(-11,0),vec2i(11,0),vec2i(0,-11),vec2i(0,11));
@@ -341,57 +377,71 @@ fn flora_site_plan(site:vec2i,seed:u32,hash:u32,root:vec2i,key:u32,xz:vec2i)->ve
     }
     let rotation=(key>>21u)&3u;
     if kind==15u && !flora_log_supported(xz,h.x,rotation) {return result;}
-    let embed=select(select(0,2,kind==22u),6,rock);
+    let embed=select(select(select(0,2,kind==22u),4,lattice_mature_tree(kind)),6,rock);
     return vec4i(result.xy,h.x-embed,i32(kind|(rotation<<5u)));
 }
 
 fn flora_pack_root(height:i32,attributes:i32)->u32 {
-    return select(0x1f000000u,(u32(height)&0xffffffu)|(u32(attributes)<<24u),attributes>=0);
+    return select(0xff000000u,(u32(height)&0xffffffu)|(u32(attributes)<<24u),attributes>=0);
 }
 
 fn flora_unpack_roots(words:vec2u)->vec4i {
-    return vec4i((i32(words.x)<<8)>>8,select(i32(words.x>>24),-1,(words.x>>24)==31u),
-        (i32(words.y)<<8)>>8,select(i32(words.y>>24),-1,(words.y>>24)==31u));
+    return vec4i((i32(words.x)<<8)>>8,select(i32(words.x>>24),-1,(words.x>>24)==255u),
+        (i32(words.y)<<8)>>8,select(i32(words.y>>24),-1,(words.y>>24)==255u));
 }
 
-fn flora_plan_cached(site:vec2i,seed:u32,hash:u32,root:vec2i,key:u32,xz:vec2i)->vec4i {
-    if FLORA_CACHE {
-        let origin=lattice_woody_site(lattice_view.origin.xy);
-        let width=i32((128u*lattice_view.config.x+191u)/192u+1u);
-        let cell=site-origin;
-        if all(cell>=vec2i(0)) && all(cell<vec2i(width)) {
-            let address=cell.x+width*cell.y;
-            let words=flora_site_cache[address];
-            if any(words!=vec2u(0)) {return flora_unpack_roots(words);}
-            let plan=flora_site_plan(site,seed,hash,root,key,xz);
-            if all(plan.xz>=vec2i(-8388608)) && all(plan.xz<=vec2i(8388607)) {
-                flora_site_cache[address]=vec2u(flora_pack_root(plan.x,plan.y),flora_pack_root(plan.z,plan.w));
-            }
-            return plan;
+fn flora_site_address(site:vec2i)->i32 {
+    let origin=lattice_woody_site(lattice_view.origin.xy);
+    let width=i32((128u*lattice_view.config.x+191u)/192u+1u);
+    let cell=site-origin;
+    return select(-1,cell.x+width*cell.y,all(cell>=vec2i(0)) && all(cell<vec2i(width)));
+}
+
+fn flora_plan_cached(address:i32,site:vec2i,seed:u32,hash:u32,root:vec2i,key:u32,xz:vec2i)->vec4i {
+    if FLORA_CACHE && address>=0 {
+        let words=flora_site_cache[address];
+        if any(words!=vec2u(0)) {return flora_unpack_roots(words);}
+        let plan=flora_site_plan(site,seed,hash,root,key,xz);
+        if all(plan.xz>=vec2i(-8388608)) && all(plan.xz<=vec2i(8388607)) {
+            flora_site_cache[address]=vec2u(flora_pack_root(plan.x,plan.y),flora_pack_root(plan.z,plan.w));
         }
+        return plan;
     }
     return flora_site_plan(site,seed,hash,root,key,xz);
 }
 
 @compute @workgroup_size(8,8)
-fn flora_place(@builtin(global_invocation_id) id:vec3u) {
+fn flora_place(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u) {
     if lattice_view.config.z==0u {return;}
     let radius=select(i32(ceil((view.eye.w+FLORA_SITE_PADDING)/12.))+1,FLORA_SHADOW_SITE_RADIUS,FLORA_SHADOW);
-    if any(vec2i(id.xy)>vec2i(2*radius)) {return;}
+    var relative=vec2i(id.xy)-radius;
+    if FLORA_SITE_CLIP && !FLORA_SHADOW {
+        let full=u32(2*radius+8)/8u;
+        let a=lattice_view.plant_planes.xy;
+        let b=lattice_view.plant_planes.zw;
+        let direction=a*abs(b.yx)+b*abs(a.yx);
+        let pad=i32(ceil(8.*FLORA_SITE_PADDING/12.))+2;
+        relative=select(relative,vec2i(id.xy)-pad,(groups.xy<vec2u(full)) & (direction>vec2f(0)));
+    }
+    if any(relative>vec2i(radius)) {return;}
     let eye=lattice_view.origin.xy+lattice_view.eye_cell.xy;
     let center=lattice_woody_site(eye);
-    let site=center+vec2i(id.xy)-vec2i(radius);
+    let site=center+relative;
     let offset=vec2f(site*192+96-eye)*.0625;
     if !FLORA_SHADOW && dot(offset,offset)>(view.eye.w+FLORA_SITE_PADDING)*(view.eye.w+FLORA_SITE_PADDING) {return;}
     // Include site jitter, the largest rotated model corner, and the fractional eye cell.
     if !FLORA_SHADOW && min(dot(offset,lattice_view.plant_planes.xy),dot(offset,lattice_view.plant_planes.zw)) < -FLORA_SITE_PADDING {return;}
+    let address=flora_site_address(site);
+    if FLORA_SITE_EMPTY && FLORA_CACHE && address>=0 {
+        if all(flora_site_cache[address]==vec2u(0xff000000u)) {return;}
+    }
     let seed=u32(lattice_view.origin.z);
     let hash=flora_hash(site,seed^0x7e013e59u);
     let root=lattice_woody_position(site,hash);
     let key=flora_hash(site,seed^0xa32e09bfu);
     let xz=site*192+vec2i(26)+vec2i(i32(((key&255u)*140u)>>8u),
         i32((((key>>8u)&255u)*140u)>>8u));
-    let plan=flora_plan_cached(site,seed,hash,root,key,xz);
+    let plan=flora_plan_cached(address,site,seed,hash,root,key,xz);
     if plan.y>=0 {flora_emit(root,plan.x,u32(plan.y)&31u,u32(plan.y)>>5u);}
     if plan.w>=0 {flora_emit(xz,plan.z,u32(plan.w)&31u,u32(plan.w)>>5u);}
 }
@@ -405,6 +455,10 @@ struct FloraVertex {
 
 @vertex
 fn flora_vertex(@builtin(vertex_index) index:u32,@builtin(instance_index) instance:u32) -> FloraVertex {
+    return flora_instance_vertex(index,instance);
+}
+
+fn flora_instance_vertex(index:u32,instance:u32) -> FloraVertex {
     let tree=flora_read[instance];
     let corner=array<vec2<bool>,6>(
         vec2<bool>(false,false),vec2<bool>(true,false),vec2<bool>(false,true),
@@ -418,20 +472,76 @@ fn flora_address(p:vec3u,dims:vec3u) -> u32 {
     return p.x+dims.x*(p.z+dims.z*p.y);
 }
 
-fn flora_edit_at(p:vec3i) -> bool {
-    var lo=1i;
-    var hi=1i+flora_edits[0].x;
+fn flora_before(a:vec3i,b:vec3i) -> bool {
+    return a.x<b.x || (a.x==b.x && (a.y<b.y || (a.y==b.y && a.z<b.z)));
+}
+
+fn flora_run_at(p:vec3i,start:i32,count:i32) -> bool {
+    var lo=start;
+    var hi=lo+count;
     while lo<hi {
-        let mid=(hi+lo)>>1u;
-        let q=flora_edits[mid].xyz;
-        if all(p==q) {return true;}
-        if q.x<p.x || (q.x==p.x && (q.y<p.y || (q.y==p.y && q.z<p.z))) {
-            lo=mid+1;
-        } else {
-            hi=mid;
-        }
+        let mid=(lo+hi)>>1u;
+        let run=flora_edits[mid];
+        if flora_before(run.xyw,p) {lo=mid+1;}
+        else if flora_before(p,run.xyz) {hi=mid;}
+        else {return true;}
     }
     return false;
+}
+
+fn flora_edit_at(p:vec3i) -> bool {
+    let header=flora_edits[0];
+    if header.w==0 || any(p<header.xyz) || any(p>flora_edits[1].xyz) {return false;}
+    if header.w<0 {return flora_run_at(p,2,-1-header.w);}
+    let dir=flora_edits[2].x;
+    var lo=0i;
+    var hi=header.w;
+    while lo<hi {
+        let mid=(lo+hi)>>1u;
+        if flora_before(flora_edits[dir+2*mid].xyz,p) {lo=mid+1;} else {hi=mid;}
+    }
+    if lo==header.w {return false;}
+    let leaf=flora_edits[dir+2*lo];
+    let first=flora_edits[dir+2*lo+1];
+    if flora_before(p,first.xyz) {return false;}
+    return flora_run_at(p,leaf.w,first.w);
+}
+
+// Return (cut height, exception word offset, exception count). Root lookup is
+// shared by every occupied cell visited by this ray and every render path.
+fn flora_tree_mask(root:vec4i) -> vec3i {
+    var hi=flora_edits[1].w;
+    if hi==0 {return vec3i(2147483647,0,0);}
+    let count=flora_edits[0].w;
+    let table=select(flora_edits[2].y,1-count,count<0);
+    var lo=0;
+    let key=vec4i(root.xyz,root.w&127);
+    while lo<hi {
+        let mid=(lo+hi)>>1u;
+        let q=flora_edits[table+2*mid];
+        if all(q==key) {
+            let mask=flora_edits[table+2*mid+1].xyz;
+            return vec3i(mask.x,table+mask.y,mask.z);
+        }
+        if q.x<key.x || (q.x==key.x && (q.y<key.y || (q.y==key.y && (q.z<key.z ||
+            (q.z==key.z && q.w<key.w))))) {lo=mid+1;} else {hi=mid;}
+    }
+    return vec3i(2147483647,0,0);
+}
+fn flora_detached(mask:vec3i,cell:vec3i) -> bool {
+    let above=cell.y>=mask.x;
+    if mask.z==0 {return above;}
+    let packed=cell+512;
+    let key=(packed.x<<20u)|(packed.y<<10u)|packed.z;
+    var lo=0;
+    var hi=mask.z;
+    while lo<hi {
+        let mid=(lo+hi)>>1u;
+        let q=flora_edits[mask.y+mid/4][u32(mid)&3u];
+        if q==key {return !above;}
+        if q<key {lo=mid+1;} else {hi=mid;}
+    }
+    return above;
 }
 
 fn flora_enter_cell(origin:vec3f,dir:vec3f,inv:vec3f,t:f32) -> vec3i {
@@ -493,6 +603,7 @@ fn flora_clip_slabs(pointer:u32,base:i32,top:i32,origin:vec3f,dir:vec3f,inv:vec3
 }
 
 fn flora_trace(root:vec4i,view_origin:vec3f,ray:vec3f,near:f32,far:f32) -> FloraHit {
+    if FLORA_PROFILE_WORK && flora_work_sample {flora_work.x++;}
     let kind=u32(root.w)&31u;
     let rot=(u32(root.w)>>5u)&3u;
     let local_rotation=(4u-rot)&3u;
@@ -504,11 +615,13 @@ fn flora_trace(root:vec4i,view_origin:vec3f,ray:vec3f,near:f32,far:f32) -> Flora
     let stationary=dir==vec3f(0.);
     let inv=1./select(dir,vec3f(1.),stationary);
     let lower=flora_vertex_bounds(kind,false);
-    let upper=flora_vertex_bounds(kind,true);
+    var upper=flora_vertex_bounds(kind,true);
+    let tree_mask=flora_tree_mask(root);
+    if tree_mask.z==0 {upper.y=min(upper.y,tree_mask.x);}
     let lo=vec3f(lower);
     let hi=vec3f(upper);
     let miss=FloraHit(-1.,0u,vec3f(0.),vec3i(0),vec3i(0));
-    if any(stationary & ((origin<lo)|(origin>=hi))) {return miss;}
+    if upper.y<=lower.y || any(stationary & ((origin<lo)|(origin>=hi))) {return miss;}
     let a=(lo-origin)*inv;
     let b=(hi-origin)*inv;
     let enter=select(min(a,b),vec3f(-INF),stationary);
@@ -529,19 +642,33 @@ fn flora_trace(root:vec4i,view_origin:vec3f,ray:vec3f,near:f32,far:f32) -> Flora
     let step=select(vec3i(-1),vec3i(1),positive);
     var cell=clamp(flora_enter_cell(origin,dir,inv,t),lower,upper-1);
     var axis=select(select(2u,1u,enter.y>=enter.z),0u,enter.x>=max(enter.y,enter.z));
+    let tile_base=flora_atlas[p+3u];
+    var last_tile=0xffffffffu;
+    var last_brick=0xffffffffu;
+    var tile=0u;
+    var brick=0u;
     for (var i=0u;i<1024u;i++) {
+        if FLORA_PROFILE_WORK && flora_work_sample {flora_work.y++;}
         let local=vec3u(cell-base);
-        let tile=flora_atlas[flora_atlas[p+3u]+flora_address(local>>vec3u(4u),dims)];
+        let tile_slot=tile_base+flora_address(local>>vec3u(4u),dims);
+        if (FLORA_POINTER_CACHE&1u)==0u || last_tile!=tile_slot {
+            tile=flora_atlas[tile_slot];
+            last_tile=tile_slot;
+        }
         var bits=4u;
         var mask=0u;
-        if tile!=0u {
+        if select(tile!=0u,(tile>>24u)!=0u,FLORA_EMPTY_BOXES) {
             // The upper bits mark which 8³ octants contain any occupied voxel.
             let octant=flora_address((local>>vec3u(3u))&vec3u(1u),vec3u(2u));
             if (tile&(1u<<(24u+octant)))==0u {
                 bits=3u;
             } else {
                 let offset=tile&0xffffffu;
-                let brick=flora_atlas[offset+flora_address((local>>vec3u(2u))&vec3u(3u),vec3u(4u))];
+                let brick_slot=offset+flora_address((local>>vec3u(2u))&vec3u(3u),vec3u(4u));
+                if (FLORA_POINTER_CACHE&2u)==0u || last_brick!=brick_slot {
+                    brick=flora_atlas[brick_slot];
+                    last_brick=brick_slot;
+                }
                 bits=2u;
                 if brick!=0u {
                     let octant=flora_address((local>>vec3u(1u))&vec3u(1u),vec3u(2u));
@@ -549,21 +676,29 @@ fn flora_trace(root:vec4i,view_origin:vec3f,ray:vec3f,near:f32,far:f32) -> Flora
                         bits=1u;
                     } else {
                         bits=0u;
+                        if FLORA_PROFILE_WORK && flora_work_sample {flora_work.z++;}
                         let index=flora_address(local&vec3u(3u),vec3u(4u));
                         mask=(flora_atlas[(brick&0xffffffu)+index/16u]>>(2u*(index&15u)))&3u;
                     }
                 }
             }
         }
-        var extent=1i<<bits;
+        var extent=vec3i(1i<<bits);
         var block=base+vec3i((local>>vec3u(bits))<<vec3u(bits));
-        var edges=block+select(vec3i(0),vec3i(extent),positive);
+        if FLORA_EMPTY_BOXES && bits==4u && tile!=0u {
+            let shifts=vec3u(0,4,8);
+            let before=vec3i((vec3u(tile)>>shifts)&vec3u(15))<<vec3u(4);
+            let after=vec3i((vec3u(tile)>>(shifts+12u))&vec3u(15))<<vec3u(4);
+            block-=before;
+            extent+=before+after;
+        }
+        var edges=block+select(vec3i(0),extent,positive);
         var cross=select((vec3f(edges)-origin)*inv,vec3f(INF),stationary);
         var end=min(cross.x,min(cross.y,cross.z));
         // A rounded zero-length exit must use the original one-voxel step.
         if bits==1u && end<=t {
             bits=0u;
-            extent=1;
+            extent=vec3i(1);
             block=cell;
             edges=cell+select(vec3i(0),vec3i(1),positive);
             cross=select((vec3f(edges)-origin)*inv,vec3f(INF),stationary);
@@ -574,7 +709,7 @@ fn flora_trace(root:vec4i,view_origin:vec3f,ray:vec3f,near:f32,far:f32) -> Flora
             // uses the same integer quarter-turn for collision and picking.
             let hx=vec2i(flora_rotate(vec2f(cell.xz),rot));
             let world=root.xyz+vec3i(hx.x,cell.y,hx.y);
-            if !flora_edit_at(world) {
+            if !flora_detached(tree_mask,cell) && !flora_edit_at(world) {
                 var surface=vec3f(0.);
                 // An exit from an empty 2³ brick can coincide with another
                 // axis crossing its interior plane. Resolve the original x/y/z
@@ -619,6 +754,11 @@ fn flora_sample_position(pixel:vec2f)->vec2f {
     return (2.*pixel-vec2f(view.size.xy))/vec2f(view.size.xy)*vec2f(1.,-1.);
 }
 
+// A distance capture measures the first occupied surface at every range.
+fn flora_ground_blocks(distance:f32, material:u32, far:f32)->bool {
+    return distance>0. && (CAPTURE_DISTANCE || (material!=7u && (view.forward.w<.5 || distance<.73*far)));
+}
+
 fn flora_terrain_limit(pixel:vec2u)->f32 {
     var far=view.eye.w;
     if FLORA_TERRAIN_DEPTH && flora_depth_fits() {
@@ -626,7 +766,7 @@ fn flora_terrain_limit(pixel:vec2u)->f32 {
         let distance=bitcast<f32>(ground.x);
         if distance== -4. {far=min(far,bitcast<f32>(ground.y));}
         let material=(ground.y>>4u)&15u;
-        if distance>0. && material!=7u && (view.forward.w<.5 || distance<.73*far) {
+        if flora_ground_blocks(distance,material,far) {
             far=min(far,distance+.004);
         }
     }
@@ -656,7 +796,7 @@ fn flora_fragment_color(input:FloraVertex, prior_distance:f32, prior_instance:u3
         let ground=lattice_read_hits[xy.y*view.size.x+xy.x];
         let distance=bitcast<f32>(ground.x);
         let material=(ground.y>>4u)&15u;
-        if distance>0. && material!=7u && (view.forward.w<.5 || distance<.73*far) {
+        if flora_ground_blocks(distance,material,far) {
             let ground_scale=length(screen_ray(xy));
             let ground_depth=projected_depth(distance/ground_scale,far);
             // Terrain draws after foliage. Preserve its equal-depth ties and
@@ -674,7 +814,7 @@ fn flora_fragment_color(input:FloraVertex, prior_distance:f32, prior_instance:u3
             if far<f32(u32(input.root.w)>>7u)*.0625 {discard;}
         }
         let material=(ground.y>>4u)&15u;
-        if distance>0. && material!=7u && (view.forward.w<.5 || distance<.73*far) {
+        if flora_ground_blocks(distance,material,far) {
             far=min(far,distance+.004);
             if far<f32(u32(input.root.w)>>7u)*.0625 {discard;}
         }
@@ -710,7 +850,7 @@ fn flora_color(root:vec4i,hit:FloraHit,ray:vec3f,scale:f32)->RollingFragment {
     if kind==20u || kind==23u || kind==25u {leaves=vec3f(.283,.226,.082);}
     if kind==21u || kind==12u || kind==28u {leaves=vec3f(.121,.233,.052);}
     if kind==22u {leaves=vec3f(.173,.251,.057);}
-    if kind==29u {leaves=vec3f(.079,.158,.042); bark=vec3f(.255,.216,.152);}
+    if kind==29u || kind==31u {leaves=vec3f(.079,.158,.042); bark=vec3f(.255,.216,.152);}
     if kind==30u {leaves=vec3f(.066,.107,.054); bark=vec3f(.221,.156,.098);}
     if rock {bark=select(vec3f(.26,.274,.255),vec3f(.36,.204,.118),kind==19u || kind==27u);}
     let palette=array<vec3f,3>(bark,leaves,vec3f(.52,.105,.038));
@@ -718,7 +858,7 @@ fn flora_color(root:vec4i,hit:FloraHit,ray:vec3f,scale:f32)->RollingFragment {
     let facing=dot(hit.normal,native_view.sun.xyz);
     let sun_visibility=woodland_sun_visibility(position+hit.normal*.20);
     let openness=select(.80,.95,hit.normal.y>.5);
-    var light=lattice_daylight(hit.normal,sun_visibility,openness);
+    var light=lattice_daylight(hit.normal,sun_visibility,openness)+torch_irradiance(position,hit.normal);
     if hit.material==2u && native_view.sun.w>.5 {
         let scattered=max(-facing,0.)*mix(.25,1.,sun_visibility);
         light+=vec3f(.12,.145,.047)*scattered*(1.-.72*native_view.sky.x);
@@ -728,14 +868,16 @@ fn flora_color(root:vec4i,hit:FloraHit,ray:vec3f,scale:f32)->RollingFragment {
     let cluster=hit.cell>>vec3u(3u);
     let hash=flora_hash(cluster.xz,u32(cluster.y)*0x9e3779b9u+seed);
     let grain=flora_hash(bark_cell,seed^0x2c915a27u);
-    let micro=flora_hash(hit.cell.xz,u32(hit.cell.y)*0x141fa329u+seed);
     let group=f32(select(hash,grain,hit.material==1u)&255u)/255.-.5;
-    let fine=f32(micro&255u)/255.-.5;
-    let center=(flora_eye_delta(hit.world)+.5)*.0625;
-    let footprint=select(0.,max(NEAR,dot(center,view.forward.xyz))*view.up.w,NATIVE_SHADING_FILTER);
+    let footprint=max(NEAR,hit.t/scale)*view.up.w;
     let cluster_detail=1.-smoothstep(.18,.75,footprint);
-    let cell_detail=1.-smoothstep(.038,.17,footprint);
-    let variation=1.+.34*group*cluster_detail+.13*fine*cell_detail;
+    let cell_detail=1.-smoothstep(.06,.17,footprint);
+    var variation=1.+.34*group*select(1.,cluster_detail,NATIVE_SHADING_FILTER);
+    if cell_detail>0. {
+        let micro=flora_hash(hit.cell.xz,u32(hit.cell.y)*0x141fa329u+seed);
+        let fine=f32(micro&255u)/255.-.5;
+        variation+=.13*fine*cell_detail;
+    }
     var albedo=palette[hit.material-1u];
     if kind==22u && hit.material==3u {
         let head=f32(hash&255u)/255.;

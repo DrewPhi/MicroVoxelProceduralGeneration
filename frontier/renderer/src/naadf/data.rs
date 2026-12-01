@@ -616,7 +616,9 @@ fn build_region_options(
         };
         profile.end(Stage::VegetationModels, phase);
         let phase = profile.start();
+        let mask = world.legacy_plant_mask(&record);
         for v in voxels {
+            if mask.is_some_and(|m| m.removes(v.cell)) { continue; }
             if let Some(a) = address(record.world_cell(v.cell), min, dims) {
                 let ty = pigment(&mut out.palette, &mut pigments, v.color, v.material)?;
                 if plant_priority {

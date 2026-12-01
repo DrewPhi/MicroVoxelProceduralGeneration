@@ -2549,6 +2549,107 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "actual Skyhawk crater, unsupported native slab and on-foot debris crossing"]
+    fn crash_crater_collapse_and_player_crossing() {
+        let (world, initial) = runway();
+        let load = |w: &World| {
+            let mut camera = initial;
+            camera.position.y += 21.;
+            camera.pitch = -0.74;
+            let mut plane = Aircraft::enter_as(w, &mut camera, ModelKind::Skyhawk);
+            plane.enable_damage();
+            plane.dynamics.velocity = camera.direction() * 70.;
+            for _ in 0..360 {
+                let live = plane.advance(&mut camera, w, FlightInput::default(), STEP);
+                if !live {
+                    plane.wreck(camera);
+                }
+                if !plane.damage.as_ref().unwrap().impacts.is_empty() {
+                    return plane.damage.take().unwrap();
+                }
+            }
+            panic!("airframe must contact runway");
+        };
+        let sample = load(&world);
+        let anchor = sample.impacts[0].contact.hit.cell;
+        crate::falling_body::crater_replay::collapse_and_walk(world, anchor, |w| {
+            let mut damage = load(w);
+            let mut crash = destruction::Scene::default();
+            crash.support_cuts = Some(Vec::new());
+            crash.receive(w, &mut damage);
+            crash.support_cuts.take().unwrap()
+        });
+    }
+
+    // CPU-only fixed-step replay, including secondary impacts and excavation.
+    #[test]
+    #[ignore = "release-mode crash benchmark"]
+    fn wreckage_replay_benchmark() {
+        use std::{collections::hash_map::DefaultHasher, hash::{Hash, Hasher}, time::Instant};
+        for kind in [ModelKind::Da62, ModelKind::Skyhawk, ModelKind::Scout] {
+            let (mut world, mut camera) = runway();
+            if std::env::var_os("FRONTIER_CRASH_GROUND").as_deref() == Some(std::ffi::OsStr::new("eroded")) {
+                use frontier_world::{FbmRecipe, FbmTerrain};
+                let terrain = FbmTerrain::new(1601932663, FbmParams {
+                    recipe: FbmRecipe::Eroded, ..Default::default()
+                }).unwrap().with_native_detail();
+                world = World::from_fbm_terrain(terrain).with_vegetation().with_module_flora(true);
+                let (x,z) = (37121.,39342.);
+                camera.position = DVec3::new(x,world.ground_height_m(x,z)+1.65,z);
+                camera.yaw = 0.96;
+            }
+            camera.position.y += 21.;
+            camera.pitch = -0.74;
+            let mut plane = Aircraft::enter_as(&world, &mut camera, kind);
+            plane.enable_damage();
+            plane.dynamics.velocity = camera.direction() * 70.;
+            let mut scene = destruction::Scene::default();
+            let mut live = true;
+            let mut flight = Vec::new();
+            let mut excavation = Vec::new();
+            let mut debris = Vec::new();
+            let mut timings = Vec::new();
+            let mut hash = DefaultHasher::new();
+            let mut impact_tick = None;
+            for tick in 0..240 {
+                let start = Instant::now();
+                if live {
+                    live = plane.advance(&mut camera, &world, FlightInput::default(), STEP);
+                    if !live { impact_tick = Some(tick); plane.wreck(camera); }
+                }
+                let breakup = Instant::now();
+                scene.receive(&mut world, plane.damage.as_mut().unwrap());
+                let physics = Instant::now();
+                scene.advance(&mut world, camera.position, STEP, |_| Vec3::ZERO);
+                flight.push((breakup-start).as_secs_f64()*1000.);
+                excavation.push((physics-breakup).as_secs_f64()*1000.);
+                debris.push(physics.elapsed().as_secs_f64()*1000.);
+                timings.push(start.elapsed().as_secs_f64()*1000.);
+                for b in &scene.bodies {
+                    b.pose.center.to_array().map(f64::to_bits).hash(&mut hash);
+                    b.pose.orientation.to_array().map(f32::to_bits).hash(&mut hash);
+                    b.velocity.to_array().map(f32::to_bits).hash(&mut hash);
+                    b.angular.to_array().map(f32::to_bits).hash(&mut hash);
+                    b.shape.mass.to_bits().hash(&mut hash);
+                }
+            }
+            for edit in world.terrain_edits() { edit.hash(&mut hash); }
+            assert!(!live && scene.removed_cells > 0 && !scene.bodies.is_empty());
+            let slow_tick = |v: &[f64]| v.iter().enumerate()
+                .max_by(|a,b| a.1.total_cmp(b.1)).map(|v| v.0);
+            eprintln!("{kind:?} first wreck tick {impact_tick:?}, slowest airframe {:?}, debris {:?}",
+                slow_tick(&flight), slow_tick(&debris));
+            let stats = |v: &mut [f64]| {
+                v.sort_by(f64::total_cmp);
+                [v.iter().sum::<f64>(), v[v.len()*95/100], v[v.len()*99/100], v[v.len()-1]]
+            };
+            eprintln!("{kind:?} [total,p95,p99,max] ms: all {:?} airframe {:?} terrain {:?} debris {:?}; {} bodies, {} excavated, fingerprint {:016x}",
+                stats(&mut timings), stats(&mut flight), stats(&mut excavation), stats(&mut debris),
+                scene.bodies.len(), scene.removed_cells, hash.finish());
+        }
+    }
+
+    #[test]
     fn keyboard_taps_hold_and_release_move_the_flight_controls_proportionally() {
         for kind in [ModelKind::Skyhawk, ModelKind::Da62] {
             let (world, mut camera) = runway();

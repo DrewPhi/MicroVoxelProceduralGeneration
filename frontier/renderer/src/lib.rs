@@ -23,6 +23,7 @@ mod derived_disk_cache;
 mod derived_disk_writeback;
 mod destruction;
 mod destruction_gpu;
+mod impact_support;
 mod development_resources;
 mod discrete_water_live;
 mod flight_audio;
@@ -46,8 +47,13 @@ mod lod_curve;
 pub mod mesh;
 mod mining;
 mod mining_gpu;
+mod falling_body;
 mod model_preview;
 mod moving_water_live;
+mod water_voxels;
+mod spillway;
+mod voxel_waves;
+mod water_voxel_gpu;
 mod naadf;
 mod native_fbm;
 mod native_stream;
@@ -314,6 +320,7 @@ struct Gpu {
     airframe: Option<aircraft_model::Model>,
     airframe_pose: Option<aircraft::Presentation>,
     fragments: Option<destruction_gpu::Display>,
+    airborne_water: Option<water_voxel_gpu::Display>,
     mining_display: Option<mining_gpu::Display>,
     weather_frame: Option<Arc<world_weather::Frame>>,
     weather_fraction: f32,
@@ -602,6 +609,7 @@ impl Gpu {
             airframe: None,
             airframe_pose: None,
             fragments: None,
+            airborne_water: None,
             mining_display: None,
             weather_frame: None,
             weather_fraction: 0.,
@@ -864,7 +872,9 @@ impl Gpu {
     }
 
     fn update_fragments(&mut self, bodies: &[destruction::Fragment], camera: Camera) {
-        if !bodies.is_empty()
+        // Compile the debris pipeline when the aircraft first appears so a
+        // driver's first-use compilation does not land on the impact frame.
+        if (!bodies.is_empty() || self.airframe_pose.is_some())
             && self
                 .fragments
                 .as_ref()
@@ -880,15 +890,32 @@ impl Gpu {
             display.update(&self.device, &self.queue, bodies, camera);
         }
     }
+    fn update_airborne_water(&mut self, cells: &[Cell], camera: Camera) {
+        self.update_water_geometry(cells, &[], camera);
+    }
+
+    fn update_water_geometry(&mut self, cells: &[Cell], runs: &[spillway::WaterRun], camera: Camera) {
+        if (!cells.is_empty() || !runs.is_empty()) && self.airborne_water.as_ref().is_none_or(|display| display.samples != self.sample_count) {
+            self.airborne_water = Some(water_voxel_gpu::Display::new(&self.device, self.scene_format, self.sample_count));
+        }
+        if let Some(display) = &mut self.airborne_water {
+            display.update(&self.device, &self.queue, cells, runs, camera);
+        }
+    }
+
     fn update_mining(&mut self, mining: Option<&mining::Mining>, camera: Camera, active: bool, now: Instant) {
         let Some(mining) = mining.filter(|mining| mining.has_models(active)) else {
-            self.mining_display = None;
+            // The compositor restores the cached standing-only depth after
+            // the last detached caster disappears from the scene.
+            if let Some(display)=&mut self.mining_display { display.clear(); }
             return;
         };
         if self.mining_display.as_ref().is_none_or(|display| display.samples != self.sample_count) {
-            self.mining_display = Some(mining_gpu::Display::new(&self.device, self.scene_format, self.sample_count));
+            let receiver = self.rolling.as_ref().map(|rolling| &rolling.woodland_shadow().receiver);
+            self.mining_display = Some(mining_gpu::Display::new(&self.device, self.scene_format, self.sample_count, receiver));
         }
-        self.mining_display.as_mut().unwrap().update(&self.device, &self.queue, mining, camera, active, now);
+        let receiver = self.rolling.as_ref().map(|rolling| &rolling.woodland_shadow().receiver);
+        self.mining_display.as_mut().unwrap().update(&self.device, &self.queue, mining, camera, active, now, receiver);
     }
 
     fn draw(
@@ -968,8 +995,7 @@ impl Gpu {
             }
         }
         if let Some(mining) = &self.mining_display {
-            let sun = self.visual_settings.as_ref().map_or(Vec3::Y, |s| s.light_direction());
-            mining.prepare(&self.queue, *camera, width as f32 / height as f32, sun);
+            mining.prepare(&self.queue, *camera, width as f32 / height as f32, self.visual_settings.as_ref());
         }
         if let Some(fragments) = &self.fragments {
             let sun = self
@@ -977,6 +1003,10 @@ impl Gpu {
                 .as_ref()
                 .map_or(Vec3::Y, |s| s.light_direction());
             fragments.prepare(&self.queue, *camera, width as f32 / height as f32, sun);
+        }
+        if let Some(water) = &self.airborne_water {
+            let sun = self.visual_settings.as_ref().map_or(Vec3::Y, |settings| settings.light_direction());
+            water.prepare(&self.queue, *camera, width as f32 / height as f32, sun);
         }
         self.queue.write_buffer(
             &self.uniform,
@@ -1172,6 +1202,11 @@ impl Gpu {
                 naadf_bounds,
                 settings,
                 self.water_time.get(),
+                self.weather_frame.as_ref().map_or(glam::Vec2::new(2.7, 1.2), |frame| {
+                    let position = DVec3::new(camera.position.x, f64::from(self.medium_ground_height) + 2., camera.position.z);
+                    let wind = frame.previous.sample(position).wind.lerp(frame.current.sample(position).wind, self.weather_fraction);
+                    glam::Vec2::new(wind.x, wind.z)
+                }),
                 self.camera_submerged.get(),
                 self.rolling_probe_depth.get().is_some(),
                 self.vegetation_stats.tree_radius_m,
@@ -1181,7 +1216,7 @@ impl Gpu {
                     timing.shadow_start(encoder);
                 }
                 rolling.encode_module_flora_shadows(
-                    encoder, &self.queue, *camera, f64::from(self.medium_ground_height), settings,
+                    encoder, &self.queue, *camera, f64::from(self.medium_ground_height), settings, self.mining_display.as_ref(),
                 );
                 if let Some(timing) = &plant_timings {
                     timing.shadow_end(encoder);
@@ -1371,6 +1406,9 @@ impl Gpu {
             if let Some(fragments) = &self.fragments {
                 fragments.draw(&mut pass);
             }
+            if let Some(water) = &self.airborne_water {
+                water.draw(&mut pass);
+            }
             if let Some(model) = self
                 .airframe
                 .as_ref()
@@ -1479,7 +1517,7 @@ impl Gpu {
 
     fn observe_water_camera(&self, camera: &Camera, world: &World, elapsed: f32) {
         self.camera_submerged
-            .set(world.material(Cell::from_meters(camera.position.to_array())) == Material::Water);
+            .set(world.contains_water(Cell::from_meters(camera.position.to_array())));
         self.water_time.set(elapsed);
     }
 
@@ -1515,7 +1553,9 @@ impl Gpu {
         height: u32,
         diagnostics: bool,
     ) -> Result<()> {
-        self.observe_water_camera(camera, world, 0.);
+        // F12 must capture the wave phase on screen. Standalone stills start at zero.
+        let elapsed = self.water_time.get();
+        self.observe_water_camera(camera, world, elapsed);
         self.prepare_ground_light(world, *camera);
         let texture = self.texture(width, height, false);
         let depth = self.texture(width, height, true);
@@ -1563,7 +1603,7 @@ impl Gpu {
                 self.adaptive.as_ref(),
                 None,
                 self.camera_submerged.get(),
-                0.,
+                elapsed,
             );
             atmosphere.set_world_weather(
                 &self.queue,
@@ -1580,7 +1620,7 @@ impl Gpu {
                 Vec3::ZERO,
                 camera.position,
                 settings,
-                0.,
+                elapsed,
                 if self.rolling.is_some() {
                     camera.far
                 } else {
@@ -1981,6 +2021,7 @@ struct PendingEdit {
     )>,
     started: Instant,
     staged_world: Option<World>,
+    detached: Vec<frontier_world::tree_felling::DetachedVoxelBody>,
 }
 impl PendingEdit {
     fn start_volume(snapshot: World) -> Self {
@@ -1998,6 +2039,7 @@ impl PendingEdit {
             receiver,
             started,
             staged_world,
+            detached: Vec::new(),
         }
     }
     #[cfg(test)]
@@ -2031,6 +2073,7 @@ impl PendingEdit {
             receiver,
             started,
             staged_world,
+            detached: Vec::new(),
         }
     }
 }
@@ -2093,6 +2136,7 @@ struct Viewer {
     mining: Option<mining::Mining>,
     queued_player_action: Option<(frontier_world::edit::EditTransaction, Instant, Camera)>,
     visual_settings: settings::VisualSettings,
+    torch_check_revision: Option<u64>,
     settings_ui: Option<settings_ui::SettingsUi>,
     atmosphere: Option<atmosphere::Atmosphere>,
     visual_menu_enabled: bool,
@@ -2414,6 +2458,12 @@ impl Viewer {
             }
         }
     }
+    fn receive_structural_bodies(&mut self, bodies: Vec<frontier_world::tree_felling::DetachedVoxelBody>) {
+        if !bodies.is_empty() {
+            self.mining.get_or_insert_with(Default::default)
+                .ingest_detached(bodies, Vec3::ZERO, self.world.seed());
+        }
+    }
     fn player_mouse(&mut self, button: MouseButton, state: ElementState) {
         if self.queued_player_action.is_some() {
             self.player_edit.message = "Action waiting for water step".into();
@@ -2451,7 +2501,8 @@ impl Viewer {
             match live.apply_player_transaction(&mut self.world, &transaction, |c| {
                 native.is_some_and(|n| n.owns_native_edit_cell(c))
             }) {
-                Ok(()) => {
+                Ok(bodies) => {
+                    self.receive_structural_bodies(bodies);
                     self.player_edit.message = format!("Committed action {}", transaction.sequence)
                 }
                 Err("Water step pending; retry edit") => {
@@ -2499,7 +2550,8 @@ impl Viewer {
         match live.apply_player_transaction(&mut self.world, &transaction, |c| {
             native.is_some_and(|n| n.owns_native_edit_cell(c))
         }) {
-            Ok(()) => {
+            Ok(bodies) => {
+                self.receive_structural_bodies(bodies);
                 self.player_edit.message =
                     format!("Committed queued action {}", transaction.sequence)
             }
@@ -2542,6 +2594,8 @@ impl Viewer {
                             Material::Air
                         },
                     );
+                    self.mining.get_or_insert_with(Default::default).support.request(
+                        &self.world, vec![cell], Vec3::ZERO);
                 }
             }
             return;
@@ -2559,7 +2613,7 @@ impl Viewer {
             return;
         };
         if let Some(live) = &mut self.live_water {
-            live.edit(
+            let bodies = live.edit_with_support(
                 &mut self.world,
                 cell,
                 if place {
@@ -2568,6 +2622,7 @@ impl Viewer {
                     Material::Air
                 },
             );
+            self.receive_structural_bodies(bodies);
             return;
         }
         let mut snapshot = self.world.clone();
@@ -2579,11 +2634,13 @@ impl Viewer {
                 Material::Air
             },
         );
+        let bodies = snapshot.detach_unsupported_voxels(&[cell]);
         self.queue_edit(
             snapshot,
             if place { "place" } else { "remove" },
             Instant::now(),
         );
+        self.pending_edit.as_mut().unwrap().detached = bodies;
     }
     fn queue_edit(&mut self, snapshot: World, label: &str, input: Instant) {
         let revision = snapshot.revision();
@@ -2681,6 +2738,8 @@ impl Viewer {
                         build_time.as_secs_f64(),
                         pending.started.elapsed().as_secs_f64()
                     );
+                    let bodies = std::mem::take(&mut self.pending_edit.as_mut().unwrap().detached);
+                    self.receive_structural_bodies(bodies);
                 } else {
                     eprintln!("discarded obsolete edit mesh revision {}", revision);
                 }
@@ -2740,7 +2799,8 @@ impl Viewer {
     }
 
     fn can_mine(&self) -> bool {
-        self.grabbed && self.aircraft.is_none() && self.pending_teleport.is_none()
+        self.grabbed && self.mining.as_ref().is_some_and(|m| m.accepts_input)
+            && self.aircraft.is_none() && self.pending_teleport.is_none()
             && self.settings_ui.as_ref().is_none_or(|ui| !ui.owns_cursor())
     }
 
@@ -2821,7 +2881,7 @@ impl Viewer {
         if measure_interval {
             self.stats.record(interval.as_secs_f64() * 1000.);
         }
-        let dt = interval.as_secs_f32().min(0.1);
+        let dt = if self.benchmark_flight { self.route_step as f32 } else { interval.as_secs_f32().min(0.1) };
         self.last_frame = now;
         if self.player_edit.enabled {
             self.retry_queued_player_action();
@@ -2902,7 +2962,6 @@ impl Viewer {
                     brake: self.keys.contains(&KeyCode::Space),
                     keyboard: true,
                 };
-                let dt = if self.benchmark_flight { self.route_step as f32 } else { dt };
                 let flying = if let Some(frame) = &weather_frame {
                     let position = plane.exterior_pose().unwrap_or(self.camera).position;
                     let density = frame.density_ratio(position, weather_fraction);
@@ -3006,9 +3065,14 @@ impl Viewer {
                     });
                     let dive = self.keys.contains(&KeyCode::ControlLeft)
                         || self.keys.contains(&KeyCode::ControlRight);
-                    self.walking.water_input(stage, dive);
+                    let wet_stage=self.play_water.as_ref().and_then(|water| {
+                        water.voxels.surface_at(before, before.y - walking::EYE_HEIGHT)
+                            .or_else(|| water.motion.stage(before, stage))
+                    });
+                    self.walking.water_input(wet_stage, dive, play_water::surface_flow(&self.world, before, stage).velocity_mps);
                     let horizontal =
                         Vec3::new(movement.x, 0., movement.z).normalize_or_zero() * speed.min(6.);
+                    let mining = self.mining.as_ref();
                     let collider = self
                         .parked_aircraft
                         .as_ref()
@@ -3036,6 +3100,9 @@ impl Viewer {
                                     if aircraft::parked_solid(kind, local) {
                                         return frontier_world::Material::Stone;
                                     }
+                                }
+                                if let Some(material) = mining.and_then(|m|m.settled_material(cell)) {
+                                    return material;
                                 }
                                 self.world.blocking_material(cell)
                             },
@@ -3071,6 +3138,10 @@ impl Viewer {
                     frame.interpolate_wind(p, weather_fraction)
                 })
             });
+        if let Some(cuts) = self.destruction.support_cuts.as_mut().filter(|c| !c.is_empty()) {
+            self.mining.get_or_insert_with(Default::default).support.request(
+                &self.world, std::mem::take(cuts), Vec3::ZERO);
+        }
         let pose = self.route.pose_at(
             if !self.adaptive_route_started {
                 0.
@@ -3111,14 +3182,20 @@ impl Viewer {
                 let stage = self.play_water.as_ref().and_then(|_| {
                     play_water::surface(&self.world, before, before.y - walking::EYE_HEIGHT)
                 });
-                self.walking.water_input(stage, false);
-                self.camera.position = DVec3::from_array(self.walking.advance_presented(
-                    &self.world,
+                let wet_stage=self.play_water.as_ref().and_then(|water| {
+                    water.voxels.surface_at(before, before.y - walking::EYE_HEIGHT)
+                        .or_else(|| water.motion.stage(before, stage))
+                });
+                self.walking.water_input(wet_stage, false, play_water::surface_flow(&self.world, before, stage).velocity_mps);
+                let mining = self.mining.as_ref();
+                self.camera.position = DVec3::from_array(self.walking.advance_presented_sampled(
                     self.camera.position.to_array(),
                     velocity,
                     false,
                     dt as f64,
                     self.visual_settings.step_smoothing,
+                    |cell| mining.and_then(|m|m.settled_material(cell))
+                        .unwrap_or_else(||self.world.blocking_material(cell)),
                 ));
                 if let Some(water) = &mut self.play_water {
                     let after = self.walking.physical_eye()
@@ -3156,6 +3233,8 @@ impl Viewer {
             } else {
                 live.wait_for_render();
             }
+            let bodies = live.take_released_bodies();
+            self.receive_structural_bodies(bodies);
         }
         if !self.benchmark_input_lock {
             let jolt = self
@@ -3193,10 +3272,23 @@ impl Viewer {
         }
         if let Some(water) = &mut self.play_water {
             let impacts = self.destruction.falling_fragments()
-                .chain(self.mining.iter().flat_map(mining::Mining::water_impacts));
+                .chain(self.mining.iter().flat_map(|m|m.water_impacts(dt)));
             water.impacts(&self.world, self.camera.position, impacts);
             water.flow(&mut self.world, self.camera.position, dt);
+            water.waves.apply_edits(&self.world);
             water.waves.advance(dt);
+            if play_water::physical_surface(&self.world) {
+                let eye=self.camera.position;
+                let wind=weather_frame.as_ref().map_or(Vec3::new(2.7,0.,1.2),
+                    |frame|frame.interpolate_wind(eye,weather_fraction));
+                water.motion.observe(&self.world);
+                water.motion.ambient(&self.world,eye,self.camera.direction().as_dvec3(),[wind.x,wind.z],dt);
+                water.motion.advance(dt);
+            }
+            let native = self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref())
+                .is_some_and(|rolling| rolling.lattice.is_some());
+            water.voxels.advance_with_columns(&self.world, self.camera.position, dt, &water.motion, native);
+            water.voxels.apply_landings(&self.world, &mut water.motion, self.camera.position, dt);
         }
         let terrain_started = Instant::now();
         self.poll_terrain();
@@ -3206,6 +3298,14 @@ impl Viewer {
         if let Some(gpu) = &mut self.gpu {
             if let Some(native) = gpu.rolling.as_ref().and_then(|rolling| rolling.lattice.as_ref()) {
                 native.update_waves(&gpu.queue, self.play_water.as_ref().map(|water| &water.waves));
+                native.update_voxel_water(&gpu.queue, self.play_water.as_ref().and_then(|water|water.motion.frame()));
+                native.update_flow_water(&gpu.queue, self.play_water.as_ref().map(|water| &water.voxels));
+            }
+            if self.torch_check_revision != Some(self.world.revision()) {
+                for slot in &mut self.visual_settings.torches {
+                    if slot.is_some_and(|torch| !torch.intact(&self.world)) { *slot = None; }
+                }
+                self.torch_check_revision = Some(self.world.revision());
             }
             gpu.visual_settings = Some(self.visual_settings.clone());
             gpu.set_aircraft_pose(
@@ -3215,6 +3315,12 @@ impl Viewer {
                 self.camera,
             );
             gpu.update_fragments(&self.destruction.bodies, display_camera);
+            if let Some(water) = &self.play_water {
+                gpu.update_water_geometry(water.voxels.cells(), water.voxels.runs(), display_camera);
+            } else {
+                gpu.update_airborne_water(&[], display_camera);
+            }
+
             gpu.update_mining(self.mining.as_ref(), display_camera, mining_active, now);
             gpu.weather_fraction = weather_fraction;
             gpu.weather_frame = weather_frame;
@@ -3527,6 +3633,11 @@ impl Viewer {
             &self.world,
             self.visual_started.elapsed().as_secs_f32(),
         );
+        if let Some(water)=&self.play_water {
+            let cell=Cell::from_meters(display.position.to_array());
+            gpu.camera_submerged.set(water.voxels.contains(cell) || water.motion.is_water(&self.world,cell));
+        }
+
         gpu.prepare_ground_light(&self.world, display);
         let target = frame.texture.create_view(&Default::default());
         let multisample_view = self
@@ -3939,7 +4050,7 @@ impl ApplicationHandler for Viewer {
                 {
                     if self.player_edit.enabled {
                         self.player_mouse(button, state);
-                    } else if button == MouseButton::Left && self.mining.is_some() {
+                    } else if button == MouseButton::Left && self.mining.as_ref().is_some_and(|m| m.accepts_input) {
                         if self.can_mine() {
                             let mining = self.mining.as_mut().unwrap();
                             let now = Instant::now();
@@ -3976,6 +4087,16 @@ impl ApplicationHandler for Viewer {
                             };
                             if let (Some(slot), Some(live)) = (slot, &mut self.live_water) {
                                 live.inventory_mut().select_slot(slot);
+                            }
+                        }
+                        if key == KeyCode::KeyB && !event.repeat && self.can_mine()
+                            && self.visual_settings.native_lattice {
+                            let changed = settings::PlacedTorch::toggle(&mut self.visual_settings.torches,
+                                &mut self.world, self.camera.position.to_array(),
+                                self.camera.direction().as_dvec3().to_array());
+                            if !changed.is_empty() {
+                                self.mining.get_or_insert_with(Default::default).support.request(
+                                    &self.world, changed, Vec3::ZERO);
                             }
                         }
                         if key == KeyCode::KeyG
@@ -4278,7 +4399,12 @@ pub fn run() -> Result<()> {
     let graded_source = if visual_settings.native_lattice || (rolling_terrain && flight_parked) {
         let terrain = frontier_world::FbmTerrain::new(seed, params)?;
         let terrain = if visual_settings.native_detail {
-            terrain.with_native_detail()
+            let terrain = terrain.with_native_detail();
+            if live_water_enabled {
+                terrain
+            } else {
+                terrain.with_physical_waterfalls()
+            }
         } else if visual_settings.native_lattice {
             terrain.with_native_lattice()
         } else {
@@ -5077,6 +5203,14 @@ pub fn run() -> Result<()> {
     let now = Instant::now();
     let adaptive_route_started =
         adaptive_view.is_none() && !(rolling_terrain && adaptive_wait_quality);
+    let mut mining = mining_enabled.then(|| mining::Mining::new(red_pickaxe));
+    if let Some(live) = &mut live_water {
+        let saved = live.saved_bodies();
+        if !saved.is_empty() {
+            for body in &mut *saved { body.restored(&world); }
+            mining.get_or_insert_with(Default::default).detached.append(saved);
+        }
+    }
     let mut viewer = Viewer {
         rolling_terrain,
         aircraft,
@@ -5087,14 +5221,15 @@ pub fn run() -> Result<()> {
         world_weather,
         weather_clock,
         flight_audio: Default::default(),
-        destruction: Default::default(),
+        destruction: destruction::Scene::interactive(),
         live_water,
         play_water: (rolling_terrain && visual_settings.native_lattice && !live_water_enabled)
             .then(play_water::Interactions::default),
         player_edit: player_edit::PlayerEdit::new(player_edit_enabled, hand),
-        mining: mining_enabled.then(|| mining::Mining::new(red_pickaxe)),
+        mining,
         queued_player_action: None,
         visual_settings,
+        torch_check_revision: None,
         settings_ui: None,
         atmosphere: None,
         visual_menu_enabled,
@@ -5215,7 +5350,19 @@ pub fn run() -> Result<()> {
     };
     EventLoop::new()?.run_app(&mut viewer)?;
     if let Some(live) = &mut viewer.live_water {
-        live.save(&mut viewer.world)?;
+        let loose = live.take_released_bodies();
+        if !loose.is_empty() {
+            viewer.mining.get_or_insert_with(Default::default).ingest_detached(loose,Vec3::ZERO,viewer.world.seed());
+        }
+        if let Some(mining)=&mut viewer.mining {
+            mining.finish_pending(&mut viewer.world)?;
+            std::mem::swap(live.saved_bodies(), &mut mining.detached);
+        }
+        let saved = live.save(&mut viewer.world);
+        if let Some(mining)=&mut viewer.mining {
+            std::mem::swap(live.saved_bodies(), &mut mining.detached);
+        }
+        saved?;
     }
     let route_elapsed_seconds = if viewer.adaptive_route_started {
         viewer.route_started.elapsed().as_secs_f64()
@@ -5336,6 +5483,12 @@ pub fn run() -> Result<()> {
         if let Some(gpu) = &viewer.gpu {
             json.pop();
             json.push_str(&format!(",{}}}", gpu.vegetation_json()));
+            if let Some(report) = gpu.rolling.as_ref().and_then(|r| r.lattice.as_ref())
+                .and_then(|l| l.flora.as_ref()).and_then(|flora| flora.bin_report(&gpu.device, &gpu.queue))
+            {
+                json.pop();
+                json.push_str(&format!(",{report}}}"));
+            }
         }
         if scene == "hybrid" || scene == "hybrid-topology" {
             json.pop();
@@ -5500,7 +5653,7 @@ pub fn run() -> Result<()> {
         json.push_str(&format!(",\"gpu_full_render\":{{\"supported\":{},\"samples\":{},\"p50_ms\":{},\"p95_ms\":{},\"p99_ms\":{},\"scope\":\"GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps\"}}}}",
             full.is_some(),full.as_ref().map_or(0,|s|s.sample_count),number(full.as_ref().and_then(|s|s.p50_ms)),number(full.as_ref().and_then(|s|s.p95_ms)),number(full.as_ref().and_then(|s|s.p99_ms))));
         if let Some(probe) = viewer.gpu_probe.as_ref().filter(|p| p.vegetation_supported) {
-            for (name, stage) in ["beam", "trace", "repair", "placement"].iter().zip(&probe.native_stages) {
+            for (name, stage) in ["beam", "trace", "repair", "placement", "placement_depth", "placement_sites", "placement_tiles"].iter().zip(&probe.native_stages) {
                 let stats = stage.summary();
                 json.pop();
                 json.push_str(&format!(",\"native_{name}_gpu\":{{\"samples\":{},\"p50_ms\":{},\"p95_ms\":{}}}}}", stats.sample_count,number(stats.p50_ms),number(stats.p95_ms)));
@@ -5537,6 +5690,16 @@ pub fn run() -> Result<()> {
             json.push_str(&format!(",\"live_water\":{}}}", live.diagnostics_json()));
         }
         json.pop();
+        if let Some(water) = &viewer.play_water {
+            let [supplied, airborne, returned] = water.voxels.counts();
+            let active=water.motion.frame().map_or(0,|(_,_,cells)|cells.iter().filter(|&&v|v!=0).count());
+            let transfers=water.motion.transfers;
+            let cpu=water.motion.cpu_ms;
+            json.push_str(&format!(",\"voxel_ripples\":{{\"transfers\":{transfers},\"active_columns\":{active},\"physics_total_ms\":{cpu:.3}}}"));
+            json.push_str(&format!(",\"airborne_water\":{{\"supplied_voxels\":{supplied},\"airborne_voxels\":{airborne},\"returned_voxels\":{returned}}}"));
+            let [inflow, upper, film, pool, exported, landed, backwater, imported] = water.voxels.spillway_counts();
+            json.push_str(&format!(",\"spillway_water\":{{\"inflow\":{inflow},\"upstream_storage\":{upper},\"film_voxels\":{film},\"pool_storage\":{pool},\"exported\":{exported},\"pool_received\":{landed},\"initial_backwater\":{backwater},\"pool_imported\":{imported}}}"));
+        }
         json.push_str(&format!(",\"topology_owner\":{{\"enabled\":{},\"world_revision\":{},\"exact_at_all_distances\":{},\"full_G3_passed\":false}}}}",viewer.world.topology_base_cells().is_some(),viewer.world.revision(),viewer.world.topology_base_cells().is_some()));
         if let Some(probe) = viewer.gpu.as_ref().and_then(|g| g.surface_probe.as_ref()) {
             let stats = probe.stats();
@@ -5580,11 +5743,17 @@ pub fn run() -> Result<()> {
             json.pop();
             json.push_str(&format!(",\"mining\":{{\"impacts\":{},\"detached_voxels\":{}}}}}", mining.impacts, mining.mined));
         }
+        if viewer.visual_settings.native_lattice {
+            let heads: Vec<_> = viewer.visual_settings.torches.iter().flatten()
+                .map(|t| [t.head.x,t.head.y,t.head.z]).collect();
+            json.pop();
+            json.push_str(&format!(",\"torch_cells\":{heads:?}}}"));
+        }
         if let Some(water) = &viewer.play_water {
             json.pop();
             json.push_str(&format!(
                 ",\"water_interactions\":{{\"wave_steps\":{},\"contacts\":{},\"flow_transfers\":{},\"wet_fraction\":{}}}}}",
-                water.waves.frame(), water.waves.contacts(), water.flow_transfers,
+                water.waves.frame(), water.waves.contacts()+water.motion.contacts, water.flow_transfers,
                 viewer.walking.wet_fraction(),
             ));
         }

@@ -4,6 +4,10 @@ struct View {
     right: vec4<f32>,
     up: vec4<f32>,
     light: vec4<f32>,
+    sky: vec4<f32>,
+    terrain_sun: vec4<f32>,
+    eye_high: vec4f,
+    eye_low: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -18,28 +22,43 @@ struct Vertex {
 
 @vertex
 fn vertex(@builtin(vertex_index) index: u32, @builtin(instance_index) i: u32) -> Vertex {
-    let grid = grids[i];
+    let grid = posed_grid(grids[i],view.eye_high.xyz,view.eye_low.xyz);
     let base = vec3<f32>(grid.minimum.xyz) - 0.5;
     let q = grid.inverse_rotation;
     let rotation = vec4(-q.xyz, q.w);
     var lo = vec2(1.0);
     var hi = vec2(-1.0);
-    var near_clip = false;
+    var clips: array<vec4<f32>, 8>;
+    var in_front = 0u;
     for (var c = 0u; c < 8u; c++) {
         let corner = vec3<f32>(vec3(c & 1u, (c >> 1u) & 1u, c >> 2u));
         let local = (base + corner * vec3<f32>(grid.size_offset.xyz)) * grid.origin.w;
         let clip = view.clip * vec4(grid.origin.xyz + rotate(rotation, local), 1.0);
-        if clip.w < 0.025 {
-            near_clip = true;
-        } else {
+        clips[c] = clip;
+        if clip.w >= 0.025 {
+            in_front++;
             let p = clamp(clip.xy / clip.w, vec2(-1.0), vec2(1.0));
             lo = min(lo, p);
             hi = max(hi, p);
         }
     }
-    if near_clip {
-        lo = vec2(-1.0);
-        hi = vec2(1.0);
+    if in_front == 0u {
+        return Vertex(vec4(0.0, 0.0, -1.0, 1.0), vec2(0.0), i);
+    }
+    if in_front < 8u {
+        // Only the clipped box's twelve edges can add a projected extremum.
+        for (var c = 0u; c < 8u; c++) {
+            for (var bit = 1u; bit <= 4u; bit <<= 1u) {
+                if (c & bit) != 0u { continue; }
+                let a = clips[c];
+                let b = clips[c | bit];
+                if (a.w >= 0.025) == (b.w >= 0.025) { continue; }
+                let p = clamp(mix(a.xy, b.xy, (0.025 - a.w) / (b.w - a.w)) / 0.025,
+                    vec2(-1.0), vec2(1.0));
+                lo = min(lo, p);
+                hi = max(hi, p);
+            }
+        }
     }
     let uv = array<vec2<f32>, 6>(vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
          vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0))[index];
@@ -55,7 +74,7 @@ struct Fragment {
 @fragment
 fn fragment(input: Vertex) -> Fragment {
     let ray = normalize(view.forward.xyz + input.ndc.x * view.right.xyz + input.ndc.y * view.up.xyz);
-    let hit = intersect_grid(grids[input.grid], vec3(0.0), ray, 65000.0);
+    let hit = intersect_grid(posed_grid(grids[input.grid],view.eye_high.xyz,view.eye_low.xyz), vec3(0.0), ray, 65000.0);
     if hit.color == 0u {
         discard;
     }
@@ -65,6 +84,21 @@ fn fragment(input: Vertex) -> Fragment {
     }
     let srgb = vec3<f32>(vec3(hit.color & 255u, (hit.color >> 8u) & 255u, (hit.color >> 16u) & 255u)) / 255.0;
     let rgb = select(pow((srgb + 0.055) / 1.055, vec3(2.4)), srgb / 12.92, srgb < vec3(0.04045));
+    let material = hit.color >> 24u;
+    if material != 255u {
+        let sun = view.terrain_sun.xyz;
+        let facing = dot(hit.normal, sun);
+        let visibility=woodland_sun_visibility(ray*hit.distance+hit.normal*.20);
+        var light = mix(vec3f(.12,.105,.085),vec3f(.28,.33,.40),.5+.5*hit.normal.y)
+            + vec3f(.78,.70,.58)*max(facing,0.)*visibility;
+        if view.sky.w > .5 {
+            light = native_outdoor_light(hit.normal, sun, view.sky.x, visibility, select(.80,.95,hit.normal.y>.5), view.sky.yz);
+            if material == 5u {
+                light += vec3f(.12,.145,.047)*max(-facing,0.)*mix(.25,1.,visibility)*(1.-.72*view.sky.x);
+            }
+        }
+        return Fragment(clip.z / clip.w, vec4(rgb * light, 1.0));
+    }
     let light = 0.52 + 0.38 * max(0.0, dot(hit.normal, view.light.xyz)) + 0.10 * max(0.0, hit.normal.y);
     return Fragment(clip.z / clip.w, vec4(rgb * light, 1.0));
 }

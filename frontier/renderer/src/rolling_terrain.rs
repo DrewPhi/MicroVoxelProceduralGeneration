@@ -34,6 +34,10 @@ pub(crate) const DEFAULT_NAADF_RADIUS: u32 = 128;
 pub(crate) const MAX_NAADF_RADIUS: u32 = 512;
 // Both outer caches cover this radius even immediately before a recenter.
 pub(crate) const MAX_FAR: f32 = 9000.;
+#[cfg(test)]
+#[path = "water_ray_replay.rs"]
+mod water_ray_replay;
+
 const SOURCE: &str = concat!(include_str!("bin/cached_heightfield.wgsl"),
     include_str!("outdoor_sun.wgsl"),
     "\nconst NAADF_GROUP:u32=0u; const NAADF_BASE:u32=46u;\n",
@@ -74,6 +78,9 @@ struct NativeView {
     world_eye: [f32; 4],
     palette: [[f32; 4]; Material::ALL.len()],
     tints: [f32; 4],
+    torches: [[f32; 4]; 8],
+    local_light_gain: [f32; 4],
+    water_wind: [f32; 4],
 }
 use crate::lod_curve::{LodCurve, TERRAIN_DISTANCES};
 
@@ -631,6 +638,10 @@ pub(crate) struct RollingTerrain {
     horizon_sampler: wgpu::Sampler,
     pub foreground: Option<ForegroundDepth>,
     landscapes: bool,
+    water_reflections: bool,
+    water_transmission: bool,
+    water_intervals: bool,
+    water_wave_packets: bool,
     pipeline: wgpu::RenderPipeline,
     cached_shading: Option<wgpu::RenderPipeline>,
     source: [u32; 4],
@@ -796,11 +807,20 @@ impl RollingTerrain {
             bind_group_layouts: &groups,
             push_constant_ranges: &[],
         });
-        let lattice_constants = if use_lattice {
+        let water_wave_packets = crate::woodland_volume::render_option("FRONTIER_WATER_WAVE_PACKETS", use_lattice);
+        let water_intervals = crate::woodland_volume::render_option("FRONTIER_WATER_INTERVALS", use_lattice);
+        let water_transmission = crate::woodland_volume::render_option("FRONTIER_WATER_TRANSMISSION", false);
+        let mut lattice_constants = if use_lattice {
             lattice_config.shader_constants()
         } else {
             HashMap::new()
         };
+        if crate::woodland_volume::render_option("FRONTIER_WATER_SPECIALIZE", use_lattice) {
+            let flags = i32::from(water_transmission) | (i32::from(water_intervals) << 1)
+                | (i32::from(water_wave_packets) << 2)
+                | (i32::from(use_lattice && crate::voxel_waves::enabled()) << 3);
+            lattice_constants.insert("WATER_FIXED_FLAGS".to_owned(), f64::from(flags));
+        }
         let make_pipeline = |cached: bool| {
             let mut lattice_constants = lattice_constants.clone();
             if cached {
@@ -1088,6 +1108,12 @@ impl RollingTerrain {
             horizon_sampler,
             foreground,
             landscapes,
+            water_wave_packets,
+            water_intervals,
+            water_transmission,
+            water_reflections: gpu.scene_format == wgpu::TextureFormat::Rgba16Float
+                && settings.msaa == 1
+                && crate::atmosphere::water_reflections(),
             pipeline,
             cached_shading,
             source: [world.seed() as u32, (world.seed() >> 32) as u32, 0, 0],
@@ -1408,6 +1434,7 @@ impl RollingTerrain {
         owner: Option<[[f64; 3]; 2]>,
         settings: &VisualSettings,
         water_time: f32,
+        surface_wind: glam::Vec2,
         submerged: bool,
         ownership_probe: bool,
         tree_radius: f64,
@@ -1474,6 +1501,24 @@ impl RollingTerrain {
         let sun = settings.terrain_light_direction();
         let size = voxel_size();
         let eye_y = camera.position.y - self.exact.datum as f64 * size;
+        let mut torches = [[0.; 4]; 8];
+        let mut count = 0;
+        for torch in settings.torches.iter().flatten() {
+            let relative = glam::DVec3::from_array(torch.head.center_m()) - camera.position;
+            if relative.length() <= f64::from(camera.far) + 8. {
+                torches[count] = relative.as_vec3().extend(8.).to_array();
+                count += 1;
+            }
+        }
+        // The atmosphere scales daylight with the solar cycle after opaque
+        // shading. Remove that factor from independent light sources before
+        // compositing. The lights still see extinction, exposure and occlusion.
+        let local_light_gain = settings.celestial.filter(|_| settings.atmosphere)
+            .map_or(glam::Vec3::ONE, |light| {
+                let dark = glam::Vec3::new(0.045,0.072,0.125) * (1. + light.moonlight*1.22)
+                    + glam::Vec3::splat(light.twilight*0.13);
+                dark.lerp(glam::Vec3::ONE, light.daylight).recip()
+            });
         let native = NativeView {
             grid: [
                 (self.exact.base[0] as f64 * size) as f32,
@@ -1507,7 +1552,11 @@ impl RollingTerrain {
                     ) << 1)
                     | (u32::from(settings.terrain_gray) << 2)
                     | (u32::from(self.lattice.is_some()) << 3)
-                    | (u32::from(settings.native_detail && self.lattice.is_some()) << 4),
+                    | (u32::from(settings.native_detail && self.lattice.is_some()) << 4)
+                    | (u32::from(self.water_reflections && settings.atmosphere && !settings.visibility_benchmark) << 5)
+                    | (u32::from(self.water_transmission) << 6)
+                    | (u32::from(self.water_intervals) << 7)
+                    | (u32::from(self.lattice.is_some() && crate::voxel_waves::enabled()) << 8),
             ],
             horizon_grid: self.terrain_horizon_grid(),
             world_eye: camera
@@ -1529,7 +1578,13 @@ impl RollingTerrain {
                 Material::Ice,
             ]
             .map(|m| Vec3::from_array(m.color()).extend(1.).to_array()),
-            tints: [settings.light_tints.sunlight, settings.light_tints.shadow, 0., 0.],
+            tints: [settings.light_tints.sunlight, settings.light_tints.shadow, count as f32, 0.],
+            torches,
+            local_light_gain: local_light_gain.extend(0.).to_array(),
+            water_wind: {
+                let direction = surface_wind.normalize_or_zero();
+                [direction.x, direction.y, (surface_wind.length() / 12.).min(1.5), f32::from(self.water_wave_packets)]
+            },
         };
         queue.write_buffer(&self.native_view, 0, bytemuck::bytes_of(&native));
     }
@@ -1558,12 +1613,18 @@ impl RollingTerrain {
         camera: Camera,
         ground: f64,
         settings: &VisualSettings,
+        mining: Option<&crate::mining_gpu::Display>,
     ) {
         if let Some(flora) = self.lattice.as_ref().and_then(|lattice| lattice.flora.as_ref())
             .filter(|flora| settings.vegetation && flora.has_shadow_casters())
         {
             if let Some(projection) = self.woodland_shadow.prepare_native(queue, camera, ground, settings) {
-                flora.encode_shadow(queue, encoder, projection, &self.woodland_shadow.receiver);
+                let receiver = &self.woodland_shadow.receiver;
+                let force = mining.is_some_and(|m| m.needs_static_shadow());
+                let refreshed = flora.encode_shadow(queue, encoder, projection, receiver, force);
+                if let Some(display) = mining {
+                    display.encode_shadows(queue, encoder, projection, receiver, refreshed);
+                }
             }
         } else {
             self.woodland_shadow.receiver.set_receiver(queue, None, 0.);
@@ -1616,6 +1677,7 @@ impl Gpu {
             lattice.initial_window = Some(initial.join().map_err(|_| "first terrain window worker panicked")?);
         }
         self.vegetation = None; // The plant pipeline samples resources owned by this rolling cache.
+        self.mining_display = None; // Receivers refer to this rolling shadow texture.
         self.rolling = Some(rolling);
         self.update_rolling(world, camera)
     }

@@ -26,26 +26,62 @@ pub(super) fn river_offsets(
     preferred: impl Fn(f64) -> f64,
     elevation: impl Fn(f64, f64) -> f64,
 ) -> [f64; 17] {
-    const STATIONS: usize = 9;
-    const LANES: usize = 9;
-    const CENTER: usize = LANES / 2;
+    route_lanes::<9, 9>(
+        spacing, a, b, stage, metres, migration, preferred, elevation,
+    )
+}
+
+pub(super) fn mountain_river_offsets(
+    spacing: f64,
+    a: [f64; 2],
+    b: [f64; 2],
+    stage: [f64; 2],
+    metres: f64,
+    migration: f64,
+    preferred: impl Fn(f64) -> f64,
+    elevation: impl Fn(f64, f64) -> f64,
+) -> [f64; 17] {
+    route_lanes::<17, 17>(
+        spacing, a, b, stage, metres, migration, preferred, elevation,
+    )
+}
+
+fn route_lanes<const STATIONS: usize, const LANES: usize>(
+    spacing: f64,
+    a: [f64; 2],
+    b: [f64; 2],
+    stage: [f64; 2],
+    metres: f64,
+    migration: f64,
+    preferred: impl Fn(f64) -> f64,
+    elevation: impl Fn(f64, f64) -> f64,
+) -> [f64; 17] {
+    let center_lane = LANES / 2;
     let dx = b[0] - a[0];
     let dz = b[1] - a[1];
     let length = dx.hypot(dz);
     let normal = [-dz / length, dx / length];
-    let span = spacing * 0.235;
-    let envelope = |t: f64| (std::f64::consts::PI * t).sin().powi(2);
-    let lateral = |lane: usize| lane as f64 / CENTER as f64 - 1.;
+    let alpine = STATIONS > 9;
+    let span = spacing * if alpine { 0.51 } else { 0.235 };
+    let envelope = |t: f64| {
+        let sine = (std::f64::consts::PI * t).sin();
+        if alpine {
+            sine
+        } else {
+            sine * sine
+        }
+    };
+    let lateral = |lane: usize| lane as f64 / center_lane as f64 - 1.;
     let mut costs = [f64::INFINITY; LANES];
-    costs[CENTER] = 0.;
-    let mut parents = [[CENTER; LANES]; STATIONS];
+    costs[center_lane] = 0.;
+    let mut parents = [[center_lane; LANES]; STATIONS];
     for (i, parent) in parents.iter_mut().enumerate().skip(1) {
         let t = i as f64 / (STATIONS - 1) as f64;
         let center = [a[0] + dx * t, a[1] + dz * t];
         let nominal = stage[0] + (stage[1] - stage[0]) * t;
         let mut next = [f64::INFINITY; LANES];
         for lane in 0..LANES {
-            if i + 1 == STATIONS && lane != CENTER {
+            if i + 1 == STATIONS && lane != center_lane {
                 continue;
             }
             let offset = lateral(lane) * envelope(t) * span;
@@ -55,7 +91,13 @@ pub(super) fn river_offsets(
                     center[1] + normal[1] * offset,
                 );
                 let excess = (h - nominal) / metres.max(1e-6);
-                let excavation = excess.max(0.) + (-excess).max(0.) * 1.65;
+                let excavation = if alpine {
+                    1.8 * excess.max(0.)
+                        + 0.35 * (-excess).max(0.)
+                        + 3. * ((stage[1] - h) / metres.max(1e-6)).max(0.)
+                } else {
+                    excess.max(0.) + (-excess).max(0.) * 1.65
+                };
                 // Slow perennial channels can migrate across their floodplain.
                 // Fade that freedom out where the bend would cross a ridge
                 // or leave the original valley floor.
@@ -67,10 +109,10 @@ pub(super) fn river_offsets(
             };
             for (previous, &cost) in costs.iter().enumerate() {
                 let turn = lane.abs_diff(previous);
-                if turn > 2 {
+                if turn > if alpine { 4 } else { 2 } {
                     continue;
                 }
-                let through = cost + (turn * turn) as f64 * 9.5 + local;
+                let through = cost + (turn * turn) as f64 * if alpine { 4.5 } else { 9.5 } + local;
                 if through < next[lane] {
                     next[lane] = through;
                     parent[lane] = previous;
@@ -79,14 +121,16 @@ pub(super) fn river_offsets(
         }
         costs = next;
     }
-    let mut lanes = [CENTER; STATIONS];
+    let mut lanes = [center_lane; STATIONS];
     for i in (1..STATIONS).rev() {
         lanes[i - 1] = parents[i][lanes[i]];
     }
     std::array::from_fn(|i| {
-        let left = i / 2;
-        let right = i.div_ceil(2);
-        let u = (lateral(lanes[left]) + lateral(lanes[right])) * 0.5;
+        let j = i * (STATIONS - 1);
+        let left = j / 16;
+        let right = j.div_ceil(16);
+        let u = lateral(lanes[left])
+            + (lateral(lanes[right]) - lateral(lanes[left])) * (j % 16) as f64 / 16.;
         u * envelope(i as f64 / 16.) * span
     })
 }

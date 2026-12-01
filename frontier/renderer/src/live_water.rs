@@ -40,6 +40,9 @@ pub struct LiveWater {
     reported: Instant,
     pub demo_center: Option<Cell>,
     demo_open_at: Option<u64>,
+    pub(super) saved_bodies: Vec<crate::falling_body::FallingBody>,
+    pub(super) released: Vec<frontier_world::tree_felling::DetachedVoxelBody>,
+    pending_restore_cuts: Vec<Cell>,
     pub last_step_ms: f64,
     pub activation_error: Option<String>,
 }
@@ -85,6 +88,9 @@ impl LiveWater {
             reported: now,
             demo_center: None,
             demo_open_at: None,
+            released: Vec::new(),
+            pending_restore_cuts: Vec::new(),
+            saved_bodies: Vec::new(),
             last_step_ms: 0.,
             activation_error: None,
         };
@@ -168,6 +174,16 @@ impl LiveWater {
         self.debt = 0.;
     }
     pub fn update(&mut self, world: &mut World, camera: Camera) -> Result<()> {
+        if let Some(&last) = self.pending_restore_cuts.last() {
+            use crate::discrete_water_live::{support_page, RESTORE_CUTS_PER_TICK};
+            let page = support_page(last);
+            let count = self.pending_restore_cuts.iter().rev().take(RESTORE_CUTS_PER_TICK)
+                .take_while(|&&c| support_page(c) == page).count();
+            let cuts = self.pending_restore_cuts.split_off(self.pending_restore_cuts.len() - count);
+            let pieces = world.recheck_unsupported_voxels(&cuts);
+            let pieces = self.reconcile_released(world, cuts, pieces);
+            self.released.extend(pieces);
+        }
         let elapsed = self.clock.elapsed().as_secs_f64();
         self.clock = Instant::now();
         self.debt = (self.debt + elapsed).min(0.5);
@@ -216,12 +232,14 @@ impl LiveWater {
         self.fluid.notify_edit(c, solid(world, c));
         self.publish(world, [c]);
     }
+    pub fn edit_with_support(&mut self, world: &mut World, c: Cell, material: Material)
+        -> Vec<frontier_world::tree_felling::DetachedVoxelBody> {
+        world.set(c, material);
+        self.resolve_edited_support(world, vec![c])
+    }
     pub fn apply_player_transaction(
-        &mut self,
-        world: &mut World,
-        transaction: &EditTransaction,
-        owns: impl Fn(Cell) -> bool,
-    ) -> std::result::Result<(), &'static str> {
+        &mut self, world: &mut World, transaction: &EditTransaction, owns: impl Fn(Cell) -> bool,
+    ) -> std::result::Result<Vec<frontier_world::tree_felling::DetachedVoxelBody>, &'static str> {
         if transaction.place.is_some()
             && transaction.expected.iter().any(|&(c, _)| {
                 self.fluid.mass(c).is_some_and(|m| m > 0) || world.material(c) == Material::Water
@@ -230,11 +248,37 @@ impl LiveWater {
             return Err("Placement into water needs supported displacement");
         }
         let changed = transaction.apply(world, &mut self.inventory, owns)?;
+        Ok(self.resolve_edited_support(world, changed))
+    }
+    pub(super) fn resolve_edited_support(
+        &mut self,
+        world: &mut World,
+        changed: Vec<Cell>,
+    ) -> Vec<frontier_world::tree_felling::DetachedVoxelBody> {
+        let pieces = world.detach_unsupported_voxels(&changed);
+        self.reconcile_released(world, changed, pieces)
+    }
+
+    fn reconcile_released(
+        &mut self,
+        world: &mut World,
+        mut changed: Vec<Cell>,
+        pieces: Vec<frontier_world::tree_felling::DetachedVoxelBody>,
+    ) -> Vec<frontier_world::tree_felling::DetachedVoxelBody> {
+        for piece in &pieces {
+            changed.extend(
+                piece
+                    .voxels
+                    .iter()
+                    .filter(|v| self.fluid.mass(v.cell).is_some())
+                    .map(|v| v.cell),
+            );
+        }
         for c in &changed {
             self.fluid.notify_edit(*c, solid(world, *c));
         }
         self.publish(world, changed);
-        Ok(())
+        pieces
     }
     /// A sealed two-chamber native-cell basin, with a removable central dam.
     /// Initial water is an explicitly counted addition, never an infinite source.
@@ -250,6 +294,7 @@ impl LiveWater {
             y: y.div_euclid(16) * 16 + 16,
             z: z.div_euclid(16) * 16,
         };
+        let mut edits = Vec::new();
         for dx in -16..=16 {
             for dz in -8..=8 {
                 for dy in -1..=12 {
@@ -259,10 +304,16 @@ impl LiveWater {
                         z: c.z + dz,
                     };
                     let wall = dy == -1 || dx.abs() == 16 || dz.abs() == 8 || dx == 0;
-                    world.set(p, if wall { Material::Stone } else { Material::Air });
+                    edits.push((p, if wall { Material::Stone } else { Material::Air }));
                 }
             }
         }
+        for dx in [-16, 16] {
+            for dz in [-8, 8] {
+                basin_footing(world, Cell { x: c.x + dx, y: c.y - 1, z: c.z + dz }, &mut edits);
+            }
+        }
+        world.set_batch(edits);
         // Activate the complete demo footprint before adding mass.
         let mut demo_camera = *camera;
         demo_camera.position = glam::DVec3::new(
@@ -304,19 +355,12 @@ impl LiveWater {
         self.demo_open_at = None;
         if let Some(c) = self.demo_center {
             eprintln!("water demo dam opened at tick {}", self.fluid.tick());
-            for dz in -7..8 {
-                for dy in 0..=12 {
-                    self.edit(
-                        world,
-                        Cell {
-                            x: c.x,
-                            y: c.y + dy,
-                            z: c.z + dz,
-                        },
-                        Material::Air,
-                    );
-                }
-            }
+            let removed: Vec<_> = (-7..8).flat_map(|dz| (0..=12).map(move |dy| Cell {
+                x: c.x, y: c.y + dy, z: c.z + dz
+            })).collect();
+            world.set_batch(removed.iter().map(|&cell|(cell,Material::Air)));
+            let bodies = self.resolve_edited_support(world, removed);
+            self.released.extend(bodies);
         }
     }
     pub fn add_water(&mut self, world: &mut World, c: Cell) -> Result<()> {
@@ -356,18 +400,11 @@ impl LiveWater {
         Ok(())
     }
     fn checkpoint(&self, world: &World) -> Vec<u8> {
-        let mut b = crate::grid_checkpoint::header(b"FVWATER3");
+        let mut b = crate::grid_checkpoint::header(b"FVWATER3", world, &self.saved_bodies,self.pending_restore_cuts.iter().copied());
         for v in Self::identity(world) {
             b.extend(v.to_le_bytes());
         }
-        let edits: Vec<_> = world.terrain_edits().collect();
-        b.extend((edits.len() as u64).to_le_bytes());
-        for (c, m) in edits {
-            for v in [c.x, c.y, c.z] {
-                b.extend(v.to_le_bytes());
-            }
-            b.push(m as u8);
-        }
+        crate::grid_checkpoint::write_terrain_edits(&mut b, world.terrain_edits());
         b.push(self.demo_center.is_some() as u8);
         if let Some(c) = self.demo_center {
             for v in [c.x, c.y, c.z] {
@@ -380,7 +417,7 @@ impl LiveWater {
         b
     }
     fn restore(&mut self, world: &mut World, b: &[u8]) -> Result<()> {
-        let b = crate::grid_checkpoint::payload(b)?;
+        let (trees, mut saved, b) = crate::grid_checkpoint::payload(b, world)?;
         let mut pos = 8;
         let legacy = b.get(..8) == Some(b"FVWATER2");
         if !legacy && b.get(..8) != Some(b"FVWATER3") {
@@ -400,34 +437,7 @@ impl LiveWater {
                 return Err("water save source/seed mismatch".into());
             }
         }
-        let n = read(b, &mut pos)?;
-        if n > 1_048_576 {
-            return Err("water save terrain edit limit exceeded".into());
-        }
-        let materials = [
-            Material::Air,
-            Material::Grass,
-            Material::Soil,
-            Material::Stone,
-            Material::Wood,
-            Material::Leaf,
-            Material::Flower,
-            Material::Water,
-            Material::Sand,
-            Material::Snow,
-            Material::Ice,
-        ];
-        let mut edits = Vec::new();
-        for _ in 0..n {
-            let c = Cell {
-                x: read(b, &mut pos)? as i64,
-                y: read(b, &mut pos)? as i64,
-                z: read(b, &mut pos)? as i64,
-            };
-            let id = *b.get(pos).ok_or("truncated material")? as usize;
-            pos += 1;
-            edits.push((c, *materials.get(id).ok_or("invalid saved material")?));
-        }
+        let edits = crate::grid_checkpoint::read_terrain_edits(b, &mut pos)?;
         let demo = *b.get(pos).ok_or("truncated demo flag")?;
         pos += 1;
         self.demo_center = match demo {
@@ -458,7 +468,9 @@ impl LiveWater {
             }
         }
         fluid.set_config(config)?;
-        world.set_batch(edits);
+        crate::grid_checkpoint::restore_terrain(world, trees, edits, &mut saved);
+        self.saved_bodies = saved.bodies;
+        self.pending_restore_cuts = saved.water_cuts;
         let occupancy: Vec<_> = fluid
             .overrides()
             .filter_map(|(c, m)| {
@@ -473,9 +485,108 @@ impl LiveWater {
     }
 }
 
+/// A generated fixture uses ordinary load-bearing voxels down to the local
+/// substrate, so cutting its internal dam leaves the basin in place.
+pub(super) fn basin_footing(world: &World, base: Cell, edits: &mut Vec<(Cell, Material)>) {
+    let column = world.column(base.x, base.z);
+    let mut y = base.y;
+    while let Some(next) = y.checked_sub(1) {
+        if column.material_without_fluid(next).is_blocking() { break; }
+        edits.push((Cell { y: next, ..base }, Material::Stone));
+        y = next;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn historical_sawn_rowan_preserves_pending_cuts_and_the_moving_crown_on_resave() {
+        use frontier_world::{
+            vegetation::{self, Species},
+            FbmParams, FbmRecipe, FbmTerrain,
+        };
+        let terrain = FbmTerrain::new(
+            19,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail();
+        let base = World::from_fbm_terrain(terrain).with_vegetation();
+        let (x, z) = (-95125, -124014);
+        let plant = base.vegetation_records_species([x, z], [x + 1, z + 1], Species::Rowan)[0];
+        let model = vegetation::model_for(&plant);
+        let mut cuts: Vec<_> = model
+            .voxels
+            .iter()
+            .filter(|v| v.cell.y == 20 && v.material == Material::Wood)
+            .map(|v| plant.world_cell(v.cell))
+            .collect();
+        cuts.sort_unstable();
+        let probe = model
+            .voxels
+            .iter()
+            .filter(|v| v.cell.y == 40 && v.material == Material::Wood)
+            .min_by_key(|v| v.cell.x.abs() + v.cell.z.abs())
+            .map(|v| plant.world_cell(v.cell))
+            .unwrap();
+        let mut old = base.clone();
+        old.set_batch(cuts.iter().map(|&c| (c, Material::Air)));
+        let unrelated = Cell {
+            y: plant.root.y + 2000,
+            ..plant.root
+        };
+        old.set(unrelated, Material::Stone);
+        assert_eq!(old.blocking_material(probe), Material::Wood);
+        let mut source = base.clone();
+        let live = LiveWater::new(&mut source, None, 1, 1_048_576).unwrap();
+        let bytes = live.checkpoint(&old);
+        // Before per-seed ownership was recorded, the file started directly
+        // with the CA's original terrain/fluid header and these exact edits.
+        let (_, historical) = old.read_tree_history(&bytes).unwrap();
+        assert!(historical.starts_with(b"FVWATER3"));
+
+        let mut first = base.clone();
+        let mut live = LiveWater::new(&mut first, None, 1, 1_048_576).unwrap();
+        live.restore(&mut first, historical).unwrap();
+        assert_eq!(live.pending_restore_cuts, cuts);
+        let resaved = live.checkpoint(&first);
+        assert!(resaved.starts_with(b"FVFELL03"));
+        let mut next = base.clone();
+        let mut live = LiveWater::new(&mut next, None, 1, 1_048_576).unwrap();
+        live.restore(&mut next, &resaved).unwrap();
+        assert_eq!(live.pending_restore_cuts, cuts);
+        let mut camera = Camera::fixture();
+        camera.position = glam::DVec3::from_array(unrelated.center_m());
+        live.update(&mut next, camera).unwrap();
+        assert!(live.pending_restore_cuts.is_empty());
+        assert_eq!(next.blocking_material(probe), Material::Air);
+        assert_eq!(next.blocking_material(unrelated), Material::Stone);
+        let crown = live.released.pop().unwrap();
+        assert!(live.released.is_empty() && crown.voxels.len() == 100472);
+        let mut body = crate::falling_body::FallingBody::new(crown, glam::Vec3::X, next.seed());
+        let initial = body.world_pose();
+        for _ in 0..12 {
+            body.advance(&next, 1. / 90.);
+        }
+        let moving = body.world_pose();
+        assert!(initial.0.distance(moving.0) > 0.001 || initial.1.angle_between(moving.1) > 0.001);
+        let geometry = body.grids.clone();
+        live.saved_bodies.push(body);
+        let finished = live.checkpoint(&next);
+        let mut again = base.clone();
+        let mut live = LiveWater::new(&mut again, None, 1, 1_048_576).unwrap();
+        live.restore(&mut again, &finished).unwrap();
+        assert!(live.pending_restore_cuts.is_empty());
+        assert_eq!(again.blocking_material(probe), Material::Air);
+        assert_eq!(live.saved_bodies.len(), 1);
+        assert_eq!(live.saved_bodies[0].grids.cells, geometry.cells);
+        assert_eq!(live.saved_bodies[0].world_pose(), moving);
+    }
+
     #[test]
     fn atomic_checkpoint_replays_terrain_fluid_and_dry_tombstones() {
         let mut world = World::fbm(19, Default::default()).unwrap();
@@ -547,12 +658,14 @@ mod tests {
             .apply_player_transaction(&mut other, &pickup, |_| true)
             .is_err());
         let place = EditTransaction::placement(&restored.inventory, cell, Material::Air);
-        restored
-            .apply_player_transaction(&mut other, &place, |_| true)
-            .unwrap();
+        let pieces = restored.apply_player_transaction(&mut other, &place, |_| true).unwrap();
         assert_eq!(restored.inventory.total(), 0);
         assert_eq!(restored.inventory.sequence, 2);
-        assert_eq!(other.material(cell), Material::Soil);
+        assert_eq!(other.material(cell), Material::Air);
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].voxels.len(), 1);
+        assert_eq!(pieces[0].voxels[0].cell, cell);
+        assert_eq!(pieces[0].voxels[0].material, Material::Soil);
         // V2 contained the same terrain/fluid payload but no inventory block.
         let mut legacy = saved;
         legacy[..8].copy_from_slice(b"FVWATER2");
@@ -718,6 +831,8 @@ mod tests {
             }),
             Material::Air
         );
+        assert!(live.released.is_empty(), "opening the dam detached the basin from its footings");
+        assert_eq!(world.material_without_fluid(Cell { y: center.y - 1, ..center }), Material::Stone);
         assert!(right_mass(&live.fluid) > 0);
         assert!(live.fluid.diagnostics().conserved());
         let (wet, _) = live

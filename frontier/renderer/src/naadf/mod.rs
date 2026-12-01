@@ -2042,6 +2042,8 @@ fn primary_shader(rolling_water: bool) -> String {
         format!(
             "{SHADER}\n{}",
             r#"const ROLLING_NATIVE_LIGHT:bool=false;
+fn torch_irradiance(position:vec3f,normal:vec3f)->vec3f {return vec3f(0.);}
+fn torch_emission(position:vec3f,material:u32)->vec3f {return vec3f(0.);}
 fn aircraft_sun_visibility(relative:vec3f)->f32 {return 1.;}
 fn formation_sun_visibility(relative:vec3f)->f32 {return 1.;}
 fn woodland_shadow_active()->bool {return false;}

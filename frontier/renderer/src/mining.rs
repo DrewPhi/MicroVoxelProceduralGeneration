@@ -54,6 +54,10 @@ fn pigment(world: &World, cell: Cell, material: Material) -> Rgb {
     } else {
         material.color()
     };
+    linear_rgb(base)
+}
+
+pub(crate) fn linear_rgb(base: [f32; 3]) -> Rgb {
     Rgb(base.map(|channel| {
         let srgb = if channel < 0.0031308 {
             12.92 * channel
@@ -67,6 +71,7 @@ fn pigment(world: &World, cell: Cell, material: Material) -> Rgb {
 #[derive(Clone, Copy)]
 struct Aim {
     hit: RayHit,
+    body: Option<u64>,
     point: DVec3,
 }
 
@@ -313,6 +318,7 @@ impl Stroke {
                                 point,
                                 moving,
                                 cell,
+                                body: None,
                             });
                         }
                     }
@@ -329,6 +335,7 @@ struct Contact {
     point: Vec3,
     moving: usize,
     cell: Cell,
+    body: Option<u64>,
 }
 
 struct Loose {
@@ -337,7 +344,8 @@ struct Loose {
     local_center: Vec3,
     edge: f32,
     quiet: f32,
-    previous: DVec3,
+    support_cell: Option<Cell>,
+    previous: destruction::Pose,
 }
 
 impl Loose {
@@ -397,7 +405,6 @@ impl Loose {
             source: None,
             sleep: 0.,
             clock: 0.,
-            clearance: Default::default(),
         };
         Self {
             voxels,
@@ -405,23 +412,49 @@ impl Loose {
             local_center,
             edge,
             quiet: 0.,
-            previous: origin + arm.as_dvec3(),
+            support_cell: None,
+            previous: destruction::Pose{center:origin+arm.as_dvec3(),orientation:rotation},
         }
     }
 
-    fn tick(&mut self, world: &mut World, dt: f32) {
+    fn tick(
+        &mut self,
+        world: &World,
+        dt: f32,
+        clearance: &mut destruction::Clearance,
+        cells: &mut destruction::CollisionCells,
+    ) {
         if self.quiet >= 0.4 {
             return;
         }
         let before = self.body.pose.center;
-        let collision = self.body.advance(world, dt, &|_| Vec3::ZERO);
-        if collision.is_some()
-            && self.body.pose.center.distance_squared(before) < f64::from((dt * 0.15).powi(2))
-            && self.body.angular.length_squared() < 4.
+        let collision = self
+            .body
+            .advance_sampled(world, dt, &|_| Vec3::ZERO, clearance, |c| {
+                cells.blocking(world, c)
+            });
+        if let Some(hit) = collision {
+            let quiet = self.body.pose.center.distance(before) < f64::from(dt * 0.71)
+                && self.body.velocity.length_squared() < 0.75 * 0.75
+                && hit.energy < self.body.shape.mass * 0.25;
+            if quiet && hit.contact.normal.y > 0.45 {
+                self.quiet += dt;
+                self.support_cell = Some(hit.contact.hit.cell);
+            } else if !quiet {
+                self.quiet = 0.;
+                self.support_cell = None;
+            }
+        } else if self.body.velocity.length_squared() > 0.75 * 0.75
+            || self.support_cell.is_some_and(|cell| {
+                self.body
+                    .pose
+                    .center
+                    .distance(DVec3::from_array(cell.center_m()))
+                    > f64::from(self.body.shape.size.length()) + frontier_world::voxel_size()
+            })
         {
-            self.quiet += dt;
-        } else {
-            self.quiet = (self.quiet - dt).max(0.);
+            self.quiet = 0.;
+            self.support_cell = None;
         }
     }
 }
@@ -432,20 +465,58 @@ pub struct Mining {
     held: Option<Instant>,
     stroke: Option<Stroke>,
     aim: Option<Aim>,
-    aim_signature: Option<(DVec3, Vec3, u64)>,
+    aim_signature: Option<(DVec3, Vec3, u64, u64, usize)>,
     fractures: Vec<Loose>,
+    pub(crate) detached: Vec<crate::falling_body::FallingBody>,
+    contacts: crate::falling_body::contacts::SettledBodies,
+    body_fractures: crate::falling_body::fracture::Fractures,
+    fracture_clearance: destruction::Clearance,
+    fracture_cells: destruction::CollisionCells,
+    fracture_revision: Option<u64>,
     broken_faces: HashMap<[Cell; 2], [Material; 2]>,
     physics_time: f32,
     pub mined: usize,
     pub impacts: u64,
+    pub(crate) support: crate::impact_support::ImpactSupport,
+    pub(crate) accepts_input: bool,
 }
 
 impl Mining {
     pub fn new(red_pickaxe: bool) -> Self {
         Self {
             pick: red_pickaxe.then(Pick::reinforced),
+            accepts_input: true,
             ..Default::default()
         }
+    }
+
+    pub(crate) fn settled_material(&self, cell: Cell) -> Option<Material> {
+        self.contacts.walking_material(&self.detached, cell)
+    }
+
+    pub(crate) fn ingest_detached(
+        &mut self,
+        pieces: Vec<frontier_world::tree_felling::DetachedVoxelBody>,
+        impulse: Vec3,
+        world_seed: u64,
+    ) {
+        self.detached.extend(
+            pieces
+                .into_iter()
+                .map(|piece| crate::falling_body::FallingBody::new(piece, impulse, world_seed)),
+        );
+    }
+
+    pub(crate) fn finish_pending(&mut self, world: &mut World) -> crate::Result<()> {
+        self.support.finish(world, &mut self.detached)?;
+        self.body_fractures.finish(&mut self.detached);
+        self.contacts.advance(&mut self.detached, world, 0.);
+        self.aim_signature = None;
+        Ok(())
+    }
+
+    pub(crate) fn has_detached(&self) -> bool {
+        !self.detached.is_empty()
     }
 
     pub fn cancel(&mut self) {
@@ -470,7 +541,13 @@ impl Mining {
 
     fn aim_at(&mut self, world: &World, camera: Camera) {
         let direction = camera.direction();
-        let key = (camera.position, direction, world.revision());
+        let key = (
+            camera.position,
+            direction,
+            world.revision(),
+            self.contacts.motion_revision,
+            self.detached.len(),
+        );
         if self.aim_signature != Some(key) {
             let reach = if self.pick.is_some() {
                 PICK_REACH
@@ -486,8 +563,26 @@ impl Mining {
             .filter(|hit| hit.normal != [0; 3])
             .map(|hit| Aim {
                 point: camera.position + direction.as_dvec3() * hit.distance,
+                body: None,
                 hit,
             });
+            for index in self
+                .contacts
+                .near(&self.detached, camera.position, reach as f32)
+            {
+                let body = &self.detached[index];
+                let limit = self.aim.map_or(reach, |aim| aim.hit.distance);
+                if let Some(hit) = body
+                    .ray(camera.position, direction, limit)
+                    .filter(|h| h.normal != [0; 3] && h.distance < limit)
+                {
+                    self.aim = Some(Aim {
+                        hit,
+                        point: camera.position + direction.as_dvec3() * hit.distance,
+                        body: Some(body.id),
+                    });
+                }
+            }
             self.aim_signature = Some(key);
         }
     }
@@ -507,14 +602,40 @@ impl Mining {
             let mass = 2.2;
             let speed = 2. + 5. * charge;
             let direction = camera.direction();
-            let normal = IVec3::from_array(aim.hit.normal).as_vec3();
-            let closing = (-direction.dot(normal) * speed).max(0.);
+            let local_normal = IVec3::from_array(aim.hit.normal).as_vec3();
+            let body = aim
+                .body
+                .and_then(|id| self.detached.iter().find(|b| b.id == id));
+            let normal = body.map_or(local_normal, |b| b.face_pose(aim.hit.cell).1 * local_normal);
+            let relative =
+                direction * speed - body.map_or(Vec3::ZERO, |b| b.world_velocity(aim.point));
+            let closing = (-relative.dot(normal)).max(0.);
             let impulse = -normal * (mass * closing);
             let mut work = 0.5 * mass * closing * closing;
             let point = (aim.point - center(aim.hit.cell)).as_vec3();
             self.impacts += 1;
-            self.break_terrain(world, aim.hit.cell, point, impulse, &mut work);
+            if let Some(id) = aim.body {
+                self.strike_body(id, aim.hit.cell, aim.point, impulse, &mut work);
+            } else {
+                self.break_terrain(world, aim.hit.cell, point, impulse, &mut work);
+            }
         }
+    }
+
+    fn strike_body(&mut self, id: u64, cell: Cell, point: DVec3, impulse: Vec3, work: &mut f32) {
+        let Some(index) = self.detached.iter().position(|b| b.id == id) else {
+            return;
+        };
+        let body = &mut self.detached[index];
+        let was_resting = body.sleeping();
+        let changed = body.strike(cell, point, impulse, work, PATCH_RADIUS, IMPACT_DURATION);
+        if was_resting && !body.sleeping() {
+            self.contacts.wake(index, body);
+        }
+        if changed && self.body_fractures.request(id, &mut self.detached) {
+            self.contacts.edited();
+        }
+        self.aim_signature = None;
     }
 
     fn snapshot(world: &World, root: Cell) -> Vec<(Voxel, Material)> {
@@ -624,6 +745,7 @@ impl Mining {
             }
         }
         let mass = removed.len() as f32 * VOXEL_MASS * (edge / EDGE).powi(3);
+        self.support.request(world, removed, impulse);
         let momentum = (impulse * 0.24).clamp_length_max((2. * mass * *work * 0.25).sqrt());
         let velocity = momentum / mass;
         *work = (*work - 0.5 * mass * velocity.length_squared()).max(0.);
@@ -665,7 +787,28 @@ impl Mining {
         };
         stroke.motion.angular = (stroke.motion.angular + dt * acceleration).clamp_length_max(36.);
         stroke.motion.linear = stroke.grip_velocity(stroke.motion.angular);
-        let Some(hit) = stroke.collide(pick, world, dt) else {
+        let mut hit = stroke.collide(pick, world, dt);
+        let origin = center(stroke.anchor);
+        let grip = origin + stroke.motion.start.position.as_dvec3();
+        for index in self.contacts.near(&self.detached, grip, 1.6) {
+            let body = &self.detached[index];
+            let limit = hit.as_ref().map_or(dt, |h| h.time);
+            if let Some((moving, cell, time, normal, point)) =
+                body.sweep_pick(stroke.motion, origin, &pick.lattice, limit)
+            {
+                if hit.as_ref().is_none_or(|old| time < old.time) {
+                    hit = Some(Contact {
+                        body: Some(body.id),
+                        moving,
+                        cell,
+                        time,
+                        normal,
+                        point,
+                    });
+                }
+            }
+        }
+        let Some(hit) = hit else {
             stroke.motion.start = stroke.motion.at(dt);
             return true;
         };
@@ -679,7 +822,12 @@ impl Mining {
         let contact_velocity = |spin: Vec3| spin.cross(arm) + stroke.grip_velocity(spin);
         let impulse_to_spin =
             |j: Vec3| inverse * (arm.cross(j) + stroke.swing_axis * stroke.grip_travel.dot(j));
-        let velocity = contact_velocity(angular_before);
+        let point_world = origin + hit.point.as_dvec3();
+        let target_velocity = hit
+            .body
+            .and_then(|id| self.detached.iter().find(|b| b.id == id))
+            .map_or(Vec3::ZERO, |b| b.world_velocity(point_world));
+        let velocity = contact_velocity(angular_before) - target_velocity;
         let impulse = pickaxe::coupled_contact_impulse(
             velocity,
             hit.normal,
@@ -698,12 +846,20 @@ impl Mining {
         let available = (before - energy(angular_before + delta)).max(0.);
         let mut work = available;
         let local_point = hit.point - ((center(hit.cell) - center(stroke.anchor)).as_vec3());
-        self.break_terrain(world, hit.cell, local_point, -impulse, &mut work);
+        if let Some(id) = hit.body {
+            self.strike_body(id, hit.cell, point_world, -impulse, &mut work);
+        } else {
+            self.break_terrain(world, hit.cell, local_point, -impulse, &mut work);
+        }
 
         // A contact that gives way transfers only the impulse associated with
         // its fracture work and debris motion. A blocked strike takes the full
         // reaction needed to stop the striking face.
-        let target_held = world.blocking_material(hit.cell).is_blocking();
+        let target_held = if let Some(id) = hit.body {
+            self.detached.iter().any(|b| b.id == id)
+        } else {
+            world.blocking_material(hit.cell).is_blocking()
+        };
         let fraction = |spent: f32| 1. - (1. - spent / available.max(0.001)).clamp(0., 1.).sqrt();
         let reaction = if target_held {
             1.
@@ -767,11 +923,45 @@ impl Mining {
                 self.stroke = Some(stroke);
             }
         }
+        self.support.poll(world, &mut self.detached);
+        if self.body_fractures.drive(&mut self.detached, false) {
+            self.contacts.edited();
+            self.aim_signature = None;
+        }
+        self.contacts.advance_observed(&mut self.detached, world, dt, Some(camera.position));
+        let cuts = crate::falling_body::impact::apply(
+            &mut self.contacts.impacts,
+            world,
+            &mut self.detached,
+            &mut self.body_fractures,
+        );
+        if !cuts.is_empty() {
+            self.support.request(world, cuts, Vec3::ZERO);
+            self.aim_signature = None;
+        }
+        if !self.fractures.is_empty() && self.fracture_revision != Some(world.revision()) {
+            self.fracture_cells.invalidate();
+            self.fracture_revision = Some(world.revision());
+            for chip in &mut self.fractures {
+                if chip
+                    .support_cell
+                    .is_some_and(|c| !world.blocking_material(c).is_blocking())
+                {
+                    chip.quiet = 0.;
+                    chip.support_cell = None;
+                }
+            }
+        }
         for body in &mut self.fractures {
-            body.previous = body.body.pose.center;
+            body.previous = body.body.pose;
             let count = (dt * 120.).ceil().max(1.) as u32;
             for _ in 0..count {
-                body.tick(world, dt / count as f32);
+                body.tick(
+                    world,
+                    dt / count as f32,
+                    &mut self.fracture_clearance,
+                    &mut self.fracture_cells,
+                );
             }
         }
         if active {
@@ -779,12 +969,17 @@ impl Mining {
         }
     }
 
-    pub(crate) fn water_impacts(&self) -> impl Iterator<Item = (DVec3, DVec3, f32)> + '_ {
-        self.fractures.iter().filter_map(|piece| {
-            let current = piece.body.pose.center;
-            (piece.previous.y > current.y)
-                .then_some((piece.previous, current, piece.body.shape.mass))
-        })
+    pub(crate) fn water_impacts(&self, dt: f32) -> impl Iterator<Item = crate::play_water::WaterSweep<'_>> {
+        self.contacts.water_impacts(&self.detached).chain(self.fractures.iter().filter_map(move |chip| {
+            let after = chip.body.pose;
+            let before = chip.previous;
+            (before.center != after.center || before.orientation != after.orientation).then_some(
+                crate::play_water::WaterSweep {
+                    before, after, seconds: dt, step: 0, mass: chip.body.shape.mass,
+                    radius: chip.body.shape.size.length(), probes: &chip.body.shape.probes,
+                }
+            )
+        }))
     }
 
     pub fn overlay(
@@ -798,11 +993,26 @@ impl Mining {
         if !active {
             return Overlay::default();
         }
-        let outline = self
-            .aim
-            .and_then(|aim| face_outline(camera, aspect, aim.hit));
+        let outline = self.aim.and_then(|aim| {
+            let (center, rotation) = match aim.body {
+                Some(id) => self
+                    .detached
+                    .iter()
+                    .find(|b| b.id == id)?
+                    .face_pose(aim.hit.cell),
+                None => (center(aim.hit.cell), Quat::IDENTITY),
+            };
+            face_outline(camera, aspect, aim.hit, center, rotation)
+        });
         let cracked = self.aim.is_some_and(|aim| {
             let cell = aim.hit.cell;
+            if let Some(id) = aim.body {
+                return self
+                    .detached
+                    .iter()
+                    .find(|b| b.id == id)
+                    .is_some_and(|b| b.cracked(cell));
+            }
             [IVec3::X, IVec3::Y, IVec3::Z].into_iter().any(|axis| {
                 [[cell, offset(cell, axis)], [offset(cell, -axis), cell]]
                     .into_iter()
@@ -822,7 +1032,7 @@ impl Mining {
     }
 
     pub fn has_models(&self, active: bool) -> bool {
-        (active && self.pick.is_some()) || !self.fractures.is_empty()
+        (active && self.pick.is_some()) || !self.fractures.is_empty() || self.has_detached()
     }
 
     pub fn append_grids(
@@ -889,17 +1099,23 @@ fn grip_basis(camera: Camera) -> Quat {
     Quat::from_mat3(&Mat3::from_cols(right, up, forward))
 }
 
-fn face_outline(camera: Camera, aspect: f32, hit: RayHit) -> Option<[[f32; 2]; 4]> {
+fn face_outline(
+    camera: Camera,
+    aspect: f32,
+    hit: RayHit,
+    center: DVec3,
+    rotation: Quat,
+) -> Option<[[f32; 2]; 4]> {
     let normal = IVec3::from_array(hit.normal).as_vec3();
     let axis = hit.normal.iter().position(|&value| value != 0)?;
     let u = DIRECTIONS[((axis + 1) % 3) * 2].as_vec3();
     let v = DIRECTIONS[((axis + 2) % 3) * 2].as_vec3();
     let matrix = camera.matrix(camera.position, aspect);
     let edge = voxel_size() as f32;
-    let origin = (center(hit.cell) - camera.position).as_vec3() + normal * (0.5 * edge + 0.00035);
+    let origin = (center - camera.position).as_vec3() + rotation * normal * (0.5 * edge + 0.00035);
     let mut outline = [[0.; 2]; 4];
     for (point, uv) in outline.iter_mut().zip([-u - v, u - v, u + v, -u + v]) {
-        let clip = matrix * (origin + uv * edge * 0.5).extend(1.);
+        let clip = matrix * (origin + rotation * uv * edge * 0.5).extend(1.);
         if clip.w <= 0.025 {
             return None;
         }
@@ -916,6 +1132,11 @@ mod tests {
     fn supported_voxel(material: Material) -> (World, Cell, Camera) {
         let mut world = World::new(7);
         let root = Cell { x: 0, y: 640, z: 0 };
+        // A backed target is supported all the way down to native ground.
+        // A floating bar is now a legitimate detached body after a cut.
+        let footing = offset(root, IVec3::Z * 5);
+        let ground = world.column(footing.x, footing.z).ground_height_cells();
+        world.set_batch((ground - 1..root.y).map(|y| (Cell { y, ..footing }, Material::Stone)));
         world.set_batch((0..=5).map(|z| {
             let cell = offset(root, IVec3::Z * z);
             (cell, if z == 0 { material } else { Material::Stone })
@@ -938,6 +1159,60 @@ mod tests {
         for _ in 0..90 {
             mining.advance(world, camera, true, 1. / 120.);
         }
+    }
+
+    #[test]
+    #[ignore = "native mountain mining and loose-body frame timing"]
+    fn repeated_swings_on_uncut_mountain_measure_frame_and_support_work() {
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+        let terrain = FbmTerrain::new(19, FbmParams {
+            recipe: FbmRecipe::Eroded, ..Default::default()
+        }).unwrap().with_native_detail();
+        let mut world = World::from_fbm_terrain(terrain).with_vegetation().with_module_flora(true);
+        let root = Cell { x: 30000, z: -4000, y: world.column(30000, -4000).ground_height_cells() - 1 };
+        assert!(root.center_m()[1] > 1000.);
+        assert_eq!(world.material(root), Material::Stone);
+        assert_eq!(world.terrain_edits().len(), 0);
+        // The normal renderer builds its static module atlas before enabling input.
+        frontier_world::module_flora::templates();
+        let mut mining = Mining::new(true);
+        let mut frames = Vec::new();
+        let mut striking = Vec::new();
+        let mut max_awake = 0;
+        let eye_offset = DVec3::new(-0.22, 1.15, -0.72);
+        let look = -eye_offset.normalize();
+        for swing in 0..96 {
+            let x = root.x + 2 * (swing % 8);
+            let z = root.z + 2 * ((swing / 8) % 4);
+            let target = Cell { x, z, y: world.column(x,z).ground_height_cells() - 1 };
+            let camera = Camera {
+                position: center(target) + eye_offset,
+                yaw: look.x.atan2(look.z) as f32, pitch: look.y.asin() as f32,
+                ..Camera::fixture()
+            };
+            let now = Instant::now();
+            mining.press(now);
+            mining.release(&mut world, camera, now + Duration::from_millis(700));
+            for _ in 0..48 {
+                let mined = mining.mined;
+                let start = Instant::now();
+                mining.advance(&mut world, camera, true, 1. / 60.);
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                frames.push(ms);
+                if mining.mined != mined { striking.push(ms); }
+                max_awake = max_awake.max(mining.fractures.iter().filter(|p|p.quiet < 0.4).count());
+            }
+        }
+        mining.finish_pending(&mut world).unwrap();
+        assert!(mining.mined > 100 && striking.len() > 15);
+        assert!(mining.detached.is_empty());
+        let quantiles = |samples: &mut Vec<f64>| {
+            samples.sort_by(f64::total_cmp);
+            [samples[samples.len()/2], samples[(samples.len()-1)*95/100], *samples.last().unwrap()]
+        };
+        eprintln!("96 swings into untouched stone at {:?}: {} voxels, {} strikes changed cells, {} loose pieces ({} peak awake), {} structural bodies; frame median/p95/max ms {:?}, excavating frames {:?}, worker support/preparation total ms {:?}",
+            root.center_m(), mining.mined, striking.len(), mining.fractures.len(), max_awake,
+            mining.detached.len(), quantiles(&mut frames), quantiles(&mut striking), mining.support.times_ms);
     }
 
     #[test]
@@ -1090,7 +1365,8 @@ mod tests {
         let mut camera = Camera {
             position: DVec3::ZERO,
             yaw: 0.,
-            pitch: -1.25,
+            // Look down the excavation so the beak continues reaching its floor.
+            pitch: -1.5,
             roll: 0.,
             fov_y: 60.,
             far: 100.,

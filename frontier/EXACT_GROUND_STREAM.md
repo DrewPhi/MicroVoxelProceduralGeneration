@@ -257,7 +257,34 @@ measurements. Both renderers report their view range.
   patch and its hierarchy bounds in the existing GPU allocation. A new
   allocation stages the roof data directly in the mapped device buffer.
   Natural rock enumeration uses conservative bounds on caves, overhangs
-  and arches before evaluating their original shapes.
+  and arches before evaluating their original shapes. Each formation checks
+  its finite solid column intervals for a face-connected path into the
+  native mineral bed. Support can travel horizontally through a roof or
+  arch pier. The first occupancy query builds this proof once per cached
+  feature and stores the ungrounded column numbers or consecutive ranges,
+  whichever occupies fewer words.
+  Visible water levels do not participate in the support test.
+  Of 260 seed-generated arches across 11 seeds, 258 already had solid
+  ground at both piers. For a missing bearing, gravity placement lowers
+  the existing arch enough to seat a tenth of each pier footprint, up to
+  half the central opening height. Seed 5000165341421166568 previously
+  suspended a 925,741-cell arch. A 2.50 m translation leaves a 3.31 m
+  opening, 912,464 exposed cells and ground contact at both original piers.
+  An independent column-connectivity scan of 780 caves, overhangs and
+  arches across the eleven seeds found zero detached solid components
+  after placement. Their correction payloads totaled 7,520 bytes, with
+  a maximum of 352 bytes for one formation.
+  A window-control reuse experiment reduced isolated support work on 96
+  distant formations from 24.83 ms median and 113.15 ms p95 to 2.68 and
+  3.45 ms. Ordinary window sampling already warms terrain generation.
+  Across eight remote 6 km views, complete overlay construction used
+  1.78% more aggregate CPU time with explicit control reuse and 1.41%
+  more after a 1.024 km recenter. Both paths produced identical overlay
+  words at all 90,441,424 addresses tested. The shipping build uses
+  the canonical per-formation ground stencil. The ignored renderer test
+  `flight_rock_overlay_matches_fresh_world_after_a_shift` compares
+  every published overlay and terrain control with an independently
+  generated world at the same coordinates.
 - The horizon and aircraft navigation map reuse exact terrain column
   heights where the current window has them. The same canonical source
   answers any requests beyond it. Terrain lighting uses fewer auxiliary
@@ -273,6 +300,15 @@ The window, bound hierarchy and screen bins govern where data is reused or
 where empty ray intervals can be skipped. Occupancy, material selection and
 visibility use the same world source. `FRONTIER_BOUNCE_STUDY=1` enables the
 optional material-tinted indirect lighting experiment.
+
+An edited-arch comparison on seed 1601932663 tested a direct cache of the
+two upper native material runs. It used 11 MiB across 44 dense patches.
+On two reversed-order 720p runs, full GPU p95 was 13.06 and 12.26 ms with
+the cache, and 12.63 and 12.25 ms with the direct column index. At 1080p,
+the corresponding pairs were 22.90 and 23.18 ms, and 30.76 and 23.46 ms.
+The second 1080p run measured 2.93 ms versus 2.98 ms for native repair.
+The shipping path retains the direct column index and conservative air
+intervals. These timings cover the arch route and hardware used for this test.
 
 The open mountain route uses seed 19, a 6 km radial view range, a 60°
 vertical field of view and the normal atmosphere. The fixed step gives
@@ -861,3 +897,145 @@ twelve in the old renderer's self-repeat. The three explicit-NAADF
 comparisons matched in linear RGB and depth.
 All eleven renderer launch-option regression tests passed in the final
 release build, including the explicit opt-in and live water checks.
+
+## Overhang cost and long flights
+
+An edited patch can publish a shared empty interval for a group of columns.
+The GPU checks that the entire ray segment lies in that interval before
+skipping it. The same native grid, surface normals, and materials are
+used at the first occupied cell. On the unchanged seed-1601932663
+overhang fixture at 1920×1080, two baseline runs reported 211.16 and
+215.01 ms GPU p95. Two runs with the early interval optimization reached
+110.93 and 107.60 ms. Each run used 94 post-warmup frame intervals. All
+four linear RGB readbacks had the same SHA-256. The interval bounds do
+not remove overhangs or merge their visible faces.
+
+The updated pipeline was also measured with regional weather during
+1800-frame flights near coasts, mountains, forests and the delta. Heavy
+low flight is still much slower than a high mountain transit at the
+same 6 km horizon. Stage timing showed that projecting all candidate
+sites was below half a millisecond at 720p in the delta control. Most
+plant work was binning and computing voxel first hits. Pooling the lists
+preserves every candidate at the measured densities and saves more time
+than pruning and regenerating world sites. See [the measured plant
+renderer comparisons](MODULE_FLORA.md#dense-canopy-visibility).
+
+## Structural support after terrain and player edits
+
+An edit checks the solids that touched its six faces. The world represents
+each vertical run of solid cells as one node and joins neighboring columns
+where their occupied heights overlap. A component stays in place while
+it has a connected path into the mineral bed or a rooted wood or stone
+bearing. This preserves cantilevers, arches and bridges supported from
+the side. Diagonal contact alone leaves pieces separate. Water contributes
+no bearing. Leaves and flowers can cling to solid faces, then fall when
+their attachment disappears. The search follows occupied runs across
+render and edit boundaries without a fixed radius.
+
+Mining, block placement and aircraft or fragment excavations submit their
+changed cells to a background worker on the native play route. It prepares
+each released body from its exact cells and original materials. A single
+publication replaces standing geometry with moving geometry. Concurrent
+terrain changes cause a retry against current support. Water-only changes
+survive publication, including water hidden behind a placed solid.
+The live-water modes also synchronize the released space with their own
+fluid state. Their checkpoints store standing edits, plant masks and the
+geometry and motion of released bodies. Each stored terrain edit occupies
+25 bytes. The four readers validate the supplied record bytes before
+replay, including checkpoints with more than a million edits.
+
+The seeded arch 31.86 km from origin gives a full-scale excavation test.
+Exactly 1,230 substrate cells share a face with its 912,464 exposed stone
+voxels. Excavating 1,229 cells leaves both the span and its last bearing in
+place. Removing cell `(-95986, 10818, 500712)` then releases the entire
+arch as one body. With module flora enabled, the two support checks took
+23 ms and 1.14 s respectively. Peak process memory was 148 MB. These CPU
+measurements cover the world support search and voxel ownership transfer.
+Rigid-body preparation, GPU upload and rendering add separate costs. Run
+the ignored world test
+`natural_arch_releases_every_exposed_voxel_at_its_last_terrain_contact`
+to repeat the geometry check. A separate submerged bridge test removed
+each wood bearing in succession and transferred its 96 stone voxels only
+after the last bearing was gone.
+
+This is a connectivity model. One surviving physical face can carry a
+large load regardless of span, weight or material strength. Generic
+terrain transfers retain one air override per vacated
+voxel, so very large excavations require memory proportional to their
+volume. Procedural trees instead retain a per-instance mask. Released
+geometry persists through window shifts and through the available live-water
+checkpoints. Ordinary native play currently keeps its state for the running
+session.
+
+The terrain map keeps globally ordered, copy-on-write leaves of up to 512
+edits. A reader can retain the previous world as the player digs. Updating
+a shared world copies the leaf directory and the changed leaves. Native
+material lookup uses a short index within each leaf. Bulk excavations merge
+sorted edits into each affected range, and live-water saves retain the
+existing coordinate order. If the disposable spatial edit index fills,
+terrain queries still limit their scan to the requested span of ordered
+addresses.
+
+On a naturally exposed stone surface at 1,162 m in seed 19, 768 successive
+three-by-three cuts reached no finite rock component. With 1,048,593 older
+edits elsewhere in a retained snapshot, the previous map took 25.34 ms p95
+on the frame thread for a new cut. The leaf-based map took 0.06 ms p95 in
+the same test. A second archive scattered the same number of edits across
+enough buckets to exhaust the auxiliary spatial index. Across 32 new
+mountain cuts the old worker recorded 969 ms of aggregate support work.
+Restricting the fallback scan to ordered address ranges reduced that to
+29 ms. The mountain remained grounded in both runs.
+
+The ignored renderer test `repeated_swings_on_uncut_mountain_measure_frame_and_support_work`
+runs 96 reinforced-pick swings at that same mountain through the playable
+input and simulation. With its static flora library loaded as in a running
+viewer, 244 excavated stone cells yielded 241 loose pieces. At most 78
+pieces were awake at once. The mountain released no structural bodies.
+Across 4,608 simulation steps the median, p95 and maximum were 0.13,
+1.04 and 5.41 ms. The 126 steps that removed cells measured 2.27, 4.11
+and 5.41 ms. The support worker spent 714 ms across the replay. These
+times cover CPU simulation. Rendering and presentation take separate time.
+
+When Eroded is launched explicitly with native terrain and its older
+seed-grown vegetation renderer, each rowan, grass plant and edelweiss also
+tracks its own standing cells. Near meshes, distant tree meshes, their
+shadows, the exact-vegetation brick trial, and the NAADF vegetation volume
+all consult the same mask. Cached placement records keep their original
+seed, rotation and pigments. A checkpoint containing masked seed-grown
+plants uses the FVFELL03 record. Module-only saves keep FVFELL02, and the
+loader also accepts FVFELL01.
+
+The seed-19 rowan at native x/z (-95125, -124014) has 253 wood cells in
+the tested trunk cross-section. After 252 cuts it still supports a player
+stone on its highest branch. Removing the last cell transfers 100,472
+original voxels, including 74,941 leaves, and releases the stone. The
+standing stump survives refilling the cut and reloading. The mask occupies
+54 bytes. Replacing the single substrate cell under nearby edelweiss with
+water also releases all 117 cells of the flower. An independent fresh-world
+survey in seeds 7, 19 and 83 examined 167 seeded trees, 176 grass plants
+and 170 edelweiss. Every load-bearing component contacted mineral terrain.
+
+Older seeded-flora checkpoints can contain an excavated trunk with its crown
+still standing. On restore, the loader visits only placement pages touched
+by saved terrain edits. It retains the edited addresses that intersect a
+real seeded plant voxel or a removed load-bearing contact immediately below
+one. The water simulation resumes those checks one placement page and up to
+256 event seeds per update. Each connected component still gets a complete
+footing check. Saving before the first update records the pending addresses,
+so a second restore resumes the same work. A reviewed archive with terrain
+edits and no plant masks uses a 20-byte FVFELL03 marker. In a seed-19
+archive containing 1,048,593 unrelated excavation cells and 253 old trunk
+cuts, restore and candidate discovery took 161 ms and queued only the
+253 trunk cells.
+
+The sparse historical survey uses 1,000 native surface removals spread over
+48 by 24 km. Full original models and clipped native growth returned the
+same 28 addresses. One-time discovery fell from 9.34–15.93 s to
+0.97–2.16 s across separate release-mode runs. The checked-in test took
+3.67 s with the renderer build and captures running. A thousand scattered edits
+far below the certified elevation range took 0.38 ms. Classic rowans use
+their complete source model when an edit could intersect their bounds. The
+ignored world test `historical_scattered_surface_edits_match_complete_original_plants`
+preserves the complete-model answer. On a Radeon 760M the historical
+rowan's detached crown changed 435 of 713 tested pixels, with all 1,426
+standing and felled pixel rays agreeing with independent native DDA.

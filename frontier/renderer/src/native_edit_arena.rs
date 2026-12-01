@@ -51,7 +51,9 @@ fn directory(overlay: &WindowOverlay, slots: &BTreeMap<i32, Range<usize>>) -> Ve
     let mut rows = Vec::with_capacity(overlay.patches.len() + 1);
     rows.push([overlay.patches.len() as i32, 0, 0, 0]);
     for (&index, patch) in &overlay.patches {
-        rows.push([index, slots[&index].start as i32, patch.columns as i32, 0]);
+        let start = slots[&index].start;
+        let lookup = if patch.dense_index == 0 { 0 } else { start + patch.dense_index };
+        rows.push([index, start as i32, patch.columns as i32, lookup as i32]);
     }
     rows
 }
@@ -68,12 +70,7 @@ pub(super) fn upload(
     overlay: &WindowOverlay,
 ) -> (wgpu::Buffer, wgpu::Buffer, usize, Option<EditArena>) {
     let header_count = overlay.patches.len() + 1;
-    let used = header_count
-        + overlay
-            .patches
-            .values()
-            .map(|p| p.rows.len())
-            .sum::<usize>();
+    let used = header_count + overlay.patches.values().map(|p| p.rows.len()).sum::<usize>();
     let reserve = can_stage(device, used + SPARE_HEADERS + SPARE_BODY_ROWS);
     let header_rows = header_count + if reserve { SPARE_HEADERS } else { 0 };
     let rows = used
@@ -284,10 +281,11 @@ mod tests {
         for ((&key, patch), header) in overlay.patches.iter().zip(&entries[1..]) {
             let [index, start, columns, _] = *header;
             assert_eq!(key, index);
-            assert_eq!(patch.columns, columns as usize);
+            assert_eq!(columns as usize, patch.columns);
+            let count = patch.rows.len();
             let start = start as usize;
-            let actual = &entries[start..start + patch.rows.len()];
-            let mut expected = vec![[0; 4]; patch.rows.len()];
+            let actual = &entries[start..start + count];
+            let mut expected = vec![[0; 4]; count];
             copy_patch_rows(patch, start, &mut expected);
             assert!(actual == expected, "different native rows in patch {key}");
         }
@@ -336,20 +334,25 @@ mod tests {
         )
         .unwrap()
         .with_native_detail();
-        let initial = World::from_fbm_terrain(terrain);
+        let initial = World::from_fbm_terrain(terrain).with_vegetation().with_module_flora(true);
         let mut world = initial.clone();
         let mut camera = Camera {
             position: DVec3::new(-4680., 2000., -16325.),
             yaw: 0.,
             pitch: -0.25,
             roll: 0.,
-            far: 6000.,
+            // Isolate the sparse owner. At a 6 km far plane two unrelated
+            // distant trees can share a Depth32Float value and exchange
+            // their original draw order between otherwise identical frames.
+            far: 128.,
             fov_y: 60.,
         };
         let settings = VisualSettings {
             view_distance: camera.far,
             native_lattice: true,
             native_detail: true,
+            vegetation: true,
+            module_flora: true,
             capture_terrain_distance: true,
             msaa: 1,
             naadf_enabled: false,
@@ -363,12 +366,17 @@ mod tests {
             std::env::temp_dir().join(format!("frontier-edited-arena-{}.png", std::process::id()));
         let raw = path.with_extension("linear_rgb.f32");
         let mut before = None;
-        for stage in 0..5 {
+        for stage in 0..9 {
             match stage {
                 1 => world.set(placed, Material::Stone),
                 2 => world.set(placed, Material::Wood),
                 3 => world.set(placed, Material::Water),
-                4 => world = initial.clone(),
+                4 | 8 => world = initial.clone(),
+                5 => world.set_fluid_occupancy([(placed, true)]),
+                // Publish a different patch into the same resident buffers
+                // while the visible fluid and its foliage mask stay intact.
+                6 => world.set_fluid_occupancy([(Cell { x: placed.x - 256, ..placed }, true)]),
+                7 => world.set_fluid_occupancy([(placed, false)]),
                 _ => {}
             }
             let begun = std::time::Instant::now();
@@ -383,8 +391,15 @@ mod tests {
             let actual = f32::from_le_bytes(words[index..index + 4].try_into().unwrap());
             if stage == 0 {
                 before = Some(words);
-            } else if stage == 4 {
-                assert!(before.as_ref().unwrap() == &words);
+            } else if matches!(stage, 4 | 7 | 8) {
+                let reference = before.as_ref().unwrap();
+                let mismatches = reference.chunks_exact(12).zip(words.chunks_exact(12))
+                    .enumerate().filter(|(_, (a,b))| a != b)
+                    .map(|(i,(a,b))| (i%65,i/65,
+                        f32::from_le_bytes(a[..4].try_into().unwrap()),
+                        f32::from_le_bytes(b[..4].try_into().unwrap()))).collect::<Vec<_>>();
+                assert!(mismatches.is_empty(), "stage {stage}: {} differing native distances, first {:?}",
+                    mismatches.len(), &mismatches[..mismatches.len().min(8)]);
             } else {
                 let hit = frontier_world::raycast(
                     &world,
@@ -397,7 +412,7 @@ mod tests {
                 assert!((f64::from(actual) - hit.distance).abs() < 0.025);
             }
         }
-        for output in [path.clone(), raw, path.with_extension("capture.json")] {
+        for output in [path.clone(), raw, path.with_extension("capture.json"), path.with_extension("coverage.f32"), path.with_extension("depth.f32")] {
             let _ = std::fs::remove_file(output);
         }
     }

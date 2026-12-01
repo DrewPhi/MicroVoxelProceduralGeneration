@@ -117,6 +117,9 @@ impl Viewer {
         gpu.queue.submit(Some(encoder.finish()));
         let now_open = ui.owns_cursor();
         let mut settings = ui.settings().clone();
+        // These emitters follow placed world voxels. The menu has no controls
+        // for their positions and its draft may predate the last placement.
+        settings.torches = self.visual_settings.torches;
         if was_open != now_open {
             self.keys.clear();
             self.grab(!now_open && !self.cockpit_cursor);
@@ -128,6 +131,7 @@ impl Viewer {
             if settings.vegetation {
                 frontier_world::vegetation::prewarm_models();
             }
+            self.torch_check_revision = None;
             self.world = self
                 .world
                 .clone()

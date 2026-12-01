@@ -69,6 +69,56 @@ fn fbm(x: f64, z: f64, wavelength: f64, count: u32, gain: f64, salt: u64, seed: 
     return sum / norm;
 }
 
+fn climate_uplift(x: f64, z: f64, seed: u64) -> f64 {
+    let m = cubic((fbm(x, z, 22000.lf, 3u, 0.45lf, 0x5102lu, seed) + 0.08lf) / 0.48lf);
+    return m * m;
+}
+
+fn climate_node(cell: vec2<f64>, seed: u64) -> vec3<f64> {
+    let x = cell.x * 512.lf;
+    let z = cell.y * 512.lf;
+    let temperature = fbm(x, z, 38000.lf, 3u, 0.5lf, 0x5103lu, seed);
+    var wind = vec2<f64>(1.lf, 0.lf);
+    switch u32(seed & 3lu) {
+        case 1u: { wind = vec2<f64>(0.lf, 1.lf); }
+        case 2u: { wind = vec2<f64>(f64(-1.), 0.lf); }
+        case 3u: { wind = vec2<f64>(0.lf, f64(-1.)); }
+        default: {}
+    }
+    let local = climate_uplift(x, z, seed);
+    var barrier = 0.lf;
+    var lift = 0.lf;
+    var distance = 2000.lf;
+    for (var i = 0u; i < 4u; i += 1u) {
+        let upstream = climate_uplift(x - wind.x * distance, z - wind.y * distance, seed);
+        barrier = max(barrier, upstream - local);
+        if i < 3u { lift = max(lift, (local - upstream) * (1.lf - distance / 12000.lf)); }
+        distance *= 2.lf;
+    }
+    let rain = fbm(x, z, 27000.lf, 3u, 0.5lf, 0x5104lu, seed);
+    let inland = cubic((fbm(x, z, 48000.lf, 3u, 0.45lf, 0x5101lu, seed) + 0.12lf) / 0.56lf);
+    let province = noise(x / 116000.lf + 8.3lf, z / 92000.lf - 9.1lf, seed ^ 0x51d5lu);
+    return vec3<f64>(
+        clamp(0.504lf + 0.48lf * temperature + 0.32lf * province - 0.023lf * inland, 0.lf, 1.lf),
+        clamp(0.515lf + 0.62lf * rain + 0.18lf * lift - 0.26lf * barrier + 0.09lf * (0.5lf - inland), 0.lf, 1.lf),
+        0.034lf + 0.067lf * inland
+    );
+}
+
+fn regional_climate(x: f64, z: f64, seed: u64) -> vec3<f64> {
+    let grid = vec2<f64>(x, z) / 512.lf;
+    let cell = floor(grid);
+    let u = cubic(grid.x - cell.x);
+    let v = cubic(grid.y - cell.y);
+    let a = climate_node(cell, seed);
+    let b = climate_node(cell + vec2<f64>(1.lf, 0.lf), seed);
+    let c = climate_node(cell + vec2<f64>(0.lf, 1.lf), seed);
+    let d = climate_node(cell + vec2<f64>(1.lf, 1.lf), seed);
+    let north = a + u * (b - a);
+    let south = c + u * (d - c);
+    return north + v * (south - north);
+}
+
 fn province_relief(seed: u64, x: f64, z: f64, base: f64, uplift: f64, strata: f64, rain: f64) -> f64 {
     let mountain = cubic((uplift - 0.28lf) / 0.64lf) * cubic((base - 95.lf) / 250.lf);
     let coastal = cubic((base - 1.lf) / 13.lf) * (1.lf - cubic((base - 22.lf) / 56.lf));
@@ -86,7 +136,7 @@ fn province_relief(seed: u64, x: f64, z: f64, base: f64, uplift: f64, strata: f6
     return clamp(mountain * mountain_relief + coastal * coast_relief, f64(-86.), 86.lf);
 }
 
-fn escarpment_and_sand(seed:u64,x:f64,z:f64,base:f64,uplift:f64,rain:f64)->vec2<f64> {
+fn escarpment_and_sand(seed:u64,x:f64,z:f64,base:f64,uplift:f64,rain:f64,dune_warmth:f64)->vec2<f64> {
     let dry=cubic((-rain-0.13lf)/0.25lf);
     let coast=cubic((base+0.75lf)/1.5lf)*(1.lf-cubic((base-38.lf)/72.lf));
     if coast==0.lf && dry==0.lf {return vec2<f64>(0.lf);}
@@ -113,7 +163,7 @@ fn escarpment_and_sand(seed:u64,x:f64,z:f64,base:f64,uplift:f64,rain:f64)->vec2<
     let foot=cubic((bed+0.153lf+0.029lf*apron)/(0.086lf+0.049lf*apron));
     let spread=0.38lf+0.48lf*apron;
     let step=56.lf*lower+9.lf*(middle*(1.lf-spread)+foot*spread)+31.lf*upper-12.lf;
-    let basin=(1.lf-cubic((bed+0.36lf)/0.24lf))*(1.lf-cubic((uplift-0.34lf)/0.34lf));
+    let basin=dune_warmth*(1.lf-cubic((bed+0.36lf)/0.24lf))*(1.lf-cubic((uplift-0.34lf)/0.34lf));
     var dune=f64(0.);
     if basin>0.lf {
         let spacing=noise(u/1250.lf,v/480.lf,seed^0x51c3lu);
@@ -206,7 +256,8 @@ fn land(xm: f64, zm: f64) -> vec2<f64> {
     let upland = mountain * mountain;
     let base = 440.lf * continent + 90.lf + upland * (spine + 145.lf * strata)
         + hills * (50.lf + 30.lf * strata) + 5.lf * fine;
-    let moisture = fbm(x, z, 27000.lf, 3u, 0.5lf, 0x5104lu, seed);
+    let climate = regional_climate(x, z, seed);
+    let moisture = clamp((climate.y - 0.52lf) * 2.5lf, f64(-1.), 1.lf);
     let ribs = fbm(x, z, 620.lf, 2u, 0.47lf, 0x5130lu, seed);
     let cuts = fbm(x, z, 180.lf, 2u, 0.40lf, 0x5131lu, seed);
     let shoulders = cubic((ridge - 0.52lf) * (2.7777777777777777lf));
@@ -227,11 +278,18 @@ fn land(xm: f64, zm: f64) -> vec2<f64> {
         + 4.2lf * cubic((fracture - 0.21lf) * (5.2631578947368425lf)) - 3.5lf;
     let strength = exposure * (0.80lf * upland + 0.20lf);
     let rock = landscape + (strength * (ledges + debris * debris * 0.85lf) + 0.24lf * debris);
-    let dry_landforms = escarpment_and_sand(seed, x, z, rock, mountain, moisture);
+    let warmth = climate.x - 0.00019lf * max(0.lf, rock * amplitude / 1000.lf);
+    let dry_landforms = escarpment_and_sand(seed, x, z, rock, mountain, moisture, cubic((warmth - 0.39lf) / 0.14lf));
     let foundation = rock + province_relief(seed, x, z, rock, mountain, strata, moisture)
         + dry_landforms.x;
     let exposed = 1.lf - 0.88lf * cubic((dry_landforms.y - 0.20lf) / 0.52lf);
-    let height = amplitude / 1000.lf * (foundation + exposed * bedrock(seed, x, z, foundation, mountain, strata, moisture));
+    let glaciation = cubic((0.40lf - warmth - climate.z) / 0.22lf)
+        * cubic((climate.y - 0.39lf) / 0.32lf) * cubic((mountain - 0.45lf) / 0.43lf)
+        * cubic((foundation - 260.lf) / 530.lf);
+    let bowl = cubic((0.43lf - abs(ribs + 0.26lf * cuts)) / 0.40lf)
+        * (1.lf - 0.52lf * cubic((ridge - 0.78lf) / 0.21lf));
+    let height = amplitude / 1000.lf * (foundation + exposed * bedrock(seed, x, z, foundation, mountain, strata, moisture)
+        - 52.lf * (glaciation * bowl * bowl));
     return vec2<f64>(height,dry_landforms.y);
 }
 
@@ -294,8 +352,26 @@ fn ground_height(x: f64, z: f64) -> f64 {
     var total_weight = 1.lf;
     var bank_distance = 1.lf;
     var water_stage = f64(-1e30);
+    var wet_axis_distance = f64(1e30);
+    var channel_bed = 0.lf;
+    var channel_bed_weight = 0.lf;
+    var nearest_crest = f64(1e30);
+    var crest_height = 0.lf;
+    var crest_strength = 0.lf;
+    var crest_profile = 0.lf;
+    var crest_raster = 0.lf;
+    var lake_stage = f64(1e30);
+    var lake_radius = f64(1e30);
+    var lake_profile = 0.lf;
+    var lake_bank = 0.lf;
+    var chute_stage = f64(-1e30);
+    var chute_distance = f64(1e30);
+    var feeder_distance = f64(1e30);
+    var abutment = 0.lf;
+    var sill_height = 0.lf;
+    var protected_core = 0.lf;
     for (var i = 0u; i < bin.y; i += 1u) {
-        let r = bin.x + 12u * i;
+        let r = bin.x + 16u * i;
         let dx = drainage[r + 2u] - drainage[r];
         let dz = drainage[r + 3u] - drainage[r + 1u];
         let denominator = dx * dx + dz * dz;
@@ -308,17 +384,43 @@ fn ground_height(x: f64, z: f64) -> f64 {
         let u = from_x - t * dx;
         let v = from_z - t * dz;
         let distance = sqrt(u * u + v * v);
-        let stage = drainage[r + 4u] + t * (drainage[r + 5u] - drainage[r + 4u]);
+        let grade_start = drainage[r+14u];
+        let grade_end = drainage[r+15u];
+        let longitudinal = clamp((t-grade_start)/(grade_end-grade_start),0.lf,1.lf);
+        let stage = drainage[r + 4u] + longitudinal * (drainage[r + 5u] - drainage[r + 4u]);
         let width = drainage[r + 6u] + t * (drainage[r + 7u] - drainage[r + 6u]);
         let outer = drainage[r + 9u];
         if distance >= outer || stage < 0.lf {
             continue;
         }
+        if drainage[r+10u] == 1.lf && drainage[r+11u] == 0.lf {
+            if t > 0.lf && t < 1.lf { feeder_distance = min(feeder_distance,distance); }
+            let unit = scale/1800.lf;
+            let core = clamp(0.55lf*width,7.lf*unit,10.lf*unit);
+            protected_core = max(protected_core,1.lf-cubic((distance-core)/(3.lf*unit)));
+        }
+        if drainage[r + 10u] == 2.lf {
+            let length = sqrt(denominator);
+            let along = (from_x*dx + from_z*dz)/length;
+            let cross = abs(from_z*dx - from_x*dz)/length;
+            let w = max(drainage[r+6u],drainage[r+7u]);
+            let edge = max(0.56lf*w,10.lf*scale/1800.lf);
+            let wall = cubic((cross-edge)/(0.28lf*w))*(1.lf-cubic((cross-1.8lf*w)/(1.6lf*w)));
+            let influence = wall*cubic((along+3.5lf*w)/(1.7lf*w))*(1.lf-cubic((along-length-0.45lf*w)/(2.4lf*w)));
+            if influence > abutment {
+                abutment = influence;
+                sill_height=min(uncut,stage+3.3lf*relief);
+            }
+            if along >= 0.lf && along <= length && cross < width { chute_stage=stage; chute_distance=cross; }
+        }
         let depth = drainage[r + 8u] * relief;
         let bank_height = 0.7lf * relief;
         var profile = 0.lf;
         if distance <= width {
-            profile = stage - depth + (depth + bank_height) * cubic(distance / width);
+            let q = distance / width;
+            let side = sign(dx*from_z - dz*from_x);
+            let bend = drainage[r+12u] + t*(drainage[r+13u]-drainage[r+12u]);
+            profile = stage - depth + (depth + bank_height) * cubic(q + side*bend*q*(1.lf-q));
         } else {
             let side = (distance - width) / (outer - width);
             let terrace = 0.56lf * cubic(side)
@@ -332,8 +434,37 @@ fn ground_height(x: f64, z: f64) -> f64 {
             let shoulder=terrace+(gorge-terrace)*incised;
             profile = stage + bank_height + (uncut - stage - bank_height) * shoulder;
         }
+        if drainage[r+10u] != 0.lf && drainage[r+11u] != 0.lf && stage > 0.lf {
+            let q=distance/width;
+            if q<1.55lf && q<lake_radius {
+                lake_radius=q;
+                lake_profile=min(profile,uncut);
+                lake_bank=cubic((q-0.59lf)/0.18lf)*(1.lf-cubic((q-1.05lf)/0.50lf));
+            }
+        }
+        if drainage[r+10u] != 0.lf && drainage[r+11u] == 0.lf {
+            let q=distance/width;
+            let edge=distance-width;
+            let rank=select(edge,q-1.lf,edge<0.lf);
+            let border=max(0.35lf*width,12.lf*scale/1800.lf);
+            let fade=max(0.65lf*width,8.lf*scale/1800.lf);
+            if edge < border+fade && rank < nearest_crest {
+                nearest_crest=rank;
+                let diagonal=11.313708498984761lf;
+                let apron=1.lf-cubic(edge/diagonal);
+                let ceiling=uncut+apron*max(stage+0.7lf*relief-uncut,0.lf);
+                let floor_height=stage+relief*(9.7lf*cubic((q-0.55lf)/0.45lf)-9.lf);
+                crest_profile=min(profile,uncut);
+                crest_raster=select(0.lf,1.lf-cubic((distance-diagonal)/8.lf),stage>0.lf);
+                crest_height=select(min(ceiling,stage+relief*(0.7lf+1.6lf*cubic((q-1.lf)/0.40lf))),max(crest_profile,floor_height),q<=1.lf);
+                crest_strength=select(0.lf,cubic((q-0.45lf)/0.33lf)*(1.lf-cubic((edge-border)/fade)),stage>0.lf);
+            }
+        }
         let taper = 1.lf - cubic(distance / outer);
-        let weight = outer * outer / max(distance * distance, width * width * 1e-8lf) * taper * taper;
+        var weight = outer * outer / max(distance * distance, width * width * 1e-8lf) * taper * taper;
+        if drainage[r + 10u] == 2.lf && distance < width {
+            weight *= 1.lf + 48.lf * (1.lf - cubic(distance / width));
+        }
         weighted_ground += weight * min(profile, uncut);
         total_weight += weight;
         if drainage[r + 10u] != 0.lf {
@@ -341,12 +472,33 @@ fn ground_height(x: f64, z: f64) -> f64 {
                 bank_distance = min(bank_distance, distance / max(width * 4.5lf, 28.lf * scale / 1800.lf));
             }
             if distance < width {
-                water_stage = max(water_stage, stage);
+                if drainage[r + 11u] != 0.lf {
+                    if min(profile,uncut) < stage {lake_stage = min(lake_stage, stage);}
+                } else if distance < wet_axis_distance {
+                    wet_axis_distance = distance;
+                    water_stage = stage;
+                    channel_bed = min(profile,uncut);
+                    channel_bed_weight = 1.lf-cubic((distance/width-0.70lf)/0.25lf);
+                }
             }
         }
     }
     var ground = weighted_ground / total_weight;
-    if uncut < 0.lf || water_stage > ground {
+    ground -= channel_bed_weight * max(0.lf,ground-channel_bed);
+    ground += lake_bank*(1.lf-protected_core)*max(0.lf,lake_profile-ground);
+    if chute_stage < f64(-1e29) {
+        ground-=crest_raster*max(0.lf,ground-crest_profile);
+        let missing=max(0.lf,crest_height-ground);
+        ground+=crest_strength*cubic((missing/relief-0.5lf)/1.7lf)*missing;
+    }
+    ground += abutment * (1.lf-protected_core) * max(0.lf,sill_height-ground);
+    if chute_stage > f64(-1e29) && chute_distance <= feeder_distance { water_stage = chute_stage; }
+    if lake_stage < 1e30lf && lake_stage > ground {water_stage = lake_stage;}
+    let supported = (wet_axis_distance < 1e30lf && lake_stage == 1e30lf) || water_stage <= max(0.lf, uncut + 9.lf * relief);
+    if supported && water_stage > 0.lf {
+        ground = max(ground, water_stage - 9.lf * relief);
+    }
+    if uncut < 0.lf || (supported && water_stage > ground) {
         return ground;
     }
     var tarn_cut = f64(0.);

@@ -1,0 +1,435 @@
+//! Native mass properties and unconstrained rigid-body rotation. The tensors
+//! are per unit mass in the body frame. World impulses use SI units.
+use super::*;
+use glam::{DMat3, DQuat, DVec2};
+
+#[derive(Clone, Copy)]
+pub(super) struct Inertia {
+    tensor: DMat3,
+    inverse: DMat3,
+}
+
+fn parallel_axis(r: DVec3) -> DMat3 {
+    DMat3::from_diagonal(DVec3::splat(r.length_squared()))
+        - DMat3::from_cols(r * r.x, r * r.y, r * r.z)
+}
+
+impl Inertia {
+    pub(super) fn from_grids(grids: &Grids, center_local: Vec3) -> Self {
+        let mut tensor = DMat3::ZERO;
+        let mut mass = 0.;
+        let edge = voxel_size();
+        let cube = DMat3::from_diagonal(DVec3::splat(edge * edge / 6.));
+        for grid in &grids.grid {
+            let (lo, [sx, sy, sz, offset]) = grid.block();
+            for z in 0..sz {
+                for y in 0..sy {
+                    for x in 0..sx {
+                        let word = grids.cells[(offset + x + sx * (y + sy * z)) as usize];
+                        if word == 0 {
+                            continue;
+                        }
+                        let weight = density(Material::ALL[(word >> 24) as usize]);
+                        let p = (lo + IVec3::new(x as i32, y as i32, z as i32)).as_dvec3() * edge
+                            - center_local.as_dvec3();
+                        tensor += (cube + parallel_axis(p)) * weight;
+                        mass += weight;
+                    }
+                }
+            }
+        }
+        tensor *= mass.recip();
+        Self {
+            inverse: tensor.inverse(),
+            tensor,
+        }
+    }
+    pub(super) fn world(self, rotation: Quat) -> DMat3 {
+        let r = DMat3::from_quat(rotation.as_dquat());
+        r * self.tensor * r.transpose()
+    }
+    pub(super) fn inverse_world(self, rotation: Quat, value: Vec3) -> Vec3 {
+        let q = rotation.as_dquat();
+        (q * (self.inverse * (q.conjugate() * value.as_dvec3()))).as_vec3()
+    }
+    // In the rotating body frame, dL/dt = L × I^-1 L. The implicit midpoint
+    // preserves both quadratic invariants, |L|² and L·I^-1 L. Its matching
+    // Cayley rotation keeps the world momentum fixed, even for a slender rod.
+    fn free_step(self, rotation: Quat, angular: Vec3, dt: f64) -> (Quat, Vec3) {
+        let mut orientation = rotation.as_dquat().normalize();
+        let local = orientation.conjugate() * angular.as_dvec3();
+        let mut momentum = self.tensor * local;
+        let count = ((local.length() * dt / 0.35).ceil() as usize).clamp(1, 64);
+        let half = dt / (2. * count as f64);
+        for _ in 0..count {
+            let mut midpoint = momentum;
+            let tolerance = (1. + momentum.length_squared()) * 1e-26;
+            for _ in 0..8 {
+                let spin = self.inverse * midpoint;
+                let residual = midpoint - momentum - midpoint.cross(spin) * half;
+                if residual.length_squared() <= tolerance {
+                    break;
+                }
+                let jacobian = DMat3::IDENTITY
+                    + (cross_matrix(spin) - cross_matrix(midpoint) * self.inverse) * half;
+                midpoint -= jacobian.inverse() * residual;
+            }
+            let turn = (self.inverse * midpoint) * half;
+            let step = DQuat::from_xyzw(turn.x, turn.y, turn.z, 1.).normalize();
+            orientation = (orientation * step).normalize();
+            momentum = 2. * midpoint - momentum;
+        }
+        (
+            orientation.as_quat().normalize(),
+            (orientation * (self.inverse * momentum)).as_vec3(),
+        )
+    }
+}
+
+fn cross_matrix(v: DVec3) -> DMat3 {
+    DMat3::from_cols(
+        DVec3::new(0., v.z, -v.y),
+        DVec3::new(-v.z, 0., v.x),
+        DVec3::new(v.y, -v.x, 0.),
+    )
+}
+
+fn pinned_spin(tensor: DMat3, momentum: DVec3, anchors: &[Support]) -> DVec3 {
+    if anchors.len() >= 2 {
+        let axis = (anchors[1].world - anchors[0].world).normalize_or_zero();
+        if axis != DVec3::ZERO {
+            return axis * (momentum.dot(axis) / axis.dot(tensor * axis));
+        }
+    }
+    tensor.inverse() * momentum
+}
+
+impl FallingBody {
+    pub(super) fn predicted_motion(&mut self) -> (Quat, DVec3) {
+        let gravity = -DVec3::Y * f64::from(destruction::GRAVITY);
+        let dt = f64::from(STEP);
+        if self.anchors.is_empty() && self.angular == Vec3::ZERO {
+            self.velocity += gravity.as_vec3() * STEP;
+            return (
+                self.rotation,
+                self.center + (self.velocity * STEP).as_dvec3(),
+            );
+        }
+        if let Some(pivot) = self.anchors.first() {
+            let inertia = self.inertia.world(self.rotation);
+            let omega = self.angular.as_dvec3();
+            let arm = self.center - pivot.world;
+            let pinned = inertia + parallel_axis(arm);
+            let momentum = pinned * omega + arm.cross(gravity) * dt;
+            let spin = pinned_spin(pinned, momentum, &self.anchors);
+            let rotation =
+                (Quat::from_scaled_axis(spin.as_vec3() * STEP) * self.rotation).normalize();
+            let arm = -(rotation * pivot.local).as_dvec3();
+            self.angular = pinned_spin(
+                self.inertia.world(rotation) + parallel_axis(arm),
+                momentum,
+                &self.anchors,
+            )
+            .as_vec3();
+            self.velocity = self.angular.cross(arm.as_vec3());
+            (rotation, pivot.world + arm)
+        } else {
+            self.velocity += gravity.as_vec3() * STEP;
+            let (rotation, angular) = self.inertia.free_step(self.rotation, self.angular, dt);
+            self.angular = angular;
+            (rotation, self.center + (self.velocity * STEP).as_dvec3())
+        }
+    }
+
+    pub(super) fn pin(&mut self) {
+        let arm = self.center - self.anchors[0].world;
+        let tensor = self.inertia.world(self.rotation);
+        let momentum = tensor * self.angular.as_dvec3() + arm.cross(self.velocity.as_dvec3());
+        self.angular = pinned_spin(tensor + parallel_axis(arm), momentum, &self.anchors).as_vec3();
+        self.velocity = self.angular.cross(arm.as_vec3());
+    }
+}
+
+// A straight sweep suffices until its chord deviates from an occupied
+// corner's arc by 1/16 of a native cell.
+pub(crate) fn arc_segments(from: Quat, to: Quat, radius: f32) -> usize {
+    let cosine = from.dot(to).abs().min(1.);
+    let tolerance = voxel_size() as f32 / 16.;
+    if (1. - cosine) * radius <= tolerance {
+        return 1;
+    }
+    let max_half = (1. - tolerance / radius).clamp(-1., 1.).acos();
+    (cosine.acos() / max_half).ceil().max(1.) as usize
+}
+
+pub(super) fn interpolate(before: Pose, after: Pose, fraction: f32) -> Pose {
+    if fraction == 0. {
+        return before;
+    }
+    if fraction == 1. {
+        return after;
+    }
+    Pose {
+        center: before.center.lerp(after.center, f64::from(fraction)),
+        orientation: before.orientation.slerp(after.orientation, fraction),
+    }
+}
+
+pub(super) fn sweep_arc(
+    before: Pose,
+    after: Pose,
+    segments: usize,
+    probes: impl Iterator<Item = (usize, Vec3)> + Clone,
+    mut sample: impl FnMut(Cell) -> Option<Material>,
+) -> Option<destruction::Contact> {
+    if segments == 1 {
+        return destruction::sweep_sampled(before, after, probes, sample);
+    }
+    let mut previous = before;
+    for i in 0..segments {
+        let next = interpolate(before, after, (i + 1) as f32 / segments as f32);
+        if let Some(mut hit) =
+            destruction::sweep_sampled(previous, next, probes.clone(), &mut sample)
+        {
+            hit.fraction = (i as f64 + hit.fraction) / segments as f64;
+            return Some(hit);
+        }
+        previous = next;
+    }
+    None
+}
+
+fn planar(c: DVec3) -> DVec2 {
+    DVec2::new(c.x, c.z)
+}
+
+// Choose a real contact triangle carrying the mass center, or the nearest
+// exposed edge or vertex about which gravity can tip the body.
+pub(super) fn support_manifold(points: &mut Vec<Support>, center: DVec3) -> (Vec<Support>, bool) {
+    points.sort_unstable_by(|a, b| {
+        a.world
+            .x
+            .total_cmp(&b.world.x)
+            .then(a.world.z.total_cmp(&b.world.z))
+    });
+    points.dedup_by(|a, b| (planar(a.world - b.world)).length_squared() < 1e-12);
+    if points.len() == 1 {
+        return (vec![points[0]], false);
+    }
+    let mut hull: Vec<Support> = Vec::new();
+    for direction in 0..2 {
+        let start = hull.len();
+        for i in 0..points.len() {
+            let p = points[if direction == 0 {
+                i
+            } else {
+                points.len() - 1 - i
+            }];
+            while hull.len() >= start + 2 {
+                let a = hull[hull.len() - 2].world;
+                let b = hull[hull.len() - 1].world;
+                if planar(b - a).perp_dot(planar(p.world - b)) > 1e-12 {
+                    break;
+                }
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+    }
+    let threshold = 0.0005;
+    let mut nearest = (f64::INFINITY, 0, 0.);
+    for i in 0..hull.len() {
+        let a = hull[i].world;
+        let b = hull[(i + 1) % hull.len()].world;
+        let edge = planar(b - a);
+        let offset = planar(center - a);
+        let t = (offset.dot(edge) / edge.length_squared().max(1e-18)).clamp(0., 1.);
+        let dist = (offset - edge * t).length_squared();
+        if dist < nearest.0 {
+            nearest = (dist, i, t)
+        }
+    }
+    if hull.len() >= 3 {
+        for i in 1..hull.len() - 1 {
+            let triangle = [hull[0], hull[i], hull[i + 1]];
+            if (0..3).all(|j| {
+                let a = triangle[j].world;
+                let b = triangle[(j + 1) % 3].world;
+                let edge = planar(b - a);
+                edge.perp_dot(planar(center - a)) >= -threshold * edge.length()
+            }) {
+                return (triangle.to_vec(), true);
+            }
+        }
+    }
+    let (distance, i, t) = nearest;
+    let a = hull[i];
+    let b = hull[(i + 1) % hull.len()];
+    if t < 0.0001 {
+        return (vec![a], false);
+    }
+    if t > 0.9999 {
+        return (vec![b], false);
+    }
+    (vec![a, b], distance <= threshold * threshold)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mixed_rod() -> FallingBody {
+        let pivot = Cell {
+            x: 0,
+            y: 1500,
+            z: 0,
+        };
+        FallingBody::new(
+            DetachedVoxelBody {
+                pivot,
+                module: None,
+                voxels: (-16..=16)
+                    .flat_map(|x| (0..2).map(move |y| (x, y, if x > 6 { 1 } else { 0 })))
+                    .map(|(x, y, z)| {
+                        let material = if x > 6 {
+                            Material::Stone
+                        } else {
+                            Material::Wood
+                        };
+                        PlantVoxel {
+                            cell: Cell {
+                                x,
+                                y: pivot.y + y,
+                                z,
+                            },
+                            material,
+                            color: material.color(),
+                        }
+                    })
+                    .collect(),
+            },
+            Vec3::ZERO,
+            7,
+        )
+    }
+
+    #[test]
+    fn swept_spin_reaches_a_voxel_outside_the_chord_of_the_arc() {
+        let center = DVec3::splat(voxel_size() / 2.);
+        let pose = |r| Pose {
+            center,
+            orientation: Quat::from_rotation_y(r),
+        };
+        let (a, b) = (pose(-0.8), pose(0.8));
+        let obstacle = Cell::from_meters((center + DVec3::X).to_array());
+        let sample = |p| (p == obstacle).then_some(Material::Stone);
+        let corners = [(0, Vec3::X)];
+        assert!(destruction::sweep_sampled(a, b, corners, sample).is_none());
+        let parts = arc_segments(a.orientation, b.orientation, 1.);
+        let hit = sweep_arc(a, b, parts, corners.into_iter(), sample).unwrap();
+        assert_eq!(hit.hit.cell, obstacle);
+        assert!(hit.fraction > 0.46 && hit.fraction < 0.5);
+    }
+
+    #[test]
+    fn free_mixed_solid_preserves_three_dimensional_angular_momentum() {
+        let mut b = mixed_rod();
+        b.rotation = Quat::from_euler(glam::EulerRot::YXZ, 0.5, -0.4, 0.31);
+        b.angular = b.rotation * Vec3::new(1.8, -0.7, 1.2);
+        let momentum = b.inertia.world(b.rotation) * b.angular.as_dvec3();
+        let energy = b.angular.as_dvec3().dot(momentum);
+        let mut max_energy_error = 0f64;
+        for _ in 0..600 {
+            let (q, c) = b.predicted_motion();
+            b.rotation = q;
+            b.center = c;
+            let l = b.inertia.world(q) * b.angular.as_dvec3();
+            let e = b.angular.as_dvec3().dot(l);
+            assert!(
+                (l - momentum).length() < 2e-4 * momentum.length(),
+                "rotation drift {l:?} {momentum:?}"
+            );
+            max_energy_error = max_energy_error.max((e / energy - 1.).abs());
+        }
+        assert!(
+            max_energy_error < 0.015,
+            "free rotational energy drift {max_energy_error}"
+        );
+        assert!((b.angular - b.rotation * Vec3::new(1.8, -0.7, 1.2)).length() > 0.1);
+    }
+
+    #[test]
+    fn rapid_nonprincipal_spin_stays_finite() {
+        let g = Cell { x: 0, y: 600, z: 0 };
+        for length in [24, 100, 360] {
+            let mut b = FallingBody::new(
+                DetachedVoxelBody {
+                    pivot: g,
+                    module: None,
+                    voxels: (0..length)
+                        .map(|x| PlantVoxel {
+                            cell: Cell { x, ..g },
+                            material: Material::Stone,
+                            color: Material::Stone.color(),
+                        })
+                        .collect(),
+                },
+                Vec3::ZERO,
+                7,
+            );
+            b.angular = Vec3::new(11., 6., 3.4);
+            let energy = |b: &FallingBody| {
+                let w = b.angular.as_dvec3();
+                w.dot(b.inertia.world(b.rotation) * w)
+            };
+            let before = energy(&b);
+            let mut error = 0f64;
+            for _ in 0..900 {
+                let (q, c) = b.predicted_motion();
+                b.rotation = q;
+                b.center = c;
+                assert!(
+                    b.angular.is_finite() && b.rotation.is_normalized(),
+                    "rod length {length} nonfinite"
+                );
+                error = error.max((energy(&b) / before - 1.).abs());
+            }
+            eprintln!("rotating needle {length} cells energy fractional drift {error:.5}");
+            assert!(
+                error < 0.015,
+                "rapid {length}-cell rod energy drift {error}"
+            );
+        }
+    }
+    #[test]
+    fn only_contacts_carrying_the_mass_center_can_put_a_body_to_sleep() {
+        let p = |x, z| Support {
+            world: DVec3::new(x, 0., z),
+            local: Vec3::new(x as f32, 0., z as f32),
+            cell: Cell { x: 0, y: 0, z: 0 },
+        };
+        let triangle = vec![p(-0.8, -0.3), p(0.8, -0.3), p(-0.9, -1.)];
+        let (edge, stable) = support_manifold(&mut triangle.clone(), DVec3::new(0., 1., 0.));
+        assert!(!stable);
+        assert_eq!(edge.len(), 2);
+        let mut body = mixed_rod();
+        let axis = (edge[1].world - edge[0].world).normalize();
+        body.center = DVec3::new(0., 1., 0.);
+        body.anchors = edge
+            .into_iter()
+            .map(|p| Support {
+                local: (p.world - body.center).as_vec3(),
+                ..p
+            })
+            .collect();
+        let _ = body.predicted_motion();
+        assert!(body.angular.as_dvec3().dot(axis).abs() > 0.01);
+        assert!(body.angular.as_dvec3().cross(axis).length() < 1e-5);
+        let mut flat = triangle;
+        flat.push(p(0.6, 0.8));
+        let (support, stable) = support_manifold(&mut flat, DVec3::new(0., 1., 0.));
+        assert!(stable);
+        assert_eq!(support.len(), 3);
+    }
+}

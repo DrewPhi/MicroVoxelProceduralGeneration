@@ -1,0 +1,507 @@
+//! Relative-motion sweeps between airborne native bodies. Sweep-and-prune uses
+//! a conservative interval over each body's entire motion within the fixed tick.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct State {
+    center: DVec3,
+    rotation: Quat,
+}
+
+impl State {
+    pub(super) fn from_body(body: &FallingBody) -> Self {
+        Self {
+            center: body.center,
+            rotation: body.rotation,
+        }
+    }
+    pub(super) fn pose(self) -> Pose {
+        Pose {
+            center: self.center,
+            orientation: self.rotation,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Travel {
+    pub(super) index: usize,
+    pub(super) before: State,
+    min: DVec3,
+    max: DVec3,
+}
+
+impl Travel {
+    pub(super) fn new(index: usize, before: State, body: &FallingBody) -> Self {
+        let (min,max) = body.swept_bounds(before.pose(), State::from_body(body).pose());
+        Self { index, before, min, max }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Hit {
+    samples: usize,
+    cells: [Cell; 2],
+    fraction: f64,
+    point: DVec3,
+    normal: Vec3,
+}
+
+// Clip against the target's own grid-aligned bounds before asking the
+// native DDA. This rejects probes on distant limbs of interleaved bodies.
+fn meets_box(start: DVec3, end: DVec3, min: DVec3, max: DVec3) -> bool {
+    if start.max(end).cmplt(min).any() || start.min(end).cmpgt(max).any() {
+        return false;
+    }
+    let delta = end - start;
+    let mut near: f64 = 0.;
+    let mut far: f64 = 1.;
+    for axis in 0..3 {
+        if delta[axis] == 0. {
+            continue;
+        }
+        let (a, b) = ((min[axis] - start[axis]) / delta[axis], (max[axis] - start[axis]) / delta[axis]);
+        near = near.max(a.min(b));
+        far = far.min(a.max(b));
+    }
+    near <= far
+}
+
+fn sweep(mover: &FallingBody, from: State, shape: &FallingBody, previous: State) -> Option<Hit> {
+    let origin = shape.center_local.as_dvec3() + DVec3::splat(voxel_size() / 2.);
+    let local = |p: Pose, s: Pose| {
+        let inverse = s.orientation.conjugate();
+        Pose {
+            center: origin + (inverse * (p.center - s.center).as_vec3()).as_dvec3(),
+            orientation: inverse * p.orientation,
+        }
+    };
+    let shape_from = previous.pose();
+    let shape_to = State::from_body(shape).pose();
+    let mover_from = from.pose();
+    let mover_to = State::from_body(mover).pose();
+    let before = local(mover_from, shape_from);
+    let after = local(mover_to, shape_to);
+    let reach = before
+        .center
+        .distance(origin)
+        .max(after.center.distance(origin)) as f32
+        + mover.radius;
+    let segments =
+        rigid_rotation::arc_segments(mover_from.orientation, mover_to.orientation, mover.radius)
+            + rigid_rotation::arc_segments(shape_from.orientation, shape_to.orientation, reach)
+            - 1;
+    if segments == 1
+        && before.center.distance_squared(after.center) < 1e-15
+        && before.orientation.abs_diff_eq(after.orientation, 1e-7)
+    {
+        return None;
+    }
+    let probes = if mover.pair_probes.is_empty() {
+        &mover.probes
+    } else {
+        &mover.pair_probes
+    };
+    let [offset, half] = shape.local_box.map(|v| v.as_dvec3());
+    let min = origin + offset - half - DVec3::splat(0.001);
+    let max = origin + offset + half + DVec3::splat(0.001);
+    let mut start = before;
+    let mut contact = None;
+    let mut point = DVec3::ZERO;
+    let mut samples = 0;
+    for i in 0..segments {
+        let t = (i + 1) as f32 / segments as f32;
+        let end = if i + 1 == segments {
+            after
+        } else {
+            local(
+                rigid_rotation::interpolate(mover_from, mover_to, t),
+                rigid_rotation::interpolate(shape_from, shape_to, t),
+            )
+        };
+        // Simultaneous corners make one face impulse at their centroid.
+        for &p in probes {
+            let from = start.center + (start.orientation * p).as_dvec3();
+            let to = end.center + (end.orientation * p).as_dvec3();
+            if !meets_box(from, to, min, max) {
+                continue;
+            }
+            let Some(hit) = destruction::sweep_segment(from, to, 0, p, |c| shape.local_material(c)) else {
+                continue;
+            };
+            if contact.is_none_or(|old: Contact| hit.fraction < old.fraction - 1e-6) {
+                contact = Some(hit);
+                samples = 1;
+                point = hit.point;
+            } else if contact.is_some_and(|old| {
+                (old.fraction - hit.fraction).abs() < 1e-6 && old.normal.dot(hit.normal) > 0.99
+            }) {
+                samples += 1;
+                point += hit.point;
+            }
+        }
+        if let Some(hit) = &mut contact {
+            hit.fraction = (i as f64 + hit.fraction) / segments as f64;
+            break;
+        }
+        start = end;
+    }
+    let contact = contact?;
+    let point = point / samples as f64;
+    let rotation = shape_from
+        .orientation
+        .slerp(shape_to.orientation, contact.fraction as f32);
+    Some(Hit {
+        samples,
+        cells: [mover.impact_cell(contact.local), contact.hit.cell],
+        fraction: contact.fraction,
+        point: previous.center.lerp(shape.center, contact.fraction)
+            + (rotation * (point - origin).as_vec3()).as_dvec3(),
+        normal: rotation * contact.normal,
+    })
+}
+
+fn contact(a: &FallingBody, pa: State, b: &FallingBody, pb: State) -> Option<Hit> {
+    let first = sweep(a, pa, b, pb);
+    let second = sweep(b, pb, a, pa).map(|mut h| {
+        h.normal = -h.normal;
+        h.cells.swap(0, 1);
+        h
+    });
+    match (first, second) {
+        (Some(a), Some(b)) => {
+            if b.fraction < a.fraction - 1e-6
+                || ((b.fraction - a.fraction).abs() < 1e-6 && b.samples > a.samples)
+            {
+                Some(b)
+            } else {
+                Some(a)
+            }
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+fn impact(a: &mut FallingBody, pa: State, b: &mut FallingBody, pb: State, hit: Hit) -> Option<impact::CollisionWork> {
+    let normal = hit.normal;
+    let at = |p: State, body: &FallingBody| {
+        if body.resting {
+            body.center
+        } else {
+            p.center.lerp(body.center, hit.fraction)
+        }
+    };
+    let ca = at(pa, a);
+    let cb = at(pb, b);
+    let ra = (hit.point - ca).as_vec3();
+    let rb = (hit.point - cb).as_vec3();
+    let arm_a = ra.cross(normal);
+    let arm_b = rb.cross(normal);
+    let qa = pa.rotation.slerp(a.rotation, hit.fraction as f32);
+    let qb = pb.rotation.slerp(b.rotation, hit.fraction as f32);
+    let dwa = a.inertia.inverse_world(qa, arm_a);
+    let dwb = b.inertia.inverse_world(qb, arm_b);
+    let inverse = |body: &FallingBody| if body.resting { 0. } else { body.mass.recip() };
+    let ia = inverse(a);
+    let ib = inverse(b);
+    let va = a.velocity + a.angular.cross(ra);
+    let vb = b.velocity + b.angular.cross(rb);
+    let closing = (va - vb).dot(normal);
+    if closing >= 0. || ia + ib == 0. {
+        return None;
+    }
+    let impulse = -closing / (ia * (1. + arm_a.dot(dwa)) + ib * (1. + arm_b.dot(dwb)));
+    let skin = 0.0005 / (ia + ib);
+    for (body, q, center, im, dw, sign) in [(&mut *a, qa, ca, ia, dwa, 1.), (&mut *b, qb, cb, ib, dwb, -1.)] {
+        if im == 0. {
+            continue;
+        }
+        body.center = center + (normal * (sign * im * skin)).as_dvec3();
+        body.rotation = q;
+        body.velocity += normal * (sign * impulse * im);
+        body.angular += dw * (sign * impulse * im);
+        body.anchors.clear();
+    }
+    if !impact::CollisionWork::active(-closing, impulse) {
+        return None;
+    }
+    Some(impact::CollisionWork::new(
+        impact::BodySite::at(a, hit.cells[0], hit.point),
+        impact::Surface::Body(impact::BodySite::at(b, hit.cells[1], hit.point)),
+        normal * impulse, -closing, a.radius.max(b.radius) * 2.,
+    ))
+}
+
+pub(super) struct Event {
+    a: Travel,
+    b: Travel,
+    after_a: State,
+    after_b: State,
+    hit: Hit,
+}
+
+pub(super) fn collide(
+    bodies: &mut [FallingBody],
+    active: &mut [Travel],
+    events: &mut Vec<Event>,
+    impacts: &mut Vec<impact::CollisionWork>,
+) {
+    if active.len() < 2 {
+        return;
+    }
+    active.sort_unstable_by(|a, b| {
+        a.min
+            .x
+            .total_cmp(&b.min.x)
+            .then_with(|| bodies[a.index].id.cmp(&bodies[b.index].id))
+    });
+    events.clear();
+    for (n, &a) in active.iter().enumerate() {
+        for &b in &active[n + 1..] {
+            if b.min.x > a.max.x {
+                break;
+            }
+            if a.min.y > b.max.y || b.min.y > a.max.y || a.min.z > b.max.z || b.min.z > a.max.z {
+                continue;
+            }
+            let (i, j) = if bodies[a.index].id <= bodies[b.index].id {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let (left, right) = (&bodies[i.index], &bodies[j.index]);
+            if left.resting && right.resting {
+                continue;
+            }
+            if let Some(hit) = contact(left, i.before, right, j.before) {
+                events.push(Event {
+                    a: i,
+                    b: j,
+                    after_a: State::from_body(left),
+                    after_b: State::from_body(right),
+                    hit,
+                });
+            }
+        }
+    }
+    events.sort_unstable_by(|a, b| {
+        a.hit.fraction.total_cmp(&b.hit.fraction).then_with(|| {
+            (bodies[a.a.index].id, bodies[a.b.index].id)
+                .cmp(&(bodies[b.a.index].id, bodies[b.b.index].id))
+        })
+    });
+    for e in events.iter() {
+        let (a, b) = if e.a.index < e.b.index {
+            let (l, r) = bodies.split_at_mut(e.b.index);
+            (&mut l[e.a.index], &mut r[0])
+        } else {
+            let (l, r) = bodies.split_at_mut(e.a.index);
+            (&mut r[0], &mut l[e.b.index])
+        };
+        // An earlier collision may have shortened either trajectory. Recheck
+        // that pair's native surfaces before using its original time of impact.
+        let hit = if State::from_body(a) == e.after_a && State::from_body(b) == e.after_b {
+            Some(e.hit)
+        } else {
+            contact(a, e.a.before, b, e.b.before)
+        };
+        if let Some(h) = hit {
+            if let Some(work) = impact(a, e.a.before, b, e.b.before, h) {
+                impacts.push(work);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn block(c: Cell, material: Material) -> FallingBody {
+        FallingBody::new(
+            DetachedVoxelBody {
+                pivot: c,
+                module: None,
+                voxels: vec![PlantVoxel {
+                    cell: c,
+                    material,
+                    color: material.color(),
+                }],
+            },
+            Vec3::ZERO,
+            7,
+        )
+    }
+
+    #[test]
+    fn an_offset_native_impact_applies_torque_about_two_axes() {
+        let grid = Cell {
+            x: 0,
+            y: 1000,
+            z: 0,
+        };
+        let mut projectile = block(grid, Material::Stone);
+        let center = Cell { x: 6, ..grid };
+        let target = FallingBody::new(
+            DetachedVoxelBody {
+                pivot: center,
+                module: None,
+                voxels: (-1..=1)
+                    .flat_map(|x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| (x, y, z))))
+                    .map(|(x, y, z)| PlantVoxel {
+                        cell: Cell {
+                            x: center.x + x,
+                            y: center.y + y,
+                            z: center.z + z,
+                        },
+                        material: Material::Wood,
+                        color: Material::Wood.color(),
+                    })
+                    .collect(),
+            },
+            Vec3::ZERO,
+            7,
+        );
+        projectile.center += DVec3::new(0., voxel_size() * 0.77, voxel_size() * 0.65);
+        projectile.velocity = Vec3::X * 38.;
+        let mut bodies = [projectile, target];
+        let initial = bodies[0].mass * bodies[0].velocity.x;
+        let mut scene = contacts::SettledBodies::default();
+        scene.advance(&mut bodies, &World::new(7), STEP);
+        let w = bodies[1].angular;
+        assert!(w.y > 1. && w.z < -1., "off-center face impact spin {w:?}");
+        assert!(
+            (bodies[0].mass * bodies[0].velocity.x + bodies[1].mass * bodies[1].velocity.x
+                - initial)
+                .abs()
+                < 1e-3
+        );
+    }
+
+    #[test]
+    fn fast_opposing_bodies_exchange_momentum_in_either_storage_order() {
+        let world = World::new(7);
+        let pivot = Cell {
+            x: -81,
+            y: 553,
+            z: 28,
+        };
+        let trial = |reverse| {
+            let mut a = block(pivot, Material::Stone);
+            let mut b = block(
+                Cell {
+                    x: pivot.x + 8,
+                    ..pivot
+                },
+                Material::Wood,
+            );
+            a.velocity.x = 50.;
+            b.velocity.x = -30.;
+            let mass = a.mass + b.mass;
+            let momentum = a.mass * a.velocity.x + b.mass * b.velocity.x;
+            let mut bodies = vec![a, b];
+            if reverse {
+                bodies.reverse();
+            }
+            let mut scene = SettledBodies::default();
+            scene.advance(&mut bodies, &world, STEP);
+            if reverse {
+                bodies.reverse();
+            }
+            let a = &bodies[0];
+            let b = &bodies[1];
+            assert!(
+                a.center.x + 0.9 * voxel_size() < b.center.x,
+                "must detect crossing within tick"
+            );
+            assert!((a.velocity.x * a.mass + b.velocity.x * b.mass - momentum).abs() < 1e-4 * mass);
+            assert!(a.velocity.x < 49. && b.velocity.x > -29.);
+            [
+                a.center.x,
+                b.center.x,
+                f64::from(a.velocity.x),
+                f64::from(b.velocity.x),
+            ]
+        };
+        assert_eq!(trial(false), trial(true));
+    }
+
+    #[test]
+    fn a_fast_part_reaches_the_nearest_shield_first() {
+        let w = World::new(7);
+        let pivot = Cell {
+            x: -85,
+            y: 530,
+            z: 46,
+        };
+        let mut mover = block(pivot, Material::Stone);
+        mover.velocity.x = 160.;
+        let nearest = block(
+            Cell {
+                x: pivot.x + 7,
+                ..pivot
+            },
+            Material::Stone,
+        );
+        let furthest = block(
+            Cell {
+                x: pivot.x + 14,
+                ..pivot
+            },
+            Material::Stone,
+        );
+        let mut bodies = vec![furthest, nearest, mover];
+        let mut scene = SettledBodies::default();
+        scene.advance(&mut bodies, &w, STEP);
+        assert!(bodies[2].center.x < bodies[1].center.x - 0.9 * voxel_size());
+        assert!(bodies[1].velocity.x > 10.);
+        assert_eq!(bodies[0].velocity.x, 0.);
+    }
+    #[test]
+    fn two_airborne_blocks_collide_before_the_lower_block_lands() {
+        let mut world = World::new(7);
+        let pivot = Cell {
+            x: -81,
+            y: 553,
+            z: 28,
+        };
+        for x in -10..=10 {
+            for z in -2..=2 {
+                world.set(
+                    Cell {
+                        x: pivot.x + x,
+                        y: pivot.y - 8,
+                        z: pivot.z + z,
+                    },
+                    Material::Stone,
+                );
+            }
+        }
+        let mut top = block(
+            Cell {
+                y: pivot.y + 3,
+                ..pivot
+            },
+            Material::Soil,
+        );
+        top.velocity.y = -8.;
+        let bottom = block(pivot, Material::Stone);
+        let mut bodies = vec![top, bottom];
+        let mut scene = SettledBodies::default();
+        for _ in 0..3 {
+            scene.advance(&mut bodies, &world, STEP);
+        }
+        assert!(bodies[1].velocity.y < -1. && !bodies[1].resting);
+        for _ in 0..550 {
+            scene.advance(&mut bodies, &world, STEP);
+        }
+        assert!(bodies.iter().all(|b| b.resting));
+        assert!(
+            (bodies[0].center.y - bodies[1].center.y - voxel_size()).abs() < 0.004,
+            "two-level stack {:?}",
+            bodies
+                .iter()
+                .map(|b| (b.center, b.tilt()))
+                .collect::<Vec<_>>()
+        );
+    }
+}

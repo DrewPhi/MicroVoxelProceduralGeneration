@@ -3,7 +3,7 @@
 use crate::{Camera, Result};
 use frontier_world::{
     discrete_water::{environmental_flow::FlowConfig, StepStats},
-    edit::{EditTransaction, Inventory, MATERIALS},
+    edit::{EditTransaction, Inventory},
     moving_water::MovingWater,
     procedural_water::TileKey,
     Cell, Material, World,
@@ -85,6 +85,7 @@ struct Completed {
     ms: f64,
 }
 pub struct MovingWaterLive {
+    pub(super) pending_support: crate::discrete_water_live::PendingSupport,
     pub inventory: Inventory,
     pub center: Option<Cell>,
     state: Option<MovingWater>,
@@ -166,6 +167,7 @@ impl MovingWaterLive {
             dynamic: None,
             bounds: None,
             generation: 0,
+            pending_support: Default::default(),
             epoch: 0,
             clock: Instant::now(),
             debt: 0.,
@@ -397,6 +399,15 @@ impl MovingWaterLive {
         self.error = None;
         Ok(())
     }
+    pub(super) fn release_solids(&mut self, w: &World, cells: impl Iterator<Item=Cell>) -> Result<()> {
+        let state=self.state.as_mut().ok_or("Water step pending")?;
+        let changes=cells.filter(|&c|state.contains_history(c)).map(|c|(c,
+            !matches!(w.material(c),Material::Air|Material::Water))).collect::<Vec<_>>();
+        if !changes.is_empty() {state.set_solids(w, changes)?;}
+        self.static_world=self.bounds.map(|(a,b)|w.without_fluid_in_bounds(a,b));
+        self.epoch+=1;
+        Ok(())
+    }
     pub fn edit(&mut self, world: &mut World, c: Cell, material: Material) -> Result<()> {
         self.poll(world)?;
         let state = self
@@ -427,15 +438,8 @@ impl MovingWaterLive {
             .state
             .as_ref()
             .ok_or("in-flight moving water checkpoint")?;
-        let mut bytes = crate::grid_checkpoint::header(b"FVMWATR2");
-        let edits: Vec<_> = world.terrain_edits().collect();
-        put(&mut bytes, edits.len() as u64);
-        for (c, m) in edits {
-            for v in [c.x, c.y, c.z] {
-                put(&mut bytes, v as u64)
-            }
-            bytes.push(m as u8);
-        }
+        let mut bytes = self.pending_support.write_header(b"FVMWATR2", world);
+        crate::grid_checkpoint::write_terrain_edits(&mut bytes, world.terrain_edits());
         bytes.extend(self.inventory.encode());
         put(&mut bytes, self.river_rate);
         for v in [self.simtime, self.debt, self.wall_elapsed] {
@@ -470,29 +474,13 @@ impl MovingWaterLive {
         Ok(())
     }
     fn restore(&mut self, world: &mut World, b: &[u8]) -> Result<()> {
-        let b = crate::grid_checkpoint::payload(b)?;
+        let (trees, mut saved, b) = crate::grid_checkpoint::payload(b, world)?;
         let legacy = b.get(..8) == Some(b"FVMWATR1");
         if !legacy && b.get(..8) != Some(b"FVMWATR2") {
             return Err("expected moving water save; other water models remain separate".into());
         }
         let mut p = 8;
-        let n = read(b, &mut p)?;
-        if n > 1_048_576 {
-            return Err("moving terrain edit count exceeded".into());
-        }
-        let mut edits = Vec::new();
-        for _ in 0..n {
-            let c = Cell {
-                x: read(b, &mut p)? as i64,
-                y: read(b, &mut p)? as i64,
-                z: read(b, &mut p)? as i64,
-            };
-            let material = *MATERIALS
-                .get(*b.get(p).ok_or("truncated moving material")? as usize)
-                .ok_or("invalid moving material")?;
-            p += 1;
-            edits.push((c, material));
-        }
+        let edits = crate::grid_checkpoint::read_terrain_edits(b, &mut p)?;
         let inventory = Inventory::read_from(b, &mut p).ok_or("invalid moving inventory")?;
         let saved_rate = if legacy { 128 } else { read(b, &mut p)? };
         if saved_rate > 1_000_000 {
@@ -515,12 +503,13 @@ impl MovingWaterLive {
             return Err("invalid moving camera".into());
         }
         let mut staged_world = world.clone();
-        staged_world.set_batch(edits);
+        crate::grid_checkpoint::restore_terrain(&mut staged_world, trees, edits, &mut saved);
         let state =
             MovingWater::restore(&staged_world, b.get(p..).ok_or("truncated moving state")?)?;
         state.validate_world(&staged_world)?;
         restore_history(&state, &mut staged_world)?;
         let view = prepare_view(&state, &staged_world)?;
+        self.pending_support.restore_saved(saved);
         *world = staged_world;
         self.inventory = inventory;
         self.simtime = values[0];

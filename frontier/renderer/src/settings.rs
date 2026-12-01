@@ -24,6 +24,56 @@ impl Default for LightTints {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PlacedTorch {
+    pub head: frontier_world::Cell,
+    displaced: [frontier_world::Material; 5],
+}
+
+impl PlacedTorch {
+    fn geometry(head: frontier_world::Cell) -> [frontier_world::Cell; 5] {
+        [0,1,2,3,4].map(|depth| frontier_world::Cell { y: head.y - depth, ..head })
+    }
+
+    pub fn toggle(slots: &mut [Option<Self>], world: &mut frontier_world::World,
+                  eye: [f64; 3], direction: [f64; 3]) -> Vec<frontier_world::Cell> {
+        use frontier_world::{raycast, raycast_solid, Cell, Material};
+        let target = raycast_solid(world, eye, direction, 4.);
+        for hit in [raycast(world, eye, direction, 4.), target].into_iter().flatten() {
+            if let Some(slot) = slots.iter_mut().find(|slot| slot.is_some_and(|torch| {
+                Self::geometry(torch.head).contains(&hit.cell)
+            })) {
+                let torch = slot.take().unwrap();
+                let edits: Vec<_> = Self::geometry(torch.head).into_iter().enumerate()
+                    .filter_map(|(i, cell)| {
+                        let placed = if i == 0 { Material::Flower } else { Material::Wood };
+                        (world.material(cell) == placed).then_some((cell, torch.displaced[i]))
+                    }).collect();
+                let changed = edits.iter().map(|(cell,_)|*cell).collect();
+                world.set_batch(edits);
+                return changed;
+            }
+        }
+        let Some(hit) = target.filter(|h| h.normal == [0,1,0]) else { return Vec::new(); };
+        let Some(slot) = slots.iter_mut().find(|s| s.is_none()) else { return Vec::new(); };
+        let head = Cell { y: hit.cell.y + 5, ..hit.cell };
+        let cells = Self::geometry(head);
+        let displaced = cells.map(|cell| world.material(cell));
+        if displaced.iter().any(|m| m.is_blocking() || *m == Material::Water) { return Vec::new(); }
+        world.set_batch(cells.into_iter().enumerate().map(|(i, cell)| {
+            (cell, if i == 0 { Material::Flower } else { Material::Wood })
+        }));
+        *slot = Some(Self { head, displaced });
+        cells.to_vec()
+    }
+
+    pub fn intact(self, world: &frontier_world::World) -> bool {
+        let cells = Self::geometry(self.head);
+        world.material(cells[0]) == frontier_world::Material::Flower
+            && cells[1..].iter().all(|&c| world.material(c) == frontier_world::Material::Wood)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct VisualSettings {
     pub beauty: bool,
@@ -86,6 +136,7 @@ pub struct VisualSettings {
     pub edge_aa: f32,
     pub fog_density: f32,
     pub(crate) light_tints: LightTints,
+    pub(crate) torches: [Option<PlacedTorch>; 8],
     pub ground_bounce: f32,
     pub sunbeams: f32,
     pub streaming_haze: f32,
@@ -170,6 +221,7 @@ impl Default for VisualSettings {
             edge_aa: 0.,
             fog_density: 0.000035,
             light_tints: LightTints::default(),
+            torches: [None; 8],
             ground_bounce: 0.65,
             sunbeams: 0.8,
             streaming_haze: 0.32,
@@ -291,5 +343,35 @@ impl VisualSettings {
             plant_cpu_mib: self.plant_cpu_mib,
             plant_gpu_mib: self.plant_gpu_mib,
         }
+    }
+}
+
+#[cfg(test)]
+mod torch_tests {
+    use super::PlacedTorch;
+    use frontier_world::{Cell, Material, World};
+
+    #[test]
+    fn placing_and_collecting_a_torch_restores_displaced_ground_cover() {
+        let mut world = World::new(17);
+        let base = Cell { x: 0, y: 2000, z: 0 };
+        let leaf = Cell { y: base.y + 1, ..base };
+        world.set_batch([(base,Material::Stone),(leaf,Material::Leaf)]);
+        let mut slots = [None; 8];
+        let mut eye = base.center_m();
+        eye[1] += 1.5;
+        let down = [0.,-1.,0.];
+        PlacedTorch::toggle(&mut slots, &mut world, eye, down);
+        assert!(slots[0].unwrap().intact(&world));
+        assert_eq!(world.material(leaf),Material::Wood);
+        PlacedTorch::toggle(&mut slots, &mut world, eye, down);
+        assert!(slots.iter().all(Option::is_none));
+        assert_eq!(world.material(leaf), Material::Leaf);
+        assert_eq!(world.material(base), Material::Stone);
+        let water = Cell { y: base.y + 3, ..base };
+        world.set(water,Material::Water);
+        PlacedTorch::toggle(&mut slots, &mut world, eye, down);
+        assert!(slots.iter().all(Option::is_none));
+        assert_eq!(world.material(water), Material::Water);
     }
 }

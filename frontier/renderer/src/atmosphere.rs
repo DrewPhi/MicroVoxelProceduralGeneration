@@ -10,6 +10,8 @@ const SKY_SHADER: &str = concat!(
 );
 const SHADER: &str = concat!(
     include_str!("atmosphere.wgsl"),
+    include_str!("water.wgsl"),
+    include_str!("water_reflection.wgsl"),
     include_str!("atmosphere_cloud_density.wgsl"),
 );
 const BLIT: &str = r#"
@@ -70,6 +72,7 @@ struct Uniform {
     regional_extent: [f32; 4],
     cloud_phase: [f32; 4],
     tints: [f32; 4],
+    camera_projection: [[f32; 4]; 4],
 }
 
 /// Opt-in shader diagnostics; default presentation and legacy profile are unchanged.
@@ -274,6 +277,10 @@ pub(crate) fn post_aa_strength() -> f32 {
     })
 }
 
+pub(crate) fn water_reflections() -> bool {
+    crate::woodland_volume::render_option("FRONTIER_WATER_REFLECTIONS", false)
+}
+
 fn cloud_thermal_shader(source: String) -> String {
     if crate::woodland_volume::render_option("FRONTIER_THERMAL_CLOUD_DETAIL", true) {
         source.replace(
@@ -286,7 +293,13 @@ fn cloud_thermal_shader(source: String) -> String {
 }
 
 fn shader_source(samples: u32) -> String {
-    cloud_thermal_shader(shader_source_with_post_aa(samples, post_aa_strength() > 0.))
+    let source = shader_source_with_post_aa(samples, post_aa_strength() > 0.);
+    let source = if water_reflections() && samples == 1 {
+        source.replace("WATER_REFLECTIONS:bool=false", "WATER_REFLECTIONS:bool=true")
+    } else {
+        source
+    };
+    cloud_thermal_shader(source)
 }
 fn shader_source_with_post_aa(samples: u32, post_aa: bool) -> String {
     let (bindings, body) = if samples > 1 {
@@ -1274,6 +1287,7 @@ impl Atmosphere {
                 settings.cloud_phase[2],
                 f32::from(settings.native_detail && !settings.visibility_benchmark && !context.submerged),
             ],
+            camera_projection: (inverse_view_projection.inverse() * Mat4::from_translation(relative_eye)).to_cols_array_2d(),
             tints: {
                 let [r, g, b] = [0.62_f32, 0.90, 1.19].map(|c| c.powf(settings.light_tints.aerial));
                 [r, g, b, settings.light_tints.sunlight]
@@ -1406,7 +1420,7 @@ mod tests {
     }
     #[test]
     fn atmosphere_uniform_contract() {
-        assert_eq!(std::mem::size_of::<super::Uniform>(), 528);
+        assert_eq!(std::mem::size_of::<super::Uniform>(), 592);
         assert_eq!(std::mem::offset_of!(super::Uniform, beauty), 144);
         let module =
             naga::front::wgsl::parse_str(&crate::voxel_shader(super::shader_source(1))).unwrap();
@@ -1421,7 +1435,7 @@ mod tests {
         assert_eq!(*span as usize, std::mem::size_of::<super::Uniform>());
         assert_eq!(
             members.last().unwrap().offset as usize,
-            std::mem::offset_of!(super::Uniform, tints)
+            std::mem::offset_of!(super::Uniform, camera_projection)
         );
     }
 

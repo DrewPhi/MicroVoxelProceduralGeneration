@@ -1,7 +1,6 @@
 //! Conservative triangle/box overlap on the model-local 6.25 cm lattice.
 //! Airframe dimensions are in metres independently of the terrain grid.
 use super::{cabin::EDGE, Vertex};
-use frontier_world::{Cell, Material};
 use glam::{IVec3, Vec3};
 use std::collections::HashMap;
 
@@ -97,23 +96,7 @@ pub(super) fn mesh_at(cells: Voxels, pitch: f32) -> Vec<Vertex> {
     if cells.is_empty() {
         return Vec::new();
     }
-    let mesh = crate::vegetation_mesher::mesh_colored_cells(
-        cells.into_iter().map(|(p, color)| {
-            (
-                Cell {
-                    x: i64::from(p.x),
-                    y: i64::from(p.y),
-                    z: i64::from(p.z),
-                },
-                Material::Stone as u8,
-                color,
-            )
-        }),
-        1,
-        1,
-        pitch,
-        || false,
-    );
+    let mesh = crate::vegetation_mesher::mesh_native_model(cells, pitch);
     mesh.indices
         .into_iter()
         .map(|index| {

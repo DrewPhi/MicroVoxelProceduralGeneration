@@ -21,6 +21,7 @@ pub struct WalkingCamera {
     dive_held: bool,
     water_height: Option<f64>,
     wet_fraction: f64,
+    current: [f64;2],
 }
 impl WalkingCamera {
     pub fn reset(&mut self) {
@@ -33,9 +34,11 @@ impl WalkingCamera {
         self.dive_held = false;
         self.water_height = None;
         self.wet_fraction = 0.;
+        self.current = [0.;2];
     }
 
-    pub fn water_input(&mut self, height: Option<f64>, dive: bool) {
+    pub fn water_input(&mut self, height: Option<f64>, dive: bool, current: [f64;2]) {
+        self.current = current;
         self.water_height = height;
         self.dive_held = dive;
     }
@@ -158,6 +161,8 @@ impl WalkingCamera {
         let speed = horizontal[0]
             .abs()
             .max(horizontal[1].abs())
+            .max(self.current[0].abs()+horizontal[0].abs())
+            .max(self.current[1].abs()+horizontal[1].abs())
             .max(self.vertical_velocity.abs() + GRAVITY * elapsed);
         let steps = (elapsed * 120.)
             .ceil()
@@ -169,7 +174,10 @@ impl WalkingCamera {
             let wet = immersion(self.water_height, eye[1]);
             let resistance = 1. + 2.3 * wet;
             for (axis, velocity) in [(0, horizontal[0]), (2, horizontal[1])] {
-                let delta = velocity * sub_dt / resistance;
+                // A wader keeps footing in shallow water. At full immersion
+                // sustained flow carries a swimmer through the same solid sweeps.
+                let drift = self.current[axis/2] * wet * wet;
+                let delta = (velocity / resistance + drift) * sub_dt;
                 let allowed = sweep(eye, axis, delta, &mut solid);
                 if (allowed - delta).abs() > EPS && self.grounded {
                     let mut stepped = false;

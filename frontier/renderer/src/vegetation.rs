@@ -407,7 +407,8 @@ impl PlantEdits {
     }
     fn from_world(world: &World) -> Self {
         Self {
-            world: world.edit_cells().next().map(|_| world.clone()),
+            world: (world.terrain_edits().len() != 0 || world.edit_cells().next().is_some()
+                || world.legacy_plant_masks().next().is_some()).then(|| world.clone()),
             ..Default::default()
         }
     }
@@ -433,7 +434,22 @@ impl PlantEdits {
                 )
             };
             let cells = world.edit_cells_in_columns(lo, hi);
-            return edit_id_from(p, cells.iter());
+            let edits = edit_id_from(p, cells.iter());
+            let mask_id = if p.species != Species::Rowan && p.variant == u8::MAX {
+                world.legacy_ground_mask_id(lo, hi)
+            } else if let Some(mask) = world.legacy_plant_mask(p) {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (p.root, p.species, p.rotation, mask).hash(&mut h);
+                h.finish().max(1)
+            } else {
+                0
+            };
+            return if mask_id == 0 {
+                edits
+            } else {
+                mix(mask_id ^ edits).max(1)
+            };
         }
         if self.buckets.is_empty() {
             return 0;
@@ -1146,10 +1162,12 @@ impl VegetationStream {
                                         .into_iter()
                                         .collect()
                                     };
+                                    let mask = w.legacy_plant_mask(&p);
                                     let cells = model
                                         .voxels
                                         .iter()
-                                        .filter(|v| !edited.contains(&p.world_cell(v.cell)))
+                                        .filter(|v| !edited.contains(&p.world_cell(v.cell))
+                                            && !mask.is_some_and(|m| m.removes(v.cell)))
                                         .map(|v| {
                                             let color = if merge_woodland_pigments
                                                 && p.variant >= vegetation::living_flora::CONIFER
@@ -1201,7 +1219,7 @@ impl VegetationStream {
                                         .into_iter()
                                         .collect();
                                     let Some(cells) =
-                                        ground_cells_cached(&records, p.root, &edited, || {
+                                        standing_ground_cells(&w, &records, p.root, &edited, || {
                                             cancelled()
                                         })
                                     else {
@@ -1442,8 +1460,20 @@ impl VegetationStream {
     /// placement and valid content jobs; changed mesh identities cannot draw.
     pub fn set_world(&mut self, world: World) {
         self.stable_frame = None;
-        if self.world.shares_source_lineage(&world) {
-            let changed = self.world.changed_edit_cells(&world);
+        if self.world.shares_terrain_source_lineage(&world) {
+            let mut changed = self.world.changed_edit_cells(&world);
+            for (root, species) in self.world.changed_legacy_plant_roots(&world) {
+                changed.push(root);
+                if species != Species::Rowan {
+                    // A clipped floor plant may contribute to all four adjacent
+                    // tile meshes after crossing a 128-cell tile corner.
+                    for dx in [-8, 8] {
+                        for dz in [-8, 8] {
+                            changed.push(Cell { x: root.x + dx, z: root.z + dz, ..root });
+                        }
+                    }
+                }
+            }
             let next_edits = PlantEdits::from_world(&world);
             self.local_edit_updates += 1;
             if vegetation::uses_decorative_ground_cover() {
@@ -4560,8 +4590,32 @@ fn ground_cells(
     edited: &BTreeSet<Cell>,
     cancel: impl Fn() -> bool,
 ) -> Option<GroundCells> {
+    ground_cells_for_world(None, records, origin, edited, cancel)
+}
+
+fn standing_ground_cells(
+    world: &World,
+    records: &[PlantRecord],
+    origin: Cell,
+    edited: &BTreeSet<Cell>,
+    cancel: impl Fn() -> bool,
+) -> Option<Arc<GroundCells>> {
+    if records.iter().any(|p| world.legacy_plant_mask(p).is_some()) {
+        return ground_cells_for_world(Some(world), records, origin, edited, cancel).map(Arc::new);
+    }
+    ground_cells_cached(records, origin, edited, cancel)
+}
+
+fn ground_cells_for_world(
+    world: Option<&World>,
+    records: &[PlantRecord],
+    origin: Cell,
+    edited: &BTreeSet<Cell>,
+    cancel: impl Fn() -> bool,
+) -> Option<GroundCells> {
     let mut cells = BTreeMap::new();
     for record in records {
+        let mask = world.and_then(|w| w.legacy_plant_mask(record));
         let model = vegetation::model_for_cancellable(record, &cancel)?;
         for v in &model.voxels {
             let cell = record.world_cell(v.cell);
@@ -4569,6 +4623,7 @@ fn ground_cells(
                 && cell.x < origin.x + 128
                 && cell.z >= origin.z
                 && cell.z < origin.z + 128
+                && !mask.is_some_and(|m| m.removes(v.cell))
                 && !edited.contains(&cell)
             {
                 cells

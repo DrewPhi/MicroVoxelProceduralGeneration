@@ -19,6 +19,7 @@ struct AtmosphereUniform {
     regional_origin:vec4f,regional_extent:vec4f,
     cloud_phase:vec4f, // cloud seed offset, native landscape lighting
     tints:vec4f, // RGB aerial scattering multiplier, sunlight warmth strength
+    camera_projection:mat4x4f,
 };
 @group(0) @binding(0) var<uniform> atmosphere: AtmosphereUniform;
 // SCENE_BINDINGS
@@ -335,7 +336,7 @@ fn refinement_transmittance(position:vec3<f32>,distance:f32)->f32 {
 }
 
 fn horizon_extinction(scene_alpha:f32)->f32 {
-    return select(0.,clamp(1.-scene_alpha,0.,1.),atmosphere.lighting.w>0.);
+    return select(0.,clamp(1.-scene_alpha,0.,1.),atmosphere.lighting.w>0. && scene_alpha>=0.);
 }
 // Coarse world-space integration of the same condensate rendered in the sky.
 fn cloud_shadow_density(p:vec3f) -> f32 {
@@ -398,7 +399,10 @@ fn aerial_scattering_color(sky_color:vec3f)->vec3f {
 }
 
 fn composite(sample_color: vec4f, depth: f32, uv: vec2<f32>) -> vec3<f32> {
-    let color=sample_color.rgb;
+    var color=sample_color.rgb;
+    if WATER_REFLECTIONS && sample_color.a<0. && depth<1. {
+        color=water_reflected_scene(color,sample_color.a,reconstruct(uv,depth));
+    }
     if atmosphere.fog.w < 0.5 {
         if atmosphere.beauty.x>.5 {return beauty_finish(color);}
         return color*atmosphere.fog.z;
@@ -452,13 +456,15 @@ fn composite(sample_color: vec4f, depth: f32, uv: vec2<f32>) -> vec3<f32> {
         let terrain = mix(haze, color*irradiance*cloud_light_at_surface*contact, transmittance)
             + meadow_scattering(uv,distance);
         let horizon = horizon_extinction(sample_color.a);
-        if atmosphere.storm_origin.w>.5 {
+        if atmosphere.storm_origin.w>.5
+            || (atmosphere.weather.x>.001 && max(atmosphere.world_eye.y,end_height)>CLOUD_BASE
+                && min(atmosphere.world_eye.y,end_height)<CLOUD_BASE+cloud_thickness()) {
             let base=mix(terrain,celestial_sky(ray)+meadow_scattering(uv,4000.),horizon);
             let cloud=cloud_light(uv);
             return beauty_finish(cloud.rgb+base*cloud.a);
         }
         if horizon > 0. {
-            return beauty_finish(mix(terrain,alpine_sky(ray,uv)+meadow_scattering(uv,4000.),horizon));
+            return beauty_finish(mix(terrain,celestial_sky(ray)+meadow_scattering(uv,4000.),horizon));
         }
         return beauty_finish(terrain);
     }

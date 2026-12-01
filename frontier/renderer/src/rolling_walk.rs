@@ -34,6 +34,7 @@ pub(super) fn capture(
         visual.module_flora,
     ))?;
     let mut walker = walking::WalkingCamera::default();
+    let mut water = visual.native_lattice.then(crate::play_water::Interactions::default);
     let fly = matches!(route, Route::Fly | Route::BankReturn);
     let trail = !fly && !route.grounded();
     if route.grounded() {
@@ -64,6 +65,11 @@ pub(super) fn capture(
     };
     for frame in 0..frames {
         let t = frame as f64 * step;
+        let before = walker.physical_eye().map_or(camera.position, DVec3::from_array);
+        let stage = water.as_ref().filter(|_| !fly && frame > 0).and_then(|_| {
+            crate::play_water::surface(world, before, before.y - walking::EYE_HEIGHT)
+        });
+        walker.water_input(stage, false, crate::play_water::surface_flow(world, before, stage).velocity_mps);
         if fly || route.grounded() {
             let sample = |time| {
                 route.pose_at(
@@ -107,6 +113,15 @@ pub(super) fn capture(
             ));
             update_heading(&mut camera);
         }
+        if let Some(water) = water.as_mut().filter(|_| !fly && frame > 0) {
+            let after = walker.physical_eye().map_or(camera.position, DVec3::from_array);
+            water.player(world, before, after, walker.wet_fraction(), stage, step as f32);
+            water.waves.advance(step as f32);
+            if let Some(native) = gpu.rolling.as_ref().and_then(|r| r.lattice.as_ref()) {
+                native.update_waves(&gpu.queue, Some(&water.waves));
+            }
+        }
+        gpu.observe_water_camera(&camera, world, t as f32);
         gpu.update_rolling(world, camera)?;
         gpu.update_vegetation(world, camera, width, height)?;
         gpu.naadf_raster_restored = gpu.vegetation_stats.naadf_retire_unresolved == 0;
@@ -184,3 +199,7 @@ fn centre_ray(camera: Camera, width: u32, height: u32) -> DVec3 {
     (forward + right * (tan * width as f32 / height as f32 * uv(width)) - up * (tan * uv(height)))
         .as_dvec3()
 }
+
+#[cfg(test)]
+#[path = "waterfall_walk_replay.rs"]
+mod waterfall_walk_replay;

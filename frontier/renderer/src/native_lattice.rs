@@ -16,6 +16,7 @@ use wgpu::util::DeviceExt;
 
 pub(crate) const SHADER: &str = concat!(
     include_str!("native_lattice.wgsl"),
+    include_str!("native_flow.wgsl"),
     include_str!("native_water.wgsl"),
     include_str!("native_column_cache.wgsl"),
     include_str!("native_ray_queue.wgsl")
@@ -25,6 +26,15 @@ pub(crate) const SIDE: usize = 2048;
 const PITCH_M: f64 = PITCH_CELLS as f64 * VOXEL_SIZE;
 const RECENTER_CELLS: i64 = 128 * PITCH_CELLS;
 const SUPPORT_PADDING_M: f64 = 128.;
+
+// One process-wide size keeps the uploaded directory and shader indexing
+// consistent, including windows built on background threads.
+fn edit_block_shift() -> u32 {
+    static SHIFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| std::env::var("FRONTIER_EDIT_BLOCK_SHIFT").ok()
+        .and_then(|v| v.parse().ok()).filter(|v| (2..=5).contains(v)).unwrap_or(3))
+}
+
 
 fn window_support(far: f64) -> Range<usize> {
     // The camera and plant rays are bounded by far. Include neighboring
@@ -45,7 +55,11 @@ fn screen_hits(device: &wgpu::Device, pixels: u32) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("native lattice full-resolution hit buffer"),
         size: 8 * u64::from(pixels),
-        usage: wgpu::BufferUsages::STORAGE,
+        usage: if cfg!(test) {
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC
+        } else {
+            wgpu::BufferUsages::STORAGE
+        },
         mapped_at_creation: false,
     })
 }
@@ -58,6 +72,9 @@ const COVER_MASK: i32 = 15 << COVER_SHIFT;
 // These flags live only in the 8 m leaf roof words. Ancestors store
 // signed height maxima without any classification bits.
 const DRY_HOMOGENEOUS: i32 = 1 << 28;
+// Dry-class flags are irrelevant for wet patches. Reserve the next shared
+// bit for the sparse spillway directory on wet roofs.
+const FALL_ROOF: i32 = 1 << 28;
 const DRY_UNIFORM_HABITAT: i32 = 1 << 29;
 const EDITED_ROOF: i32 = 1 << 30;
 const WET_ROOF: i32 = i32::MIN;
@@ -125,9 +142,25 @@ struct View {
     eye_fraction: [f32; 4],
     plant_planes: [f32; 4],
     waves: [f32; 4],
+    wave_grade: [f32; 4],
+    water_bounds: [i32; 4],
+    water_origin: [i32; 4],
+    dirty_local: [i32; 4],
+    visibility_rect: [u32; 4],
+    visibility_water_min: [f32; 4],
+    visibility_water_max: [f32; 4],
+    flowing_water: [FlowView; crate::water_voxels::MAX_SOURCES],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Zeroable, Pod)]
+struct FlowView {
+    bounds: [i32; 4],
+    layout: [u32; 4],
 }
 
 pub(super) struct Window {
+    source: FbmTerrain,
     origin: [i64; 2],
     support: Range<usize>,
     detailed: bool,
@@ -149,6 +182,7 @@ struct PreparedWindow {
 #[derive(Debug, PartialEq, Eq)]
 struct OverlayPatch {
     columns: usize,
+    dense_index: usize,
     // Column headers store run offsets local to this patch.
     rows: Vec<[i32; 4]>,
     roof: i32,
@@ -163,8 +197,28 @@ struct WindowOverlay {
 
 impl WindowOverlay {
     fn compatible(&self, world: &World) -> bool {
-        self.source.shares_source_lineage(world)
+        self.source.shares_terrain_source_lineage(world)
             && self.source.module_flora_enabled() == world.module_flora_enabled()
+    }
+
+    // The near GPU cache contains native dry columns. A patch with any overlay
+    // sends every ray to the general solver, regardless of its changed runs.
+    // Only entering/leaving that state can invalidate retained local columns.
+    fn changed_local_coverage(&self, previous: &Self, center: [i32;2], side: u32) -> Option<[i32;4]> {
+        let half = side as i32 / (2 * PITCH_CELLS as i32);
+        let mut rect = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+        for z in center[1]-half..center[1]+half {
+            for x in center[0]-half..center[0]+half {
+                let key = x + z * SIDE as i32;
+                if self.patches.contains_key(&key) != previous.patches.contains_key(&key) {
+                    rect[0] = rect[0].min(x);
+                    rect[1] = rect[1].min(z);
+                    rect[2] = rect[2].max(x+1);
+                    rect[3] = rect[3].max(z+1);
+                }
+            }
+        }
+        (rect[0] < rect[2]).then_some(rect)
     }
 }
 
@@ -276,6 +330,45 @@ fn roof_offset(n: usize) -> usize {
     (n * n - 1) / 3
 }
 
+fn append_fall_masks(terrain: &FbmTerrain, origin: [i64; 2], support: Range<usize>, roofs: &mut Vec<i32>) {
+    if !terrain.physical_waterfalls() {
+        return;
+    }
+    let min = origin.map(|v| v + support.start as i64 * PITCH_CELLS);
+    let max = origin.map(|v| v + support.end as i64 * PITCH_CELLS);
+    let mut patches = BTreeMap::<usize, Vec<[i32; 9]>>::new();
+    for mask in terrain.waterfall_masks(min, max) {
+        let low: [i64; 2] = std::array::from_fn(|i| mask.min[i].max(min[i]));
+        let high: [i64; 2] = std::array::from_fn(|i| mask.max[i].min(max[i]));
+        let start: [usize; 2] = std::array::from_fn(|i| ((low[i] - origin[i]) / PITCH_CELLS) as usize);
+        let end: [usize; 2] = std::array::from_fn(|i| ((high[i] - origin[i] - 1) / PITCH_CELLS) as usize);
+        let [x, z] = std::array::from_fn(|i| (mask.origin[i] - origin[i]) as i32);
+        let [u, v] = mask.axis;
+        let [a, b] = mask.along;
+        let [toe, lip] = mask.heads;
+        for iz in start[1]..=end[1] {
+            for ix in start[0]..=end[0] {
+                let key = ix + iz * SIDE;
+                let roof = &mut roofs[roof_offset(SIDE) + key];
+                // The raw hydraulic controls remain conservative for solid
+                // and water traversal. The sparse directory cuts only water.
+                *roof = (*roof & !DRY_UNIFORM_HABITAT) | WET_ROOF | FALL_ROOF;
+                patches.entry(key).or_default().push([x, z, u, v, a, b, mask.radius, toe, lip]);
+            }
+        }
+    }
+    let directory = roofs.len();
+    roofs.resize(directory + 1 + 2 * patches.len(), 0);
+    roofs[directory] = patches.len() as i32;
+    for (i, (key, entries)) in patches.into_iter().enumerate() {
+        let data = roofs.len() as i32;
+        roofs[directory + 1 + 2 * i] = key as i32;
+        roofs[directory + 2 + 2 * i] = data;
+        roofs.push(entries.len() as i32);
+        roofs.extend(entries.into_iter().flatten());
+    }
+}
+
 fn dry_roof_class(tags: [i32; 4]) -> i32 {
     if tags.iter().any(|tag| tag & WET != 0) {
         return WET_ROOF;
@@ -342,7 +435,7 @@ impl Window {
         let generated = AtomicUsize::new(0);
         let control_support = support.start..support.end + 1;
         let mut controls = vec![[0; 2]; width * width];
-        let previous = previous.map(|old| {
+        let previous = previous.filter(|old| old.source.shares_native_lattice_source(terrain)).map(|old| {
             let shift = std::array::from_fn(|i| (origin[i] - old.origin[i]) / PITCH_CELLS);
             (old, shift)
         });
@@ -536,7 +629,9 @@ impl Window {
             }
             n = p;
         }
+        append_fall_masks(terrain, origin, support.clone(), &mut roofs);
         Self {
+            source: terrain.clone(),
             origin,
             support,
             detailed,
@@ -591,17 +686,20 @@ impl Window {
         let stages = controls.map(|[height, tag]| (tag & WET != 0).then(|| {
             i64::from(unpack_height(height)) + i64::from((tag << 10) >> 10)
         }));
-        let Some(ceiling) = stages.iter().copied().flatten().max() else {
+        if stages.iter().all(Option::is_none) {
             return Some([ground, ground]);
-        };
-        let heads = std::array::from_fn(|i| {
-            stages[i].unwrap_or((heights[i] - native_lattice::DRY_HEAD_DROP).min(ceiling))
-        });
+        }
+        let heads = native_lattice::patch_water_heads(heights, stages);
         let water = native_lattice::interpolate(heads, local, PITCH_CELLS);
         if water > base {
             ground = ground.min(water - 1);
         }
-        Some([ground, ground.max(water)])
+        let water = if water > ground && !self.source.waterfall_open_at(cell, water) {
+            water
+        } else {
+            ground
+        };
+        Some([ground, water])
     }
 
     fn upload_controls(&self, device: &wgpu::Device) -> wgpu::Buffer {
@@ -655,17 +753,17 @@ impl Window {
         }
 
         enum Patch<'a> {
-            New(Vec<(i32, i64, i64)>),
+            New(Vec<(i32, i64, i64, bool)>),
             Reused(&'a Arc<OverlayPatch>),
         }
         let mut patches = BTreeMap::new();
-        let mut insert = |x: i64, z: i64, lo: i64, hi: i64| {
+        let mut insert = |x: i64, z: i64, lo: i64, hi: i64, root_carved: bool| {
             let [x, z] = [x - self.origin[0], z - self.origin[1]];
             let patch = (x / PITCH_CELLS + z / PITCH_CELLS * SIDE as i64) as i32;
             let local = (x % PITCH_CELLS + z % PITCH_CELLS * PITCH_CELLS) as i32;
             let Patch::New(edges) = patches.entry(patch).or_insert_with(|| Patch::New(Vec::new()))
             else { unreachable!("reused patches cannot overlap gathering regions") };
-            edges.push((local, lo, hi));
+            edges.push((local, lo, hi, root_carved));
         };
         for (min, max) in regions {
             if min[0] >= max[0] || min[1] >= max[1] {
@@ -686,13 +784,13 @@ impl Window {
                             span.start.max(ground) < span.end
                         };
                         if has_effect {
-                            insert(x, z, span.start, span.end);
+                            insert(x, z, span.start, span.end, material == Material::Air && span.contains(&(ground-1)));
                         }
                     }
                 }
             }
             for cell in world.edit_cells_in_columns(min, max) {
-                insert(cell.x, cell.z, cell.y, cell.y.saturating_add(1));
+                insert(cell.x, cell.z, cell.y, cell.y.saturating_add(1), false);
             }
         }
 
@@ -724,11 +822,25 @@ impl Window {
                     continue;
                 }
             };
-            rows.sort_unstable_by_key(|&(column, _, _)| column);
+            rows.sort_unstable_by_key(|row| row.0);
             let groups = rows.chunk_by(|a, b| a.0 == b.0);
             let columns = groups.clone().count();
             let mut data = vec![[0; 4]; columns];
+            // One common air interval and one roof per block footprint. A
+            // proof may reject only heights empty in every covered column.
+            let block_side = 1usize << edit_block_shift();
+            let stride = PITCH_CELLS as usize / block_side;
+            let mut clearance = if columns >= 1024 {
+                vec![[i32::MIN, i32::MIN, i32::MAX, 0]; stride * stride]
+            } else { Vec::new() };
 
+            // Intersect one known liquid interval from each covered column.
+            // Dense edited footprints can then skip through water just as
+            // confidently as they skip through an open rock cavity.
+            let mut wet_interior = vec![[i32::MIN, i32::MAX]; clearance.len()];
+            let mut lookup = if clearance.is_empty() { Vec::new() } else {
+                vec![[0i32; 4]; (PITCH_CELLS * PITCH_CELLS / 8) as usize]
+            };
             let patch_x = i64::from(patch) % SIDE as i64;
             let patch_z = i64::from(patch) / SIDE as i64;
             let leaf = self.roofs[roof_offset(SIDE) + patch as usize];
@@ -740,7 +852,9 @@ impl Window {
                 let column = world.column(x, z);
                 let base = column.terrain_column().expect("native lattice heightfield sample");
                 edges.clear();
-                for &(_, lo, hi) in group {
+                let mut root_carved = false;
+                for &(_, lo, hi, carved) in group {
+                    root_carved |= carved;
                     edges.extend([lo, hi]);
                 }
                 edges.extend([
@@ -777,12 +891,99 @@ impl Window {
                         roof = roof.max(top);
                     }
                 }
+                if !clearance.is_empty() {
+                    let cell = local as usize;
+                    lookup[cell / 8][(cell / 2) % 4] |= ((column_index + 1) << ((cell % 2) * 16)) as i32;
+                    let block = (local as usize % PITCH_CELLS as usize) / block_side
+                        + stride * (local as usize / PITCH_CELLS as usize / block_side);
+                    let bounds = &mut clearance[block];
+                    let runs = &data[start..];
+                    let common = &mut wet_interior[block];
+                    if common[0] < common[1] {
+                        let interval = runs.iter().filter(|r| r[2] == Material::Water as i32)
+                            .max_by_key(|r| i64::from(r[1]) - i64::from(r[0]));
+                        if let Some(run) = interval {
+                            common[0] = common[0].max(run[0]);
+                            common[1] = common[1].min(run[1]);
+                        } else {
+                            *common = [0, 0];
+                        }
+                    }
+                    let roof = runs.last().map_or(i32::MIN, |r| r[1]);
+                    let gap = runs.windows(2)
+                        .map(|r| (r[0][1], r[1][0]))
+                        .filter(|&(lo, hi)| hi > lo)
+                        .max_by_key(|&(lo, hi)| i64::from(hi) - i64::from(lo))
+                        .unwrap_or((roof, i32::MAX));
+                    bounds[0] = bounds[0].max(roof);
+                    bounds[1] = bounds[1].max(gap.0);
+                    bounds[2] = bounds[2].min(gap.1);
+                    bounds[3] += 1;
+                }
                 let count = data.len() - start;
                 let packed = compact_edit_runs(&mut data, start);
-                data[column_index] = [local, start as i32, count as i32, i32::from(packed)];
+                // Reserve the sign bit for a naturally excavated plant root.
+                let flags = i32::from(packed) | (i32::from(root_carved) << 31);
+                data[column_index] = [local, start as i32, count as i32, flags];
             }
-            let roof = height_bits(i64::from(roof)) | EDITED_ROOF | (leaf & COVER_MASK);
-            output.insert(patch, Arc::new(OverlayPatch { columns, rows: data, roof }));
+            // Large formations revisit thousands of columns per screen tile. Store
+            // one 16-bit header index per cell. Small edits keep the sparse table.
+            let dense_index = if columns >= 1024 {
+                let start = data.len();
+                data.append(&mut lookup);
+                // A partially edited block also contains ordinary columns.
+                // Bound their bilinear carrier on this footprint, including
+                // maximum possible water, relief and rooted ground cover.
+                let width = SIDE + 1;
+                let i = patch_z as usize * width + patch_x as usize;
+                let controls = [i, i + 1, i + width, i + width + 1].map(|i| self.controls[i]);
+                let beds = controls.map(|[height, _]| i64::from(unpack_height(height)));
+                let stages = controls.map(|[height, tag]| (tag & WET != 0).then(|| {
+                    i64::from(unpack_height(height)) + i64::from((tag << 10) >> 10)
+                }));
+                let water = native_lattice::patch_water_heads(beds, stages);
+                let heads = std::array::from_fn(|i| beds[i].max(water[i]));
+                let grass = i64::from((leaf & COVER_MASK) >> COVER_SHIFT);
+                let relief = if self.detailed {
+                    detail::roof((controls[0][0] as u32 >> 24) as usize).max(0)
+                } else { RELIEF_MAX };
+                for (index, bounds) in clearance.iter_mut().enumerate() {
+                    let mut wet = wet_interior[index];
+                    if bounds[3] < (block_side * block_side) as i32 {
+                        let x = ((index % stride) * block_side) as i64;
+                        let z = ((index / stride) * block_side) as i64;
+                        let w = block_side as i64 - 1;
+                        let carrier = [[x,z], [x+w,z], [x,z+w], [x+w,z+w]].map(|cell|
+                            native_lattice::interpolate(heads, cell, PITCH_CELLS)).into_iter().max().unwrap();
+                        let original_roof = unpack_height(leaf).min((carrier + relief + grass) as i32);
+                        bounds[0] = bounds[0].max(original_roof);
+                        bounds[1] = bounds[1].max(original_roof);
+                        if wet[0] < wet[1] {
+                            let corners = [[x,z], [x+w,z], [x,z+w], [x+w,z+w]];
+                            let bed = corners.map(|cell| native_lattice::interpolate(beds, cell, PITCH_CELLS))
+                                .into_iter().max().unwrap() + relief;
+                            let head = corners.map(|cell| native_lattice::interpolate(water, cell, PITCH_CELLS))
+                                .into_iter().min().unwrap();
+                            wet[0] = wet[0].max(bed as i32);
+                            wet[1] = wet[1].min(head as i32);
+                        }
+                    }
+                    // The fourth directory word is free after counting columns.
+                    // Keep both boundaries exact relative to the block roof.
+                    let lower = i64::from(bounds[0]) - i64::from(wet[0]);
+                    let upper = i64::from(bounds[0]) - i64::from(wet[1]);
+                    bounds[3] = if 0 <= upper && upper < lower && lower <= 65535 {
+                        ((lower as u32) << 16 | upper as u32) as i32
+                    } else { 0 };
+                }
+                data.extend(clearance);
+                start
+            } else { 0 };
+            let fall = if leaf & (WET_ROOF | FALL_ROOF) == WET_ROOF | FALL_ROOF {
+                WET_ROOF | FALL_ROOF
+            } else { 0 };
+            let roof = height_bits(i64::from(roof)) | EDITED_ROOF | (leaf & COVER_MASK) | fall;
+            output.insert(patch, Arc::new(OverlayPatch { columns, dense_index, rows: data, roof }));
         }
         WindowOverlay {
             origin: self.origin, support: self.support.clone(), source: world.clone(), patches: output,
@@ -881,6 +1082,8 @@ impl NativeLatticeConfig {
             ("LATTICE_DETAIL_STEP", self.detail_step),
             ("LATTICE_BEAM_WIDTH", self.beam_width),
             ("LATTICE_LOCAL_LEAP", u32::from(self.flora_leap)),
+            ("LATTICE_EDIT_BLOCK_SHIFT", edit_block_shift()),
+            ("LATTICE_EDIT_CLEARANCE", u32::from(std::env::var_os("FRONTIER_EDIT_CLEARANCE").is_none_or(|v| v != "0"))),
             ("LATTICE_DRY_TUNING", self.dry_tuning),
             ("LATTICE_DETAIL_TILE_X", self.tile_width),
             ("LATTICE_GROUP_THREADS", self.group_threads),
@@ -968,7 +1171,51 @@ fn detail_texture(
 struct NativeFrame {
     camera: Camera,
     size: [u32; 2],
+    plant_planes: [f32; 4],
     vegetation: bool,
+}
+
+// A changed water cell can only change a primary hit whose ray crosses it.
+// Project both the previous and current occupancy, since troughs can reveal
+// a different hit. A bounds box crossing the near plane uses a full refresh.
+fn water_visibility_rect(
+    camera: Camera,
+    [width, height]: [u32; 2],
+    bounds: [Option<crate::voxel_waves::Bounds>; 2],
+    [align_x, align_y]: [u32; 2],
+) -> [u32; 4] {
+    let forward = camera.direction().as_dvec3();
+    let right = forward.cross(camera.view_up().as_dvec3()).normalize();
+    let up = right.cross(forward).normalize();
+    let focal = f64::from(height) / (2. * f64::from((camera.fov_y.to_radians() * 0.5).tan()));
+    let center = glam::DVec2::new(f64::from(width), f64::from(height)) * 0.5;
+    let mut lo = center * 2.;
+    let mut hi = glam::DVec2::ZERO;
+    for b in bounds.into_iter().flatten() {
+        for x in [b.min[0] - 1, b.max[0] + 1] {
+            for y in [b.min[1] - 1, b.max[1] + 1] {
+                for z in [b.min[2] - 1, b.max[2] + 1] {
+                    let corner = glam::DVec3::new((b.origin[0] + i64::from(x)) as f64,
+                        f64::from(y), (b.origin[1] + i64::from(z)) as f64) * VOXEL_SIZE;
+                    let relative = corner - camera.position;
+                    let depth = forward.dot(relative);
+                    if depth <= 0.05 {
+                        return [0, 0, width, height];
+                    }
+                    let screen = center + glam::DVec2::new(right.dot(relative), -up.dot(relative))
+                        * (focal / depth);
+                    lo = lo.min(screen - 2.);
+                    hi = hi.max(screen + 2.);
+                }
+            }
+        }
+    }
+    // Keep the same pixel groups, and thus the same local clearance proofs,
+    // as the uncropped dispatch.
+    let align = glam::DVec2::new(f64::from(align_x), f64::from(align_y));
+    let lo = ((lo / align).floor() * align).max(glam::DVec2::ZERO).min(center * 2.);
+    let hi = hi.ceil().max(lo).min(center * 2.);
+    [lo.x as u32, lo.y as u32, hi.x as u32, hi.y as u32]
 }
 
 struct NativeBroadSweep {
@@ -1009,7 +1256,13 @@ pub(crate) struct NativeLattice {
     async_window_upload: bool,
     view: wgpu::Buffer,
     wave_buffer: wgpu::Buffer,
-    wave_frame: std::cell::Cell<Option<(u64, [f64; 2], f64)>>,
+    flow_buffer: wgpu::Buffer,
+    flow_frame: std::cell::Cell<Option<(u64, [crate::spillway::FlowMap; crate::water_voxels::MAX_SOURCES])>>,
+    wave_frame: std::cell::Cell<Option<(u64, [f64; 2], f64, [f64; 2])>>,
+    water_frame: std::cell::Cell<Option<(u64, crate::voxel_waves::Bounds)>>,
+    encoded_water: std::cell::Cell<Option<(u64, crate::voxel_waves::Bounds)>>,
+    visibility_rect: std::cell::Cell<[u32; 4]>,
+    water_local_repair: bool,
     prefix: wgpu::Buffer,
     beam_pipeline: Option<wgpu::ComputePipeline>,
     beam_bind: Option<wgpu::BindGroup>,
@@ -1038,6 +1291,7 @@ pub(crate) struct NativeLattice {
     local_trace_bind: Option<wgpu::BindGroup>,
     local_key: std::cell::Cell<Option<([i32; 2], bool)>>,
     prepared_local: std::cell::Cell<Option<([i32; 2], bool)>>,
+    dirty_local: std::cell::Cell<Option<[i32;4]>>,
     visibility_bind: Option<wgpu::BindGroup>,
     resolve_bind: Option<wgpu::BindGroup>,
     buffers: Option<[wgpu::Buffer; 3]>,
@@ -1084,7 +1338,7 @@ impl NativeLattice {
                             detail_binding()
                         } else {
                             wgpu::BindingType::Buffer {
-                                ty: if matches!(binding, 0 | 32) {
+                                ty: if matches!(binding, 0 | 32 | 59) {
                                     wgpu::BufferBindingType::Uniform
                                 } else {
                                     wgpu::BufferBindingType::Storage {
@@ -1176,15 +1430,15 @@ impl NativeLattice {
             constants.insert("LATTICE_QUEUE_BUDGET".to_owned(), f64::from(ray_queue_budget));
             let mut queue_far = far_constants.clone();
             queue_far.insert("LATTICE_QUEUE_BUDGET".to_owned(), f64::from(ray_queue_budget));
-            let primary = pipeline("lattice_queue_primary", &queue_far, &[0, 32, 33, 34, 35, 36, 39, 40, 57]);
+            let primary = pipeline("lattice_queue_primary", &queue_far, &[0, 32, 33, 34, 35, 36, 39, 40, 59, 57]);
             let local_primary = local.then(|| {
-                pipeline("lattice_queue_local_primary", &constants, &[0, 32, 33, 34, 35, 36, 39, 40, 50, 57])
+                pipeline("lattice_queue_local_primary", &constants, &[0, 32, 33, 34, 35, 36, 39, 40, 59, 50, 57])
             });
             let mut resume_constants = far_constants.clone();
             resume_constants.insert("LATTICE_RESUME".to_owned(), 1.);
-            let resume = pipeline("lattice_queue_resume", &resume_constants, &[0, 32, 33, 34, 35, 36, 39, 40, 57]);
+            let resume = pipeline("lattice_queue_resume", &resume_constants, &[0, 32, 33, 34, 35, 36, 39, 40, 59, 57]);
             resume_constants.insert("LATTICE_DRY_TUNING".to_owned(), f64::from(config.dry_tuning));
-            let resume_local = pipeline("lattice_queue_resume", &resume_constants, &[0, 32, 33, 34, 35, 36, 39, 40, 57]);
+            let resume_local = pipeline("lattice_queue_resume", &resume_constants, &[0, 32, 33, 34, 35, 36, 39, 40, 59, 57]);
             NativeRayQueue {
                 budget: ray_queue_budget, entries, indirect, primary, local_primary, prepare, resume, resume_local,
                 prepare_bind, primary_bind: None, local_bind: None, resume_bind: None, resume_local_bind: None,
@@ -1198,8 +1452,8 @@ impl NativeLattice {
                     .filter(|buffer| buffer.size() >= 4 * u64::from(compute_pixels))
                     .filter(|_| config.split
                         && std::env::var_os("FRONTIER_NATIVE_PATCH_SWEEP").is_none_or(|v| v != "0"));
-                let layout = [0, 32, 33, 34, 35, 36, 39, 40];
-                let test_layout = [0, 32, 33, 34, 35, 36, 39, 40, 70];
+                let layout = [0, 32, 33, 34, 35, 36, 39, 40, 59];
+                let test_layout = [0, 32, 33, 34, 35, 36, 39, 40, 59, 70];
                 let mut scan_constants = far_constants.clone();
                 let scan_proof = shared.is_some()
                     && std::env::var_os("FRONTIER_NATIVE_SCAN_PROOF").is_none_or(|v| v != "0");
@@ -1240,9 +1494,15 @@ impl NativeLattice {
             compute_pixels
         };
         let wave_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("local water surface displacement"),
+            label: Some("local native water surface"),
             size: (crate::play_water::WAVE_SIDE.pow(2) * std::mem::size_of::<f32>()) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let flow_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("flowing native water columns and bounds"),
+            size: (crate::spillway::MAX_FLOW_WORDS * size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         Self {
@@ -1253,7 +1513,14 @@ impl NativeLattice {
             edit_arena: None,
             ray_queue,
             wave_buffer,
+            flow_buffer,
+            flow_frame: Default::default(),
             wave_frame: Default::default(),
+            water_frame: Default::default(),
+            encoded_water: Default::default(),
+            visibility_rect: Default::default(),
+            water_local_repair: std::env::var_os("FRONTIER_WATER_LOCAL_REPAIR")
+                .is_none_or(|v| v != "0"),
             pending: None,
             async_window_upload: std::env::var_os("FRONTIER_NATIVE_ASYNC_WINDOW").is_none_or(|v| v != "0"),
             view: device.create_buffer(&wgpu::BufferDescriptor {
@@ -1270,7 +1537,7 @@ impl NativeLattice {
                         "LATTICE_BEAM_WIDTH".to_owned(),
                         f64::from(config.beam_width),
                     )]),
-                    &[0, 32, 34, 37],
+                    &[0, 32, 34, 35, 37],
                 )
             }),
             airframe_copy: airframe.then(|| {
@@ -1279,8 +1546,8 @@ impl NativeLattice {
                     entry_point: Some("lattice_copy_airframe"), compilation_options: Default::default(), cache: None,
                 })
             }),
-            airframe_trace: airframe.then(|| pipeline("lattice_visibility", &airframe_constants, &[0,32,33,34,35,36,39,40])),
-            airframe_local_trace: (airframe && local).then(|| pipeline("local_visibility", &airframe_local_constants, &[0,32,33,34,35,36,39,40,50])),
+            airframe_trace: airframe.then(|| pipeline("lattice_visibility", &airframe_constants, &[0,32,33,34,35,36,39,40,59])),
+            airframe_local_trace: (airframe && local).then(|| pipeline("local_visibility", &airframe_local_constants, &[0,32,33,34,35,36,39,40,59,50])),
             airframe_active: Default::default(),
             airframe_frames: Default::default(),
             encoded_with_airframe: Default::default(),
@@ -1294,14 +1561,14 @@ impl NativeLattice {
                 pipeline(
                     "lattice_visibility",
                     &far_constants,
-                    &[0, 32, 33, 34, 35, 36, 39, 40],
+                    &[0, 32, 33, 34, 35, 36, 39, 40, 59],
                 )
             }),
             resolve: (compute && config.split).then(|| {
                 pipeline(
                     "lattice_resolve",
                     &config.shader_constants(),
-                    &[0, 32, 33, 34, 35, 36, 39, 40],
+                    &[0, 32, 33, 34, 35, 36, 39, 40, 59],
                 )
             }),
             visibility_bind: None,
@@ -1323,7 +1590,7 @@ impl NativeLattice {
                 pipeline(
                     "local_visibility",
                     &local_constants,
-                    &[0, 32, 33, 34, 35, 36, 39, 40, 50],
+                    &[0, 32, 33, 34, 35, 36, 39, 40, 59, 50],
                 )
             }),
             local_build_bind: None,
@@ -1331,6 +1598,7 @@ impl NativeLattice {
             local_trace_bind: None,
             local_key: std::cell::Cell::new(None),
             prepared_local: std::cell::Cell::new(None),
+            dirty_local: std::cell::Cell::new(None),
             resolve_bind: None,
             buffers: None,
             revision: None,
@@ -1392,7 +1660,7 @@ impl NativeLattice {
 
     pub(super) fn controls_for_chart(&self, world: &World) -> Option<&Window> {
         self.overlay.as_ref()
-            .filter(|overlay| overlay.source.shares_source_lineage(world))
+            .filter(|overlay| overlay.source.shares_terrain_source_lineage(world))
             .and(self.window.as_deref())
     }
 
@@ -1546,167 +1814,210 @@ impl NativeLattice {
                 };
                 (controls, roofs, edits, count, overlay, arena)
             };
+            let previous = self.overlay.as_deref();
+            let reuse_caches = crate::woodland_volume::render_option("FRONTIER_REUSE_NATIVE_EDITS", true);
+            let retain_sites = reuse_caches && !fresh && self.revision.is_some()
+                && previous.is_some_and(|prior| prior.compatible(world));
+            let reuse_edits = reuse_caches && self.revision.is_some() && previous.is_some_and(|prior|
+                prior.source.shares_source_lineage(world) && prior.source.shares_terrain_edits(world));
+            if !retain_sites {
+                self.local_key.set(None);
+                self.dirty_local.set(None);
+            } else if let (Some((center,_)),Some(prior))=(self.local_key.get(), previous) {
+                if let Some(mut rect) = overlay.changed_local_coverage(prior,center,self.local_side) {
+                    if let Some(old)=self.dirty_local.get() {
+                        rect=[rect[0].min(old[0]),rect[1].min(old[1]),rect[2].max(old[2]),rect[3].max(old[3])];
+                    }
+                    self.dirty_local.set(Some(rect));
+                }
+            }
             self.overlay = Some(overlay);
             self.edit_arena = arena;
-            self.beam_bind = self.beam_pipeline.as_ref().map(|pipeline| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("native lattice beam resources"),
-                    layout: &pipeline.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: rolling_view.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 32,
-                            resource: self.view.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 34,
-                            resource: roofs.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 37,
-                            resource: self.prefix.as_entire_binding(),
-                        },
-                    ],
-                })
-            });
-            let visibility_resources = |pipeline: &wgpu::ComputePipeline, local: bool, queue_buffer: Option<&wgpu::Buffer>, next_patch: Option<&wgpu::Buffer>| {
-                let layout = pipeline.get_bind_group_layout(0);
-                let buffers = [
-                    (0, rolling_view),
-                    (32, &self.view),
-                    (33, &controls),
-                    (34, &roofs),
-                    (35, &edits),
-                    (36, &self.prefix),
-                    (39, &self.results),
-                ];
-                let mut resources = buffers
-                    .into_iter()
-                    .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                        binding,
-                        resource: buffer.as_entire_binding(),
-                    })
-                    .collect::<Vec<_>>();
-                if local {
-                    resources.push(wgpu::BindGroupEntry {
-                        binding: 50,
-                        resource: self.local_columns.as_ref().unwrap().as_entire_binding(),
-                    });
-                }
-                if let Some(queue_buffer) = queue_buffer {
-                    resources.push(wgpu::BindGroupEntry {
-                        binding: 57,
-                        resource: queue_buffer.as_entire_binding(),
-                    });
-                }
-                if let Some(next_patch) = next_patch {
-                    resources.push(wgpu::BindGroupEntry { binding: 70, resource: next_patch.as_entire_binding() });
-                }
-                resources.push(wgpu::BindGroupEntry {
-                    binding: 40,
-                    resource: wgpu::BindingResource::TextureView(&self.detail),
-                });
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("native lattice visibility resources"),
-                    layout: &layout,
-                    entries: &resources,
-                })
-            };
-            if let Some(sweep) = &mut self.broad_sweep {
-                let patch = sweep.tests.as_ref().map(|tests| &tests.second_patch);
-                sweep.bindings = Some([
-                    visibility_resources(&sweep.scan, false, None, patch),
-                    visibility_resources(&sweep.refine, false, None, None),
-                ]);
-                if let Some(tests) = &mut sweep.tests {
-                    tests.bind = Some(visibility_resources(&tests.pipeline, false, None, Some(&tests.second_patch)));
-                }
+            let buffers = [controls, roofs, edits];
+            // Resizing the screen or replacing placement scratch resets revision.
+            // In-place queue writes preserve every bind group's backing buffer.
+            let rebind = !retain_sites || self.buffers.as_ref() != Some(&buffers);
+            if rebind {
+                self.bind_visibility(device, rolling_view, &buffers);
             }
-            self.visibility_bind = self
-                .visibility
-                .as_ref()
-                .map(|p| visibility_resources(p, false, None, None));
-            self.resolve_bind = self
-                .resolve
-                .as_ref()
-                .map(|p| visibility_resources(p, false, None, None));
-            self.local_trace_bind = self
-                .local_trace
-                .as_ref()
-                .map(|p| visibility_resources(p, true, None, None));
-            if let Some(queue) = &mut self.ray_queue {
-                queue.primary_bind = Some(visibility_resources(&queue.primary, false, Some(&queue.entries), None));
-                queue.local_bind = queue.local_primary.as_ref()
-                    .map(|p| visibility_resources(p, true, Some(&queue.entries), None));
-                queue.resume_bind = Some(visibility_resources(&queue.resume, false, Some(&queue.entries), None));
-                queue.resume_local_bind = Some(visibility_resources(&queue.resume_local, false, Some(&queue.entries), None));
-            }
-            self.local_build_bind = self.local_build.as_ref().map(|p| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("build exact near columns"),
-                    layout: &p.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 32,
-                            resource: self.view.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 33,
-                            resource: controls.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 34,
-                            resource: roofs.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 40,
-                            resource: wgpu::BindingResource::TextureView(&self.detail),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 51,
-                            resource: self.local_columns.as_ref().unwrap().as_entire_binding(),
-                        },
-                    ],
-                })
-            });
-            self.local_reduce_bind = self.local_reduce.as_ref().map(|p| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("local exact cache parent bounds"),
-                    layout: &p.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 32, resource: self.view.as_entire_binding() },
-                        wgpu::BindGroupEntry {
-                            binding: 51,
-                            resource: self.local_columns.as_ref().unwrap().as_entire_binding(),
-                        },
-                    ],
-                })
-            });
-            self.local_key.set(None);
             if let Some(flora) = &mut self.flora {
                 flora.publish(
                     device,
+                    queue,
                     world,
                     rolling_view,
                     &self.view,
-                    &controls,
+                    &buffers[0],
+                    &buffers[1],
+                    &buffers[2],
                     &self.detail,
                     &self.results,
                     native_view,
                     woodland_shadow,
-                );
+                    reuse_edits,
+                    retain_sites,
+                    rebind,
+                )?;
             }
-            self.buffers = Some([controls, roofs, edits]);
+            self.buffers = Some(buffers);
             self.revision = Some(world.revision());
             self.cover_enabled = cover_enabled;
             self.edited = edited;
             self.encoded.set(None);
-            return Ok(true);
+            return Ok(rebind);
         }
         Ok(false)
+    }
+
+    fn bind_visibility(
+        &mut self,
+        device: &wgpu::Device,
+        rolling_view: &wgpu::Buffer,
+        buffers: &[wgpu::Buffer; 3],
+    ) {
+        let [controls, roofs, edits] = buffers;
+        self.beam_bind = self.beam_pipeline.as_ref().map(|pipeline| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("native lattice beam resources"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: rolling_view.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 32,
+                        resource: self.view.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 34,
+                        resource: roofs.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 35,
+                        resource: edits.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 37,
+                        resource: self.prefix.as_entire_binding(),
+                    },
+                ],
+            })
+        });
+        let visibility_resources = |pipeline: &wgpu::ComputePipeline, local: bool, queue_buffer: Option<&wgpu::Buffer>, next_patch: Option<&wgpu::Buffer>| {
+            let layout = pipeline.get_bind_group_layout(0);
+            let buffers = [
+                (0, rolling_view),
+                (32, &self.view),
+                (33, controls),
+                (34, roofs),
+                (35, edits),
+                (36, &self.prefix),
+                (39, &self.results),
+                (59, &self.wave_buffer),
+            ];
+            let mut resources = buffers
+                .into_iter()
+                .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    binding,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect::<Vec<_>>();
+            if local {
+                resources.push(wgpu::BindGroupEntry {
+                    binding: 50,
+                    resource: self.local_columns.as_ref().unwrap().as_entire_binding(),
+                });
+            }
+            if let Some(queue_buffer) = queue_buffer {
+                resources.push(wgpu::BindGroupEntry {
+                    binding: 57,
+                    resource: queue_buffer.as_entire_binding(),
+                });
+            }
+            if let Some(next_patch) = next_patch {
+                resources.push(wgpu::BindGroupEntry { binding: 70, resource: next_patch.as_entire_binding() });
+            }
+            resources.push(wgpu::BindGroupEntry {
+                binding: 40,
+                resource: wgpu::BindingResource::TextureView(&self.detail),
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("native lattice visibility resources"),
+                layout: &layout,
+                entries: &resources,
+            })
+        };
+        if let Some(sweep) = &mut self.broad_sweep {
+            let patch = sweep.tests.as_ref().map(|tests| &tests.second_patch);
+            sweep.bindings = Some([
+                visibility_resources(&sweep.scan, false, None, patch),
+                visibility_resources(&sweep.refine, false, None, None),
+            ]);
+            if let Some(tests) = &mut sweep.tests {
+                tests.bind = Some(visibility_resources(&tests.pipeline, false, None, Some(&tests.second_patch)));
+            }
+        }
+        self.visibility_bind = self
+            .visibility
+            .as_ref()
+            .map(|p| visibility_resources(p, false, None, None));
+        self.resolve_bind = self
+            .resolve
+            .as_ref()
+            .map(|p| visibility_resources(p, false, None, None));
+        self.local_trace_bind = self
+            .local_trace
+            .as_ref()
+            .map(|p| visibility_resources(p, true, None, None));
+        if let Some(queue) = &mut self.ray_queue {
+            queue.primary_bind = Some(visibility_resources(&queue.primary, false, Some(&queue.entries), None));
+            queue.local_bind = queue.local_primary.as_ref()
+                .map(|p| visibility_resources(p, true, Some(&queue.entries), None));
+            queue.resume_bind = Some(visibility_resources(&queue.resume, false, Some(&queue.entries), None));
+            queue.resume_local_bind = Some(visibility_resources(&queue.resume_local, false, Some(&queue.entries), None));
+        }
+        self.local_build_bind = self.local_build.as_ref().map(|p| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("build exact near columns"),
+                layout: &p.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 32,
+                        resource: self.view.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 33,
+                        resource: controls.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 34,
+                        resource: roofs.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 40,
+                        resource: wgpu::BindingResource::TextureView(&self.detail),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 51,
+                        resource: self.local_columns.as_ref().unwrap().as_entire_binding(),
+                    },
+                ],
+            })
+        });
+        self.local_reduce_bind = self.local_reduce.as_ref().map(|p| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("local exact cache parent bounds"),
+                layout: &p.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 32, resource: self.view.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 51,
+                        resource: self.local_columns.as_ref().unwrap().as_entire_binding(),
+                    },
+                ],
+            })
+        });
     }
 
     // Project the frustum onto the horizontal plane. A camera looking
@@ -1743,19 +2054,68 @@ impl NativeLattice {
 
     pub fn update_waves(&self, queue: &wgpu::Queue, waves: Option<&crate::play_water::Waves>) {
         let next = waves.filter(|w| w.active());
-        let frame = next.map(|w| (w.frame(), w.meters(), w.stage()));
+        let frame = next.map(|w| (w.frame(), w.meters(), w.stage(), w.grade()));
         if self.wave_frame.replace(frame) == frame { return; }
         if let Some(waves) = next {
             queue.write_buffer(&self.wave_buffer, 0, bytemuck::cast_slice(waves.values()));
         }
     }
 
+    pub(crate) fn update_voxel_water(&self, queue: &wgpu::Queue, frame: Option<(u64, crate::voxel_waves::Bounds, &[i8])>) {
+        let key=frame.map(|(generation,bounds,_)|(generation,bounds));
+        if self.water_frame.replace(key)==key {return;}
+        if let Some((_,_,cells))=frame {
+            debug_assert_eq!(cells.len() as u64,self.wave_buffer.size());
+            queue.write_buffer(&self.wave_buffer,0,bytemuck::cast_slice(cells));
+        }
+    }
+
+    pub(crate) fn update_flow_water(&self, queue: &wgpu::Queue, water: Option<&crate::water_voxels::WaterVoxels>) {
+        let frame = water.map(crate::water_voxels::WaterVoxels::flow_columns).filter(|(_, _, words)| !words.is_empty());
+        let key = frame.map(|(version, maps, _)| (version, maps));
+        if self.flow_frame.replace(key) != key {
+            if let Some((_, _, words)) = frame {
+                queue.write_buffer(&self.flow_buffer, 0, bytemuck::cast_slice(words));
+            }
+        }
+    }
+
     pub fn prepare(&self, queue: &wgpu::Queue, camera: Camera, size: [u32; 2], vegetation: bool, submerged: bool) {
-        self.frame.set(Some(NativeFrame {
+        let plant_planes = Self::plant_planes(camera, size);
+        let frame = NativeFrame {
             camera,
             size,
+            plant_planes,
             vegetation,
-        }));
+        };
+        self.frame.set(Some(frame));
+        let previous_water = self.encoded_water.get();
+        let water = self.water_frame.get();
+        let [width, height] = size;
+        let bounds = [previous_water.map(|v| v.1), water.map(|v| v.1)];
+        let water_only = self.water_local_repair && self.frame_reuse && self.ray_queue.is_none()
+            && !self.encoded_with_airframe.get() && Some(frame) == self.encoded.get()
+            && previous_water != water && !self.audit_hits
+            && width.saturating_mul(height) <= self.compute_pixels;
+        let rect = if water_only {
+            let widths = [self.config.tile_width, self.config.far_tile_width];
+            water_visibility_rect(
+                camera, size, bounds,
+                [widths[0].max(widths[1]), self.config.group_threads / widths[0].min(widths[1])],
+            )
+        } else {
+            [0, 0, width, height]
+        };
+        self.visibility_rect.set(rect);
+        let (mut wave_min, mut wave_max) = (glam::DVec3::splat(f64::INFINITY), glam::DVec3::splat(f64::NEG_INFINITY));
+        if water_only {
+            for b in bounds.into_iter().flatten() {
+                let origin = glam::DVec3::new(b.origin[0] as f64, 0., b.origin[1] as f64);
+                let world_delta = origin * VOXEL_SIZE - camera.position;
+                wave_min = wave_min.min(world_delta + glam::DVec3::from_array(b.min.map(f64::from)) * VOXEL_SIZE);
+                wave_max = wave_max.max(world_delta + glam::DVec3::from_array(b.max.map(f64::from)) * VOXEL_SIZE);
+            }
+        }
         let [x, z] = self.window.as_ref().unwrap().origin;
         let eye = [
             camera.position.x / VOXEL_SIZE - x as f64,
@@ -1815,16 +2175,38 @@ impl NativeLattice {
                 self.compute_pixels as f32,
                 f32::from(submerged),
             ],
-            plant_planes: Self::plant_planes(camera, size),
-            waves: self.wave_frame.get().map_or([0.; 4], |(_, [x, z], stage)| [
+            plant_planes,
+            waves: self.wave_frame.get().map_or([0.; 4], |(_, [x, z], stage, _)| [
                 (x - camera.position.x) as f32, (z - camera.position.z) as f32, stage as f32, 1.,
             ]),
+            dirty_local: self.dirty_local.get().unwrap_or([0;4]),
+            water_bounds: self.water_frame.get().map_or([0;4], |(_, b)| {
+                let px=(b.origin[0]-x) as i32;
+                let pz=(b.origin[1]-z) as i32;
+                [px+b.min[0],pz+b.min[2],px+b.max[0],pz+b.max[2]]
+            }),
+            water_origin: self.water_frame.get().map_or([0;4], |(_,b)| [
+                (b.origin[0]-x) as i32,(b.origin[1]-z) as i32,b.min[1],b.max[1],
+            ]),
+            visibility_rect: rect,
+            visibility_water_min: (wave_min - VOXEL_SIZE).as_vec3().extend(f32::from(water_only)).to_array(),
+            visibility_water_max: (wave_max + VOXEL_SIZE).as_vec3().extend(0.).to_array(),
+            flowing_water: self.flow_frame.get().map_or([FlowView::zeroed(); crate::water_voxels::MAX_SOURCES], |(_, maps)| {
+                maps.map(|map| FlowView {
+                    bounds: [(map.origin[0]-x) as i32, (map.origin[1]-z) as i32, map.vertical[0], map.vertical[1]],
+                    layout: map.layout,
+                })
+            }),
+            wave_grade: self.water_frame.get().map_or_else(
+                ||self.wave_frame.get().map_or([0.; 4], |(_, _, _, [x,z])| [x as f32,z as f32,0.,0.]),
+                |(_,b)|[0.,0.,b.rise as f32 * 0.0625,b.fall as f32 * 0.0625],
+            ),
         };
         queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&data));
     }
 
-    pub fn layout() -> [wgpu::BindGroupLayoutEntry; 8] {
-        [32, 33, 34, 35, 36, 38, 40, 59].map(|binding| wgpu::BindGroupLayoutEntry {
+    pub fn layout() -> [wgpu::BindGroupLayoutEntry; 9] {
+        [32, 33, 34, 35, 36, 38, 40, 59, 73].map(|binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: if binding == 40 {
@@ -1844,7 +2226,7 @@ impl NativeLattice {
         })
     }
 
-    pub fn bindings(&self) -> [wgpu::BindGroupEntry<'_>; 8] {
+    pub fn bindings(&self) -> [wgpu::BindGroupEntry<'_>; 9] {
         let [controls, roofs, edits] = self.buffers.as_ref().unwrap();
         let buffers = [
             &self.view,
@@ -1855,11 +2237,13 @@ impl NativeLattice {
             &self.results,
         ];
         std::array::from_fn(|i| wgpu::BindGroupEntry {
-            binding: [32, 33, 34, 35, 36, 38, 40, 59][i],
+            binding: [32, 33, 34, 35, 36, 38, 40, 59, 73][i],
             resource: if i == 6 {
                 wgpu::BindingResource::TextureView(&self.detail)
             } else if i == 7 {
                 self.wave_buffer.as_entire_binding()
+            } else if i == 8 {
+                self.flow_buffer.as_entire_binding()
             } else {
                 buffers[i].as_entire_binding()
             },
@@ -1897,13 +2281,15 @@ impl NativeLattice {
 
     pub fn encode_frame(&self, encoder: &mut wgpu::CommandEncoder, width: u32, height: u32, timing: Option<&crate::gpu_probe::VegetationTiming>) {
         let frame = self.frame.get();
-        if !self.encoded_with_airframe.replace(self.airframe_active.get()) && frame.is_some() && self.frame_reuse && frame == self.encoded.get() {
+        let same_water = self.encoded_water.replace(self.water_frame.get()) == self.water_frame.get();
+        let [x, y, end_x, end_y] = self.visibility_rect.get();
+        if !self.encoded_with_airframe.replace(self.airframe_active.get()) && frame.is_some() && self.frame_reuse && frame == self.encoded.get() && (same_water || x == end_x || y == end_y) {
             self.reused_frames.set(self.reused_frames.get() + 1);
             return;
         }
         self.encode_visibility(encoder, width, height, timing);
         if let (Some(flora), Some(frame)) = (&self.flora, frame) {
-            flora.encode(encoder, frame.camera.far, frame.size);
+            flora.encode(encoder, frame.camera.far, frame.size, frame.plant_planes, timing);
         }
         self.encoded.set(frame);
     }
@@ -1933,11 +2319,14 @@ impl NativeLattice {
         if width.saturating_mul(height) > self.compute_pixels {
             return;
         }
+        let [x, y, end_x, end_y] = self.visibility_rect.get();
+        let region_width = end_x - x;
+        let region_height = end_y - y;
         let cockpit = self.airframe_active.get();
         let mut primary = (if cockpit { &self.airframe_trace } else { &self.visibility })
             .as_ref().zip(self.visibility_bind.as_ref());
         if let Some(key) = self.prepared_local.get() {
-            if self.local_key.get() != Some(key) {
+            if self.local_key.get() != Some(key) || self.dirty_local.get().is_some() {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("cache exact near terrain"),
                     ..Default::default()
@@ -1956,6 +2345,7 @@ impl NativeLattice {
                     pass.dispatch_workgroups(self.local_side / 128, self.local_side / 128, 1);
                 }
                 self.local_key.set(Some(key));
+                self.dirty_local.set(None);
             }
             primary = (if cockpit { &self.airframe_local_trace } else { &self.local_trace })
                 .as_ref().zip(self.local_trace_bind.as_ref());
@@ -1981,8 +2371,8 @@ impl NativeLattice {
                 pass.set_pipeline(&sweep.scan);
                 pass.set_bind_group(0, scan, &[]);
                 pass.dispatch_workgroups(
-                    width.div_ceil(tile_width),
-                    height.div_ceil(self.config.group_threads / tile_width),
+                    region_width.div_ceil(tile_width),
+                    region_height.div_ceil(self.config.group_threads / tile_width),
                     1,
                 );
                 drop(pass);
@@ -1994,8 +2384,8 @@ impl NativeLattice {
                     pass.set_pipeline(&tests.pipeline);
                     pass.set_bind_group(0, tests.bind.as_ref().unwrap(), &[]);
                     pass.dispatch_workgroups(
-                        width.div_ceil(tile_width),
-                        height.div_ceil(self.config.group_threads / tile_width),
+                        region_width.div_ceil(tile_width),
+                        region_height.div_ceil(self.config.group_threads / tile_width),
                         1,
                     );
                 }
@@ -2022,8 +2412,8 @@ impl NativeLattice {
                     self.config.tile_width
                 };
                 pass.dispatch_workgroups(
-                    width.div_ceil(tile_width),
-                    height.div_ceil(self.config.group_threads / tile_width),
+                    region_width.div_ceil(tile_width),
+                    region_height.div_ceil(self.config.group_threads / tile_width),
                     1,
                 );
             }
@@ -2070,6 +2460,7 @@ impl NativeLattice {
     pub fn bytes(&self) -> usize {
         (self.prefix.size()
             + self.results.size()
+            + self.flow_buffer.size()
             + self.local_columns.as_ref().map_or(0, |b| b.size())
             + self.ray_queue.as_ref().map_or(0, |q| q.entries.size() + q.indirect.size())) as usize
             + self.detail_bytes
@@ -2128,6 +2519,41 @@ mod tests {
         assert_eq!(prefix_entries([4097, 1], 4), 1);
         assert_eq!(prefix_entries([0, 0], 4), (MAX_BEAM_EXTENT / 4).pow(2));
         assert_eq!(screen_allocation([0, 0], MAX_COMPUTE_PIXELS), MAX_COMPUTE_PIXELS);
+    }
+
+    #[test]
+    #[ignore = "CPU six-kilometre flight window and complete native overlay equality"]
+    fn flight_rock_overlay_matches_fresh_world_after_a_shift() {
+        use frontier_world::{FbmParams, FbmRecipe};
+        let source = || FbmTerrain::new(5000165341421166568, FbmParams {
+            recipe: FbmRecipe::Eroded, ..Default::default()
+        }).unwrap().with_native_detail();
+        let terrain = source();
+        let world = World::from_fbm_terrain(terrain.clone()).with_vegetation().with_module_flora(true);
+        let support = window_support(6000.);
+        let origin = [-95966i64, 500612].map(|v| (v.div_euclid(PITCH_CELLS) - SIDE as i64 / 2) * PITCH_CELLS);
+        let mut previous = None;
+        let mut last_overlay = None;
+        for offset in [0, RECENTER_CELLS] {
+            let origin = [origin[0] + offset, origin[1] - offset];
+            let window = Window::sample(&terrain, origin, previous.as_ref(), true, true, true, support.clone());
+            let overlay = window.build_overlay(&world, last_overlay.as_ref());
+            let reference = source();
+            let reference_world = World::from_fbm_terrain(reference.clone()).with_vegetation().with_module_flora(true);
+            // Even when supplied, a window from a different immutable source
+            // must regenerate the complete set of native controls.
+            let fresh = Window::sample(&reference, origin, previous.as_ref(), true, true, true, support.clone());
+            let expected = fresh.build_overlay(&reference_world, None);
+            assert_eq!(fresh.generated, (support.len() + 1).pow(2));
+            assert_eq!(window.controls, fresh.controls);
+            assert_eq!(window.roofs, fresh.roofs);
+            assert_eq!(overlay.patches, expected.patches);
+            let words: usize = overlay.patches.values().map(|p| p.rows.len() * 4).sum();
+            eprintln!("6 km shift {offset}: {words} identical native overlay words");
+            assert!(words > 1_000_000);
+            previous = Some(window);
+            last_overlay = Some(overlay);
+        }
     }
 
     #[test]
@@ -2247,6 +2673,23 @@ mod tests {
         assert_eq!(updated.patches, expected);
     }
 
+    #[test]
+    fn cached_dry_columns_only_invalidate_when_ownership_changes() {
+        let mut prior = WindowOverlay {
+            origin: [0,0], support: 0..SIDE, source: World::new(7), patches: BTreeMap::new(),
+        };
+        let p = Arc::new(OverlayPatch { columns: 1, dense_index: 0, rows: Vec::new(), roof: 0 });
+        let cell = |x,z| x + z*SIDE as i32;
+        prior.patches.insert(cell(32,32), p.clone());
+        let mut next = WindowOverlay { origin:prior.origin, support:prior.support.clone(),
+            source:prior.source.clone(), patches:prior.patches.clone() };
+        next.patches.insert(cell(40,40),p.clone());
+        next.patches.insert(cell(32,32),Arc::new(OverlayPatch { roof:20, columns:2, dense_index:0, rows:Vec::new() }));
+        assert_eq!(next.changed_local_coverage(&prior,[32,32],1024),None);
+        next.patches.remove(&cell(32,32));
+        next.patches.insert(cell(29,35),p);
+        assert_eq!(next.changed_local_coverage(&prior,[32,32],1024),Some([29,32,33,36]));
+    }
     #[test]
     fn overlay_reuses_unaffected_patches_across_edits_and_reverts() {
         use frontier_world::{Cell, FbmParams, FbmRecipe, FbmTerrain};
@@ -2485,8 +2928,21 @@ mod tests {
     }
 
     fn capture_native_fixture(detailed: bool, pose: Option<(DVec3, DVec3, f32, bool)>) {
+        capture_native_fixture_at(1685576058315138427, detailed, pose, false);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU; compares native riverbed material IDs with actual hits"]
+    fn gpu_native_gravel_bar_matches_cpu_voxel_materials() {
+        let center = Cell { x: -7831704, y: 595, z: 6042044 }.center_m();
+        let target = DVec3::from_array(center);
+        let eye = target + DVec3::new(-0.15, 1.8, -0.35);
+        capture_native_fixture_at(4772618314329946228, true, Some((eye, target, 64., true)), true);
+    }
+
+    fn capture_native_fixture_at(seed: u64, detailed: bool, pose: Option<(DVec3, DVec3, f32, bool)>, gravel: bool) {
         let source = FbmTerrain::new(
-            1685576058315138427,
+            seed,
             FbmParams {
                 recipe: FbmRecipe::Eroded,
                 ..Default::default()
@@ -2516,7 +2972,7 @@ mod tests {
             assert!(wet.visible_top > wet.ground_top, "the river fixture must contain water");
             target.y = wet.visible_top as f64 * VOXEL_SIZE;
         }
-        if pose.is_none() || water {
+        if pose.is_none() || water && !gravel {
             eye.y = source.ground_height_m(eye.x, eye.z).max(target.y) + 22.4;
         }
         let direction = (target - eye).normalize();
@@ -2585,6 +3041,27 @@ mod tests {
             let coverage = std::fs::read(path.with_extension("coverage.f32")).unwrap();
             let mut hits = 0;
             let mut wet_hits = 0;
+            let mut gravel_materials = [0; 2];
+            let packed = gravel.then(|| {
+                let lattice = gpu.rolling.as_ref().unwrap().lattice.as_ref().unwrap();
+                let results = lattice.center_hits(width, height).expect("native compute hits");
+                let bytes = 8 * u64::from(width * height);
+                let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("native gravel material readback"), size: bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let mut commands = gpu.device.create_command_encoder(&Default::default());
+                commands.copy_buffer_to_buffer(results, 0, &buffer, 0, bytes);
+                gpu.queue.submit([commands.finish()]);
+                let (tx, rx) = std::sync::mpsc::channel();
+                buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+                gpu.device.poll(wgpu::Maintain::Wait);
+                rx.recv().unwrap().unwrap();
+                let hits = bytemuck::cast_slice::<_, [u32; 2]>(&buffer.slice(..).get_mapped_range()).to_vec();
+                buffer.unmap();
+                hits
+            });
             let mut worst = 0.0f64;
             let pixel_distance = |x: u32, y: u32| {
                 let start = (y * width + x) as usize;
@@ -2607,6 +3084,21 @@ mod tests {
                         worst = worst.max(error);
                         hits += 1;
                         wet_hits += usize::from(hit.material == Material::Water);
+                        if let Some(packed) = packed.as_ref().filter(|_| hit.material == Material::Water) {
+                            let point = eye + ray(x, y).as_dvec3().normalize() * hit.distance;
+                            let native = point / VOXEL_SIZE;
+                            // A ray within 2.5 mm of a boundary can select
+                            // either adjacent cell after float ray setup.
+                            if (native.x - native.x.round()).abs() > 0.04
+                                && (native.z - native.z.round()).abs() > 0.04
+                            {
+                                let cpu = source.column_cells(hit.cell.x, hit.cell.z).ground_surface;
+                                assert_eq!((packed[i][1] >> 4) & 15, Material::Water as u32);
+                                assert_eq!((packed[i][1] >> 8) & 15, cpu as u32, "bed at {:?}", hit.cell);
+                                if cpu == Material::Sand { gravel_materials[0] += 1; }
+                                if cpu == Material::Stone { gravel_materials[1] += 1; }
+                            }
+                        }
                         assert!(
                             error < 0.025,
                             "{label} depth at ({x},{y}) differs by {error:.5} m"
@@ -2620,6 +3112,10 @@ mod tests {
             assert!(hits > 100);
             if water {
                 assert!(wet_hits > 0);
+            }
+            if gravel {
+                assert!(gravel_materials.iter().all(|count| *count > 8), "{gravel_materials:?}");
+                eprintln!("native wet top material witnesses [sand, stone] {gravel_materials:?}");
             }
             pixel_distance(width / 2, height / 2)
         };

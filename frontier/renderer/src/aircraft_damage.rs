@@ -238,6 +238,8 @@ pub struct Asset {
     pub probes: [Vec<Vec3>; COUNT],
     pub inertia: [Mat3; COUNT],
     cells: [Vec<(Part, IVec3, [f32; 3])>; COUNT],
+    surface_cells: [Vec<usize>; COUNT],
+    pub part_nodes: [u64; Part::COUNT],
 }
 
 fn joint(kind: ModelKind, node: usize, p: Vec3) -> Option<Joint> {
@@ -465,6 +467,9 @@ pub fn asset_for(kind: ModelKind) -> &'static Asset {
     };
     cache.get_or_init(|| {
         let solids = aircraft_model::structural_cells(kind);
+        if kind == ModelKind::Da62 {
+            aircraft_model::da62_details();
+        }
         let mut points: [Vec<Vec3>; COUNT] = std::array::from_fn(|_| Vec::new());
         let mut groups: [Vec<(Part, IVec3, [f32; 3])>; COUNT] = std::array::from_fn(|_| Vec::new());
         for part in Part::ALL {
@@ -476,6 +481,16 @@ pub fn asset_for(kind: ModelKind) -> &'static Asset {
                 groups[owner].push((part, cell, solids[part as usize][&cell]));
             }
         }
+        let mut part_nodes = [0u64; Part::COUNT];
+        let surface_cells = std::array::from_fn(|owner| {
+            groups[owner].iter().enumerate().filter_map(|(index, &(part, cell, _))| {
+                part_nodes[part as usize] |= 1 << owner;
+                let cells = &solids[part as usize];
+                [IVec3::X, IVec3::Y, IVec3::Z].into_iter()
+                    .any(|d| !cells.contains_key(&(cell+d)) || !cells.contains_key(&(cell-d)))
+                    .then_some(index)
+            }).collect()
+        });
         let structure = std::array::from_fn(|i| {
             if !live(intact(kind), i) {
                 return Node {
@@ -523,6 +538,8 @@ pub fn asset_for(kind: ModelKind) -> &'static Asset {
             probes,
             inertia,
             cells: groups,
+            surface_cells,
+            part_nodes,
         }
     })
 }
@@ -541,11 +558,9 @@ fn support_points(xs: &[Vec3]) -> Vec<Vec3> {
         Vec3::new(0., -1., 1.),
         Vec3::new(0., -1., -1.),
     ] {
-        if let Some(p) = xs
-            .iter()
-            .max_by(|a, b| a.dot(direction).total_cmp(&b.dot(direction)))
-        {
-            let point = *p + direction.signum() * (EDGE * 0.49) * direction.abs().min(Vec3::ONE);
+        if let Some((_, p)) = xs.iter().map(|&p| (p.dot(direction), p))
+            .max_by(|a,b| a.0.total_cmp(&b.0)) {
+            let point = p + direction.signum() * (EDGE * 0.49) * direction.abs().min(Vec3::ONE);
             if !probes.contains(&point) {
                 probes.push(point);
             }
@@ -762,7 +777,7 @@ impl FragmentStructure {
             }),
             sleep: 0.,
             clock: 0.,
-            clearance: Default::default(),
+
         }
     }
 
@@ -794,20 +809,12 @@ impl FragmentStructure {
                 let count = (stress / 14_000.).ceil().clamp(1., 4.) as usize;
                 speed = (stress * 0.000075).sqrt().clamp(0.65, 3.5);
                 let mut candidates = Vec::new();
-                for &(part, cell, color) in &asset.cells[node] {
-                    let cells = &aircraft_model::structural_cells(self.kind)[part as usize];
+                for &index in &asset.surface_cells[node] {
+                    let (part, cell, color) = asset.cells[node][index];
                     if self
                         .excluded
                         .iter()
                         .any(|c| c.part == part && c.cell == cell)
-                    {
-                        continue;
-                    }
-                    // The thin, exposed strip on the pulling side of the
-                    // ruptured joint provides the ejectable voxels.
-                    if [IVec3::X, IVec3::Y, IVec3::Z]
-                        .into_iter()
-                        .all(|d| cells.contains_key(&(cell + d)) && cells.contains_key(&(cell - d)))
                     {
                         continue;
                     }
@@ -832,13 +839,18 @@ impl FragmentStructure {
                         },
                     ));
                 }
-                candidates.sort_unstable_by(|(a, p), (b, q)| {
+                let order = |(a, p): &(f32, Chip), (b, q): &(f32, Chip)| {
                     a.total_cmp(b).then_with(|| {
                         (p.part as usize, p.cell.to_array())
                             .cmp(&(q.part as usize, q.cell.to_array()))
                     })
-                });
-                chips.extend(candidates.into_iter().take(count).map(|(_, c)| c));
+                };
+                if candidates.len() > count {
+                    candidates.select_nth_unstable_by(count, order);
+                    candidates.truncate(count);
+                }
+                candidates.sort_unstable_by(order);
+                chips.extend(candidates.into_iter().map(|(_, c)| c));
                 self.excluded.extend(chips.iter().copied());
             }
         }

@@ -224,7 +224,9 @@ impl Scene {
                     continue;
                 }
                 plants[kind] += 1;
+                let mask = world.legacy_plant_mask(&record);
                 for v in &model_for(&record).voxels {
+                    if mask.is_some_and(|m| m.removes(v.cell)) { continue; }
                     let c = record.world_cell(v.cell);
                     if c.x < min[0]
                         || c.x >= max[0]
@@ -382,6 +384,7 @@ pub(super) struct ExactVegetation {
     build_ms: f64,
     revision: u64,
     revision_valid: bool,
+    plant_source: Option<World>,
     edit_count: u32,
     edits: wgpu::Buffer,
     threaded: bool,
@@ -448,7 +451,30 @@ impl ExactVegetation {
                 .map(f64::abs)
                 .fold(0., f64::max)
                 * voxel_size();
-            if movement_m + f64::from(camera.far) > state.radius_m {
+            let plants_changed = state.plant_source.as_ref().is_some_and(|prior| {
+                if !prior.shares_terrain_source_lineage(world) {
+                    return true;
+                }
+                let radius = (state.radius_m / voxel_size()).ceil() as i64;
+                prior
+                    .changed_legacy_plant_roots(world)
+                    .into_iter()
+                    .any(|(root, species)| {
+                        let (reach, height) = if species == Species::Rowan {
+                            (
+                                MAX_PLANT_RADIUS_CELLS,
+                                frontier_world::vegetation::MAX_PLANT_HEIGHT_CELLS,
+                            )
+                        } else {
+                            (8, 32)
+                        };
+                        root.x.abs_diff(state.origin[0]) <= (radius + reach) as u64
+                            && root.z.abs_diff(state.origin[2]) <= (radius + reach) as u64
+                            && root.y <= state.origin[1] + radius
+                            && root.y + height >= state.origin[1] - radius
+                    })
+            });
+            if movement_m + f64::from(camera.far) > state.radius_m || plants_changed {
                 let scene = Scene::build(world, camera, settings.plant_cpu_mib << 20)?;
                 state.buffers = Buffers::upload(gpu, &scene, settings.plant_gpu_mib << 20)?;
                 state.install(&scene);
@@ -495,6 +521,7 @@ impl ExactVegetation {
             state.revision_valid = true;
         }
 
+        state.plant_source = Some(world.clone());
         Ok(state)
     }
 
@@ -641,6 +668,7 @@ impl ExactVegetation {
             build_ms: 0.,
             revision: 0,
             revision_valid: false,
+            plant_source: None,
             edit_count: 0,
             edits,
             threaded,
@@ -682,26 +710,8 @@ mod tests {
     #[test]
     #[ignore = "needs a wgpu adapter"]
     fn gpu_first_hit_follows_canonical_voxels_and_live_edits() {
-        let instance = wgpu::Instance::default();
+        let gpu = test_gpu();
         let origin = [0, 1024, 0];
-        let mesh = super::super::mesh::Mesh {
-            vertices: Vec::new(),
-            indices: Vec::new(),
-            exposed_native_faces: 0,
-            origin: Cell { x: 0, y: 0, z: 0 },
-        };
-        let mut gpu = pollster::block_on(Gpu::new(
-            &instance,
-            None,
-            Some(wgpu::TextureFormat::Rgba8Unorm),
-            &mesh,
-            1,
-            false,
-            false,
-        ))
-        .unwrap();
-        gpu.visual_settings = Some(super::super::settings::VisualSettings::default());
-
         let camera = Camera {
             position: DVec3::new(0., 64., 0.),
             yaw: 0.,
@@ -830,6 +840,140 @@ mod tests {
             }
         }
         assert!(first_near_hits < WIDTH * HEIGHT);
+    }
+
+    fn test_gpu() -> Gpu {
+        let instance = wgpu::Instance::default();
+        let mesh = super::super::mesh::Mesh {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            exposed_native_faces: 0,
+            origin: Cell { x: 0, y: 0, z: 0 },
+        };
+        let mut gpu = pollster::block_on(Gpu::new(
+            &instance,
+            None,
+            Some(wgpu::TextureFormat::Rgba8Unorm),
+            &mesh,
+            1,
+            false,
+            false,
+        ))
+        .unwrap();
+        gpu.visual_settings = Some(super::super::settings::VisualSettings::default());
+
+        gpu
+    }
+
+    #[test]
+    #[ignore = "real seeded legacy tree depth readback needs a wgpu adapter"]
+    fn severed_legacy_rowan_matches_gpu_and_canonical_rays() {
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+        let terrain = FbmTerrain::new(
+            19,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail();
+        let mut world = World::from_fbm_terrain(terrain).with_vegetation();
+        let x = -95125;
+        let z = -124014;
+        let plant = world.vegetation_records_species([x, z], [x + 1, z + 1], Species::Rowan)[0];
+        let model = model_for(&plant);
+        let cuts: Vec<_> = model
+            .voxels
+            .iter()
+            .filter(|v| v.cell.y == 20 && v.material == Material::Wood)
+            .map(|v| plant.world_cell(v.cell))
+            .collect();
+        let camera = Camera {
+            position: DVec3::from_array(
+                Cell {
+                    x,
+                    y: plant.root.y + 41,
+                    z: z - 41,
+                }
+                .center_m(),
+            ),
+            yaw: 0.,
+            pitch: 0.,
+            roll: 0.,
+            far: 3.6,
+            fov_y: 27.,
+        };
+        let gpu = test_gpu();
+        let mut renderer = None;
+        let mut prior = Vec::<f32>::new();
+        let mut changed = 0;
+        const WIDTH: u32 = 31;
+        const HEIGHT: u32 = 23;
+        for felled in [false, true] {
+            if felled {
+                world.set_batch(cuts.iter().map(|&p| (p, Material::Air)));
+                assert!(world
+                    .detach_unsupported_voxels(&cuts)
+                    .iter()
+                    .any(|b| b.voxels.len() > 90000));
+            }
+            let stage = ExactVegetation::update(renderer.take(), &gpu, &world, camera).unwrap();
+            stage.prepare(&gpu, camera, WIDTH, HEIGHT);
+            let bytes = render_depth(&gpu, &stage, WIDTH, HEIGHT);
+            let forward = camera.direction().as_dvec3();
+            let right = forward.cross(camera.view_up().as_dvec3()).normalize();
+            let up = right.cross(forward).normalize();
+            let scale = (f64::from(camera.fov_y).to_radians() * 0.5).tan();
+            let mut hits = 0;
+            for row in 0..HEIGHT {
+                for col in 0..WIDTH {
+                    let sx = (f64::from(col) + 0.5) * 2. / f64::from(WIDTH) - 1.;
+                    let sy = 1. - (f64::from(row) + 0.5) * 2. / f64::from(HEIGHT);
+                    let dir = (forward
+                        + right * (sx * scale * f64::from(WIDTH) / f64::from(HEIGHT))
+                        + up * (sy * scale))
+                        .normalize();
+                    let hit = frontier_world::raycast(
+                        &world,
+                        camera.position.to_array(),
+                        dir.to_array(),
+                        f64::from(camera.far),
+                    );
+                    let expected = hit.map_or(1., |h| {
+                        assert!(matches!(
+                            h.material,
+                            Material::Wood | Material::Leaf | Material::Flower
+                        ));
+                        hits += 1;
+                        let a = f64::from(camera.far) / (f64::from(camera.far) - 0.025);
+                        (a - 0.025 * a / (h.distance * dir.dot(forward))) as f32
+                    });
+                    let i = (row * 256 + col * 4) as usize;
+                    let actual = f32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+                    assert!(
+                        (actual - expected).abs() < 0.00001,
+                        "pixel {col},{row}, felled {felled}: GPU {actual}, world {expected}"
+                    );
+                    if felled {
+                        changed += usize::from(
+                            (actual - prior[(row * WIDTH + col) as usize]).abs() > 0.0001,
+                        );
+                    } else {
+                        prior.push(actual);
+                    }
+                }
+            }
+            if !felled {
+                assert!(hits > 120);
+            }
+            renderer = Some(stage);
+        }
+        assert!(changed > 120, "{changed} pixels changed");
+        eprintln!(
+            "{changed}/{} legacy foliage depths changed after severing the seeded rowan",
+            WIDTH * HEIGHT
+        );
     }
 
     fn render_depth(gpu: &Gpu, scene: &ExactVegetation, width: u32, height: u32) -> Vec<u8> {

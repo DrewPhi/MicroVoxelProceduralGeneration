@@ -57,9 +57,9 @@ middle. Start on its eastern bank and walk toward the water.
 
 **WASD** moves, **Ctrl** dives, and **Space** swims up. The submerged part
 of the player determines how much drag and buoyancy they experience.
-Footsteps, swim strokes, and falling debris push a local shallow-water wave
-field. Waves spread through wet cells and change reflection and refraction.
-The native surface and bed keep their editable voxel geometry.
+Footsteps, swim strokes, and falling debris push whole 6.25 cm water voxels
+between wet columns. Watch the stepped crests spread away from each impact.
+Reflections and refraction follow the changing voxel faces.
 
 Use the pickaxe to open a notch below the surface at the bank. The local
 flow worker moves water through the opening and publishes the wet cells.
@@ -82,8 +82,28 @@ gray rock. Highly saturated red belongs to the reinforcement range, while
 natural terrain strength uses its base pigment before biome shading and
 lighting. A crack on the targeted face means some of its bonds have failed.
 Spread your swings across the opening and approach from different angles to
-clear space for the pick. Detached pieces land as loose voxels and stay
-separate for the session.
+clear space for the pick. Removing the final support under a connected group
+of voxels lets the whole group fall. Cut across the trunk to bring down a
+tree with its branches and crown. Airborne groups can strike each other.
+An off-center hit can turn a group about all three axes. A group tips about
+a corner or edge until its contacts carry its center of mass.
+Settled wood and stone can support the player and other loose bodies.
+Mining their footing lets them fall again. Aim at the exposed face of a fallen
+log or rock to strike it again. The face outline turns with the body. Ordinary
+play keeps these bodies for the session. A live-water checkpoint also stores
+their occupied cells, pigments, cracked faces and rigid-body motion,
+so a falling or settled structure resumes from its saved pose. See the
+[detached-body physics and CPU measurements](DETACHED_VOXELS.md).
+
+### Torches
+
+On foot in the native Eroded world, click to capture the mouse. Aim at the
+top of a solid voxel within four metres and press **B**. The five-voxel
+torch casts warm light on nearby terrain, plants and shallow riverbeds.
+Aim at the torch and press **B** again to collect it. Removing a piece of
+its handle or its flame also extinguishes it. A session supports eight lights.
+Torch brightness falls off with distance. Local emitters do not cast
+their own occlusion shadows.
 
 ## Voxel pickaxe lab
 

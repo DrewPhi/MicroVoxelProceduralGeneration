@@ -2,7 +2,7 @@
 //! waiting for the GPU; saturated profiling drops measurements, never frames.
 use std::sync::mpsc;
 
-const QUERIES_PER_SLOT: u32 = 15;
+const QUERIES_PER_SLOT: u32 = 17;
 
 struct Slot {
     readback: wgpu::Buffer,
@@ -21,7 +21,7 @@ pub struct GpuProbe {
     pub full_supported: bool,
     pub vegetation_supported: bool,
     pub plant_color_stats: frontier_runtime::FrameStats,
-    pub native_stages: [frontier_runtime::FrameStats; 4],
+    pub native_stages: [frontier_runtime::FrameStats; 7],
     pub native_visibility_stats: frontier_runtime::FrameStats,
     pub naadf_stats: frontier_runtime::FrameStats,
     pub plant_shadow_stats: frontier_runtime::FrameStats,
@@ -139,8 +139,8 @@ impl GpuProbe {
                             let timestamp = |i: usize| {
                                 u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap())
                             };
-                            let boundaries = [10, 12, 13, 14, 11].map(timestamp);
-                            for (span, stats) in boundaries.windows(2).zip(&mut self.native_stages)
+                            let spans = [[10, 12], [12, 13], [13, 14], [14, 11], [14, 15], [15, 16], [16, 11]];
+                            for (span, stats) in spans.map(|s| s.map(timestamp)).iter().zip(&mut self.native_stages)
                             {
                                 if span[0] != 0
                                     && span[1] >= span[0]

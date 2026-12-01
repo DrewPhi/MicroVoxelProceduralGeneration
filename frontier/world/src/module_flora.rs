@@ -14,12 +14,13 @@ pub const GRASS_HEIGHT: i64 = 10;
 pub const HEATH_COLD: i64 = 49;
 pub const WOODLAND_LITTER: i64 = 137;
 const WET_MARGIN: i64 = 42;
-pub const TEMPLATE_COUNT: usize = 31;
+pub const TEMPLATE_COUNT: usize = 32;
 pub const BROADLEAF: usize = 29;
 pub const WIND_PRUNED: usize = 30;
+pub const GROVE_ELDER: usize = 31;
 
 pub fn is_mature_tree(kind: usize) -> bool {
-    kind < 11 || kind == BROADLEAF || kind == WIND_PRUNED
+    kind < 11 || kind == BROADLEAF || kind == WIND_PRUNED || kind == GROVE_ELDER
 }
 
 pub fn scale_cues_enabled() -> bool {
@@ -52,7 +53,8 @@ pub fn woody_site(site: [i64; 2], seed: u32) -> Option<([i64; 2], usize, u8)> {
     let grove = ((a * (16 - sx) + b * sx) * (16 - sz) + (c * (16 - sx) + d * sx) * sz) >> 8;
     // Wide mature crowns compete for open space. Keep the background sparser,
     // while the upper tail can still form interlocking stands.
-    let threshold = 44 + (grove * 176 >> 8);
+    let threshold = (44 + (grove * 176 >> 8) + (grove - 156).max(0)
+        + (grove - 128) / 2).clamp(0, 256);
     // Amplify the existing world-space grove field around its mean to open
     // clearings between distinct stands, using the same planting sites.
     let threshold = if scale_cues_enabled() {
@@ -81,6 +83,8 @@ fn woodland_kind(roll: usize, cover: i64, arid: i64, cold: i64, wet: i64) -> usi
         [1, 2, 3, 3, 1, 2, 3, 11][roll & 7]
     } else if arid >= 38 {
         if roll < 10 { 4 + (roll & 1) } else { 12 + (roll & 1) }
+    } else if cover >= 180 && roll & 3 == 0 {
+        GROVE_ELDER
     } else if cover >= WOODLAND_LITTER {
         [29, 3, 29, 5, 8, 29, 10, 2][roll & 7]
     } else {
@@ -90,20 +94,17 @@ fn woodland_kind(roll: usize, cover: i64, arid: i64, cold: i64, wet: i64) -> usi
 
 /// One independent understory or rock cluster per site. The weight comes
 /// from the same native-lattice controls that choose forested sites.
-fn field_site(terrain: &FbmTerrain, [x, z]: [i64; 2], seed: u32, cell: Cell) -> Option<(Cell, usize, u8)> {
+fn field_site(terrain: &FbmTerrain, [x, z]: [i64; 2], seed: u32) -> Option<(Cell, usize, u8)> {
     let key = hash(x, z, seed ^ 0xa32e09bf);
     let root = [
         SITE_CELLS * x + 26 + i64::from((key & 255) * 140 >> 8),
         SITE_CELLS * z + 26 + i64::from(((key >> 8) & 255) * 140 >> 8),
     ];
-    if (cell.x - root[0]).abs() > 64 || (cell.z - root[1]).abs() > 64 {
-        return None;
-    }
+    let roll = (key >> 17) & 15;
     let (surface, woodland, [arid, cold], wet_margin) = terrain.native_flora_ecology(root[0], root[1]);
     if surface.visible_top != surface.ground_top {
         return None;
     }
-    let roll = (key >> 17) & 15;
     let alternate = (key >> 24) & 1 != 0;
     let patch = community(root, seed);
     let kind = match surface.ground_surface {
@@ -114,44 +115,66 @@ fn field_site(terrain: &FbmTerrain, [x, z]: [i64; 2], seed: u32, cell: Cell) -> 
                     10..=13 => 17,
                     _ => if alternate { 24 } else { 16 },
                 }
-            } else if patch > 17 {
+            } else if patch > 9 + (cold as i32 - HEATH_COLD as i32) / 3 {
                 match roll {
                     0..=10 => if alternate { 24 } else { 16 },
                     11..=13 => 17,
                     _ => if alternate { 26 } else { 18 },
                 }
-            } else if roll < 6 {
+            } else if roll < 4 {
                 if alternate { 26 } else { 18 }
-            } else if roll < 9 {
+            } else if roll < 7 {
                 17
             } else {
                 return None;
             }
         }
+        // A second canopy cohort occupies humid, high-productivity patches.
+        // The 32 m community field leaves gaps for saplings and forest floor.
+        Material::Grass | Material::Soil if woodland >= 158 && cold < 46 && arid < 40
+            && i64::from((key >> 8) & 255) < (2 * (woodland - 158) + 2 * i64::from(patch)).clamp(0, 218) =>
+        {
+            if wet_margin >= WET_MARGIN { 9 + usize::from(alternate) }
+            else if cold >= 28 { if alternate { 3 } else { 2 } }
+            else if alternate { GROVE_ELDER } else { BROADLEAF }
+        }
+        Material::Grass | Material::Soil if woodland > 108 && patch < -16 => match roll {
+            0..=2 if wet_margin >= WET_MARGIN => 21,
+            0..=3 => 14,
+            4..=5 if woodland >= WOODLAND_LITTER => 15,
+            6 => 18,
+            _ => return None,
+        },
         Material::Grass | Material::Soil if woodland > 108 => match roll {
             0..=3 if woodland < 178 || wet_margin >= WET_MARGIN => 21,
             0..=3 => 14,
-            4..=6 if woodland < 178 => 11,
+            4..=6 if woodland < 178 || patch >= 24 => 11,
             4..=6 => 28,
             7..=10 => 14,
             11..=12 if woodland >= WOODLAND_LITTER => 15,
             13 => 18,
+            14..=15 if woodland >= 180 && cold < 28 && arid < 38 && patch > 6 => {
+                if alternate { GROVE_ELDER } else { BROADLEAF }
+            }
             _ => return None,
         },
         Material::Grass if scale_cues_enabled() && roll < 5 && patch > 18 => {
             if alternate { 26 } else { 18 }
         }
-        Material::Grass if roll < 3 && (!scale_cues_enabled() || roll == 0) => 18,
+        Material::Grass if roll < 3 && patch > 13 && (!scale_cues_enabled() || roll == 0) => 18,
         Material::Grass if roll < 3 => 22,
         Material::Grass if roll < 14 && (patch > 8 || wet_margin >= WET_MARGIN) => 22,
         Material::Stone if roll < 11 => if arid >= 30 { if alternate { 27 } else { 19 } }
             else if alternate { 26 } else { 18 },
         Material::Sand if arid >= 30 && roll == 0 && patch > 17 => 23,
-        Material::Soil if arid >= 30 && roll < 9 => {
-            if roll < 6 { if alternate { 27 } else { 19 } } else { 23 }
+        Material::Soil if arid >= 30 && (wet_margin >= WET_MARGIN || patch > 5) && roll < 9 => {
+            if roll < 5 { if alternate { 27 } else { 19 } } else { 23 }
         }
         _ => return None,
     };
+    if terrain.natural_root_is_carved(root[0], root[1], surface.ground_top) {
+        return None;
+    }
     let rotation = ((key >> 21) & 3) as u8;
     if kind == 15 && !log_supported(terrain, root, surface.ground_top, rotation) {
         return None;
@@ -165,7 +188,7 @@ fn field_site(terrain: &FbmTerrain, [x, z]: [i64; 2], seed: u32, cell: Cell) -> 
     {
         return None;
     }
-    let embed = if is_rock(kind) { 6 } else if kind == 22 { 2 } else { 0 };
+    let embed = if is_rock(kind) { 6 } else if is_mature_tree(kind) { 4 } else if kind == 22 { 2 } else { 0 };
     Some((
         Cell { x: root[0], y: surface.ground_top - embed, z: root[1] },
         kind,
@@ -251,6 +274,14 @@ fn pattern_in_clump(clump: u32, x: usize, z: usize, sheltered: bool) -> u8 {
 }
 
 pub fn grass(terrain: &FbmTerrain, x: i64, z: i64, column: TerrainColumn) -> (i64, bool) {
+    let cover = habitat_grass(terrain, x, z, column);
+    if cover.0 > 0 && terrain.natural_root_is_carved(x, z, column.ground_top) {
+        return (0, false);
+    }
+    cover
+}
+
+fn habitat_grass(terrain: &FbmTerrain, x: i64, z: i64, column: TerrainColumn) -> (i64, bool) {
     if column.visible_top != column.ground_top
         || !matches!(column.ground_surface, Material::Grass | Material::Soil)
     {
@@ -398,8 +429,14 @@ pub fn templates() -> &'static [Arc<PlantModel>; TEMPLATE_COUNT] {
             if i < 11 {
                 return Arc::new(living_flora::mature_canopy(seed, variants[i]));
             }
-            if i == BROADLEAF || i == WIND_PRUNED {
-                return Arc::new(living_flora::habitat_tree(seed, i == WIND_PRUNED));
+            if matches!(i, BROADLEAF | WIND_PRUNED | GROVE_ELDER) {
+                use living_flora::CrownForm;
+                let form = match i {
+                    WIND_PRUNED => CrownForm::WindPruned,
+                    GROVE_ELDER => CrownForm::GroveElder,
+                    _ => CrownForm::Broadleaf,
+                };
+                return Arc::new(living_flora::habitat_tree(seed, form));
             }
             if is_rock(i) {
                 return Arc::new(living_flora::broken_stone(
@@ -408,21 +445,8 @@ pub fn templates() -> &'static [Arc<PlantModel>; TEMPLATE_COUNT] {
                     scale_cues_enabled() && (i == 26 || i == 27),
                 ));
             }
-            if i == 16 || i == 24 {
-                return Arc::new(living_flora::dwarf_heath(seed, i == 24));
-            }
-            if i == 22 {
-                return Arc::new(living_flora::meadow_flowers(seed));
-            }
-            if matches!(i, 17 | 20 | 21 | 25 | 28) {
-                let variant = match i {
-                    17 => living_flora::CUSHION + 1,
-                    20 => living_flora::RUSH + 2,
-                    25 => living_flora::RUSH,
-                    21 => living_flora::FERN + 3,
-                    _ => living_flora::FERN + 2,
-                };
-                return Arc::new(living_flora::woodland_floor_patch(seed, variant));
+            if let Some(model) = understory_model(i, false) {
+                return Arc::new(model);
             }
             if i == 15 {
                 return Arc::new(living_flora::fallen_wood(0x6ec7b2b2));
@@ -444,17 +468,38 @@ pub fn templates() -> &'static [Arc<PlantModel>; TEMPLATE_COUNT] {
     })
 }
 
-fn woody_root(terrain: &FbmTerrain, seed: u32, site: [i64; 2], cell: Cell) -> Option<(Cell, usize, u8)> {
+// The original grouped plants are rebuilt only to translate a previously
+// saved local removal mask. Both generations use the same planted root key.
+pub(crate) fn understory_model(kind: usize, legacy_patch: bool) -> Option<PlantModel> {
+    let seed = 0xad31_3282_5c16_65d7u64.wrapping_mul(kind as u64 + 1);
+    Some(match kind {
+        16 | 24 => living_flora::dwarf_heath(seed, kind == 24, legacy_patch),
+        22 => living_flora::meadow_flowers(seed, legacy_patch),
+        17 | 20 | 21 | 25 | 28 => {
+            let variant = match kind {
+                17 => living_flora::CUSHION + 1,
+                20 => living_flora::RUSH + 2,
+                25 => living_flora::RUSH,
+                21 => living_flora::FERN + 3,
+                _ => living_flora::FERN + 2,
+            };
+            living_flora::woodland_floor_patch(seed, variant, legacy_patch)
+        }
+        _ => return None,
+    })
+}
+
+fn woody_root(terrain: &FbmTerrain, seed: u32, site: [i64; 2]) -> Option<(Cell, usize, u8)> {
     let ([x, z], kind, rotation) = woody_site(site, seed)?;
-    if (cell.x - x).abs() > TREE_RADIUS || (cell.z - z).abs() > TREE_RADIUS {
-        return None;
-    }
     let (surface, woodland, [arid, cold], wet) = terrain.native_flora_ecology(x, z);
     let substrate = surface.ground_surface == Material::Grass
         || (surface.ground_surface == Material::Soil && woodland >= WOODLAND_LITTER);
     if surface.visible_top != surface.ground_top || !substrate
         || i64::from(hash(x, z, seed ^ 0x3226a851) & 255) >= woodland
     {
+        return None;
+    }
+    if terrain.natural_root_is_carved(x, z, surface.ground_top) {
         return None;
     }
     let kind = woodland_kind(kind, woodland, arid, cold, wet);
@@ -465,36 +510,115 @@ fn woody_root(terrain: &FbmTerrain, seed: u32, site: [i64; 2], cell: Cell) -> Op
     Some((Cell { x, y: surface.ground_top - embed, z }, kind, rotation))
 }
 
-pub fn voxel(terrain: &FbmTerrain, cell: Cell, blocking_only: bool) -> Option<PlantVoxel> {
-    let seed = relief_seed(terrain.seed());
-    let mut leaf = None;
-    for x in (cell.x - TREE_RADIUS).div_euclid(SITE_CELLS)
-        ..=(cell.x + TREE_RADIUS).div_euclid(SITE_CELLS)
-    {
-        for z in (cell.z - TREE_RADIUS).div_euclid(SITE_CELLS)
-            ..=(cell.z + TREE_RADIUS).div_euclid(SITE_CELLS)
-        {
-            let sites = [
-                woody_root(terrain, seed, [x, z], cell),
-                field_site(terrain, [x, z], seed, cell),
-            ];
-            for (root, kind, rotation) in sites.into_iter().flatten() {
-                let record = PlantRecord { species: Species::Rowan, seed: 0, variant: 0, rotation, root };
-                let Some(mut voxel) = templates()[kind].voxel(record.local_cell(cell)) else {
-                    continue;
-                };
-                voxel.cell = cell;
-                if voxel.material.is_blocking() {
-                    return Some(voxel);
-                }
-                leaf = leaf.or(Some(voxel));
-            }
-        }
+type SiteRoots = [Option<(Cell, usize, u8)>; 2];
+
+#[derive(Clone, Copy)]
+struct CachedSite {
+    source: u64,
+    site: [i64; 2],
+    roots: SiteRoots,
+}
+
+// Nearby hull probes, footsteps and excavation neighbors revisit the same
+// planting sites at different heights. Site plans depend on the immutable
+// terrain identity (including runway), while edits still override each cell.
+fn roots_for_site(terrain: &FbmTerrain, seed: u32, site: [i64; 2]) -> SiteRoots {
+    thread_local! {
+        static SITES: [std::cell::Cell<Option<CachedSite>>; 256] =
+            const { [const { std::cell::Cell::new(None) }; 256] };
     }
-    if blocking_only {
+    let compute = || [woody_root(terrain,seed,site), field_site(terrain,site,seed)];
+    let source = terrain.lattice_identity();
+    if source == 0 { return compute(); }
+    let slot = (site[0].wrapping_add(site[1].wrapping_mul(37)) as usize) & 255;
+    SITES.with(|cache| {
+        if let Some(hit) = cache[slot].get() {
+            if hit.source == source && hit.site == site { return hit.roots; }
+        }
+        let roots = compute();
+        cache[slot].set(Some(CachedSite { source, site, roots }));
+        roots
+    })
+}
+
+// Native physics queries test individual plant cells. The model is already
+// sorted by (x,y,z). Bound the search to one x slice and eight Y rows,
+// preserving the original voxel records, even where crowns interlock.
+pub(crate) fn template_voxel(kind: usize, cell: Cell) -> Option<PlantVoxel> {
+    static ROWS: [OnceLock<Vec<u32>>; TEMPLATE_COUNT] = [const { OnceLock::new() }; TEMPLATE_COUNT];
+    let model = &templates()[kind];
+    let min = model.min;
+    let max = model.max;
+    if cell.x < min.x || cell.x >= max.x || cell.y < min.y || cell.y >= max.y
+        || cell.z < min.z || cell.z >= max.z {
         return None;
     }
-    leaf.or_else(|| {
+    let bands = ((max.y - min.y + 7) / 8) as usize;
+    let key = |c: Cell| (c.x-min.x) as usize * bands + ((c.y-min.y) as usize >> 3);
+    let rows = ROWS[kind].get_or_init(|| {
+        let groups = (max.x-min.x) as usize * bands;
+        let mut rows = Vec::with_capacity(groups + 1);
+        let mut pos = 0;
+        for group in 0..groups {
+            rows.push(pos as u32);
+            while pos < model.voxels.len() && key(model.voxels[pos].cell) == group {
+                pos += 1;
+            }
+        }
+        debug_assert_eq!(pos, model.voxels.len());
+        rows.push(pos as u32);
+        rows
+    });
+    let index = key(cell);
+    let band = &model.voxels[rows[index] as usize..rows[index + 1] as usize];
+    let i = band.binary_search_by_key(&cell, |v| v.cell).ok()?;
+    Some(band[i])
+}
+
+/// Native plant instances whose source footprint covers the queried column.
+pub fn nearby_plants(
+    terrain: &FbmTerrain,
+    cell: Cell,
+) -> impl Iterator<Item = (usize, PlantRecord)> + '_ {
+    let seed = relief_seed(terrain.seed());
+    let sites = |p: i64| {
+        (p - TREE_RADIUS).div_euclid(SITE_CELLS)..=(p + TREE_RADIUS).div_euclid(SITE_CELLS)
+    };
+    sites(cell.x).flat_map(move |x| {
+        sites(cell.z).flat_map(move |z| {
+            roots_for_site(terrain, seed, [x, z])
+                .into_iter()
+                .enumerate()
+                .filter_map(move |(slot, plant)| {
+                    let (root, kind, rotation) = plant?;
+                    let reach = if slot == 0 || is_mature_tree(kind) {
+                        TREE_RADIUS
+                    } else {
+                        64
+                    };
+                    if (cell.x - root.x).abs() > reach || (cell.z - root.z).abs() > reach {
+                        return None;
+                    }
+                    Some((
+                        kind,
+                        PlantRecord {
+                            species: Species::Rowan,
+                            seed: 0,
+                            variant: 0,
+                            rotation,
+                            root,
+                        },
+                    ))
+                })
+        })
+    })
+}
+
+pub fn voxel(terrain: &FbmTerrain, cell: Cell, blocking_only: bool) -> Option<PlantVoxel> {
+    model_voxel_masked(terrain, cell, blocking_only, |_, _, _| false).or_else(|| {
+        if blocking_only {
+            return None;
+        }
         let column = terrain.column_cells(cell.x, cell.z);
         grass_material(cell, terrain, column).map(|material| PlantVoxel {
             cell,
@@ -504,9 +628,124 @@ pub fn voxel(terrain: &FbmTerrain, cell: Cell, blocking_only: bool) -> Option<Pl
     })
 }
 
+pub(crate) fn model_voxel_masked(
+    terrain: &FbmTerrain,
+    cell: Cell,
+    blocking_only: bool,
+    removed: impl Fn(&PlantRecord, usize, Cell) -> bool,
+) -> Option<PlantVoxel> {
+    let mut leaf = None;
+    for (kind, record) in nearby_plants(terrain, cell) {
+        let local = record.local_cell(cell);
+        let Some(mut voxel) = template_voxel(kind, local) else {
+            continue;
+        };
+        if removed(&record, kind, local) {
+            continue;
+        }
+        voxel.cell = cell;
+        if voxel.material.is_blocking() {
+            return Some(voxel);
+        }
+        leaf = leaf.or(Some(voxel));
+    }
+    if blocking_only {
+        None
+    } else {
+        leaf
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_natural_cave_cannot_sprout_boulders_or_blades_above_its_opening() {
+        use crate::{FbmParams, FbmRecipe, World};
+        let seed = 6401777571733596131;
+        let terrain = FbmTerrain::new(seed, FbmParams { recipe: FbmRecipe::Eroded, ..Default::default() })
+            .unwrap().with_native_detail();
+        let [x, z] = [-55996, -170808];
+        let ground = terrain.column_cells(x, z).ground_top;
+        assert!(terrain.natural_root_is_carved(x, z, ground));
+        let site = [x.div_euclid(SITE_CELLS), z.div_euclid(SITE_CELLS)];
+        assert!(field_site(&terrain, site, relief_seed(seed)).is_none());
+        let world = World::from_fbm_terrain(terrain.clone()).with_vegetation().with_module_flora(true);
+        let cave = terrain.natural_rock_at(x, z).unwrap();
+        let (lo, hi) = cave.overlay_columns();
+        let exposed_blade = (lo[1]..hi[1]).find_map(|z| (lo[0]..hi[0]).find_map(|x| {
+            let col = terrain.column_cells(x,z);
+            (habitat_grass(&terrain, x, z, col).0 > 0 && terrain.natural_root_is_carved(x, z, col.ground_top))
+                .then_some((Cell {x, y: col.ground_top, z}, col))
+        })).expect("cave cuts native grassland");
+        let (cell, col) = exposed_blade;
+        assert_eq!(grass(&terrain, cell.x, cell.z, col), (0,false));
+        assert_eq!(world.column(cell.x,cell.z).terrain_and_ground_cover(cell.y), Material::Air);
+    }
+
+    #[test]
+    fn native_understory_has_one_grounded_crown_on_a_seeded_slope() {
+        use std::collections::HashSet;
+        use crate::{FbmParams, FbmRecipe, World};
+        for kind in [16, 17, 20, 21, 22, 24, 25, 28] {
+            let model = &templates()[kind];
+            let mut pending: HashSet<Cell> = model.voxels.iter().map(|v| v.cell).collect();
+            let mut queue = vec![Cell::default()];
+            assert!(pending.remove(&queue[0]), "missing native root in kind {kind}");
+            while let Some(p) = queue.pop() {
+                for n in [Cell { x: p.x-1, ..p }, Cell { x: p.x+1, ..p },
+                    Cell { y: p.y-1, ..p }, Cell { y: p.y+1, ..p },
+                    Cell { z: p.z-1, ..p }, Cell { z: p.z+1, ..p }] {
+                    if pending.remove(&n) { queue.push(n); }
+                }
+            }
+            assert!(pending.is_empty(), "unsupported cells in kind {kind}");
+        }
+        let seed = 6401777571733596131;
+        let terrain = FbmTerrain::new(seed, FbmParams { recipe: FbmRecipe::Eroded, ..Default::default() })
+            .unwrap().with_native_detail();
+        let world = World::from_fbm_terrain(terrain.clone()).with_vegetation().with_module_flora(true);
+        let old_fern = understory_model(21, true).unwrap();
+        let (kind, record, previous_fern) = (0i64..32).find_map(|radius| {
+            (-radius..=radius).flat_map(|x| (-radius..=radius).map(move |z| [x,z]))
+                .filter(|&[x,z]| x.abs().max(z.abs()) == radius)
+                .find_map(|site| {
+                    let (root, kind, rotation) = field_site(&terrain, site, relief_seed(seed))?;
+                    if kind != 21 { return None; }
+                    let record = PlantRecord { root, rotation, species: Species::Rowan, seed: 0, variant: 0 };
+                    let previous = old_fern.voxels.iter().filter(|v| v.cell.y == 0).find_map(|v| {
+                        let p = record.world_cell(v.cell);
+                        (p.y - world.column(p.x,p.z).ground_height_cells() >= 10
+                            && world.material(p) == Material::Air).then_some(p)
+                    })?;
+                    Some((kind, record, previous))
+                })
+        }).expect("seeded woodland has a fern on a substantial native slope");
+        let root = record.root;
+        assert!(world.column(root.x,root.z).material_without_fluid(root.y-1).is_blocking());
+        assert_eq!(world.material(previous_fern), Material::Air);
+        eprintln!("Seeded fern slope root {root:?}, rotation {}, former air patch {previous_fern:?}", record.rotation);
+        for v in &templates()[kind].voxels {
+            let p = record.world_cell(v.cell);
+            if world.column(p.x,p.z).material_without_fluid(p.y) == Material::Air {
+                assert_eq!(world.material(p), v.material);
+            }
+        }
+    }
+
+    #[test]
+    fn template_rows_preserve_solid_cells_and_canopy_gaps() {
+        for (kind, model) in templates().iter().enumerate() {
+            for voxel in model.voxels.iter().step_by(17) {
+                let p = voxel.cell;
+                for y in [p.y, p.y - 1, p.y + 8] {
+                    let cell = Cell { y, ..p };
+                    assert_eq!(template_voxel(kind, cell), model.voxel(cell));
+                }
+            }
+        }
+    }
 
     #[test]
     fn partial_cover_atlas_preserves_native_samples_and_ancestor_bounds() {

@@ -358,6 +358,10 @@ mod tests {
             y: 16100,
             z: 100,
         };
+        world.replay_terrain_edits((0..10_000).map(|i| (
+            Cell { x: 30000 + i, y: 200, z: -100 }, Material::Air,
+        )));
+        world.set_fluid_occupancy([(Cell { x: -5000, y: 15999, z: 2 }, true)]);
         let (cells, stats) = world.edit_cells_in_bounds_with_stats(min, max);
         assert_eq!(cells, oracle(&world, min, max));
         assert!(!stats.index_complete);

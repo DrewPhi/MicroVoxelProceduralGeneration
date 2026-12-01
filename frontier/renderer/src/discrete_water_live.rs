@@ -3,7 +3,7 @@
 use crate::{live_water::LiveWater, Camera, Result};
 use frontier_world::{
     discrete_water::{DiscreteWater, StepStats},
-    edit::{EditTransaction, Inventory, MATERIALS},
+    edit::{EditTransaction, Inventory},
     voxel_size, Cell, Material, World,
 };
 use std::{
@@ -12,6 +12,33 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
     time::Instant,
 };
+
+// Resume one occupied placement page at a time. The cap only divides
+// queued event seeds across ticks. Each component search itself is unbounded.
+pub(super) const RESTORE_CUTS_PER_TICK: usize = 256;
+pub(super) fn support_page(c: Cell) -> (i64, i64) {
+    let side = frontier_world::vegetation::TILE_SIZE_CELLS;
+    (c.x.div_euclid(side), c.z.div_euclid(side))
+}
+
+#[derive(Default)]
+pub(super) struct PendingSupport {
+    pub(super) saved_bodies: Vec<crate::falling_body::FallingBody>,
+    cells: BTreeSet<Cell>,
+    next_try: Option<Instant>,
+    bodies: Vec<frontier_world::tree_felling::DetachedVoxelBody>,
+}
+
+impl PendingSupport {
+    pub(super) fn write_header(&self, version: &[u8;8], world:&World) -> Vec<u8> {
+        crate::grid_checkpoint::header(version,world,&self.saved_bodies,self.cells.iter().copied())
+    }
+    pub(super) fn restore_saved(&mut self, saved:crate::falling_body::checkpoint::Saved) {
+        self.saved_bodies=saved.bodies;
+        self.cells=saved.water_cuts.into_iter().collect();
+        self.next_try=(!self.cells.is_empty()).then(Instant::now);
+    }
+}
 
 pub enum WaterDriver {
     Ca(LiveWater),
@@ -43,6 +70,14 @@ impl WaterDriver {
         } else {
             Self::Ca(LiveWater::new(world, path, radius, history)?)
         })
+    }
+    pub(super) fn saved_bodies(&mut self)->&mut Vec<crate::falling_body::FallingBody> {
+        match self {
+            Self::Ca(v) => &mut v.saved_bodies,
+            Self::Moving(v) => &mut v.pending_support.saved_bodies,
+            Self::Discrete(v) => &mut v.pending_support.saved_bodies,
+            Self::Procedural(v) => &mut v.pending_support.saved_bodies,
+        }
     }
     pub fn inventory(&self) -> &Inventory {
         match self {
@@ -88,12 +123,23 @@ impl WaterDriver {
         camera.pitch = if discrete { -0.42 } else { -0.7 };
     }
     pub fn demo(&mut self, w: &mut World, c: &mut Camera) -> Result<()> {
+        let previous = w.clone();
         match self {
-            Self::Moving(v) => v.start(w, c),
-            Self::Procedural(v) => v.start(w, c),
-            Self::Ca(v) => v.demo(w, c),
-            Self::Discrete(v) => v.demo(w, c),
+            Self::Moving(v) => return v.start(w, c),
+            Self::Procedural(v) => return v.start(w, c),
+            Self::Ca(v) => v.demo(w, c)?,
+            Self::Discrete(v) => v.demo(w, c)?,
         }
+        // Both open-topped basins excavate existing terrain. Their own
+        // footings can survive while structures above the pool lose a pier.
+        let cuts = w.changed_terrain_overrides(&previous);
+        let pieces = self.release_support(w, &cuts);
+        if let Self::Ca(v) = self {
+            v.released.extend(pieces);
+        } else if let Some(pending) = self.pending_support() {
+            pending.bodies.extend(pieces);
+        }
+        Ok(())
     }
     pub fn observe_camera(&mut self, camera: Camera) {
         if let Self::Moving(v) = self {
@@ -114,45 +160,101 @@ impl WaterDriver {
         }
     }
     pub fn update(&mut self, w: &mut World, c: Camera) -> Result<()> {
-        match self {
+        let result = match self {
             Self::Moving(v) => v.update(w, c),
             Self::Procedural(v) => v.update(w),
             Self::Ca(v) => v.update(w, c),
             Self::Discrete(v) => v.update(w),
+        };
+        result?;
+        let pending = self.pending_support().and_then(|p| {
+            p.next_try.filter(|&at| Instant::now() >= at)?;
+            let page = support_page(*p.cells.first()?);
+            let mut batch = Vec::new();
+            while batch.len() < RESTORE_CUTS_PER_TICK && p.cells.first().is_some_and(|&c| support_page(c) == page) {
+                batch.push(p.cells.pop_first().unwrap());
+            }
+            Some(batch)
+        });
+        if let Some(cells) = pending {
+            let released = self.release_support_inner(w,&cells,true);
+            if let Some(p) = self.pending_support() {
+                if p.cells.is_empty() {p.next_try=None;}
+                p.bodies.extend(released);
+            }
+        }
+        Ok(())
+    }
+    fn pending_support(&mut self) -> Option<&mut PendingSupport> {
+        match self {
+            Self::Moving(v)=>Some(&mut v.pending_support),
+            Self::Discrete(v)=>Some(&mut v.pending_support),
+            Self::Procedural(v)=>Some(&mut v.pending_support),
+            Self::Ca(_)=>None,
         }
     }
-    pub fn edit(&mut self, w: &mut World, c: Cell, m: Material) {
-        match self {
-            Self::Moving(v) => {
-                if let Err(e) = v.edit(w, c, m) {
-                    eprintln!("{e}")
-                }
-            }
-            Self::Procedural(v) => {
-                if let Err(e) = v.edit(w, c, m) {
-                    eprintln!("{e}")
-                }
-            }
-            Self::Ca(v) => v.edit(w, c, m),
-            Self::Discrete(v) => {
-                if let Err(e) = v.edit(w, c, m) {
-                    eprintln!("{e}")
-                }
-            }
+    pub fn edit_with_support(&mut self, w: &mut World, c: Cell, m: Material)
+        -> Vec<frontier_world::tree_felling::DetachedVoxelBody> {
+        let result = match self {
+            Self::Ca(v) => return v.edit_with_support(w,c,m),
+            Self::Moving(v) => v.edit(w,c,m),
+            Self::Discrete(v) => v.edit(w,c,m),
+            Self::Procedural(v) => v.edit(w,c,m),
+        };
+        if let Err(error) = result {
+            eprintln!("{error}");
+            return Vec::new();
         }
+        self.release_support(w, &[c])
+    }
+
+    fn release_support(&mut self, w: &mut World, changed: &[Cell]) -> Vec<frontier_world::tree_felling::DetachedVoxelBody> {
+        self.release_support_inner(w, changed, false)
+    }
+
+    fn release_support_inner(&mut self, w: &mut World, changed: &[Cell], recheck: bool) -> Vec<frontier_world::tree_felling::DetachedVoxelBody> {
+        if let Self::Ca(v) = self { return v.resolve_edited_support(w,changed.to_vec()); }
+        let mut next = w.clone();
+        let pieces = if recheck { next.recheck_unsupported_voxels(changed) } else { next.detach_unsupported_voxels(changed) };
+        if pieces.is_empty() {return pieces;}
+        let vacancies = pieces.iter().flat_map(|piece| piece.voxels.iter().map(|v|v.cell));
+        let sync = match self {
+            Self::Moving(v) => v.release_solids(&next,vacancies),
+            Self::Procedural(v) => v.release_solids(&next,vacancies),
+            Self::Discrete(v) => v.release_solids(&next,vacancies),
+            Self::Ca(_) => unreachable!(),
+        };
+        if let Err(error) = sync {
+            // Leave the static geometry in place if this explicitly bounded
+            // experimental fluid history cannot accept the new openings.
+            if let Some(p) = self.pending_support() {
+                if p.next_try.is_none() { eprintln!("Waiting for water history before structural release: {error}"); }
+                p.cells.extend(changed.iter().copied());
+                p.next_try=Some(Instant::now()+std::time::Duration::from_millis(250));
+            }
+            return Vec::new();
+        }
+        *w = next;
+        pieces
     }
     pub fn apply_player_transaction(
         &mut self,
         w: &mut World,
         t: &EditTransaction,
         owns: impl Fn(Cell) -> bool,
-    ) -> std::result::Result<(), &'static str> {
+    ) -> std::result::Result<Vec<frontier_world::tree_felling::DetachedVoxelBody>, &'static str> {
         match self {
             Self::Moving(v) => v.apply_player_transaction(w, t, owns),
             Self::Procedural(v) => v.apply_player_transaction(w, t, owns),
-            Self::Ca(v) => v.apply_player_transaction(w, t, owns),
+            Self::Ca(v) => return v.apply_player_transaction(w, t, owns),
             Self::Discrete(v) => v.apply_player_transaction(w, t, owns),
-        }
+        }?;
+        let changed:Vec<_> = t.expected.iter().map(|(cell,_)|*cell).collect();
+        Ok(self.release_support(w,&changed))
+    }
+    pub fn take_released_bodies(&mut self) -> Vec<frontier_world::tree_felling::DetachedVoxelBody> {
+        if let Self::Ca(v) = self {std::mem::take(&mut v.released)}
+        else { self.pending_support().map_or_else(Vec::new, |p| std::mem::take(&mut p.bodies)) }
     }
     pub fn open_dam(&mut self, w: &mut World) {
         match self {
@@ -233,6 +335,7 @@ struct Completed {
     deferred: f64,
 }
 pub struct DiscreteWaterLive {
+    pub(super) pending_support: crate::discrete_water_live::PendingSupport,
     sim: Option<DiscreteWater>,
     tx: SyncSender<(DiscreteWater, u64, f64)>,
     rx: Receiver<Completed>,
@@ -292,6 +395,7 @@ impl DiscreteWaterLive {
             static_world: None,
             debt: 0.,
             clock: Instant::now(),
+            pending_support: Default::default(),
             epoch: 0,
             step_ms: 0.,
             step_stats: StepStats::default(),
@@ -385,6 +489,15 @@ impl DiscreteWaterLive {
                 self.clock = Instant::now();
             }
         }
+        Ok(())
+    }
+    fn release_solids(&mut self, w: &World, cells: impl Iterator<Item=Cell>) -> Result<()> {
+        let sim = self.sim.as_mut().ok_or("Water step pending")?;
+        let mut staged=sim.clone();
+        for cell in cells {if staged.contains(cell) { staged.set_solid(cell,solid(w,cell))?; }}
+        *sim=staged;
+        self.static_world=Some(w.without_fluid_snapshot());
+        self.epoch+=1;
         Ok(())
     }
     fn edit(&mut self, w: &mut World, c: Cell, m: Material) -> Result<()> {
@@ -533,6 +646,11 @@ impl DiscreteWaterLive {
                 }
             }
         }
+        for x in [o.x, o.x + 47] {
+            for z in [o.z, o.z + 47] {
+                crate::live_water::basin_footing(w, Cell { x, y: o.y, z }, &mut edits);
+            }
+        }
         w.set_batch(edits);
         self.static_world = Some(w.without_fluid_snapshot());
         self.center = Some(Cell {
@@ -572,18 +690,11 @@ impl DiscreteWaterLive {
             .sim
             .as_ref()
             .ok_or("Cannot save in-flight simulation")?;
-        let mut b = crate::grid_checkpoint::header(b"FVDWATR1");
+        let mut b = self.pending_support.write_header(b"FVDWATR1", w);
         for v in Self::identity(w) {
             b.extend(v.to_le_bytes());
         }
-        let edits: Vec<_> = w.terrain_edits().collect();
-        b.extend((edits.len() as u64).to_le_bytes());
-        for (c, m) in edits {
-            for v in [c.x, c.y, c.z] {
-                b.extend(v.to_le_bytes());
-            }
-            b.push(m as u8);
-        }
+        crate::grid_checkpoint::write_terrain_edits(&mut b, w.terrain_edits());
         let c = self.center.ok_or("Missing discrete demo center")?;
         for v in [c.x, c.y, c.z] {
             b.extend(v.to_le_bytes());
@@ -596,7 +707,7 @@ impl DiscreteWaterLive {
         Ok(b)
     }
     fn restore(&mut self, w: &mut World, b: &[u8]) -> Result<()> {
-        let b = crate::grid_checkpoint::payload(b)?;
+        let (trees, mut saved, b) = crate::grid_checkpoint::payload(b, w)?;
         if b.get(..8) != Some(b"FVDWATR1") {
             return Err("Expected discrete water save; CA water saves remain separate".into());
         }
@@ -615,23 +726,7 @@ impl DiscreteWaterLive {
                 return Err("Discrete save world source mismatch".into());
             }
         }
-        let n = read(b, &mut p)?;
-        if n > 1_048_576 {
-            return Err("Discrete terrain edit limit exceeded".into());
-        }
-        let mut edits = Vec::new();
-        for _ in 0..n {
-            let c = Cell {
-                x: read(b, &mut p)? as i64,
-                y: read(b, &mut p)? as i64,
-                z: read(b, &mut p)? as i64,
-            };
-            let m = *MATERIALS
-                .get(*b.get(p).ok_or("Truncated material")? as usize)
-                .ok_or("Invalid material")?;
-            p += 1;
-            edits.push((c, m));
-        }
+        let edits = crate::grid_checkpoint::read_terrain_edits(b, &mut p)?;
         let center = Cell {
             x: read(b, &mut p)? as i64,
             y: read(b, &mut p)? as i64,
@@ -654,7 +749,8 @@ impl DiscreteWaterLive {
         self.wall_elapsed = wall_elapsed;
         self.started = wall_elapsed > 0. || simtime > 0.;
         let sim = DiscreteWater::restore(&b[p..])?;
-        w.set_batch(edits);
+        crate::grid_checkpoint::restore_terrain(w, trees, edits, &mut saved);
+        self.pending_support.restore_saved(saved);
         let o = sim.origin();
         let d = sim.dimensions();
         for z in 0..d[2] {
@@ -704,6 +800,30 @@ impl DiscreteWaterLive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn constructing_either_basin_releases_a_previously_grounded_mast_cap() {
+        for discrete in [false, true] {
+            let mut w = World::fbm(19, Default::default()).unwrap();
+            let mut camera = Camera { position: glam::DVec3::ZERO, ..Camera::fixture() };
+            let ground = w.ground_height_m(0., 0.) / voxel_size();
+            let roof = if discrete {
+                ground.ceil() as i64 + 2 + 40
+            } else {
+                (ground.round() as i64 + 2).div_euclid(16) * 16 + 16 + 13
+            };
+            let cap = [4, 5, 6].map(|x| Cell { x, y: roof, z: 4 });
+            let mast = w.column(4, 4).ground_height_cells() - 1..roof;
+            w.set_batch(mast.map(|y| (Cell { y, ..cap[0] }, Material::Wood))
+                .chain(cap.map(|c| (c, Material::Stone))));
+            assert!(w.detach_unsupported_voxels(&cap).is_empty());
+            let mut driver = WaterDriver::new(&mut w, None, 1, 1_048_576, discrete, false, false, None).unwrap();
+            driver.demo(&mut w, &mut camera).unwrap();
+            let pieces = driver.take_released_bodies();
+            assert!(pieces.iter().any(|p| p.voxels.len() == cap.len()
+                && p.voxels.iter().all(|v| v.material == Material::Stone && cap.contains(&v.cell))));
+            assert!(cap.iter().all(|&c| w.material(c) == Material::Air));
+        }
+    }
     fn tiny() -> (World, DiscreteWaterLive, Cell) {
         let mut w = World::fbm(19, Default::default()).unwrap();
         let c = Cell {

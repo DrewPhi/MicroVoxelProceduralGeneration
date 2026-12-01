@@ -1,0 +1,917 @@
+//! Local finite-volume water over the native bed. Deep water outside the
+//! reach is an open boundary. Whole-cell transfers have one owning domain.
+use frontier_world::{terrain::WaterfallReach, voxel_size, Cell, Material, World};
+use glam::DVec3;
+use std::collections::{BTreeMap, VecDeque};
+
+const G: f32 = 9.80665;
+const MAX_DEPTH: u16 = 64;
+const OUTSIDE: usize = usize::MAX;
+const DIRS: [[i64; 2]; 4] = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+pub(super) const FLOW_BLOCK: usize = 8;
+pub(super) const MAX_FLOW_WORDS: usize = 3_200_000;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct FlowMap {
+    pub origin: [i64; 2],
+    pub vertical: [i32; 2],
+    pub layout: [u32; 4],
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Column {
+    bottom: i32,
+    // 0 is a wall. A static reservoir has a head and no film storage.
+    room: u16,
+    head: i32,
+    reservoir: bool,
+    upstream: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Face {
+    speed: f32,
+    credit: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Inlet {
+    index: usize,
+    head: i32,
+    sill: i32,
+    credit: f32,
+    dir: usize,
+    width: f32,
+    from_pool: bool,
+}
+
+impl Inlet {
+    fn rate(self, head: f32, receiver: i32, edge: f32) -> f32 {
+        let depth = (head - self.sill as f32) * edge;
+        let driving_head = (head - self.sill.max(receiver) as f32) * edge;
+        self.width * (2. / 3.) * depth.max(0.) * (G * driving_head.max(0.)).sqrt() / (edge * edge)
+    }
+
+    fn unsupported(self, bottom: i32) -> bool {
+        self.sill - bottom > i32::from(MAX_DEPTH) / 6
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WaterRun {
+    pub cell: Cell,
+    pub width: u16,
+    pub height: u16,
+    pub face: u8,
+    pub optics: u8,
+}
+
+pub(super) struct Drop {
+    pub cell: Cell,
+    pub velocity: DVec3,
+    pub units: u16,
+}
+
+pub(super) struct Landing {
+    pub wet: Cell,
+    pub units: u64,
+    pub impulse: f64,
+}
+
+pub(super) struct Spillway {
+    origin: [i64; 2],
+    size: [usize; 2],
+    cols: Vec<Column>,
+    neighbors: Vec<[usize; 4]>,
+    faces: Vec<[Face; 2]>,
+    depth: Vec<u16>,
+    available: Vec<u16>,
+    delta: Vec<i16>,
+    dirty: Vec<usize>,
+    dirty_mark: Vec<bool>,
+    active: Vec<usize>,
+    inlets: Vec<Inlet>,
+    upper: u64,
+    upper_area: f64,
+    feed_credit: f64,
+    supply_limit: Option<f64>,
+    pool: u64,
+    pool_stage: Option<i32>,
+    pub supplied: u64,
+    pub backwater: u64,
+    pub pool_imported: u64,
+    pub outflow: u64,
+    pub film: u64,
+    pub released: u64,
+    pub received: u64,
+    pub landings: BTreeMap<[i64; 2], Landing>,
+}
+
+impl Spillway {
+    pub fn new(world: &World, reach: WaterfallReach) -> Option<Self> {
+        let a = DVec3::from_array(reach.upstream);
+        let b = DVec3::from_array(reach.downstream);
+        let v = DVec3::new(b.x - a.x, 0., b.z - a.z);
+        let length = v.length();
+        let direction = v / length;
+        let side = DVec3::Y.cross(direction);
+        let width = reach.half_width + 1.5;
+        let metres = voxel_size();
+        let extent = [direction.x.abs(), direction.z.abs()];
+        let cross = [side.x.abs(), side.z.abs()];
+        let start = [a.x.min(b.x), a.z.min(b.z)];
+        let end = [a.x.max(b.x), a.z.max(b.z)];
+        let pad: [f64; 2] = std::array::from_fn(|i| 16. * extent[i] + width * cross[i]);
+        let origin: [i64; 2] =
+            std::array::from_fn(|i| ((start[i] - pad[i]) / metres).floor() as i64);
+        let size: [usize; 2] = std::array::from_fn(|i| {
+            (((end[i] + pad[i]) / metres).ceil() as i64 - origin[i]) as usize
+        });
+        let count = size[0].checked_mul(size[1])?;
+        if count > 750_000 || count == 0 {
+            return None;
+        }
+        let mut cols = vec![Column::default(); count];
+        for z in 0..size[1] {
+            for x in 0..size[0] {
+                let coord = [origin[0] + x as i64, origin[1] + z as i64];
+                let p = DVec3::new(
+                    (coord[0] as f64 + 0.5) * metres,
+                    a.y,
+                    (coord[1] as f64 + 0.5) * metres,
+                ) - a;
+                let along = p.dot(direction);
+                if along < -9. || along > length + 16. || p.dot(side).abs() >= width {
+                    continue;
+                }
+                let column = world.column(coord[0], coord[1]);
+                let surface = column.terrain_column()?;
+                let mut bottom = surface.ground_top;
+                // Preserve actual air-backed rock and changes made by the player.
+                // A cavity makes a tall step, so the face can detach into 3D.
+                for _ in 0..128 {
+                    if column.material(bottom - 1) != Material::Air {
+                        break;
+                    }
+                    bottom -= 1;
+                }
+                let fluid = |y| column.material(y) == Material::Water;
+                let wet =
+                    surface.visible_top > surface.ground_top && fluid(surface.visible_top - 1);
+                if wet {
+                    cols[x + z * size[0]] = Column {
+                        bottom: bottom as i32,
+                        room: 0,
+                        head: surface.visible_top as i32,
+                        reservoir: true,
+                        upstream: (surface.visible_top as f64 * metres > (a.y + b.y) * 0.5)
+                            && along < length * 0.5,
+                    };
+                    continue;
+                }
+                let solid = |y| column.material(y) != Material::Air;
+                for _ in 0..MAX_DEPTH {
+                    if !solid(bottom) {
+                        break;
+                    }
+                    bottom += 1;
+                }
+                let room = (0..MAX_DEPTH)
+                    .take_while(|&h| !solid(bottom + i64::from(h)))
+                    .count() as u16;
+                cols[x + z * size[0]] = Column {
+                    bottom: bottom as i32,
+                    room,
+                    head: 0,
+                    reservoir: false,
+                    upstream: false,
+                };
+            }
+        }
+        let mut neighbors = vec![[OUTSIDE; 4]; count];
+        let mut inlets = Vec::new();
+        for (i, c) in cols.iter().enumerate().filter(|(_, c)| c.room != 0) {
+            let coord = [(i % size[0]) as i64, (i / size[0]) as i64];
+            for (dir, [dx, dz]) in DIRS.into_iter().enumerate() {
+                let [x, z] = [coord[0] + dx, coord[1] + dz];
+                if !(0..size[0] as i64).contains(&x) || !(0..size[1] as i64).contains(&z) {
+                    continue;
+                }
+                let j = x as usize + z as usize * size[0];
+                let other = cols[j];
+                let projected = -(dx as f64 * direction.x + dz as f64 * direction.z);
+                if other.upstream && other.head > c.bottom && projected > 0. {
+                    inlets.push(Inlet {
+                        index: i,
+                        head: other.head,
+                        sill: c.bottom.max(other.bottom),
+                        credit: 0.,
+                        dir: dir ^ 1,
+                        width: projected as f32,
+                        from_pool: false,
+                    });
+                } else if other.room != 0 || (other.reservoir && !other.upstream) {
+                    neighbors[i][dir] = j;
+                    if other.reservoir && other.head > c.bottom && !other.upstream {
+                        let sill = c.bottom.max(other.bottom);
+                        // Where water and bed are connected, the pool can
+                        // supply a trough through the same face it drains.
+                        if sill - c.bottom <= i32::from(MAX_DEPTH) / 6 {
+                            inlets.push(Inlet {
+                                index: i, head: other.head, sill, credit: 0.,
+                                dir: dir ^ 1, width: 1., from_pool: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // The adjoining river is a pressure boundary. A prescribed test
+        // discharge is optional because stage and a prescribed flux generally
+        // cannot both be held fixed at the same subcritical boundary.
+        let supply_limit = std::env::var("FRONTIER_SPILLWAY_DISCHARGE")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && (0. ..=100.).contains(v))
+            .map(|q| q / metres.powi(3));
+        let mut flow = Self {
+            origin,
+            size,
+            cols,
+            neighbors,
+            faces: vec![[Face::default(); 2]; count],
+            depth: vec![0; count],
+            available: vec![0; count],
+            delta: vec![0; count],
+            dirty: Vec::new(),
+            dirty_mark: vec![false; count],
+            active: Vec::new(),
+            inlets,
+            upper: 0,
+            upper_area: width * 12.,
+            feed_credit: 0.,
+            supply_limit,
+            pool: 0,
+            pool_stage: None,
+            supplied: 0,
+            backwater: 0,
+            pool_imported: 0,
+            outflow: 0,
+            film: 0,
+            released: 0,
+            received: 0,
+            landings: BTreeMap::new(),
+        };
+        // Keep the lower reservoir in hydrostatic contact with open cells
+        // of the cutout. Otherwise the incoming river spends its first
+        // seconds filling a dry trench below the existing pool surface.
+        flow.seed_backwater();
+        Some(flow)
+    }
+
+    fn seed_backwater(&mut self) {
+        self.pool_stage = self
+            .cols
+            .iter()
+            .filter(|c| !c.upstream && c.reservoir)
+            .map(|c| c.head)
+            .min();
+        // Advance from all observed pool cells in distance order. Different
+        // surveyed heads keep their own local backwater rather than imposing
+        // the highest point of the reach on the entire receiving pool.
+        let mut frontier: VecDeque<_> = self
+            .cols
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (!c.upstream && c.reservoir).then_some((i, c.head)))
+            .collect();
+        while let Some((i, stage)) = frontier.pop_front() {
+            let cell = self.cell(i, 0);
+            for [x, z] in DIRS {
+                let Some(j) = self.index(Cell {
+                    x: cell.x + x,
+                    z: cell.z + z,
+                    ..cell
+                }) else {
+                    continue;
+                };
+                let c = self.cols[j];
+                let fill = stage - c.bottom;
+                if self.depth[j] != 0 || c.reservoir || !(1..=i32::from(c.room)).contains(&fill) {
+                    continue;
+                }
+                self.depth[j] = fill as u16;
+                self.backwater += fill as u64;
+                self.active.push(j);
+                frontier.push_back((j, stage));
+            }
+        }
+        self.film = self.backwater;
+    }
+
+    fn cell(&self, i: usize, y: i32) -> Cell {
+        Cell {
+            x: self.origin[0] + (i % self.size[0]) as i64,
+            y: i64::from(y),
+            z: self.origin[1] + (i / self.size[0]) as i64,
+        }
+    }
+
+    pub fn index(&self, cell: Cell) -> Option<usize> {
+        let x = cell.x - self.origin[0];
+        let z = cell.z - self.origin[1];
+        if x < 0 || z < 0 || x >= self.size[0] as i64 || z >= self.size[1] as i64 {
+            return None;
+        }
+        Some(x as usize + z as usize * self.size[0])
+    }
+
+    fn change(&mut self, index: usize, amount: i16) {
+        if !self.dirty_mark[index] {
+            self.dirty_mark[index] = true;
+            self.dirty.push(index);
+        }
+        self.delta[index] += amount;
+    }
+
+    pub fn attach(&mut self, cell: Cell) -> bool {
+        let Some(i) = self.index(cell) else {
+            return false;
+        };
+        let c = self.cols[i];
+        if self.depth[i] >= c.room
+            || cell.y < i64::from(c.bottom) - 1
+            || cell.y > i64::from(c.bottom) + i64::from(self.depth[i]) + 1
+        {
+            return false;
+        }
+        if self.depth[i] == 0 {
+            self.active.push(i);
+        }
+        self.depth[i] += 1;
+        self.film += 1;
+        true
+    }
+
+    pub fn land(&mut self, units: u64, wet: Cell, speed: f64) {
+        if self.index(wet).is_some_and(|i| self.cols[i].upstream) {
+            self.upper += units;
+            return;
+        }
+        self.pool += units;
+        self.received += units;
+        let bin = (0.75 / voxel_size()).round().max(1.) as i64;
+        let key = [wet.x.div_euclid(bin), wet.z.div_euclid(bin)];
+        let landing = self.landings.entry(key).or_insert(Landing {
+            wet,
+            units: 0,
+            impulse: 0.,
+        });
+        // Use an observed wet cell. The average of wet hits can lie on a
+        // dry rock or on the opposite side of a cliff.
+        landing.units += units;
+        landing.impulse += speed * units as f64;
+    }
+
+    pub fn return_upstream(&mut self) {
+        self.upper += 1;
+    }
+
+    pub fn preserve_water(&mut self, old: Self) {
+        debug_assert_eq!((self.origin, self.size), (old.origin, old.size));
+        self.upper = old.upper;
+        self.supply_limit = old.supply_limit;
+        self.feed_credit = old.feed_credit;
+        self.pool = old.pool;
+        self.supplied = old.supplied;
+        self.backwater = old.backwater;
+        self.pool_imported = old.pool_imported;
+        self.outflow = old.outflow;
+        self.released = old.released;
+        self.received = old.received;
+        self.landings = old.landings;
+        if self.cols == old.cols {
+            self.faces = old.faces;
+            self.inlets = old.inlets;
+        }
+        self.depth.fill(0);
+        self.active.clear();
+        self.film = 0;
+        for i in old.active {
+            let blocked = (self.cols[i].bottom - old.cols[i].bottom).max(0);
+            let count = old.depth[i]
+                .saturating_sub(blocked.min(i32::from(u16::MAX)) as u16)
+                .min(self.cols[i].room);
+            self.depth[i] = count;
+            if count != 0 {
+                self.active.push(i);
+            }
+            self.film += u64::from(count);
+            self.upper += u64::from(old.depth[i] - count);
+        }
+    }
+
+    pub fn step(&mut self, seconds: f32, drop_room: usize, drops: &mut Vec<Drop>) {
+        let edge = voxel_size() as f32;
+        let cfl_speed = 0.80 * edge / seconds;
+        if let Some(limit) = self.supply_limit {
+            let prior_credit = self.feed_credit + f64::from(seconds) * limit;
+            let added = prior_credit.floor() as u64;
+            self.feed_credit = prior_credit.fract();
+            self.upper += added;
+            self.supplied += added;
+        }
+        // A blocked lip stores real volume upstream, which raises its head.
+        let backwater = (self.upper as f64 * f64::from(edge).powi(2) / self.upper_area) as f32;
+        let supply_fraction = if self.supply_limit.is_some() {
+            let total_capacity = self.inlets.iter().filter(|f| !f.from_pool).map(|f| {
+                let receiver = self.cols[f.index].bottom + i32::from(self.depth[f.index]);
+                f.rate(f.head as f32 + backwater, receiver, edge) * seconds
+            }).sum::<f32>();
+            (self.upper as f32 / total_capacity.max(1.)).min(1.)
+        } else {
+            1.
+        };
+        let mut slots = drop_room;
+        for n in 0..self.inlets.len() {
+            let f = self.inlets[n];
+            let head = f.head as f32 + if f.from_pool { 0. } else { backwater };
+            let h = ((head - f.sill as f32) * edge).max(0.);
+            let speed = (G * h).sqrt();
+            let column = self.cols[f.index];
+            let depth = i32::from(self.depth[f.index]) + i32::from(self.delta[f.index]);
+            let receiver = column.bottom + depth;
+            let unsupported = f.unsupported(column.bottom);
+            let limit = if unsupported {
+                column.room.into()
+            } else {
+                i32::from(column.room).min(head.floor() as i32 - column.bottom)
+            };
+            let available = limit - depth;
+            let admitted = if f.from_pool { 1. } else { supply_fraction };
+            let credit = f.credit + admitted * f.rate(head, receiver, edge) * seconds;
+            let budget = if self.supply_limit.is_some() && !f.from_pool { self.upper } else { u64::MAX };
+            let units = (credit.floor() as u64).min(budget).min(available.max(0) as u64);
+            self.inlets[n].credit = credit.fract();
+            if units == 0 {
+                continue;
+            }
+            // Initialize momentum at the actual open native face. Depth-backed
+            // inflow becomes a film, unsupported inflow enters the 3D domain.
+            let [dx, dz] = DIRS[f.dir];
+            let lower = f.sill.max(f.head - units as i32);
+            if unsupported {
+                let units = units.min(slots as u64);
+                if units == 0 {
+                    continue;
+                }
+                drops.push(Drop {
+                    cell: self.cell(f.index, lower),
+                    units: units as u16,
+                    velocity: DVec3::new(
+                        dx as f64 * f64::from(speed),
+                        0.,
+                        dz as f64 * f64::from(speed),
+                    ),
+                });
+                slots -= units as usize;
+                self.released += units;
+                let recycled = units.min(self.upper);
+                self.upper -= recycled;
+                self.supplied += units - recycled;
+            } else {
+                self.change(f.index, units as i16);
+                if f.from_pool {
+                    self.pool_imported += units;
+                } else {
+                    let recycled = units.min(self.upper);
+                    self.upper -= recycled;
+                    self.supplied += units - recycled;
+                }
+                self.film += units;
+            }
+        }
+        for &i in &self.active {
+            self.available[i] = self.depth[i];
+        }
+        for n in 0..self.active.len() {
+            let i = self.active[n];
+            for dir in 0..4 {
+                let j = self.neighbors[i][dir];
+                if j == OUTSIDE || (dir & 1 != 0 && self.depth[j] != 0) {
+                    continue;
+                }
+                let (lo, hi) = if dir & 1 == 0 { (i, j) } else { (j, i) };
+                let axis = dir / 2;
+                let a = self.cols[lo];
+                let b = self.cols[hi];
+                let ha = if !a.reservoir {
+                    a.bottom + i32::from(self.depth[lo])
+                } else {
+                    a.head
+                };
+                let hb = if !b.reservoir {
+                    b.bottom + i32::from(self.depth[hi])
+                } else {
+                    b.head
+                };
+                let face = &mut self.faces[lo][axis];
+                // A face-local inertial update. Equal heads and zero momenta
+                // remain at rest, including across unequal bed heights.
+                if ha == hb && face.speed == 0. && face.credit == 0. {
+                    continue;
+                }
+                let acceleration = G * (ha - hb) as f32;
+                face.speed = ((face.speed + acceleration * seconds)
+                    / (1. + seconds * 2.8 * face.speed.abs()))
+                .clamp(-cfl_speed, cfl_speed);
+                let speed = face.speed;
+                let (from, to, tail_head) = if speed >= 0. {
+                    (lo, hi, hb)
+                } else {
+                    (hi, lo, ha)
+                };
+                let sender = self.cols[from];
+                let receiver = self.cols[to];
+                let head = sender.bottom + i32::from(self.depth[from]);
+                if self.available[from] == 0 || sender.reservoir || head <= receiver.bottom {
+                    face.credit = 0.;
+                    continue;
+                }
+                let depth = i32::from(self.depth[from]).min(head - receiver.bottom) as f32;
+                let total = face.credit + depth * speed.abs() * seconds / edge;
+                let units = (total as u16).min(self.available[from]);
+                face.credit = total.fract();
+                if units == 0 {
+                    continue;
+                }
+                if sender.bottom - tail_head > i32::from(self.depth[from]).max(20)
+                    && !receiver.reservoir
+                {
+                    let units = units.min(slots as u16);
+                    if units == 0 {
+                        continue;
+                    }
+                    let [dx, dz] = DIRS[axis * 2 + usize::from(speed < 0.)];
+                    drops.push(Drop {
+                        cell: self.cell(to, head - i32::from(units)),
+                        units,
+                        velocity: DVec3::new(
+                            dx as f64 * f64::from(speed.abs()),
+                            0.,
+                            dz as f64 * f64::from(speed.abs()),
+                        ),
+                    });
+                    slots -= usize::from(units);
+                    self.change(from, -(units as i16));
+                    self.available[from] -= units;
+                    self.released += u64::from(units);
+                    self.film -= u64::from(units);
+                } else if receiver.reservoir {
+                    if (ha - hb) as f32 * speed <= 0. {
+                        continue;
+                    }
+                    let live_head = head + i32::from(self.delta[from]);
+                    let units = units.min((live_head - receiver.head).max(0) as u16);
+                    if units == 0 {
+                        continue;
+                    }
+                    self.change(from, -(units as i16));
+                    self.available[from] -= units;
+                    self.film -= u64::from(units);
+                    let impulse = (speed * speed
+                        + 2. * G * ((sender.bottom - receiver.head) as f32 * edge).max(0.))
+                    .sqrt();
+                    self.land(
+                        u64::from(units),
+                        self.cell(to, receiver.head - 1),
+                        f64::from(impulse),
+                    );
+                } else {
+                    let to_depth = i32::from(self.depth[to]) + i32::from(self.delta[to]);
+                    let live_head = head + i32::from(self.delta[from]);
+                    let difference = live_head - receiver.bottom - to_depth;
+                    // Each transferred cell lowers the donor and raises the
+                    // receiver. Use the staged levels to keep several incoming
+                    // faces from overshooting and swapping whole columns.
+                    // Round odd head differences up to permit native wetting.
+                    let equalizing = (difference + 1).div_euclid(2);
+                    let level_advection = difference == 0 && speed.abs() * seconds > edge * 0.28;
+                    let spare = i32::from(receiver.room) - to_depth;
+                    let n = units
+                        .min(spare.min(equalizing.max(i32::from(level_advection))).max(0) as u16);
+                    if n == 0 {
+                        continue;
+                    }
+                    self.change(from, -(n as i16));
+                    self.change(to, n as i16);
+                    self.available[from] -= n;
+                }
+            }
+        }
+        self.active
+            .retain(|&i| self.depth[i] as i16 + self.delta[i] > 0);
+        for i in self.dirty.drain(..) {
+            let old = self.depth[i];
+            let new = (old as i16 + self.delta[i]) as u16;
+            if old == 0 && new != 0 {
+                self.active.push(i);
+            }
+            self.depth[i] = new;
+            self.available[i] = 0;
+            self.delta[i] = 0;
+            self.dirty_mark[i] = false;
+        }
+        self.outflow += std::mem::take(&mut self.pool);
+    }
+
+    pub fn contains(&self, cell: Cell) -> bool {
+        self.index(cell).is_some_and(|i| {
+            let bottom = i64::from(self.cols[i].bottom);
+            (bottom..bottom + i64::from(self.depth[i])).contains(&cell.y)
+        })
+    }
+
+    pub fn surface_at(&self, foot: Cell) -> Option<i64> {
+        let i = self.index(foot)?;
+        let bed = i64::from(self.cols[i].bottom);
+        let head = bed + i64::from(self.depth[i]);
+        (head > bed && (bed..=head).contains(&foot.y)).then_some(head)
+    }
+
+    pub fn publish_columns(&self, words: &mut Vec<u32>) -> Option<FlowMap> {
+        if self.active.is_empty() { return None; }
+        let mut low = [usize::MAX; 2];
+        let mut high = [0; 2];
+        let mut vertical = [i32::MAX, i32::MIN];
+        for &i in &self.active {
+            let cell = [i % self.size[0], i / self.size[0]];
+            for axis in 0..2 {
+                low[axis] = low[axis].min(cell[axis]);
+                high[axis] = high[axis].max(cell[axis] + 1);
+            }
+            let bed = self.cols[i].bottom;
+            vertical[0] = vertical[0].min(bed);
+            vertical[1] = vertical[1].max(bed + i32::from(self.depth[i]));
+        }
+        if vertical[1] - vertical[0] >= i32::from(u16::MAX) { return None; }
+        let origin: [i64; 2] = std::array::from_fn(|axis| {
+            (self.origin[axis] + low[axis] as i64).div_euclid(FLOW_BLOCK as i64) * FLOW_BLOCK as i64
+        });
+        let [width, height] = std::array::from_fn(|axis| {
+            ((self.origin[axis] + high[axis] as i64 - origin[axis]) as usize).next_multiple_of(FLOW_BLOCK)
+        });
+        let offset = words.len();
+        let bounds = offset + width * height;
+        let end = bounds + 3 * (width / FLOW_BLOCK) * (height / FLOW_BLOCK);
+        if end > MAX_FLOW_WORDS { return None; }
+        words.resize(end, 0);
+        let row_stride = self.size[0];
+        let crop = [self.origin[0] - origin[0], self.origin[1] - origin[1]];
+        let block_stride = width / FLOW_BLOCK;
+        for &i in &self.active {
+            let x = ((i % row_stride) as i64 + crop[0]) as usize;
+            let z = ((i / row_stride) as i64 + crop[1]) as usize;
+            let bed = (self.cols[i].bottom - vertical[0]) as u32;
+            let depth = u32::from(self.depth[i]);
+            let head = bed + depth;
+            words[offset + x + z * width] = (head << 16) | bed;
+            let block = bounds + 3 * (x / FLOW_BLOCK + (z / FLOW_BLOCK) * block_stride);
+            let [envelope, intersection, coverage] = <[u32; 3]>::try_from(&words[block..block + 3]).unwrap();
+            let lo = if coverage == 0 { bed } else { bed.min(envelope & 65535) };
+            let hi = if coverage == 0 { head } else { head.min(intersection >> 16) };
+            words[block] = (head.max(envelope >> 16) << 16) | lo;
+            words[block + 1] = (hi << 16) | bed.max(intersection & 65535);
+            words[block + 2] = coverage + 1;
+        }
+        Some(FlowMap {
+            origin,
+            vertical,
+            layout: [width as u32, height as u32, offset as u32, bounds as u32],
+        })
+    }
+
+    pub fn runs(&self, runs: &mut Vec<WaterRun>) {
+        let depth_band = |depth: u16| depth.div_ceil(6).min(7) as u8;
+        for &i in &self.active {
+            let column = self.cols[i];
+            let top = column.bottom + i32::from(self.depth[i]);
+            let aeration =
+                self.pool_stage
+                    .map_or(7, |stage| ((top - stage).max(0) / 2).min(7)) as u8;
+            let depth = depth_band(self.depth[i]);
+            let optics = (aeration << 3) | depth;
+            let end = (i / self.size[0] + 1) * self.size[0];
+            let same_top = |j: usize| {
+                self.depth[j] != 0
+                    && self.cols[j].bottom + i32::from(self.depth[j]) == top
+                    && (aeration == 7 || depth_band(self.depth[j]) == depth)
+            };
+            if i % self.size[0] == 0 || !same_top(i - 1) {
+                let mut width = 1;
+                while i + width < end && same_top(i + width) {
+                    width += 1;
+                }
+                runs.push(WaterRun {
+                    cell: self.cell(i, top - 1),
+                    width: width as u16,
+                    height: 1,
+                    face: 2,
+                    optics,
+                });
+            }
+            for (dir, face) in [(0, 1), (1, 4), (2, 3), (3, 6)] {
+                let j = self.neighbors[i][dir];
+                let visible_bottom = if j == OUTSIDE {
+                    column.bottom
+                } else {
+                    let n = self.cols[j];
+                    column.bottom.max(if n.reservoir {
+                        n.head
+                    } else {
+                        n.bottom + i32::from(self.depth[j])
+                    })
+                };
+                if visible_bottom < top {
+                    runs.push(WaterRun {
+                        cell: self.cell(i, visible_bottom),
+                        width: 1,
+                        height: (top - visible_bottom) as u16,
+                        face,
+                        optics,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn balance(&self) -> [u64; 4] {
+        [self.supplied, self.upper, self.pool, self.outflow]
+    }
+
+    #[cfg(test)]
+    pub fn isolated_crest(&self) -> i32 {
+        self.active
+            .iter()
+            .filter_map(|&i| {
+                let neighbors = self.neighbors[i];
+                if neighbors.contains(&OUTSIDE) {
+                    return None;
+                }
+                let surrounding = neighbors
+                    .into_iter()
+                    .map(|j| {
+                        let c = self.cols[j];
+                        if c.reservoir { c.head } else { c.bottom + i32::from(self.depth[j]) }
+                    })
+                    .max()
+                    .unwrap();
+                Some(self.cols[i].bottom + i32::from(self.depth[i]) - surrounding)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub fn check_water_joins(&self, reach: WaterfallReach) {
+        let start = DVec3::from_array(reach.upstream);
+        let downstream = (DVec3::from_array(reach.downstream) - start)
+            .with_y(0.)
+            .normalize();
+        let cross = DVec3::Y.cross(downstream);
+        let in_channel = |i| {
+            let position = DVec3::from_array(self.cell(i, 0).center_m());
+            cross.dot(position - start).abs() < reach.half_width * 0.55
+        };
+        let surface = |i: usize| self.cols[i].bottom + i32::from(self.depth[i]);
+        let mut inlet = Vec::new();
+        for face in self.inlets.iter().filter(|face| !face.from_pool && in_channel(face.index)) {
+            inlet.push(face.head.abs_diff(surface(face.index)));
+        }
+        let mut outlet = Vec::new();
+        for &i in self.active.iter().filter(|&&i| in_channel(i)) {
+            for j in self.neighbors[i].into_iter().filter(|&j| j != OUTSIDE) {
+                let c = self.cols[j];
+                if c.reservoir && !c.upstream {
+                    outlet.push(c.head.abs_diff(surface(i)));
+                }
+            }
+        }
+        for (gaps, allowed) in [(&mut inlet, 5), (&mut outlet, 2)] {
+            assert!(gaps.len() > 100, "the central channel must join each reservoir");
+            gaps.sort_unstable();
+            assert!(
+                gaps[gaps.len() * 95 / 100] <= allowed,
+                "a continuous inlet or outlet must be within {allowed} voxels at p95"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub fn check_published_volume(&self) {
+        let mut words = vec![101, 102];
+        let map = self.publish_columns(&mut words).expect("wet columns");
+        assert_eq!(&words[..2], &[101, 102]);
+        let [w, h, offset, blocks] = map.layout.map(|v| v as usize);
+        let mut mass = 0;
+        for z in 0..h {
+            for x in 0..w {
+                let world = Cell { x: map.origin[0] + x as i64, y: 0, z: map.origin[1] + z as i64 };
+                let depth = self.index(world).map_or(0, |i| self.depth[i]);
+                let word = words[offset + x + z * w];
+                assert_eq!(depth != 0, word != 0);
+                if depth == 0 { continue; }
+                let bottom = i64::from(map.vertical[0]) + i64::from(word & 65535);
+                let top = i64::from(map.vertical[0]) + i64::from(word >> 16);
+                assert_eq!(top - bottom, i64::from(depth));
+                assert!(!self.contains(Cell { y: bottom - 1, ..world }));
+                assert!(self.contains(Cell { y: bottom, ..world }));
+                assert!(self.contains(Cell { y: top - 1, ..world }));
+                assert!(!self.contains(Cell { y: top, ..world }));
+                let roof = blocks + 3 * (x / FLOW_BLOCK + (z / FLOW_BLOCK) * (w / FLOW_BLOCK));
+                assert!((words[roof] & 65535) <= (word & 65535));
+                assert!(words[roof] >> 16 >= word >> 16);
+                if words[roof + 2] == (FLOW_BLOCK * FLOW_BLOCK) as u32 {
+                    assert!((words[roof + 1] & 65535) >= (word & 65535));
+                    assert!(words[roof + 1] >> 16 <= word >> 16);
+                }
+                mass += u64::from(depth);
+            }
+        }
+        assert_eq!(mass, self.film);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+
+    #[test]
+    fn a_voxel_dam_closes_inlet_faces_and_preserves_water() {
+        let terrain = FbmTerrain::new(
+            19,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail()
+        .with_physical_waterfalls();
+        let reach = terrain.waterfall_reaches([1820., 3620.], [1880., 3690.])[0];
+        let mut world = World::from_fbm_terrain(terrain);
+        let mut before = Spillway::new(&world, reach).unwrap();
+        let mut drops = Vec::new();
+        for _ in 0..180 {
+            before.step(1. / 90., 0, &mut drops);
+        }
+        let count = before.inlets.iter().filter(|f| !f.from_pool).count();
+        let mut opening: Vec<_> = before
+            .inlets
+            .iter()
+            .filter(|f| !f.from_pool)
+            .map(|f| (before.cell(f.index, f.sill), f.head))
+            .collect();
+        opening.sort_unstable_by_key(|(cell, _)| cell.x);
+        opening.truncate(opening.len() / 2);
+        let dam: Vec<_> = opening
+            .iter()
+            .flat_map(|&(c, head)| {
+                (c.y..i64::from(head) + 12).map(move |y| (Cell { y, ..c }, Material::Stone))
+            })
+            .collect();
+        world.set_batch(dam.iter().copied());
+        let stored = before.supplied + before.backwater + before.pool_imported - before.outflow;
+        let mut after = Spillway::new(&world, reach).unwrap();
+        let open = after.inlets.iter().filter(|f| !f.from_pool).count();
+        assert!(
+            open < count * 3 / 4,
+            "open faces {} → {}",
+            count,
+            open
+        );
+        after.preserve_water(before);
+        assert_eq!(stored, after.upper + after.film + after.pool);
+        for _ in 0..180 {
+            after.step(1. / 90., 0, &mut drops);
+        }
+        assert!(dam.iter().all(|(cell, _)| !after.contains(*cell)));
+        assert_eq!(
+            after.supplied + after.backwater + after.pool_imported,
+            after.upper + after.film + after.pool + after.outflow
+        );
+        eprintln!(
+            "dam closed {} of {count} inlet faces; displaced water stayed accounted for",
+            count - open
+        );
+        after.inlets.clear();
+        let upper = after.upper;
+        let supplied = after.supplied;
+        for _ in 0..90 {
+            after.step(1. / 90., 0, &mut drops);
+        }
+        assert_eq!(after.supplied, supplied);
+        assert_eq!(after.upper, upper);
+    }
+}

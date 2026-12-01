@@ -770,17 +770,25 @@ pub(super) fn structural_cells(kind: ModelKind) -> &'static [voxels::Voxels; Par
     })
 }
 
-fn da62_details() -> &'static [Vec<ModelVertex>; crate::aircraft_damage::COUNT] {
+// Record contiguous runs into the existing immutable skin. The DA62 dashboard
+// and gear contain many fine faces, all of which keep their original order.
+pub(super) fn da62_details() -> &'static [Vec<std::ops::Range<u32>>; crate::aircraft_damage::COUNT] {
     use crate::aircraft_damage::{da62_owner, COUNT};
-    static DETAILS: OnceLock<[Vec<ModelVertex>; COUNT]> = OnceLock::new();
+    static DETAILS: OnceLock<[Vec<std::ops::Range<u32>>; COUNT]> = OnceLock::new();
     DETAILS.get_or_init(|| {
-        let mesh = ModelKind::Da62.geometry();
-        let mut by_node = std::array::from_fn(|_| Vec::new());
+        let model = ModelKind::Da62.geometry();
+        let mut by_node: [Vec<std::ops::Range<u32>>; COUNT] = std::array::from_fn(|_| Vec::new());
         for part in Part::ALL {
-            let r = mesh.fine_parts[part as usize].clone();
-            for t in mesh.vertices[r.start as usize..r.end as usize].chunks_exact(3) {
-                let center = t.iter().map(|v| Vec3::from_array(v.position)).sum::<Vec3>() / 3.;
-                by_node[da62_owner(part, center)].extend_from_slice(t);
+            let range = &model.fine_parts[part as usize];
+            for first in (range.start..range.end).step_by(3) {
+                let triangle = &model.vertices[first as usize..first as usize + 3];
+                let center = triangle.iter().map(|v| Vec3::from_array(v.position)).sum::<Vec3>() / 3.;
+                let runs = &mut by_node[da62_owner(part, center)];
+                if let Some(previous) = runs.last_mut().filter(|r| r.end == first) {
+                    previous.end += 3;
+                } else {
+                    runs.push(first..first + 3);
+                }
             }
         }
         by_node
@@ -794,27 +802,32 @@ pub(super) fn da62_fragment_details(
     flex: [f32; 2],
     out: &mut Vec<crate::destruction::Vertex>,
 ) {
-    for (node, mesh) in da62_details().iter().enumerate() {
+    let model = ModelKind::Da62.geometry();
+    for (node, ranges) in da62_details().iter().enumerate() {
         if !crate::aircraft_damage::live(mask, node) {
             continue;
         }
-        for v in mesh {
-            let joint = joints[v.part as usize];
-            let rest = Vec3::from_array(v.position);
-            let moved = joint.transform_point3(rest);
-            let point = if (1..17).contains(&node) {
-                crate::aircraft_damage::flex_point(ModelKind::Da62, moved, rest.x, flex)
-            } else {
-                moved
-            };
-            out.push(crate::destruction::Vertex {
-                position: (point - center).to_array(),
-                normal: joint
-                    .transform_vector3(Vec3::from_array(v.normal))
-                    .normalize_or_zero()
-                    .to_array(),
-                color: v.color,
-            });
+        for range in ranges {
+            let vertices = &model.vertices[range.start as usize..range.end as usize];
+            out.reserve(vertices.len());
+            for v in vertices {
+                let joint = joints[v.part as usize];
+                let rest = Vec3::from_array(v.position);
+                let moved = joint.transform_point3(rest);
+                let point = if (1..17).contains(&node) {
+                    crate::aircraft_damage::flex_point(ModelKind::Da62, moved, rest.x, flex)
+                } else {
+                    moved
+                };
+                out.push(crate::destruction::Vertex {
+                    position: (point - center).to_array(),
+                    normal: joint
+                        .transform_vector3(Vec3::from_array(v.normal))
+                        .normalize_or_zero()
+                        .to_array(),
+                    color: v.color,
+                });
+            }
         }
     }
 }
@@ -884,7 +897,11 @@ pub(super) fn fragment_part(
     flex: [f32; 2],
     out: &mut Vec<crate::destruction::Vertex>,
 ) {
-    out.extend(voxels::mesh(cells).into_iter().map(|v| {
+    let geometry = kind.geometry();
+    let index = part as usize;
+    // Callers pass a subset of this part's original solids with original
+    // colors. Equal cardinality means every exposed face is already built.
+    let transformed = |v: Vertex| {
         let p = Vec3::from_array(v.position);
         let moved = transform.transform_point3(p);
         let wing = match kind {
@@ -910,7 +927,16 @@ pub(super) fn fragment_part(
                 .to_array(),
             color: v.color,
         }
-    }));
+    };
+    if cells.len() == geometry.solids[index].len() {
+        let start = geometry.parts[index].start as usize;
+        let end = geometry.fine_parts[index].start as usize;
+        out.extend(geometry.vertices[start..end].iter().map(|v| transformed(Vertex {
+            position: v.position, normal: v.normal, color: v.color,
+        })));
+    } else {
+        out.extend(voxels::mesh(cells).into_iter().map(transformed));
+    }
 }
 
 fn turn(pivot: Vec3, rotation: Mat4) -> Mat4 {
@@ -1374,16 +1400,19 @@ impl Model {
         let mut prop = 0..0;
         for part in Part::ALL {
             let first = vertices.len() as u32;
-            let cells = original.solids[part as usize]
-                .iter()
-                .filter(|(p, _)| live(mask, owner_for(self.kind, part, **p)))
-                .map(|(&p, &paint)| (p, paint))
-                .collect();
-            vertices.extend(
-                voxels::mesh(cells)
-                    .into_iter()
-                    .map(|v| solid_vertex(v, part as usize)),
-            );
+            let members = crate::aircraft_damage::asset_for(self.kind).part_nodes[part as usize];
+            if mask & members == members {
+                let start = original.parts[part as usize].start as usize;
+                let end = original.fine_parts[part as usize].start as usize;
+                vertices.extend_from_slice(&original.vertices[start..end]);
+            } else if mask & members != 0 {
+                let cells = original.solids[part as usize]
+                    .iter()
+                    .filter(|(p, _)| live(mask, owner_for(self.kind, part, **p)))
+                    .map(|(&p, &paint)| (p, paint))
+                    .collect();
+                vertices.extend(voxels::mesh(cells).into_iter().map(|v| solid_vertex(v, part as usize)));
+            }
             if self.kind != ModelKind::Da62 && live(mask, 0) {
                 let fine = original.fine_parts[part as usize].clone();
                 vertices
@@ -1394,9 +1423,11 @@ impl Model {
             }
         }
         if self.kind == ModelKind::Da62 {
-            for (node, mesh) in da62_details().iter().enumerate() {
+            for (node, ranges) in da62_details().iter().enumerate() {
                 if live(mask, node) {
-                    vertices.extend_from_slice(mesh);
+                    for range in ranges {
+                        vertices.extend_from_slice(&original.vertices[range.start as usize..range.end as usize]);
+                    }
                 }
             }
         }

@@ -1,0 +1,495 @@
+//! A settled body supplies exact native collision to pieces above it. Changes
+//! to that set invalidate sleeping supports and propagate down a collapsing stack.
+use super::*;
+use destruction::Contact;
+
+#[path = "moving_contacts.rs"]
+mod moving;
+
+pub(super) struct SolidBody<'a> {
+    collider: BodyCollider<'a>,
+    // Native cell coordinates in this body's rest frame are measured from
+    // the lower corner of the pivot cell. The model pivots at its center.
+    origin: DVec3,
+    bounds: (DVec3, DVec3),
+}
+
+impl<'a> SolidBody<'a> {
+    fn new(body: &'a FallingBody) -> Self {
+        Self {
+            collider: body.collider(),
+            origin: body.center_local.as_dvec3() + DVec3::splat(voxel_size() / 2.),
+            bounds: body.pose_bounds(Pose { center: body.center, orientation: body.rotation }),
+        }
+    }
+
+    fn local_point(&self, point: DVec3) -> DVec3 {
+        let local = self.collider.axes.inverse * (point - self.collider.tree.center).as_vec3();
+        self.origin + local.as_dvec3()
+    }
+
+    fn material(&self, cell: Cell) -> Option<Material> {
+        self.collider.tree.local_material(cell)
+    }
+
+    pub(super) fn contains(&self, point: DVec3) -> bool {
+        self.material(Cell::from_meters(self.local_point(point).to_array()))
+            .is_some()
+    }
+
+    pub(super) fn overlaps(&self, (min, max): (DVec3, DVec3)) -> bool {
+        min.cmple(self.bounds.1).all() && max.cmpge(self.bounds.0).all()
+    }
+
+    pub(super) fn impact_site(&self, contact: Contact) -> impact::BodySite {
+        let body = self.collider.tree;
+        let point = contact.point - contact.normal.as_dvec3() * 0.0003;
+        let cell = Cell::from_meters(self.local_point(point).to_array());
+        impact::BodySite::at(body, cell, contact.point)
+    }
+
+    pub(super) fn sweep(
+        &self,
+        before: Pose,
+        after: Pose,
+        segments: usize,
+        probes: impl Iterator<Item = (usize, Vec3)> + Clone,
+    ) -> Option<Contact> {
+        let local = |p: Pose| Pose {
+            center: self.local_point(p.center),
+            orientation: self.collider.axes.inverse * p.orientation,
+        };
+        let mut contact =
+            rigid_rotation::sweep_arc(local(before), local(after), segments, probes, |c| {
+                self.material(c)
+            })?;
+        let rotation = self.collider.axes.inverse.conjugate();
+        contact.normal = rotation * contact.normal;
+        contact.point = self.collider.tree.center
+            + (rotation * (contact.point - self.origin).as_vec3()).as_dvec3();
+        contact.hit.cell =
+            Cell::from_meters((contact.point - contact.normal.as_dvec3() * 0.0003).to_array());
+        Some(contact)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SettledBodies {
+    buckets: HashMap<[i64; 2], Vec<usize>>,
+    ids: Vec<u64>,
+    awake: Vec<moving::Travel>,
+    water_motion: Vec<(usize, Pose, Pose, usize)>,
+    collisions: Vec<moving::Event>,
+    pub(crate) impacts: Vec<impact::CollisionWork>,
+    epoch: u64,
+    collision_cells: destruction::CollisionCells,
+    revision: Option<u64>,
+    pub(crate) motion_revision: u64,
+}
+
+impl SettledBodies {
+    fn buckets(center: DVec3, radius: f32) -> impl Iterator<Item = [i64; 2]> {
+        let interval = |c: f64| {
+            ((c - f64::from(radius)) / 2.).floor() as i64
+                ..=((c + f64::from(radius)) / 2.).floor() as i64
+        };
+        let z = interval(center.z);
+        interval(center.x).flat_map(move |x| z.clone().map(move |z| [x, z]))
+    }
+
+    fn update(&mut self, i: usize, center: DVec3, radius: f32, resting: bool) {
+        for bucket in Self::buckets(center, radius) {
+            if resting {
+                self.buckets.entry(bucket).or_default().push(i);
+            } else if let Some(ids) = self.buckets.get_mut(&bucket) {
+                ids.retain(|&id| id != i);
+                if ids.is_empty() {
+                    self.buckets.remove(&bucket);
+                }
+            }
+        }
+        if !resting {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn edited(&mut self) {
+        self.ids.clear();
+        self.buckets.clear();
+        self.awake.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        self.motion_revision = self.motion_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn wake(&mut self, index: usize, body: &FallingBody) {
+        if self.ids.get(index) != Some(&body.id) {
+            return;
+        }
+        self.update(index, body.center, body.radius, false);
+        if !self.awake.iter().any(|entry| entry.index == index) {
+            self.awake.push(moving::Travel::new(
+                index,
+                moving::State::from_body(body),
+                body,
+            ));
+        }
+        self.motion_revision = self.motion_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn near(&self, bodies: &[FallingBody], eye: DVec3, reach: f32) -> Vec<usize> {
+        let mut result = Vec::new();
+        if bodies.is_empty() {
+            return result;
+        }
+        for bucket in Self::buckets(eye, reach) {
+            if let Some(ids) = self.buckets.get(&bucket) {
+                result.extend_from_slice(ids);
+            }
+        }
+        result.extend(self.awake.iter().map(|t| t.index));
+        result.extend(self.ids.len()..bodies.len());
+        result.sort_unstable();
+        result.dedup();
+        result.retain(|&i| {
+            bodies.get(i).is_some_and(|b| {
+                eye.distance_squared(b.center) < f64::from((b.radius + reach).powi(2))
+            })
+        });
+        result
+    }
+
+    pub(crate) fn walking_material(&self, bodies: &[FallingBody], cell: Cell) -> Option<Material> {
+        let point = cell.center_m();
+        let key = [
+            (point[0] / 2.).floor() as i64,
+            (point[2] / 2.).floor() as i64,
+        ];
+        self.buckets.get(&key)?.iter().find_map(|&id| {
+            let body = &bodies[id];
+            body.collider().material(cell)
+        })
+    }
+
+    pub(crate) fn water_impacts<'a>(
+        &'a self,
+        bodies: &'a [FallingBody],
+    ) -> impl Iterator<Item = crate::play_water::WaterSweep<'a>> {
+        self.water_motion
+            .iter()
+            .filter_map(|&(i, before, after, step)| {
+                let b = bodies.get(i)?;
+                Some(crate::play_water::WaterSweep {
+                    before,
+                    after,
+                    seconds: STEP,
+                    step,
+                    mass: b.mass,
+                    radius: b.radius,
+                    probes: &b.probes,
+                })
+            })
+    }
+
+    pub(crate) fn advance(&mut self, bodies: &mut [FallingBody], world: &World, dt: f32) {
+        self.advance_observed(bodies, world, dt, None);
+    }
+
+    pub(crate) fn advance_observed(
+        &mut self,
+        bodies: &mut [FallingBody],
+        world: &World,
+        dt: f32,
+        eye: Option<DVec3>,
+    ) {
+        self.water_motion.clear();
+        self.impacts.clear();
+        if bodies.is_empty() && self.ids.is_empty() {
+            return;
+        }
+        if self.revision != Some(world.revision()) {
+            self.collision_cells.invalidate();
+            self.revision = Some(world.revision());
+        }
+        let substeps = (dt / STEP).ceil().max(1.) as usize;
+        for step in 0..substeps {
+            self.advance_one(bodies, world, dt / substeps as f32, eye, step);
+        }
+    }
+
+    fn advance_one(
+        &mut self,
+        bodies: &mut [FallingBody],
+        world: &World,
+        dt: f32,
+        eye: Option<DVec3>,
+        step: usize,
+    ) {
+        if bodies.len() < self.ids.len()
+            || self
+                .ids
+                .iter()
+                .zip(bodies.iter())
+                .any(|(id, b)| *id != b.id)
+        {
+            self.buckets.clear();
+            self.ids.clear();
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        for (i, b) in bodies.iter_mut().enumerate().skip(self.ids.len()) {
+            self.ids.push(b.id);
+            if b.resting {
+                if b.contact_axes.is_none() {
+                    b.refresh_axes();
+                }
+                self.update(i, b.center, b.radius, true);
+            }
+        }
+        self.awake.clear();
+        let mut candidates = Vec::new();
+        for i in 0..bodies.len() {
+            let (left, tail) = bodies.split_at_mut(i);
+            let (body, right) = tail.split_first_mut().unwrap();
+            if body.resting
+                && body.revision == Some(world.revision())
+                && body.contacts_revision == self.epoch
+            {
+                continue;
+            }
+            let center = body.center;
+            let was_resting = body.resting;
+            let reach = body.radius + body.velocity.length() * dt + 0.1;
+            candidates.clear();
+            if !self.buckets.is_empty() {
+                for bucket in Self::buckets(center, reach) {
+                    if let Some(occupants) = self.buckets.get(&bucket) {
+                        candidates.extend_from_slice(occupants);
+                    }
+                }
+                candidates.sort_unstable();
+                candidates.dedup();
+            }
+            let nearby: Vec<_> = candidates
+                .iter()
+                .filter_map(|&j| {
+                    let other = if j < i {
+                        &left[j]
+                    } else {
+                        right.get(j.checked_sub(i + 1)?)?
+                    };
+                    (other.resting
+                        && center.distance_squared(other.center)
+                            <= f64::from((other.radius + reach).powi(2)))
+                    .then(|| SolidBody::new(other))
+                })
+                .collect();
+            let before = moving::State::from_body(body);
+            body.advance_near(world, dt, &nearby, self.epoch, &mut self.collision_cells, &mut self.impacts);
+            if !was_resting || !body.resting {
+                self.awake.push(moving::Travel::new(i, before, body));
+            }
+            if body.resting != was_resting {
+                self.update(
+                    i,
+                    if body.resting { body.center } else { center },
+                    body.radius,
+                    body.resting,
+                );
+            }
+        }
+        moving::collide(bodies, &mut self.awake, &mut self.collisions, &mut self.impacts);
+        if let Some(eye) = eye {
+            for t in &self.awake {
+                let body = &bodies[t.index];
+                let after = moving::State::from_body(body);
+                if after != t.before {
+                    let from = t.before.pose();
+                    let to = after.pose();
+                    if crate::play_water::near_eye(from.center, to.center, body.radius, eye) {
+                        self.water_motion.push((t.index, from, to, step));
+                    }
+                }
+            }
+        }
+        if !self.awake.is_empty() {
+            self.motion_revision = self.motion_revision.wrapping_add(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn removing_the_ground_or_a_detached_support_releases_a_stack() {
+        let mut world = World::new(7);
+        let floor = Cell {
+            x: -123,
+            y: 520,
+            z: 18,
+        };
+        let ground = Cell {
+            y: floor.y - 10,
+            ..floor
+        };
+        world.set(ground, Material::Stone);
+        world.set(floor, Material::Wood);
+        let stone = |dy| {
+            let pivot = Cell {
+                y: floor.y + dy,
+                ..floor
+            };
+            FallingBody::new(
+                DetachedVoxelBody {
+                    pivot,
+                    module: None,
+                    voxels: vec![PlantVoxel {
+                        cell: pivot,
+                        material: Material::Stone,
+                        color: Material::Stone.color(),
+                    }],
+                },
+                Vec3::ZERO,
+                7,
+            )
+        };
+        let mut bodies = vec![stone(2), stone(6)];
+        let mut scene = SettledBodies::default();
+        let settle = |scene: &mut SettledBodies, bodies: &mut Vec<FallingBody>, world: &World| {
+            for _ in 0..240 {
+                scene.advance(bodies, world, STEP);
+            }
+            assert!(bodies.iter().all(|b| b.resting));
+        };
+        settle(&mut scene, &mut bodies, &world);
+        let y = bodies[0].center.y;
+        assert!((bodies[1].center.y - y - voxel_size()).abs() < 0.003);
+        world.set(floor, Material::Air);
+        settle(&mut scene, &mut bodies, &world);
+        assert!((bodies[0].center.y - y + 10. * voxel_size()).abs() < 0.003);
+        assert!((bodies[1].center.y - bodies[0].center.y - voxel_size()).abs() < 0.003);
+        let bottom = bodies.remove(0).center.y;
+        settle(&mut scene, &mut bodies, &world);
+        assert!((bodies[0].center.y - bottom).abs() < 0.003);
+    }
+    #[test]
+    #[ignore = "deterministic CPU physics/occupied walking stress profile"]
+    fn settled_and_moving_voxel_groups_with_a_walker() {
+        use std::time::Instant;
+        let edge = voxel_size();
+        for (count, awake) in [(128, 32), (1024, 64)] {
+            let mut world = World::new(7);
+            let anchor = Cell {
+                x: -1200,
+                y: 520,
+                z: -400,
+            };
+            let stone = |i: usize, raised: i64| {
+                let pivot = Cell {
+                    x: anchor.x + ((i % 32) as i64) * 5,
+                    y: anchor.y + 2 + raised,
+                    z: anchor.z + ((i / 32) as i64) * 5,
+                };
+                let mut voxels = Vec::new();
+                for y in 0..2 {
+                    for x in 0..2 {
+                        for z in 0..2 {
+                            voxels.push(PlantVoxel {
+                                cell: Cell {
+                                    x: pivot.x + x,
+                                    y: pivot.y + y,
+                                    z: pivot.z + z,
+                                },
+                                material: Material::Stone,
+                                color: Material::Stone.color(),
+                            });
+                        }
+                    }
+                }
+                FallingBody::new(
+                    DetachedVoxelBody {
+                        pivot,
+                        module: None,
+                        voxels,
+                    },
+                    Vec3::ZERO,
+                    7,
+                )
+            };
+            let mut bodies: Vec<_> = (0..count).map(|i| stone(i, 0)).collect();
+            world.set_batch((0..count).flat_map(|i| {
+                (0..2).flat_map(move |x| {
+                    (0..2).map(move |z| {
+                        (
+                            Cell {
+                                x: anchor.x + (i % 32) as i64 * 5 + x,
+                                y: anchor.y,
+                                z: anchor.z + (i / 32) as i64 * 5 + z,
+                            },
+                            Material::Soil,
+                        )
+                    })
+                })
+            }));
+            let mut scene = SettledBodies::default();
+            for _ in 0..120 {
+                scene.advance(&mut bodies, &world, STEP);
+            }
+            assert!(bodies.iter().all(|b| b.resting));
+            let mut walker = crate::walking::WalkingCamera::default();
+            let mut eye = DVec3::from_array(anchor.center_m())
+                + DVec3::Y * (crate::walking::EYE_HEIGHT + 4. * edge);
+            for phase in ["settled", "mixed"] {
+                if phase == "mixed" {
+                    bodies.extend((0..awake).map(|i| {
+                        let mut b = stone(i, 80);
+                        // Opposing rows make contact at staggered times.
+                        let speed = 0.18 + 0.045 * (i / 2) as f32;
+                        b.velocity.x = if i % 2 == 0 { speed } else { -speed };
+                        b
+                    }));
+                }
+                let mut times = Vec::new();
+                let mut walking = Vec::new();
+                let mut occupied = 0;
+                let steps = if phase == "settled" { 600 } else { 74 };
+                for j in 0..steps {
+                    let start = Instant::now();
+                    scene.advance(&mut bodies, &world, STEP);
+                    let t = start.elapsed().as_secs_f64() * 1e3;
+                    let start = Instant::now();
+                    // Walk back and forth across supporting native blocks.
+                    let line = if j % 80 < 40 { 0.35 } else { -0.35 };
+                    eye = DVec3::from_array(walker.advance_presented_sampled(
+                        eye.to_array(),
+                        [line, 0.],
+                        false,
+                        f64::from(STEP),
+                        false,
+                        |c| {
+                            if let Some(m) = scene.walking_material(&bodies, c) {
+                                occupied += 1;
+                                m
+                            } else {
+                                world.blocking_material(c)
+                            }
+                        },
+                    ));
+                    walking.push(start.elapsed().as_secs_f64() * 1e3);
+                    times.push(t);
+                }
+                times.sort_by(f64::total_cmp);
+                walking.sort_by(f64::total_cmp);
+                let i = times.len() * 95 / 100;
+                eprintln!("{count} settled groups, {} falling, {phase}: physics p50/p95 {:.4}/{:.4} ms, walking p50/p95 {:.4}/{:.4} ms, {occupied} occupied collision queries",bodies.iter().filter(|b|!b.resting).count(),times[times.len()/2],times[i],walking[walking.len()/2],walking[i]);
+                assert!(occupied > 0);
+                if phase == "mixed" {
+                    assert_eq!(bodies.iter().filter(|b| !b.resting).count(), awake);
+                    assert!(
+                        bodies[count..].iter().all(|b| b.velocity.x.abs() < 0.12),
+                        "opposing airborne rows must exchange momentum"
+                    );
+                }
+            }
+        }
+    }
+}

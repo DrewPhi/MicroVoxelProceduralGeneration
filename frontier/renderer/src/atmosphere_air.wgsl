@@ -11,6 +11,7 @@ struct AtmosphereUniform {
     regional_origin:vec4f,regional_extent:vec4f,
     cloud_phase:vec4f,
     tints:vec4f,
+    camera_projection:mat4x4f,
 };
 @group(0) @binding(0) var<uniform> atmosphere:AtmosphereUniform;
 // DEPTH_BINDING

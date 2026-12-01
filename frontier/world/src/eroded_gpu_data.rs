@@ -43,8 +43,9 @@ pub(in crate::terrain) fn bounds_descriptors(
                                 r.width_b,
                                 r.depth,
                                 r.outer_radius(),
-                                f64::from(u8::from(r.wet)),
+                                if r.spillway { 2. } else { f64::from(u8::from(r.wet)) },
                                 f64::from(u8::from(r.lake)),
+                                r.bend[0], r.bend[1], r.grade_span[0], r.grade_span[1],
                             ]
                         })
                         .collect()
@@ -89,14 +90,14 @@ pub(in crate::terrain) fn bounds_descriptors(
     data
 }
 
-fn append_grid(
+fn append_grid<const N: usize>(
     data: &mut Vec<f64>,
     directory: usize,
     lo: [f64; 2],
     hi: [f64; 2],
     tile_width: f64,
     bin_side: usize,
-    get_region: impl Fn(f64, f64) -> ([f64; 2], f64, Vec<Vec<[f64; 12]>>),
+    get_region: impl Fn(f64, f64) -> ([f64; 2], f64, Vec<Vec<[f64; N]>>),
 ) {
     let lo = lo.map(|a| (a / tile_width).floor() as i64);
     let hi = hi.map(|a| (a / tile_width).floor() as i64);

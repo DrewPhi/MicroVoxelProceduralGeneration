@@ -1250,8 +1250,11 @@ fn primary_surface(base: Aa, t: &FbmTerrain, x: Aa, z: Aa, ground_only: bool) ->
     // huge, correlated interval sums near a river centerline.
     let mut contributions: Vec<(I, I)> = Vec::new();
     let mut stage_upper = 0.0_f64;
+    let mut sill_upper = f64::NEG_INFINITY;
+    let mut channel_bed_lower = f64::INFINITY;
     let mut guaranteed_stage: Option<f64> = None;
     let mut possible_lake_lower = f64::INFINITY;
+    let mut nearest_axis_lower = f64::INFINITY;
     let mut wet_lakes = Vec::new();
     let mut only_sea_reaches = true;
     for (r, full_coverage) in reaches {
@@ -1275,8 +1278,12 @@ fn primary_surface(base: Aa, t: &FbmTerrain, x: Aa, z: Aa, ground_only: bool) ->
             lo: ordinary.lo.max(tight.lo),
             hi: ordinary.hi.min(tight.hi),
         };
+        let longitudinal = if r.grade_span == [0.,1.] { fraction } else {
+            fraction.add(Aa::point(-r.grade_span[0]))
+                .div_scalar(r.grade_span[1]-r.grade_span[0]).clamp(0.,1.)
+        };
         let stage = Aa::point(r.a.stage)
-            .add(fraction.scale(r.b.stage - r.a.stage))
+            .add(longitudinal.scale(r.b.stage - r.a.stage))
             .range();
         let width = Aa::point(r.width)
             .add(fraction.scale(r.width_b - r.width))
@@ -1301,9 +1308,19 @@ fn primary_surface(base: Aa, t: &FbmTerrain, x: Aa, z: Aa, ground_only: bool) ->
         let depth = r.depth * amplitude;
         let bank = I::point(0.7 * amplitude);
         let inner = |d: I| {
-            stage
-                .sub(I::point(depth))
-                .add(I::point(depth).add(bank).mul(smooth(d.div(width))))
+            let mut q = d.div(width);
+            if r.bend != [0.; 2] {
+                // q is inside the wet channel. The signed cross-section is
+                // monotone in q for |bend| < 1 on either side of its axis.
+                let bend = r.bend[0].abs().max(r.bend[1].abs());
+                let lo = q.lo.clamp(0., 1.);
+                let hi = q.hi.clamp(0., 1.);
+                q = I {
+                    lo: (lo - bend*lo*(1.-lo) - fp_pad(2.)).next_down(),
+                    hi: (hi + bend*hi*(1.-hi) + fp_pad(2.)).next_up(),
+                };
+            }
+            stage.sub(I::point(depth)).add(I::point(depth).add(bank).mul(smooth(q)))
         };
         let outer_profile = |d: I| {
             let t = d.sub(width).div(I::point(outer).sub(width));
@@ -1368,18 +1385,52 @@ fn primary_surface(base: Aa, t: &FbmTerrain, x: Aa, z: Aa, ground_only: bool) ->
             lo: square.lo.max(epsilon.lo),
             hi: square.hi.max(epsilon.hi),
         };
-        let raw = I::point(outer * outer)
+        let mut raw = I::point(outer * outer)
             .div(denominator)
             .mul(taper)
             .mul(taper);
+        if p.recipe == FbmRecipe::Eroded && r.lake && r.wet
+            && d.lo < 1.55 * width.hi && d.hi > 0.59 * width.lo && stage.hi > 0.
+        {
+            sill_upper = sill_upper.max(profile.hi.min(base_range.hi));
+        }
+        if r.spillway {
+            // Across and along the notch the restored rock is capped by the
+            // original uncut terrain and by the crest of the upstream sill.
+            if d.lo <= 5.0 * r.width.max(r.width_b) {
+                sill_upper = sill_upper.max(base_range.hi.min(
+                    I::point(r.a.stage).add(I::point(3.3 * amplitude)).hi,
+                ));
+            }
+            let core = I::point(1.).sub(smooth(d.div(width)));
+            raw = raw.mul(I::point(1.).add(core.scale(48.)));
+        }
         let weight = I {
             lo: if fully_active { raw.lo.max(0.) } else { 0. },
             hi: raw.hi.max(0.),
         };
         contributions.push((weight, profile));
 
-        if !ground_only && r.wet && d.lo < width.hi {
+        if p.recipe == FbmRecipe::Eroded && r.wet && !r.lake && stage.hi>0. {
+            let unit=p.horizontal_scale/1800.;
+            let edge=d.lo-width.hi;
+            if edge < (0.35*width.hi).max(12.*unit)+(0.65*width.hi).max(8.*unit) {
+                let ceiling = base_range.hi.max(stage.add(I::point(0.7 * amplitude)).hi);
+                sill_upper = sill_upper.max(ceiling.min(stage.add(I::point(2.3 * amplitude)).hi));
+                if d.lo <= crate::terrain::seeded_world::NATIVE_CONTROL_DIAGONAL + 8. {
+                    channel_bed_lower = channel_bed_lower.min(profile.lo);
+                }
+            }
+        }
+        if r.wet && d.lo < width.hi {
+            if p.recipe == FbmRecipe::Eroded && !r.lake {
+                channel_bed_lower = channel_bed_lower.min(profile.lo);
+            }
             stage_upper = stage_upper.max(stage.hi);
+            if ground_only { continue; }
+            if p.recipe == FbmRecipe::Eroded && !r.lake {
+                nearest_axis_lower = nearest_axis_lower.min(stage.lo);
+            }
             if r.lake {
                 possible_lake_lower = possible_lake_lower.min(stage.lo);
             }
@@ -1442,6 +1493,23 @@ fn primary_surface(base: Aa, t: &FbmTerrain, x: Aa, z: Aa, ground_only: bool) ->
     let roundoff = fp_pad(64. * (contributions.len() + 1) as f64 * magnitude);
     ground.lo = (ground.lo.max(hull.lo) - roundoff).next_down();
     ground.hi = (ground.hi.min(hull.hi) + roundoff).next_up();
+    ground.lo = ground.lo.min((channel_bed_lower - roundoff).next_down());
+    ground.hi = ground.hi.max(sill_upper);
+    if p.recipe == FbmRecipe::Eroded && stage_upper > 0. {
+        // The selected wet bed can be raised to the channel's maximum depth.
+        // Sediment can carry the surveyed stream above a short natural hollow.
+        let a = p.amplitude / 1000.;
+        let supported = base_range.add(I::point(crate::terrain::seeded_world::WATERSHED_MAX_WATER_DEPTH * a));
+        let upper = stage_upper;
+        if upper > 0. {
+            ground.hi = ground.hi.max(I::point(upper).sub(I::point(
+                crate::terrain::seeded_world::WATERSHED_MAX_WATER_DEPTH * a,
+            )).hi);
+        }
+        if stage_upper > supported.lo.max(0.) {
+            guaranteed_stage = None;
+        }
+    }
     if ground_only {
         return Aa::interval(ground.lo, ground.hi);
     }
@@ -1451,7 +1519,8 @@ fn primary_surface(base: Aa, t: &FbmTerrain, x: Aa, z: Aa, ground_only: bool) ->
         }
         use crate::terrain::seeded_world::{WATERSHED_MAX_WATER_DEPTH, WATERSHED_WATER_ABOVE_LAND};
         let a = p.amplitude / 1000.;
-        let land_ceiling = base_range.add(I::point(WATERSHED_WATER_ABOVE_LAND * a));
+        let clearance = if p.recipe == FbmRecipe::Eroded { WATERSHED_MAX_WATER_DEPTH } else { WATERSHED_WATER_ABOVE_LAND };
+        let land_ceiling = base_range.add(I::point(clearance * a));
         let depth_ceiling = ground.add(I::point(WATERSHED_MAX_WATER_DEPTH * a));
         I {
             lo: stage
@@ -1460,12 +1529,12 @@ fn primary_surface(base: Aa, t: &FbmTerrain, x: Aa, z: Aa, ground_only: bool) ->
                 .min(depth_ceiling.lo.max(0.)),
             hi: stage
                 .hi
-                .min(land_ceiling.hi.max(0.))
+                .min(if p.recipe == FbmRecipe::Eroded { f64::INFINITY } else { land_ceiling.hi.max(0.) })
                 .min(depth_ceiling.hi.max(0.)),
         }
     };
     if let Some(stage) = guaranteed_stage {
-        let lower = stage.min(possible_lake_lower);
+        let lower = stage.min(possible_lake_lower).min(nearest_axis_lower);
         // Prove a wholly wet region without carrying its hidden bed into the
         // visible error. Test the signed weighted excess above the water level;
         // this stays useful even when several huge centerline weights overlap.
@@ -1474,7 +1543,7 @@ fn primary_surface(base: Aa, t: &FbmTerrain, x: Aa, z: Aa, ground_only: bool) ->
             excess = excess.add(w.mul(profile.sub(I::point(lower))));
         }
         let error = fp_pad(64. * (contributions.len() + 1) as f64 * magnitude * (1. + sum.hi));
-        if excess.hi + error < 0. {
+        if p.recipe != FbmRecipe::Eroded && excess.hi + error < 0. {
             ground.hi = ground
                 .hi
                 .min((lower + (excess.hi + error) / (1. + sum.hi)).next_up());

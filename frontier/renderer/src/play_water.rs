@@ -2,13 +2,17 @@
 //! occupancy still belongs to World, including the results of the fluid steps.
 use frontier_world::{
     fluid::{FluidConfig, FluidRegion, FluidWorld, FLUID_CAPACITY},
-    voxel_size, Cell, Material, World,
+    terrain::SurfaceFlow, voxel_size, Cell, Material, World,
 };
 use glam::{DVec3, Vec3Swizzles};
 use std::{
     collections::{BTreeSet, HashMap},
     sync::mpsc::{self, Receiver, SyncSender},
 };
+
+#[path = "water_impacts.rs"]
+mod impact;
+pub(crate) use impact::{near_eye, WaterSweep};
 
 pub(crate) const WAVE_SIDE: usize = 64;
 const WAVE_PITCH: f64 = 0.125;
@@ -43,20 +47,15 @@ pub(crate) fn surface(world: &World, position: DVec3, bottom: f64) -> Option<f64
     let wet = near
         .into_iter()
         .find(|&y| column.material(y) == Material::Water)?;
-    if let Some(base) = column.terrain_column() {
-        if wet >= base.ground_top
-            && wet < base.visible_top
-            && base.visible_top > wet + 2
-            && column.material(base.visible_top - 1) == Material::Water
-            && column.material(base.visible_top) != Material::Water
-            && column.material(wet + 1) == Material::Water
-        {
-            return Some(base.visible_top as f64 * meters);
-        }
-    }
-    let count = (8. / meters).ceil().min(256.) as i64;
-    let end = (wet + 1..=wet + count).find(|&y| column.material(y) != Material::Water)?;
-    Some(end as f64 * meters)
+    column.water_top(wet).map(|end| end as f64 * meters)
+}
+
+pub fn surface_flow(world: &World, point: DVec3, stage: Option<f64>) -> SurfaceFlow {
+    let Some((terrain, stage)) = world.fbm_terrain().zip(stage) else {
+        return SurfaceFlow::default();
+    };
+    let cell = Cell::from_meters(point.to_array());
+    terrain.surface_flow([cell.x, cell.z], stage)
 }
 
 pub(crate) struct Waves {
@@ -65,9 +64,12 @@ pub(crate) struct Waves {
     elevation: Vec<f32>,
     velocity: Vec<f32>,
     depth: Vec<f32>,
+    scroll_buffer: Vec<f32>,
+    current: [f64;2],
+    grade: [f64;2],
     age: f32,
     clock: f32,
-    revision: u64,
+    depth_source: Option<World>,
     frame: u64,
     contacts: u64,
 }
@@ -81,9 +83,12 @@ impl Default for Waves {
             elevation: vec![0.; cells],
             velocity: vec![0.; cells],
             depth: vec![0.; cells],
+            scroll_buffer: vec![0.; cells],
+            current: [0.;2],
+            grade: [0.;2],
             age: 10.,
             clock: 0.,
-            revision: u64::MAX,
+            depth_source: None,
             frame: 0,
             contacts: 0,
         }
@@ -106,40 +111,71 @@ impl Waves {
     pub fn stage(&self) -> f64 {
         self.stage
     }
+    pub fn grade(&self) -> [f64; 2] {
+        self.grade
+    }
+    fn stage_at(&self, point: [f64; 2]) -> f64 {
+        let origin = self.meters();
+        self.stage - (point[0] - origin[0]) * self.grade[0] - (point[1] - origin[1]) * self.grade[1]
+    }
     pub fn values(&self) -> &[f32] {
         &self.elevation
     }
 
     pub fn contact(&mut self, world: &World, point: DVec3, stage: f64, strength: f32, radius: f64) {
+        let flow = surface_flow(world, point, Some(stage));
+        self.current = flow.velocity_mps;
         let p = [point.x, point.z].map(|m| (m / WAVE_PITCH).floor() as i64);
         let local = [p[0] - self.origin[0], p[1] - self.origin[1]];
-        let fresh = !self.active() || (stage - self.stage).abs() > 0.5;
-        if fresh
+        let stage_error = (stage - self.stage_at([point.x, point.z])).abs();
+        let fresh = !self.active() || stage_error > 0.5;
+        // The half-patch span converts a slope error into a surface-height
+        // error. Refit on bends while preserving the existing disturbance.
+        let refit = fresh || stage_error > WAVE_PITCH
+            || (0..2).any(|i| (flow.downhill_grade[i] - self.grade[i]).abs()
+                * WAVE_PITCH * WAVE_SIDE as f64 * 0.5 > WAVE_PITCH);
+
+        if refit
             || local
                 .into_iter()
                 .any(|v| !(12..WAVE_SIDE as i64 - 12).contains(&v))
         {
             let start = p.map(|v| v - WAVE_SIDE as i64 / 2);
+            let reuse_depth = !refit && self.invalidate_depth_edits(world);
             if fresh {
                 self.elevation.fill(0.);
                 self.velocity.fill(0.);
             } else {
                 let shift = [start[0] - self.origin[0], start[1] - self.origin[1]];
-                for field in [&mut self.elevation, &mut self.velocity] {
-                    let old = field.clone();
-                    for (i, value) in field.iter_mut().enumerate() {
-                        let x = (i % WAVE_SIDE) as i64 + shift[0];
-                        let z = (i / WAVE_SIDE) as i64 + shift[1];
-                        *value = wave_index(x, z).map_or(0., |j| old[j]);
-                    }
+                scroll_wave_field(&mut self.elevation, &mut self.scroll_buffer, shift, 0.);
+                scroll_wave_field(&mut self.velocity, &mut self.scroll_buffer, shift, 0.);
+                if reuse_depth {
+                    scroll_wave_field(&mut self.depth, &mut self.scroll_buffer, shift, -1.);
                 }
             }
+            let new_origin = start.map(|v| v as f64 * WAVE_PITCH);
+            self.stage = if refit {
+                self.grade = flow.downhill_grade;
+                stage + (point.x - new_origin[0]) * self.grade[0] + (point.z - new_origin[1]) * self.grade[1]
+            } else {
+                self.stage_at(new_origin)
+            };
             self.origin = start;
-            self.stage = stage;
-            self.refresh(world);
-        } else if self.revision != world.revision() {
-            self.refresh(world);
+            self.refresh(world, reuse_depth);
+        } else {
+            self.apply_edits(world);
         }
+        self.deposit(point, strength, radius);
+    }
+
+    fn fits(&self, point: DVec3) -> bool {
+        let [x, z] = [point.x, point.z].map(|v| (v / WAVE_PITCH).floor() as i64);
+        wave_index(x - self.origin[0], z - self.origin[1]).is_some()
+            && (point.y - self.stage_at([point.x, point.z])).abs() < WAVE_PITCH
+    }
+
+    fn deposit(&mut self, point: DVec3, strength: f32, radius: f64) {
+        let p = [point.x, point.z].map(|m| (m / WAVE_PITCH).floor() as i64);
         let radius = (radius / WAVE_PITCH).max(1.);
         let extent = (radius * 2.).ceil() as i64;
         for z in -extent..=extent {
@@ -158,29 +194,72 @@ impl Waves {
         self.contacts += 1;
     }
 
-    fn refresh(&mut self, world: &World) {
-        let y = (self.stage / voxel_size()).ceil() as i64 - 1;
+    // The depth field follows the same cell centers when its window scrolls.
+    // Query only overrides in this 8 m footprint, including reverted cells
+    // from the preceding snapshot. A large excavation elsewhere costs no
+    // canonical column samples here.
+    fn invalidate_depth_edits(&mut self, world: &World) -> bool {
+        let Some(previous) = self.depth_source.as_ref() else { return false };
+        if !world.shares_terrain_source_lineage(previous) { return false; }
+        if previous.revision() == world.revision() { return true; }
+        let edge = voxel_size();
+        let min = self.meters().map(|v| (v / edge).floor() as i64);
+        let max = self.meters().map(|v| ((v + WAVE_SIDE as f64 * WAVE_PITCH) / edge).ceil() as i64);
+        let mut columns = BTreeSet::new();
+        for cell in previous.edit_cells_in_columns(min,max).into_iter().chain(world.edit_cells_in_columns(min,max)) {
+            columns.insert((cell.x,cell.z));
+        }
+        for (x,z) in columns {
+            let range = |c:i64, start:i64| {
+                let index = |coord:i64| ((coord as f64 * edge / WAVE_PITCH - 0.5).ceil() as i64 - start)
+                    .clamp(0,WAVE_SIDE as i64) as usize;
+                index(c)..index(c+1)
+            };
+            for row in range(z,self.origin[1]) {
+                let r=range(x,self.origin[0]);
+                self.depth[row*WAVE_SIDE+r.start..row*WAVE_SIDE+r.end].fill(-1.);
+            }
+        }
+        true
+    }
+
+    pub fn apply_edits(&mut self, world: &World) {
+        if self.active() && self.depth_source.as_ref().is_some_and(|w| w.revision()!=world.revision()
+            || !w.shares_terrain_source_lineage(world)) {
+            let reused=self.invalidate_depth_edits(world);
+            self.refresh(world,reused);
+        }
+    }
+
+    fn refresh(&mut self, world: &World, reuse_depth: bool) {
         let edge = voxel_size();
         for i in 0..self.depth.len() {
+            if reuse_depth && self.depth[i] >= 0. { continue; }
             let [x, z] = [i % WAVE_SIDE, i / WAVE_SIDE];
-            let [x, z] = [self.origin[0] + x as i64, self.origin[1] + z as i64]
-                .map(|v| ((v as f64 + 0.5) * WAVE_PITCH / edge).floor() as i64);
+            let point = [self.origin[0] + x as i64, self.origin[1] + z as i64]
+                .map(|v| (v as f64 + 0.5) * WAVE_PITCH);
+            let stage = self.stage_at(point);
+            let y = (stage / edge).ceil() as i64 - 1;
+            let [x, z] = point.map(|v| (v / edge).floor() as i64);
             let col = world.column(x, z);
             // Allow connected river cells one or two native steps away from
             // the emitter's stage, without crossing a dry bank.
-            let wet = (y - 2..=y + 2).any(|cell| col.material(cell) == Material::Water);
-            self.depth[i] = if wet {
-                let ground = col.ground_height_m();
-                (self.stage - ground).clamp(0.06, 0.80) as f32
-            } else {
-                0.
-            };
-            if !wet {
+            let wet = [0, -1, 1, -2, 2].into_iter().map(|d| y+d)
+                .find(|&cell| col.material(cell) == Material::Water);
+            self.depth[i] = wet.map_or(0., |top| {
+                // An excavated shelf or an air gap beneath a waterfall can
+                // separate wet layers in the same column.
+                let limit=(0.80/edge).ceil() as i64 + 2;
+                let bottom=(1..=limit).map(|d| top-d)
+                    .find(|&cell| col.material(cell)!=Material::Water);
+                bottom.map_or(0.80,|cell| (stage-(cell+1) as f64*edge).clamp(0.06,0.80)) as f32
+            });
+            if wet.is_none() {
                 self.elevation[i] = 0.;
                 self.velocity[i] = 0.;
             }
         }
-        self.revision = world.revision();
+        self.depth_source = Some(world.clone());
     }
 
     pub fn advance(&mut self, dt: f32) {
@@ -188,9 +267,14 @@ impl Waves {
             return;
         }
         self.age += dt;
+        if !self.active() { self.depth_source = None; }
         self.clock = (self.clock + dt).min(4. * WAVE_TICK);
         while self.clock >= WAVE_TICK {
             self.clock -= WAVE_TICK;
+            if self.current != [0.;2] {
+                advect(&mut self.elevation, &self.depth, &mut self.scroll_buffer, self.current);
+                advect(&mut self.velocity, &self.depth, &mut self.scroll_buffer, self.current);
+            }
             for z in 1..WAVE_SIDE - 1 {
                 for x in 1..WAVE_SIDE - 1 {
                     let i = z * WAVE_SIDE + x;
@@ -222,6 +306,43 @@ impl Waves {
     }
 }
 
+// Upwind transport of a contact disturbance on the wet local stencil.
+// At 5 m/s and 60 Hz the sum of the two Courant numbers stays below one.
+fn advect(field: &mut Vec<f32>, depth: &[f32], scratch: &mut Vec<f32>, flow: [f64;2]) {
+    std::mem::swap(field,scratch);
+    field.fill(0.);
+    let [cx,cz] = flow.map(|v| (v*f64::from(WAVE_TICK)/WAVE_PITCH) as f32);
+    let n = WAVE_SIDE;
+    for z in 1..n-1 {
+        for x in 1..n-1 {
+            let i=z*n+x;
+            if depth[i] <= 0. { continue; }
+            let ix=if cx>0. {i-1} else {i+1};
+            let iz=if cz>0. {i-n} else {i+n};
+            let v=scratch[i];
+            let dx=if depth[ix]>0. {scratch[ix]-v} else {0.};
+            let dz=if depth[iz]>0. {scratch[iz]-v} else {0.};
+            field[i]=v+cx.abs()*dx+cz.abs()*dz;
+        }
+    }
+}
+
+// Retain the exact world-aligned wave and depth samples in the overlap.
+fn scroll_wave_field(field: &mut Vec<f32>, scratch: &mut Vec<f32>, shift: [i64; 2], outside: f32) {
+    std::mem::swap(field, scratch);
+    field.fill(outside);
+    let n = WAVE_SIDE as i64;
+    let x0 = (-shift[0]).clamp(0,n);
+    let x1 = (n-shift[0]).clamp(0,n);
+    if x1 <= x0 { return; }
+    for z in (-shift[1]).clamp(0,n)..(n-shift[1]).clamp(0,n) {
+        let target = (z*n+x0) as usize;
+        let source = ((z+shift[1])*n+x0+shift[0]) as usize;
+        let len = (x1-x0) as usize;
+        field[target..target+len].copy_from_slice(&scratch[source..source+len]);
+    }
+}
+
 fn wave_index(x: i64, z: i64) -> Option<usize> {
     let limit = 0..WAVE_SIDE as i64;
     (limit.contains(&x) && limit.contains(&z)).then(|| z as usize * WAVE_SIDE + x as usize)
@@ -229,7 +350,7 @@ fn wave_index(x: i64, z: i64) -> Option<usize> {
 
 struct FlowRequest {
     world: World,
-    edits: Vec<Cell>,
+    previous: World,
     eye: DVec3,
 }
 struct FlowResult {
@@ -241,10 +362,13 @@ struct FlowResult {
 #[derive(Default)]
 pub(crate) struct Interactions {
     pub waves: Waves,
+    pub motion: crate::voxel_waves::Surface,
+    pub voxels: crate::water_voxels::WaterVoxels,
+    impact:impact::Detector,
     wet: f64,
     foot_clock: f32,
+    left_step: bool,
     observed: Option<World>,
-    waiting_edits: BTreeSet<Cell>,
     worker: Option<(SyncSender<FlowRequest>, Receiver<FlowResult>)>,
     busy: bool,
     awake: bool,
@@ -271,54 +395,35 @@ impl Interactions {
             if entering || (wet > 0.04 && moving && self.foot_clock == 0.) {
                 let speed = (movement.length() / f64::from(dt.max(0.001))) as f32;
                 let impulse = (0.20 + 0.17 * speed + if entering { 0.25 } else { 0. }).min(1.8);
-                self.waves
-                    .contact(world, after, stage, impulse, 0.16 + 0.11 * wet);
-                self.foot_clock = 0.19;
+                let travel = movement.xz().normalize_or_zero();
+                let side = if self.left_step { -1. } else { 1. };
+                let foot = if entering || wet > 0.80 { after } else {
+                    after + DVec3::new(travel.y,0.,-travel.x) * (0.14 * side)
+                };
+                let radius=0.16+0.11*wet;
+                if physical_surface(world) {
+                    self.motion.contact(world, foot, stage, impulse, radius);
+                } else {
+                    self.waves.contact(world, foot, stage, impulse, radius);
+                }
+                self.left_step = !self.left_step;
+                self.foot_clock = (0.52 / speed.max(1.)).clamp(0.15,0.44);
             }
         }
         self.wet = wet;
     }
 
-    pub fn impacts(
-        &mut self,
-        world: &World,
-        eye: DVec3,
-        impacts: impl Iterator<Item = (DVec3, DVec3, f32)>,
-    ) {
-        for (previous, current, mass) in impacts
-            .filter(|(previous, current, _)| {
-                previous.y > current.y && eye.distance_squared(*current) <= 144.
-            })
-            .take(24)
-        {
-            if let Some(stage) = surface(world, current, current.y) {
-                if previous.y >= stage && current.y < stage {
-                    let delta = (previous.y - current.y) as f32;
-                    let strength = (0.12 + mass.sqrt() * delta * 6.).clamp(0.1, 2.1);
-                    self.waves.contact(
-                        world,
-                        current,
-                        stage,
-                        strength,
-                        0.12 + 0.08 * f64::from(mass.sqrt().min(3.)),
-                    );
-                }
-            }
-        }
+    pub fn impacts<'a>(&mut self, world: &World, eye: DVec3, sweeps: impl Iterator<Item=WaterSweep<'a>>) {
+        let motion = physical_surface(world).then_some(&mut self.motion);
+        self.impact.impacts(&mut self.waves, motion, world, eye, sweeps);
     }
 
     pub fn flow(&mut self, world: &mut World, eye: DVec3, dt: f32) {
-        if let Some(prev) = &self.observed {
-            if prev.revision() != world.revision() {
-                self.waiting_edits
-                    .extend(world.changed_override_cells(prev).into_iter().filter(|&c| {
-                        DVec3::from_array(c.center_m()).distance_squared(eye) < 144.
-                            && (self.worker.is_some()
-                                || NEIGHBORS
-                                    .into_iter()
-                                    .any(|d| world.material(offset(c, d)) == Material::Water))
-                    }));
-            }
+        let previous = self.observed.get_or_insert_with(|| world.clone());
+        if !world.shares_terrain_source_lineage(previous) {
+            // A result from a different world cannot publish into this one.
+            *self = Self { observed: Some(world.clone()), ..Default::default() };
+            return;
         }
         if let Some(value) = self.worker.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
             world.set_fluid_occupancy(value.changed);
@@ -326,14 +431,9 @@ impl Interactions {
             self.awake = value.awake;
             self.flow_transfers += value.transfers;
         }
-        if self
-            .observed
-            .as_ref()
-            .is_none_or(|prev| prev.revision() != world.revision())
-        {
-            self.observed = Some(world.clone());
-        }
-        if !self.awake && self.waiting_edits.is_empty() {
+        // Crash excavations can be thousands of cells. Both the exact edit
+        // diff and neighboring wet/solid queries belong on the fluid worker.
+        if !self.awake && world.shares_terrain_edits(previous) {
             return;
         }
         self.clock = (self.clock + dt).min(FLOW_TICK);
@@ -342,17 +442,15 @@ impl Interactions {
         }
         self.clock = 0.;
         let (tx, _) = self.worker.get_or_insert_with(flow_worker);
-        let edits = std::mem::take(&mut self.waiting_edits)
-            .into_iter()
-            .collect();
-        self.busy = tx
-            .try_send(FlowRequest {
-                world: world.clone(),
-                edits,
-                eye,
-            })
-            .is_ok();
+        if tx.try_send(FlowRequest { previous: previous.clone(), world: world.clone(), eye }).is_ok() {
+            *previous = world.clone();
+            self.busy = true;
+        }
     }
+}
+
+pub(crate) fn physical_surface(world: &World) -> bool {
+    crate::voxel_waves::enabled() && world.fbm_terrain().is_some_and(|t|t.native_lattice_enabled())
 }
 
 fn region_at(c: Cell) -> FluidRegion {
@@ -373,14 +471,15 @@ fn flow_worker() -> (SyncSender<FlowRequest>, Receiver<FlowResult>) {
             ..FluidConfig::default()
         });
         let mut activation = BTreeSet::new();
-        while let Ok(FlowRequest { world, edits, eye }) = rx.recv() {
+        while let Ok(FlowRequest { world, previous, eye }) = rx.recv() {
             let loaded: Vec<_> = fluid.loaded_regions().collect();
             for region in loaded {
                 if DVec3::from_array(region.min.center_m()).distance_squared(eye) > 144. {
                     fluid.unload_region(region);
                 }
             }
-            for c in edits {
+            for c in world.changed_terrain_overrides(&previous) {
+                if DVec3::from_array(c.center_m()).distance_squared(eye) >= 144. { continue; }
                 let neighbors = NEIGHBORS.map(|d| offset(c, d));
                 let touching = fluid.is_loaded(c)
                     || neighbors
@@ -466,7 +565,7 @@ mod tests {
         };
         let mut swim = |frames, dive, rise| {
             for _ in 0..frames {
-                walker.water_input(Some(stage), dive);
+                walker.water_input(Some(stage), dive, [0.;2]);
                 eye = walker.advance_presented_sampled(eye, [0.; 2], rise, 1. / 60., false, sample);
             }
             eye[1]
@@ -475,6 +574,57 @@ mod tests {
         let below = swim(100, true, false);
         assert!(below < stage - 0.30 && below >= EYE_HEIGHT);
         assert!(swim(150, false, true) > stage + 0.20);
+    }
+
+    #[test]
+    fn current_carries_a_swimmer_until_a_solid_bank() {
+        let mut walker = WalkingCamera::default();
+        let mut eye = [0., 2.3, 0.];
+        let bank = (2. / voxel_size()).round() as i64;
+        for _ in 0..240 {
+            walker.water_input(Some(2.25), false, [2., 0.]);
+            eye = walker.advance_presented_sampled(eye, [0.; 2], false, 1. / 60., false, |c| {
+                if c.x >= bank || c.y < 0 { Material::Stone } else { Material::Air }
+            });
+        }
+        assert!((1.0..2.0).contains(&eye[0]), "eye {eye:?}");
+        assert_eq!(eye[2], 0.);
+    }
+
+    #[test]
+    fn advection_transports_a_wake_downstream_and_respects_dry_banks() {
+        let n = WAVE_SIDE;
+        let center = (n/2)*n + n/2;
+        let mut field = vec![0.; n*n];
+        let mut scratch = field.clone();
+        let mut depth = vec![1.; n*n];
+        for z in 0..n { depth[z*n + n/2+4] = 0.; }
+        field[center] = 1.;
+        advect(&mut field, &depth, &mut scratch, [1.5, 0.]);
+        let expected = 1.5 * WAVE_TICK / WAVE_PITCH as f32;
+        assert!((field[center+1] - expected).abs() < 1e-6);
+        assert!((field.iter().sum::<f32>() - 1.).abs() < 1e-6);
+        for _ in 0..40 { advect(&mut field, &depth, &mut scratch, [1.5, 0.]); }
+        assert!(field[center+3] > 0.);
+        assert!(field.chunks_exact(n).all(|row| row[n/2+4..].iter().all(|&h| h == 0.)));
+    }
+
+    #[test]
+    fn scrolling_preserves_exact_overlap_and_marks_new_depths() {
+        let n = WAVE_SIDE as i64;
+        let initial = (0..n*n).map(|i| i as f32).collect::<Vec<_>>();
+        for shift in [[0,0], [4,-7], [-9,3], [-n,n], [n*2,1]] {
+            let mut field = initial.clone();
+            let mut scratch = vec![99.; field.len()];
+            scroll_wave_field(&mut field, &mut scratch, shift, -1.);
+            for z in 0..n {
+                for x in 0..n {
+                    let expected = wave_index(x+shift[0], z+shift[1])
+                        .map_or(-1., |i| initial[i]);
+                    assert_eq!(field[(z*n+x) as usize], expected);
+                }
+            }
+        }
     }
 
     #[test]
@@ -510,11 +660,73 @@ mod tests {
         water.impacts(
             &world,
             entry,
-            std::iter::once((entry + DVec3::Y * 0.2, entry, 0.8)),
+            std::iter::once(WaterSweep {
+                before: crate::destruction::Pose {center: entry + DVec3::Y * 0.2, orientation: glam::Quat::IDENTITY},
+                after: crate::destruction::Pose {center: entry, orientation: glam::Quat::IDENTITY},
+                mass: 0.8, radius: 0., seconds: 1. / 60., step: 0, probes: &[glam::Vec3::ZERO],
+            }),
         );
         water.waves.advance(WAVE_TICK);
         assert_eq!(water.waves.contacts(), 1);
         assert!(water.waves.values().iter().any(|h| h.abs() > 0.001));
+    }
+
+    #[test]
+    fn wave_bathymetry_tracks_a_removed_underwater_shelf_and_a_drained_patch() {
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+        let terrain = FbmTerrain::new(83, FbmParams { recipe: FbmRecipe::Eroded, ..Default::default() })
+            .unwrap().with_native_detail();
+        let mut world=World::from_fbm_terrain(terrain);
+        let p=DVec3::new(-11004.,101.15,-28155.93);
+        let stage=surface(&world,p,p.y).unwrap();
+        let mut waves=Waves::default();
+        waves.contact(&world,p,stage,0.4,0.16);
+        let idx=(WAVE_SIDE/2)*(WAVE_SIDE+1);
+        let [x,z]=waves.origin.map(|c| (((c+WAVE_SIDE as i64/2) as f64+0.5)*WAVE_PITCH/voxel_size()).floor() as i64);
+        let top=(stage/voxel_size()).round() as i64;
+        let shelf=Cell{x,y:top-3,z};
+        let original=waves.depth[idx];
+        assert!(original>0.1875);
+        world.set(shelf,Material::Stone);
+        waves.apply_edits(&world);
+        assert_eq!(waves.depth[idx],0.125);
+        world.set(shelf,Material::Water);
+        waves.apply_edits(&world);
+        assert_eq!(waves.depth[idx],original);
+        let previous=waves.depth.clone();
+        let dry: Vec<_>=(top-6..top+2).map(|y|(Cell{x,y,z},false)).collect();
+        world.set_fluid_occupancy(dry);
+        waves.apply_edits(&world);
+        assert_eq!(waves.depth[idx],0.);
+        let changed=waves.depth.clone();
+        waves.refresh(&world,false);
+        assert_eq!(waves.depth,changed);
+        assert_eq!(previous.iter().zip(&changed).filter(|(a,b)|a!=b).count(),1);
+    }
+
+    #[test]
+    fn submerged_rock_and_dry_edits_separate_water_layers() {
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+        let terrain = FbmTerrain::new(83, FbmParams { recipe: FbmRecipe::Eroded, ..Default::default() })
+            .unwrap().with_native_detail();
+        let mut world = World::from_fbm_terrain(terrain);
+        let origin = Cell::from_meters([-11004., 101.15, -28155.93]);
+        let base = world.column(origin.x, origin.z).terrain_column().unwrap();
+        assert!(base.visible_top > base.ground_top + 6);
+        let bottom = base.ground_top;
+        let divide = Cell { y: bottom + 3, ..origin };
+        for solid in [Material::Wood, Material::Air] {
+            world.set(divide, solid);
+            let col=world.column(origin.x,origin.z);
+            assert_eq!(col.water_top(bottom), Some(divide.y));
+            assert_eq!(col.water_top(divide.y+1), Some(base.visible_top));
+            assert_eq!(col.water_top(divide.y), None);
+        }
+        world.set(divide, Material::Water);
+        world.set_fluid_occupancy([(divide, false)]);
+        assert_eq!(world.column(origin.x,origin.z).water_top(bottom), Some(divide.y));
+        world.set_fluid_occupancy([(divide, true)]);
+        assert_eq!(world.column(origin.x,origin.z).water_top(bottom), Some(base.visible_top));
     }
 
     #[test]

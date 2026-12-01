@@ -93,18 +93,25 @@ pub(crate) fn broken_stone(seed: u64, talus: bool, landmark: bool) -> PlantModel
     model_from_connected_cells(cells.into_iter(), seed)
 }
 
-pub(crate) fn dwarf_heath(seed: u64, tall: bool) -> PlantModel {
+pub(crate) fn dwarf_heath(seed: u64, tall: bool, legacy_patch: bool) -> PlantModel {
     let mut cells = Cells::new();
     let mut rng = Rng(seed);
     let bearing = rng.unit() * TAU;
     for i in 0..14 {
         let phase = bearing + f64::from(i) * 2.399_963;
         let reach = rng.between(4., if tall { 26. } else { 18. });
-        let origin = radial([0; 3], phase, reach * 0.57, 0.);
+        let origin = if legacy_patch { radial([0; 3], phase, reach * 0.57, 0.) } else { [0; 3] };
         let tip = radial([0; 3], phase, reach, rng.between(2., if tall { 8. } else { 4. }));
         let stem = [103, 75, 46];
         let leaves = if tall { [173, 75, 30] } else { [187, 111, 40] };
-        stroke(&mut cells, origin, tip, 0, Material::Leaf, stem);
+        if legacy_patch {
+            stroke(&mut cells, origin, tip, 0, Material::Leaf, stem);
+        } else {
+            // The leaves below sprout from this same path through the shoot.
+            for p in branch_path(origin, tip) {
+                put(&mut cells, p, Material::Leaf, stem);
+            }
+        }
         for fraction in [0.47, 0.69, 0.87, 1.] {
             let [x, y, z] = on_branch(origin, tip, fraction);
             put(&mut cells, [x, y + 1, z], Material::Leaf, leaves);
@@ -115,14 +122,22 @@ pub(crate) fn dwarf_heath(seed: u64, tall: bool) -> PlantModel {
     model_from_connected_cells(cells.into_iter(), seed)
 }
 
-pub(crate) fn meadow_flowers(seed: u64) -> PlantModel {
+pub(crate) fn meadow_flowers(seed: u64, legacy_patch: bool) -> PlantModel {
     let mut cells = Cells::new();
     let mut rng = Rng(seed);
     let phase = rng.unit() * TAU;
     for i in 0..13u64 {
         let angle = phase + i as f64 * 2.399_963;
         let radius = if i == 0 { 0. } else { rng.between(3., 21.) };
-        let [dx, _, dz] = radial([0; 3], angle, radius, 0.);
+        // Adjacent basal shoots share one crown. The staggered rows leave
+        // different heights and pigments visible as the stems diverge.
+        let [dx, dz] = if legacy_patch {
+            let [x, _, z] = radial([0; 3], angle, radius, 0.);
+            [x, z]
+        } else {
+            [[0,0], [1,0], [-1,0], [0,1], [0,-1], [2,0], [-2,0],
+             [1,1], [-1,1], [1,-1], [-1,-1], [0,2], [0,-2]][i as usize]
+        };
         let variant = FLOWER + if i % 5 == 0 { 2 } else { 13 };
         let tuft = flower(seed.wrapping_add(i * 0x1bb7), variant);
         for voxel in tuft.voxels {
@@ -143,7 +158,7 @@ pub(crate) fn meadow_flowers(seed: u64) -> PlantModel {
     model_from_connected_cells(cells.into_iter(), seed)
 }
 
-pub(crate) fn woodland_floor_patch(seed: u64, variant: u8) -> PlantModel {
+pub(crate) fn woodland_floor_patch(seed: u64, variant: u8, legacy_patch: bool) -> PlantModel {
     let mut cells = Cells::new();
     let mut rng = Rng(seed);
     let phase = rng.unit() * TAU;
@@ -152,7 +167,14 @@ pub(crate) fn woodland_floor_patch(seed: u64, variant: u8) -> PlantModel {
         let plant = grass(seed, variant);
         let bearing = phase + i as f64 * 2.399_963;
         let reach = if i == 0 { 0. } else { rng.between(7., 31.) };
-        let [dx, _, dz] = radial([0; 3], bearing, reach, 0.);
+        let [dx, dz] = if legacy_patch {
+            let [x, _, z] = radial([0; 3], bearing, reach, 0.);
+            [x, z]
+        } else {
+            // Fronds and sedge stems emerge from neighboring buds on a
+            // single rooted crown. Each native bud touches the central one.
+            [[0,0], [1,0], [0,1], [-1,0], [0,-1]][i as usize]
+        };
         let pigment = if variant >= RUSH { [147, 123, 61] }
             else { [88, 118, 52] };
         for voxel in plant.voxels {
@@ -275,9 +297,22 @@ pub(crate) fn mature_canopy(seed: u64, variant: u8) -> PlantModel {
         .expect("native canopy recipe")
 }
 
-pub(crate) fn habitat_tree(seed: u64, wind_pruned: bool) -> PlantModel {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CrownForm {
+    Broadleaf,
+    WindPruned,
+    GroveElder,
+}
+
+pub(crate) fn habitat_tree(seed: u64, form: CrownForm) -> PlantModel {
+    let wind_pruned = form == CrownForm::WindPruned;
+    let elder = form == CrownForm::GroveElder;
     let mut rng = Rng(seed);
-    let h = if wind_pruned { rng.between(54., 69.) } else { rng.between(223., 258.) };
+    let h = match form {
+        CrownForm::WindPruned => rng.between(54., 69.),
+        CrownForm::Broadleaf => rng.between(223., 258.),
+        CrownForm::GroveElder => rng.between(252., 277.),
+    };
     let phase = rng.unit() * TAU;
     let lean = if wind_pruned { 21. } else { 8. };
     let trunk = |t: f64| radial([0, (h * t).round() as i64, 0], phase, lean * t, 0.);
@@ -293,25 +328,53 @@ pub(crate) fn habitat_tree(seed: u64, wind_pruned: bool) -> PlantModel {
         let direction = phase + f64::from(i) * TAU / 5.;
         let root = radial([0; 3], direction, trunk_width * rng.between(1.7, 3.1), 0.);
         wood.push(WoodyStroke::new(trunk(0.1), root, if wind_pruned { 1 } else { 3 }));
+        if !wind_pruned {
+            // The broadleaf root flares above the litter before two tapering
+            // lateral roots descend into the soil. Use an independent stream
+            // so changing the roots cannot regenerate the existing crown.
+            let mut roots = Rng(seed ^ (i as u64 + 1).wrapping_mul(0x7c59acd5));
+            let shoulder = [root[0], 7, root[2]];
+            wood.push(WoodyStroke::new(trunk(0.1), shoulder, 3));
+            for side in [-1., 1.] {
+                let tip = radial(root, direction + side * roots.between(0.24, 0.72),
+                    roots.between(10., 25.), 1.);
+                wood.push(WoodyStroke::new(shoulder, tip, 1));
+            }
+        }
     }
     let trunk_strokes = wood.len();
-    let limbs = if wind_pruned { 13 } else { 12 };
+    let limbs = if elder { 16 } else if wind_pruned { 13 } else { 12 };
     for i in 0..limbs {
         let t = f64::from(i) / f64::from(limbs - 1);
-        let start = if wind_pruned { 0.2 } else { 0.34 };
+        let start = if elder { 0.42 } else if wind_pruned { 0.2 } else { 0.34 };
         let root = trunk(((start + 0.44 * t) * 10.).round() / 10.);
         let heading = if wind_pruned {
             phase + rng.between(-1.42, 1.42)
         } else {
             phase + f64::from(i) * 2.399_963 + rng.between(-0.16, 0.16)
         };
-        let span = if wind_pruned { 32. } else { 83. };
+        let span = if elder { 87. } else if wind_pruned { 32. } else { 83. };
         let reach = span * (1. - 0.66 * t * t) * rng.between(0.76, 1.04);
         let lift = h * rng.between(0.18, 0.35);
         let elbow = radial(root, heading, reach * 0.48, lift * 0.63);
         let tip = radial(root, heading, reach, lift);
         wood.push(WoodyStroke::new(root, elbow, if wind_pruned { 1 } else { 4 }));
         wood.push(WoodyStroke::new(elbow, tip, if wind_pruned { 1 } else { 2 }));
+        if elder {
+            // Older trees divide into ascending scaffold limbs above the clear
+            // bole. Paired, offset crowns leave openings between adjacent forks.
+            let crotch = on_branch(elbow, tip, 0.24);
+            for side in [-1., 1.] {
+                let angle = heading + side * rng.between(0.64, 1.18);
+                let fork = radial(crotch, angle, reach * 0.33, h * rng.between(0.075, 0.14));
+                let fan = radial(fork, angle + side * 0.38, reach * 0.18, 3.);
+                wood.push(WoodyStroke::new(crotch, fork, 2));
+                wood.push(WoodyStroke::new(fork, fan, 1));
+                let r = rng.between(14., 19.);
+                foliage.push(cluster(fork, [r, 0.64*r, 0.81*r], [74, 103, 54]));
+                foliage.push(cluster(fan, [0.87*r, 0.48*r, r], [86, 117, 62]));
+            }
+        }
         for [progress, side] in [[0.11, 0.], [0.40, -1.], [0.71, 1.], [1., 0.]] {
             let joint = on_branch(elbow, tip, progress);
             let bend = radial(joint, heading + side * 0.91, side.abs() * reach * 0.20, 4.);
@@ -319,6 +382,25 @@ pub(crate) fn habitat_tree(seed: u64, wind_pruned: bool) -> PlantModel {
             let radius = if wind_pruned { rng.between(6., 11.) } else { rng.between(13., 22.) };
             let rgb = if wind_pruned { [64, 87, 58] } else { [83, 114, 57] };
             foliage.push(cluster(bend, [radius, radius * 0.64, radius * 0.87], rgb));
+            if !wind_pruned {
+                // Terminal sprays hang below and outside the main sun crown.
+                // Branch-local randomness keeps the original limbs and clumps
+                // intact. The small crowns break up the silhouette from below.
+                let branch_key = (i as u64 * 11 + (progress * 100.) as u64)
+                    .wrapping_mul(0x94d0_49bb_1331_11eb);
+                let mut tips = Rng(seed ^ branch_key);
+                for hand in [-1., 1.] {
+                    let azimuth = heading + hand * tips.between(0.52,1.38);
+                    let wrist = radial(bend, azimuth, radius*0.64, radius*0.12);
+                    let length = radius*tips.between(0.85,1.22);
+                    let end = radial(wrist, azimuth+hand*0.22, length, -radius*tips.between(0.28,0.65));
+                    wood.push(WoodyStroke::new(bend,wrist,1));
+                    wood.push(WoodyStroke::new(wrist,end,0));
+                    let r = radius*tips.between(0.32,0.51);
+                    foliage.push(cluster(end,[r,r*0.65,r*1.18],[79,106,55]));
+                    foliage.push(cluster(wrist,[r*1.22,r*0.74,r],[89,117,60]));
+                }
+            }
         }
     }
     WoodlandRecipe {

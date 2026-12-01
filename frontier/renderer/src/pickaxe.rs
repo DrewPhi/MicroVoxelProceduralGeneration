@@ -428,6 +428,7 @@ impl Lattice {
             }
             *work -= cost;
             self.bonds[face].broken = true;
+            result.severed.push(self.bonds[face].ends.map(|i|self.voxels[i].unwrap().cell));
             result.faces += 1;
             result.loose.extend(self.release_components());
             if self.voxels[i].is_none() {
@@ -440,6 +441,7 @@ impl Lattice {
 
 #[derive(Default)]
 pub(crate) struct Fracture {
+    pub(crate) severed: Vec<[IVec3;2]>,
     pub(crate) faces: u32,
     pub(crate) loose: Vec<Vec<Voxel>>,
 }

@@ -3,7 +3,7 @@
 use bytemuck::{Pod, Zeroable};
 use frontier_world::{Cell, Material, RayHit, World};
 use glam::{DVec3, Mat3, Quat, Vec3};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::{BTreeSet, HashMap}, sync::Arc};
 
 pub const GRAVITY: f32 = 9.80665;
 const CONTACT_SKIN: f64 = 0.002;
@@ -11,7 +11,15 @@ const CONTACT_SKIN: f64 = 0.002;
 #[derive(Default)]
 pub struct Clearance {
     // Inner tile plus an overlap for moving and rotating bodies.
-    tile: Option<([i64; 2], u64, f64)>,
+    source: Option<World>,
+    tiles: [Option<Roof>; 8],
+}
+
+#[derive(Clone, Copy)]
+struct Roof {
+    tile: [i64; 2],
+    natural: f64,
+    edited: Option<(u64, f64)>,
 }
 
 impl Clearance {
@@ -42,46 +50,55 @@ impl Clearance {
         {
             return false;
         }
-        if self
-            .tile
-            .is_none_or(|(pos, revision, _)| pos != tile || revision != world.revision())
-        {
-            let reach = if world.vegetation_enabled() {
-                vegetation::MAX_PLANT_RADIUS_CELLS + 2
+        if self.source.as_ref().is_none_or(|source| !world.shares_source_lineage(source)) {
+            self.source = Some(world.clone());
+            self.tiles.fill(None);
+        }
+        let index = ((tile[0] as usize).wrapping_mul(5) ^ tile[1] as usize) % self.tiles.len();
+        let slot = &mut self.tiles[index];
+        if slot.is_none_or(|r| r.tile != tile) {
+            let (reach, plant_height) = if world.module_flora_enabled() {
+                use frontier_world::module_flora;
+                static HEIGHT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+                let max_y = *HEIGHT.get_or_init(|| module_flora::templates().iter()
+                    .map(|model| model.max.y).max().unwrap_or(0));
+                (module_flora::TREE_RADIUS + 2, max_y + 3)
+            } else if world.vegetation_enabled() {
+                (vegetation::MAX_PLANT_RADIUS_CELLS + 2, vegetation::MAX_PLANT_HEIGHT_CELLS + 3)
             } else {
-                1
+                (1, 0)
             };
             let columns = ColumnBox {
                 min: min.map(|v| v - reach),
                 size_cells: [(side + 2 * (margin + reach)) as u32; 2],
             };
-            let mut roof = bound_native_height(terrain, columns, Default::default())
+            let mut natural = bound_native_height(terrain, columns, Default::default())
                 .map_or(f64::INFINITY, |bound| bound.height_range[1]);
-            if world.vegetation_enabled() {
-                roof += (vegetation::MAX_PLANT_HEIGHT_CELLS + 3) as f64 * edge;
+            natural += plant_height as f64 * edge;
+            // Volume formations can extend above the heightfield certificate.
+            if world.formations_intersect_columns(min, max) {
+                natural = f64::INFINITY;
             }
-            if roof.is_finite() {
-                let edits = world.edit_cells_in_bounds(
-                    Cell {
-                        x: min[0],
-                        y: (roof / edge).floor() as i64,
-                        z: min[1],
-                    },
-                    Cell {
-                        x: max[0],
-                        y: i64::MAX,
-                        z: max[1],
-                    },
-                );
-                for cell in edits {
-                    if world.material(cell).is_blocking() {
-                        roof = roof.max((cell.y as f64 + 1.) * edge);
-                    }
+            *slot = Some(Roof { tile, natural, edited: None });
+        }
+        let roof = slot.as_mut().unwrap();
+        if inside.y <= roof.natural + edge {
+            return false;
+        }
+        if roof.edited.is_none_or(|(revision, _)| revision != world.revision()) {
+            let edits = world.edit_cells_in_bounds(
+                Cell { x: min[0], y: (roof.natural / edge).floor() as i64, z: min[1] },
+                Cell { x: max[0], y: i64::MAX, z: max[1] },
+            );
+            let mut high = roof.natural;
+            for cell in edits {
+                if world.material(cell).is_blocking() {
+                    high = high.max((cell.y as f64 + 1.) * edge);
                 }
             }
-            self.tile = Some((tile, world.revision(), roof + edge));
+            roof.edited = Some((world.revision(), high + edge));
         }
-        inside.y > self.tile.unwrap().2
+        inside.y > roof.edited.unwrap().1
     }
 }
 
@@ -146,40 +163,62 @@ pub fn sweep(
     after: Pose,
     probes: impl IntoIterator<Item = (usize, Vec3)>,
 ) -> Option<Contact> {
+    sweep_sampled(before, after, probes, |c| {
+        let material = world.material(c);
+        material.is_blocking().then_some(material)
+    })
+}
+
+pub(crate) fn sweep_sampled(
+    before: Pose,
+    after: Pose,
+    probes: impl IntoIterator<Item = (usize, Vec3)>,
+    mut sample: impl FnMut(Cell) -> Option<Material>,
+) -> Option<Contact> {
     let mut earliest: Option<Contact> = None;
     for (node, local) in probes {
         let lo = before.center + (before.orientation * local).as_dvec3();
         let hi = after.center + (after.orientation * local).as_dvec3();
-        let delta = hi - lo;
-        let length = delta.length();
-        if length < 1e-7 {
-            continue;
-        }
-        let Some(hit) =
-            frontier_world::raycast_solid(world, lo.to_array(), delta.to_array(), length)
-        else {
+        let Some(contact) = sweep_segment(lo, hi, node, local, &mut sample) else {
             continue;
         };
-        let point = lo + delta * (hit.distance / length);
-        let normal = Vec3::from_array(hit.normal.map(|n| n as f32));
-        let normal = if normal == Vec3::ZERO {
-            -(delta / length).as_vec3()
-        } else {
-            normal
-        };
-        let fraction = (hit.distance / length).clamp(0., 1.);
-        if earliest.is_none_or(|e| fraction < e.fraction) && delta.dot(normal.as_dvec3()) < 0. {
-            earliest = Some(Contact {
-                hit,
-                point,
-                normal,
-                fraction,
-                local,
-                node,
-            });
+        if earliest.is_none_or(|e| contact.fraction < e.fraction) {
+            earliest = Some(contact);
+            // Equal-time contacts keep the first probe by construction.
+            if contact.fraction == 0. { break; }
         }
     }
     earliest
+}
+
+pub(crate) fn sweep_segment(
+    lo: DVec3,
+    hi: DVec3,
+    node: usize,
+    local: Vec3,
+    sample: impl FnMut(Cell) -> Option<Material>,
+) -> Option<Contact> {
+    let delta = hi - lo;
+    let length = delta.length();
+    if length < 1e-7 {
+        return None;
+    }
+    let hit = frontier_world::raycast_cells(lo.to_array(), delta.to_array(), length, sample)?;
+    let point = lo + delta * (hit.distance / length);
+    let normal = Vec3::from_array(hit.normal.map(|n| n as f32));
+    let normal = if normal == Vec3::ZERO {
+        -(delta / length).as_vec3()
+    } else {
+        normal
+    };
+    (delta.dot(normal.as_dvec3()) < 0.).then(|| Contact {
+        hit,
+        point,
+        normal,
+        fraction: (hit.distance / length).clamp(0., 1.),
+        local,
+        node,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -249,7 +288,7 @@ fn toughness(material: Material) -> f32 {
 
 /// Excavate a connected patch below the actual contact. Each removed voxel
 /// spends fracture work scaled by its physical volume and remaining support.
-pub fn excavate(world: &mut World, impact: Impact, span: f32) -> usize {
+pub(crate) fn excavate(world: &mut World, impact: Impact, span: f32, mut removed: impl FnMut(Cell)) -> usize {
     let edge = frontier_world::voxel_size();
     let material = impact.contact.hit.material;
     let mut work = impact.energy
@@ -268,6 +307,9 @@ pub fn excavate(world: &mut World, impact: Impact, span: f32) -> usize {
         Vec3::new((a.x - b.x) as f32, (a.y - b.y) as f32, (a.z - b.z) as f32) * edge as f32
     };
     let mut selected = Vec::new();
+    // Neighbor support queries revisit the same cells. Mark consumed cells
+    // locally while retaining the original priority and tie order.
+    let mut sampled = HashMap::new();
     let mut seen = BTreeSet::new();
     let mut candidates = vec![(origin, 0_f32)];
     seen.insert(origin);
@@ -277,16 +319,19 @@ pub fn excavate(world: &mut World, impact: Impact, span: f32) -> usize {
         .min_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
     {
         let (cell, _) = candidates.swap_remove(index);
-        let material = world.material_without_fluid(cell);
+        let mut sample = |c| *sampled.entry(c).or_insert_with(|| world.material_without_fluid(c));
+        let material = sample(cell);
+        if !material.is_blocking() { continue; }
         // A stone footing carries more load than a thin exposed surface lip.
         let support = neighbors(cell)
             .into_iter()
-            .filter(|c| !selected.contains(c) && world.material_without_fluid(*c).is_blocking())
+            .filter(|c| sample(*c).is_blocking())
             .count() as f32;
         let cost = toughness(material) * edge.powi(3) as f32 * (0.7 + 0.10 * support);
-        if !material.is_blocking() || work < cost {
+        if work < cost {
             continue;
         }
+        sampled.insert(cell, Material::Air);
         selected.push(cell);
         work -= cost;
         if selected.len() == 192 {
@@ -303,7 +348,10 @@ pub fn excavate(world: &mut World, impact: Impact, span: f32) -> usize {
         }
     }
     let count = selected.len();
-    world.set_batch(selected.into_iter().map(|c| (c, Material::Air)));
+    world.set_batch(selected.into_iter().map(|c| {
+        removed(c);
+        (c, Material::Air)
+    }));
     count
 }
 
@@ -344,7 +392,6 @@ pub struct Fragment {
     pub source: Option<crate::aircraft_damage::FragmentStructure>,
     pub(crate) sleep: f32,
     pub(crate) clock: f32,
-    pub(crate) clearance: Clearance,
 }
 
 impl Fragment {
@@ -397,7 +444,6 @@ impl Fragment {
             source: None,
             sleep: 0.,
             clock: 0.,
-            clearance: Default::default(),
         }
     }
 
@@ -406,6 +452,20 @@ impl Fragment {
         world: &mut World,
         dt: f32,
         wind: &impl Fn(DVec3) -> Vec3,
+    ) -> Option<Impact> {
+        self.advance_sampled(world, dt, wind, &mut Clearance::default(), |c| {
+            let material = world.material(c);
+            material.is_blocking().then_some(material)
+        })
+    }
+
+    pub(crate) fn advance_sampled(
+        &mut self,
+        world: &World,
+        dt: f32,
+        wind: &impl Fn(DVec3) -> Vec3,
+        clearance: &mut Clearance,
+        sample: impl FnMut(Cell) -> Option<Material>,
     ) -> Option<Impact> {
         let relative = wind(self.pose.center) - self.velocity;
         self.velocity.y -= GRAVITY * dt;
@@ -440,7 +500,7 @@ impl Fragment {
             center: self.pose.center + self.velocity.as_dvec3() * f64::from(dt),
             orientation: (Quat::from_scaled_axis(self.angular * dt) * orientation).normalize(),
         };
-        let travel = if self.clearance.sky(
+        let travel = if clearance.sky(
             world,
             self.pose.center,
             target.center,
@@ -448,11 +508,8 @@ impl Fragment {
         ) {
             None
         } else {
-            sweep(
-                world,
-                self.pose,
-                target,
-                self.shape.probes.iter().map(|p| (0, *p)),
+            sweep_sampled(
+                self.pose, target, self.shape.probes.iter().map(|p| (0, *p)), sample,
             )
         };
         let Some(contact) = travel else {
@@ -479,17 +536,84 @@ impl Fragment {
     }
 }
 
+// Impact probes tend to revisit a small set of adjacent native cells. Direct
+// addressing avoids hash-table growth during a crash. The full key is checked
+// on every lookup, so aliasing only causes a fresh canonical query.
+#[derive(Default)]
+pub(crate) struct CollisionCells {
+    entries: Vec<Option<(Cell, u64, Material)>>,
+    generation: u64,
+}
+
+impl CollisionCells {
+    const SLOTS: usize = 4096;
+
+    fn index(cell: Cell) -> usize {
+        ((cell.x as usize).wrapping_mul(67) ^ (cell.y as usize).wrapping_mul(809)
+            ^ (cell.z as usize).wrapping_mul(3079)) & (Self::SLOTS - 1)
+    }
+
+    fn mark_excavated(&mut self, cell: Cell) {
+        if !self.entries.is_empty() {
+            self.entries[Self::index(cell)] = Some((cell, self.generation, Material::Air));
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        if self.generation == u64::MAX {
+            self.entries.fill(None);
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn blocking(&mut self, world: &World, cell: Cell) -> Option<Material> {
+        self.blocking_with(cell, |c| world.material(c))
+    }
+
+    pub(crate) fn blocking_with(
+        &mut self,
+        cell: Cell,
+        sample: impl FnOnce(Cell) -> Material,
+    ) -> Option<Material> {
+        if self.entries.is_empty() {
+            self.entries.resize(Self::SLOTS, None);
+        }
+        let slot = &mut self.entries[Self::index(cell)];
+        if let Some((position, generation, material)) = *slot {
+            if position == cell && generation == self.generation {
+                return material.is_blocking().then_some(material);
+            }
+        }
+        let material = sample(cell);
+        *slot = Some((cell, self.generation, material));
+        material.is_blocking().then_some(material)
+    }
+}
+
 #[derive(Default)]
 pub struct Scene {
     pub bodies: Vec<Fragment>,
     pub removed_cells: usize,
+    // Only interactive worlds hand these cuts to the structural-gravity worker.
+    pub support_cuts: Option<Vec<Cell>>,
     last_revision: Option<u64>,
-    falling: Vec<(DVec3, DVec3, f32)>,
+    clearance: Clearance,
+    collision_cells: CollisionCells,
+    falling: Vec<(usize, Pose, Pose, f32, usize)>,
 }
 
 impl Scene {
-    pub fn falling_fragments(&self) -> impl Iterator<Item = (DVec3, DVec3, f32)> + '_ {
-        self.falling.iter().copied()
+    pub fn interactive() -> Self {
+        Self { support_cuts: Some(Vec::new()), ..Default::default() }
+    }
+    pub fn falling_fragments(&self) -> impl Iterator<Item = crate::play_water::WaterSweep<'_>> {
+        self.falling.iter().map(|&(index, before, after, seconds, step)| {
+            let body = &self.bodies[index];
+            crate::play_water::WaterSweep {
+                before, after, seconds, step, mass: body.shape.mass,
+                radius: body.shape.size.length(), probes: &body.shape.probes,
+            }
+        })
     }
 
     pub fn report(&self) -> String {
@@ -519,7 +643,9 @@ impl Scene {
                 .iter()
                 .map(|p| p.distance(impact.contact.local))
                 .fold(0_f32, f32::max);
-            self.removed_cells += excavate(world, impact, span);
+            self.removed_cells += excavate(world, impact, span, |cell| {
+                if let Some(cuts) = &mut self.support_cuts { cuts.push(cell); }
+            });
         }
         self.bodies.append(&mut damage.fragments);
     }
@@ -532,6 +658,7 @@ impl Scene {
         wind: impl Fn(DVec3) -> Vec3,
     ) {
         self.falling.clear();
+        self.collision_cells.invalidate();
         if self.last_revision != Some(world.revision()) {
             self.last_revision = Some(world.revision());
             for body in &mut self.bodies {
@@ -541,16 +668,17 @@ impl Scene {
             }
         }
         let mut spawned = Vec::new();
-        for body in &mut self.bodies {
+        for (index, body) in self.bodies.iter_mut().enumerate() {
             if body.sleep >= 1.2 {
                 continue;
             }
-            let previous = body.pose.center;
+            let first = self.falling.len();
+            let mut step_index = 0;
             body.clock += dt;
             let remote = body.pose.center.distance_squared(eye) > 350. * 350.;
             let approach = body.pose.center + body.velocity.as_dvec3() / 30.;
             let clear = remote
-                && body.clearance.sky(
+                && self.clearance.sky(
                     world,
                     body.pose.center,
                     approach,
@@ -564,8 +692,16 @@ impl Scene {
                 let tick = step / substeps as f32;
                 for _ in 0..substeps {
                     let before = body.pose;
-                    if let Some(hit) = body.advance(world, tick, &wind) {
-                        self.removed_cells += excavate(world, hit, body.shape.size.max_element());
+                    let old_shape = Arc::as_ptr(&body.shape);
+                    let contact = body.advance_sampled(world, tick, &wind, &mut self.clearance, |cell| {
+                        self.collision_cells.blocking(world, cell)
+                    });
+                    if let Some(hit) = contact {
+                        self.removed_cells += excavate(world, hit, body.shape.size.max_element(),
+                            |cell| {
+                                self.collision_cells.mark_excavated(cell);
+                                if let Some(cuts) = &mut self.support_cuts { cuts.push(cell); }
+                            });
                         if hit.energy > 280. {
                             crate::aircraft_damage::fracture_fragment(body, hit, &mut spawned);
                         }
@@ -586,15 +722,22 @@ impl Scene {
                     } else if body.velocity.length() > 0.75 {
                         body.sleep = 0.;
                     }
+                    if old_shape != Arc::as_ptr(&body.shape) {
+                        // A fracture changes the mass center and the occupied
+                        // samples of this slot. Never connect different shapes.
+                        self.falling.truncate(first);
+                    } else if (before.center != body.pose.center || before.orientation != body.pose.orientation)
+                        && crate::play_water::near_eye(before.center, body.pose.center, body.shape.size.length(), eye)
+                    {
+                        self.falling.push((index, before, body.pose, tick, step_index));
+                    }
+                    step_index += 1;
                 }
                 if body.sleep >= 1.2 {
                     body.velocity = Vec3::ZERO;
                     body.angular = Vec3::ZERO;
                     break;
                 }
-            }
-            if body.pose.center.y < previous.y && eye.distance_squared(body.pose.center) < 144. {
-                self.falling.push((previous, body.pose.center, body.shape.mass));
             }
         }
         self.bodies.extend(spawned);

@@ -34,6 +34,8 @@ fn bounce_at(position:vec3<f32>,normal:vec3<f32>,visibility:f32)->vec3<f32> {
         light_chroma(outdoor_sun_color(naadf.sun.y),naadf.sky.y),naadf.sky.x,visibility);
 }
 fn shade_voxel(hit:vec3<f32>,h:VoxelHit,normal:vec3f,pigment:Pigment)->vec3<f32> {
+    let local=torch_irradiance(hit-naadf.eye.xyz,h.normal);
+    let glow=torch_emission(hit-naadf.eye.xyz,pigment.material);
     let sky=naadf_terrain_irradiance(hit);
     var visibility=sky.x;
     if !ROLLING_NATIVE_LIGHT && naadf.sun.w>0.5 && dot(normal,naadf.sun.xyz)>0. {
@@ -56,14 +58,14 @@ fn shade_voxel(hit:vec3<f32>,h:VoxelHit,normal:vec3f,pigment:Pigment)->vec3<f32>
             if trace_voxels(origin,vec3f(0.,1.,0.),0.,true).found {
                 let shade=native_outdoor_light(h.normal,naadf.sun.xyz,naadf.sky.x,
                     visibility*(1.-.93*burial),sky.y,naadf.sky.yz)*(1.-.65*burial);
-                return pigment.rgb*shade;
+                return pigment.rgb*(shade+local)+glow;
             }
         }
     }
     let shade=light(normal,visibility);
     let ambient=light(normal,0.);
     if naadf.sun.w<0.5 || ground_light.origin_strength.z<=0. {
-        return pigment.rgb*(shade+ambient*(sky.y-1.));
+        return pigment.rgb*(shade+ambient*(sky.y-1.)+local)+glow;
     }
     let contact=voxel_contact(hit,h.normal);
     // Contact occlusion affects indirect light; the direct sun uses visibility.
@@ -73,7 +75,7 @@ fn shade_voxel(hit:vec3<f32>,h:VoxelHit,normal:vec3f,pigment:Pigment)->vec3<f32>
         indirect+=leaf_transmitted_light(normalize(hit-naadf.eye.xyz),normal,naadf.sun.xyz,
             sunlight,leaf,visibility,sky.y);
     }
-    return pigment.rgb*(shade-ambient+indirect*contact);
+    return pigment.rgb*(shade-ambient+indirect*contact+local)+glow;
 }
 
 // Exact occupancy lookup in the published native snapshot. Skip proofs encode

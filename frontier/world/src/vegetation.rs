@@ -14,7 +14,7 @@ use std::{
 
 // Eroded living habitats include seed-grown trees and succession layers.
 // Lower cohort numbers keep their previous recipes for other terrain sources.
-pub const VEGETATION_SOURCE_VERSION: u32 = 10;
+pub const VEGETATION_SOURCE_VERSION: u32 = 12;
 
 /// Coarse terrain uses decorative ground plants outside the native lattice.
 pub fn uses_decorative_ground_cover() -> bool {
@@ -1595,7 +1595,7 @@ impl World {
     }
     pub fn vegetation_voxel(&self, c: Cell) -> Option<PlantVoxel> {
         if self.module_flora_enabled() {
-            return crate::module_flora::voxel(self.fbm_terrain()?, c, false);
+            return self.standing_module_voxel(c, false);
         }
         for species in [Species::Rowan, Species::Grass, Species::Edelweiss] {
             if let Some(v) = self.vegetation_species_voxel(c, species) {
@@ -1633,6 +1633,7 @@ impl World {
                     {
                         continue;
                     }
+                    if self.legacy_plant_mask(r).is_some_and(|mask| mask.removes(local)) { continue; }
                     if let Some(mut voxel) = model_for(r).voxel(local) {
                         voxel.cell = c;
                         return Some(voxel);
@@ -1652,8 +1653,7 @@ impl World {
             return terrain;
         }
         if self.module_flora_enabled() {
-            return self.fbm_terrain()
-                .and_then(|terrain| crate::module_flora::voxel(terrain, c, true))
+            return self.standing_module_voxel(c, true)
                 .map_or(Material::Air, |v| v.material);
         }
         let Some(cache) = &self.vegetation else {
@@ -1672,7 +1672,7 @@ impl World {
                     {
                         continue;
                     }
-                    if wood_for(record).contains(local) {
+                    if !self.legacy_plant_mask(record).is_some_and(|mask| mask.removes(local)) && wood_for(record).contains(local) {
                         return Material::Wood;
                     }
                 }

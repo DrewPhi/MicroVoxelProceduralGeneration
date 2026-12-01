@@ -174,6 +174,129 @@ smaller-scale shape and lighting. Frontier uses its own implementations.
 [Real-time Terrain Enhancement with Controlled Procedural Patterns](https://doi.org/10.1111/cgf.14992) ·
 [Nubis Cloudscapes](https://www.guerrilla-games.com/read/nubis-authoring-real-time-volumetric-cloudscapes-with-the-decima-engine)
 
+### Eroded rivers and waterfall banks
+
+The drainage graph samples passes between neighboring valleys and traces each
+contributing catchment to its headwaters. Grade and minimum bed support are
+checked on the surveyed channel. Tributaries share a receiving head over the
+full overlap of their wetted footprints. Sharp turns retain level pools in
+their overlapping cross-sections. A waterfall lip needs sufficient drop, an
+aligned approach, and a supported downstream bed. The source keeps rock
+between nearby high and low branches and checks the shortened bend below
+a moved waterfall toe. The surface renderer, collision and swimming all
+use the resulting 6.25 cm native columns.
+
+| Survey | Result at default terrain scale |
+| --- | --- |
+| Centerline across 640 held-out regions | More than 4.1 million wet probes, no dry breaks in the tested channels, and no rise above one 6.25 cm voxel. Single-voxel steps were isolated. |
+| Native banks across 150 regions | None of 199,782 isolated transects changed head laterally by 1.5 m over 6 m more steeply than the downstream drop. |
+| Separate bank holdout across 192 regions | 270,030 transects and 7,764,663 wet probes. Apparent hillside flows in rivers occurred at real bends or falls. The remaining level cliff-edge sample was open ocean. |
+| Regression seeds | One post-fall shortcut produced a 3.31 m sideways drop and one overlapping confluence produced a 9.44 m step. The former strip is dry bedrock and the confluence has a common head in its overlap. |
+
+At 8,306 ordinary cross-sections drawn from 72 additional seed and region
+pairs, the median wetted width was 23.2 m. Median width increased from
+18.7 to 25.6, 37.6 and 56.9 m across four increasing runoff bands.
+The corresponding center depths were 2.2, 3.1, 4.7 and 6.8 m. Runoff here
+is the dimensionless rainfall accumulation used by the recipe. Across 573
+drainage edges with at least eight measured sections each, the median
+difference between the widest and narrowest section was 14.9 m. Of 3,172
+pronounced low-gradient bends, 3,163 had an inside bed at least two voxels
+higher than its counterpart on the outside. The median difference was 1.25 m.
+
+Channel slope, depth, incision and local rock exposure control the bed
+materials. At low-gradient bends, inner bars can carry stones and sand in
+the same square metre. The native top cell resolves each grain. Across
+27,103 submerged samples, stone accounted for 714 of 798 waterfall samples
+and 2,631 of 3,174 rapid samples. At 5,495 quiet lowland samples, 4,013 were
+soil, 1,296 sand and 186 stone. The dry shore also changes away from the
+water. Across the width survey, 80% of sampled dry land 2 m beyond the wet
+edge was classified as wetland, falling to 11% at 72 m. The median dry
+ground stood 0.50 m and 7.81 m above the adjacent channel at those distances.
+
+Closed lakes use the lowest sampled original shore to limit their level.
+Where a second valley cuts beneath a lake margin, the source retains the
+original mineral shoulder and leaves the feeder channel open. A 4 m grid
+audit covered 211 perennial lake centers across 512 seed and region pairs.
+Starting from any wet fragment in each lake footprint, a search could
+previously reach dry land lying at least 0.5 m below lake level and 12 m
+beyond the footprint in 42 cases. The corrected shore and sill eliminated
+all 42 sampled escapes. The rim limited the head at 20 of the 211 lakes,
+with a maximum reduction of 12.2 m. Across 5,064 profiles, the median
+ground-height change at the nominal shoreline was zero and p95 was +0.94 m.
+The graph still contains terminal lakes. The source
+does not model evaporation or seepage, and enclosed land below sea level
+can fill without a path to the ocean.
+
+Coarse drainage edges can still cut implausibly deep canyons through
+mountain divides. Of 65,421 sampled center positions in 150 displaced
+regions, the median cut was 30.4 m, p95 was 123.0 m and 2.4% exceeded 200 m.
+The worst witness was a 1,287.6 m cut in seed `7262710693768077230` at
+approximately `(-317788.65, 675342.35)` m. Fixing that class requires
+routing around an impassable divide or forming a closed basin. The native
+lattice can also round an oblique bank or fall over a few metres.
+
+A cold region covers 9.6 km per side at the default scale. Before the
+terminal-lake survey was added, an isolated 192-region comparison gave
+matching reach descriptors and sampled native columns after the CPU
+optimization. Median construction time fell from 41.94 to 26.96 ms and
+p95 from 81.65 to 57.52 ms on the Ryzen 5 7640U test machine. In a separate
+128-seed workload on the current source, the lake rim survey accounted for
+92,825 of 8,434,893 uncached land-height evaluations (1.1%). The shared
+lookup tables, resident surveys and four scratch buffers use about 1.71 MiB
+of payload at capacity.
+Temporary divide-search storage grows with the contributing catchment.
+[Source hydrology](world/src/seeded_world.rs) ·
+[Native water controls](world/src/native_lattice.rs)
+
+Some falls have a walkable rock alcove behind the water. In a 1,792 m rock
+site with room for a new formation, the source looks for a surveyed drop of
+at least 9 m with a grade of at least 85%. The face needs shallow enough
+water, rock cover uphill and an open mouth above the plunge pool. The
+existing sparse rock geometry cuts a native air interval under the riverbed
+and checks that the remaining rock has solid support. At seed 19, the eye
+at `1851.59375,149.09375,3651.34375` looks out through the fall toward
+`1858.904,146.694,3654.592`. A horizontal ray downstream reaches water
+2.28 m from the eye. The floor and roof are stone. Beside the eye, native
+column `29662,58428` contains air below a 43.75 cm layer of water.
+With flora enabled, the walking controller covered 33.30 m from the dry
+bank into this opening in 15.35 s. A second route at seed 40961 covered
+24.10 m in 11.00 s, ending at `3941.96861,64.37500,8528.65606` below
+a stone roof, facing water 4.57 m away. Both routes stayed on foot
+throughout and required no jump.
+[Natural rock geometry and fixture](world/src/rock_formation.rs)
+
+This revision uses canonical Eroded source version 21, native lattice source
+`0x10019` and detailed native source `0x1001a`. Derived caches regenerate
+for the revised water and bed geometry. Checkpoints tied to earlier Eroded
+source identities require the previous generator, since channel and bank
+voxels can have changed for a given seed.
+
+Run these regressions against the authored steep reaches and overlap
+cases.
+
+```sh
+cargo test --release --locked -p frontier-world --lib \
+  native_stream_banks_clear_the_old_plunge_shortcut_and_share_a_confluence_head
+cargo test --release --locked -p frontier-world --lib \
+  eroded_native_rivers_descend_without_dry_centers_or_sideways_shelves
+```
+
+### Tundra coloring at exposed stone boundaries
+
+Tundra vegetation and soil can be rusty red beside exposed gray bedrock.
+On the earlier shader, a hard choice of stone or turf made the tint end
+at the coarse control quadrants. Native shading now interpolates revealed
+bedrock across the same controls, with uneven edges driven by world-space
+grain. The pigment is sampled at the native voxel center. The source
+version, voxel IDs, height, and strength of the materials remain unchanged.
+
+The matched bank fixture uses seed `7721446100110999235`, eye
+`-403352,624.5,-370694`, and target `-403318,606.125,-370675`. At
+1024×576, every first-hit depth matched byte for byte. In paired 1080p
+moving-camera measurements on the Radeon 760M, GPU p95 was about 24 ms
+both before and after. The fixed Legacy player-height visual regression
+was byte-identical in color, depth, and coverage.
+
 ## Landscapes flight and walking preset
 
 From `frontier/`, launch the new recipe at a randomly selected seed.
@@ -434,11 +557,14 @@ Hydrology uses globally addressed 2.4 km drainage nodes, downhill local D8 routi
 
 This is **bounded local drainage**, not continent-wide watershed accumulation or hydraulic erosion. Rivers have a currently fixed width scale and schematic runoff, and some terminate in closed lakes. Terrain below sea level may form inland seas without proving ocean connectivity. Long-term discharge, realistic catchment size, channel width/depth tuning and erosion are future work. The geometry/materials now have a coherent place to add those improvements.
 
-## Canonical water and rendering
+## Original seeded-world water and rendering
 
 `TerrainColumn` stores separate exclusive ground and visible tops. Water occupies actual native cells between them; the seabed remains soil/sand/rock. CPU queries, near voxel extraction, the NAADF hierarchy, distant profiles and the offline oracle share this definition. Uniform water chunks use a direct uniform-node proof instead of assembling 4,096 identical cells.
 
-By default, water is opaque, static and nonblocking. Enable the experimental [live-water mode](LIVE_WATER.md) explicitly for local conserved flow and saved fluid state. Swimming, waves, refraction and a transparent underwater view remain unimplemented. Walk on land or fly over water; entering opaque water is not a finished gameplay experience. Generated water supplies an initial condition, not a perpetual source.
+The original seeded-world renderer uses opaque, static, nonblocking water.
+The current native Eroded path supports swimming, waves and refraction.
+The optional live-water mode adds conserved local fluid and saved state.
+[Water modes and controls](LIVE_WATER.md)
 
 Detailed appearance maps now retain separate ground and water run boundaries, including native side-face integrals across exposed bed, soil, rock and water. The seeded source can use the selected Map appearance path, with point/native/footprint filtering sharing the same canonical run definition. The older Hierarchy and Visibility experiments still fall back to the run-aware Baseline path for this source. Map filtering remains bounded quadrature; it does not certify water-area coverage or preserve every narrow waterway between probes. Distant selection now carries a separate river/lake display-spacing debt from conservative descriptor core supports and minimum endpoint widths. Resolvable features request geometry spacing at most half the local minimum radius; subpixel supports may remain coarse. This debt participates in both streaming selection and current-draw quality assessment, without replacing the vertical geometry certificate. Filtered water-area coverage and ocean shoreline preservation remain separate quality gates.
 

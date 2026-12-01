@@ -402,3 +402,123 @@ fn aba_old_worker_guard_cannot_remove_replacement_cancellation_token() {
     drop(new_worker);
     assert!(registry.lock().unwrap().is_empty());
 }
+
+#[test]
+fn seeded_legacy_stream_mesh_and_shadow_lods_keep_only_the_stump() {
+    use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+    let terrain = FbmTerrain::new(
+        19,
+        FbmParams {
+            recipe: FbmRecipe::Eroded,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_native_detail();
+    let mut world = World::from_fbm_terrain(terrain).with_vegetation();
+    let x = -95125;
+    let z = -124014;
+    let plant = world.vegetation_records_species([x, z], [x + 1, z + 1], Species::Rowan)[0];
+    let cuts: Vec<_> = vegetation::model_for(&plant)
+        .voxels
+        .iter()
+        .filter(|v| v.cell.y == 20 && v.material == Material::Wood)
+        .map(|v| plant.world_cell(v.cell))
+        .collect();
+    let mut stream = VegetationStream::new(world.clone(), VegetationConfig::default());
+    for felled in [false, true] {
+        if felled {
+            world.set_batch(cuts.iter().map(|&p| (p, Material::Air)));
+            assert!(world
+                .detach_unsupported_voxels(&cuts)
+                .iter()
+                .any(|b| b.voxels.len() > 90000));
+            stream.set_world(world.clone());
+        }
+        for lod in [1, 4, 16] {
+            let key = MeshKey {
+                species: 2,
+                seed: plant.seed,
+                variant: plant.variant,
+                tile: [0; 2],
+                lod,
+                edit_id: stream.edits.id(&plant),
+            };
+            assert_eq!(key.edit_id != 0, felled);
+            assert!(stream
+                .tx
+                .as_ref()
+                .unwrap()
+                .send(Job::Mesh(key, plant, world.clone(), stream.content_epoch))
+                .is_ok());
+            let (_, Done::Mesh(done, _, mesh)) = stream
+                .rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap()
+            else {
+                panic!("expected the requested canopy or stump mesh");
+            };
+            assert_eq!(done, key);
+            assert!(!mesh.indices.is_empty());
+            let top = mesh
+                .vertices
+                .iter()
+                .map(|v| v.position[1])
+                .fold(f32::NEG_INFINITY, f32::max);
+            if felled {
+                assert!(
+                    top <= 32. * voxel_size() as f32,
+                    "LOD {lod}: {top} metres above root"
+                );
+            } else {
+                assert!(top > 4., "intact LOD {lod} height {top}");
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_floor_mesh_stays_removed_after_rebuilding_the_original_soil() {
+    let terrain = frontier_world::FbmTerrain::new(
+        19,
+        frontier_world::FbmParams {
+            recipe: frontier_world::FbmRecipe::Eroded,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_native_detail();
+    let mut world = World::from_fbm_terrain(terrain).with_vegetation();
+    let x = -95166;
+    let z = -123933;
+    let plant = world.vegetation_records_species([x, z], [x + 1, z + 1], Species::Edelweiss)[0];
+    let tile = Cell {
+        x: x.div_euclid(128) * 128,
+        y: plant.root.y,
+        z: z.div_euclid(128) * 128,
+    };
+    let empty = BTreeSet::new();
+    let original = standing_ground_cells(&world, &[plant], tile, &empty, || false).unwrap();
+    assert_eq!(original.len(), 117);
+    let soil = Cell {
+        y: plant.root.y - 1,
+        ..plant.root
+    };
+    let material = world.material(soil);
+    assert!(material.is_blocking());
+    world.set(soil, Material::Water);
+    let bodies = world.detach_unsupported_voxels(&[soil]);
+    assert!(bodies.iter().any(|b| b.voxels.len() == 117));
+    world.set(soil, material);
+    assert!(world.detach_unsupported_voxels(&[soil]).is_empty());
+    assert!(world.legacy_plant_mask(&plant).is_some());
+    assert_ne!(
+        world.legacy_ground_mask_id([tile.x, tile.z], [tile.x + 128, tile.z + 128]),
+        0
+    );
+    assert!(
+        standing_ground_cells(&world, &[plant], tile, &empty, || false)
+            .unwrap()
+            .is_empty()
+    );
+}

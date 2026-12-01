@@ -1,0 +1,231 @@
+//! Resolve disconnected geometry and prepare its rigid bodies on one worker.
+//! The standing geometry remains visible until its replacement is ready.
+use crate::falling_body::FallingBody;
+use frontier_world::{Cell, World};
+use glam::{DVec3, Vec3};
+use std::{
+    sync::Arc,
+    thread::{self, JoinHandle},
+};
+
+struct Cut {
+    cells: Vec<Cell>,
+    impulse: Vec3,
+}
+
+struct Job {
+    source: World,
+    cuts: Arc<Vec<Cut>>,
+    handle: JoinHandle<Prepared>,
+}
+
+struct Prepared {
+    world: World,
+    bodies: Vec<FallingBody>,
+    #[cfg(test)]
+    times_ms: [f64; 2],
+}
+
+#[derive(Default)]
+pub(crate) struct ImpactSupport {
+    pending: Vec<Cut>,
+    worker: Option<Job>,
+    #[cfg(test)]
+    pub(crate) times_ms: [f64; 2],
+}
+
+impl ImpactSupport {
+    pub(crate) fn request(&mut self, world: &World, cells: Vec<Cell>, impulse: Vec3) {
+        if !cells.is_empty() {
+            self.pending.push(Cut { cells, impulse });
+            self.start(world);
+        }
+    }
+
+    fn start(&mut self, world: &World) {
+        if self.worker.is_some() || self.pending.is_empty() {
+            return;
+        }
+        let cuts = Arc::new(std::mem::take(&mut self.pending));
+        let task_cuts = cuts.clone();
+        let mut next = world.clone();
+        let spawn = thread::Builder::new()
+            .name("frontier-structural-support".into())
+            .spawn(move || {
+                let mut changed: Vec<_> = task_cuts
+                    .iter()
+                    .flat_map(|cut| cut.cells.iter().copied())
+                    .collect();
+                changed.sort_unstable();
+                changed.dedup();
+                #[cfg(test)]
+                let start = std::time::Instant::now();
+                let parts = next.detach_unsupported_voxels(&changed);
+                #[cfg(test)]
+                let split = std::time::Instant::now();
+                let bodies = parts
+                    .into_iter()
+                    .map(|part| {
+                        let impulse = if task_cuts.len() == 1 {
+                            task_cuts[0].impulse
+                        } else {
+                            let pivot = DVec3::from_array(part.pivot.center_m());
+                            task_cuts
+                                .iter()
+                                .flat_map(|cut| {
+                                    cut.cells.iter().map(move |cell| {
+                                        let distance = DVec3::from_array(cell.center_m())
+                                            .distance_squared(pivot);
+                                        (distance, cut.impulse)
+                                    })
+                                })
+                                .min_by(|a, b| a.0.total_cmp(&b.0))
+                                .map_or(Vec3::ZERO, |p| p.1)
+                        };
+                        FallingBody::new(part, impulse, next.seed())
+                    })
+                    .collect();
+                Prepared {
+                    world: next,
+                    bodies,
+                    #[cfg(test)]
+                    times_ms: [
+                        split.duration_since(start).as_secs_f64() * 1000.,
+                        split.elapsed().as_secs_f64() * 1000.,
+                    ],
+                }
+            });
+        match spawn {
+            Ok(handle) => {
+                self.worker = Some(Job {
+                    source: world.clone(),
+                    cuts,
+                    handle,
+                })
+            }
+            Err(_) => self.pending = Arc::into_inner(cuts).unwrap(),
+        }
+    }
+
+    pub(crate) fn poll(&mut self, world: &mut World, bodies: &mut Vec<FallingBody>) {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|job| job.handle.is_finished())
+        {
+            let job = self.worker.take().unwrap();
+            let retry = match job.handle.join() {
+                Ok(mut ready) => {
+                    #[cfg(test)]
+                    for (total, ms) in self.times_ms.iter_mut().zip(ready.times_ms) {
+                        *total += ms;
+                    }
+                    if ready.bodies.is_empty() {
+                        false
+                    } else if world.publish_support_result(&job.source, ready.world) {
+                        bodies.append(&mut ready.bodies);
+                        false
+                    } else {
+                        world.shares_terrain_source_lineage(&job.source)
+                    }
+                }
+                Err(_) => {
+                    eprintln!("Structural support worker interrupted. Rechecking affected cells.");
+                    world.shares_terrain_source_lineage(&job.source)
+                }
+            };
+            if retry {
+                let mut previous = Arc::into_inner(job.cuts).unwrap();
+                previous.append(&mut self.pending);
+                self.pending = previous;
+            }
+        }
+        self.start(world);
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        world: &mut World,
+        bodies: &mut Vec<FallingBody>,
+    ) -> crate::Result<()> {
+        // No new input arrives during checkpointing. Join the current snapshot,
+        // then run any stale or queued cuts against the latest one before save.
+        while self.worker.is_some() || !self.pending.is_empty() {
+            self.start(world);
+            let job = self
+                .worker
+                .take()
+                .ok_or("failed to start the checkpoint support worker")?;
+            let mut result = job
+                .handle
+                .join()
+                .map_err(|_| "checkpoint support worker interrupted")?;
+            if result.bodies.is_empty() {
+                continue;
+            }
+            if world.publish_support_result(&job.source, result.world) {
+                bodies.append(&mut result.bodies);
+            } else if world.shares_terrain_source_lineage(&job.source) {
+                let mut stale = Arc::into_inner(job.cuts).unwrap();
+                stale.append(&mut self.pending);
+                self.pending = stale;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> bool {
+        self.worker.is_some() || !self.pending.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frontier_world::Material;
+
+    #[test]
+    fn intervening_cut_retries_and_publishes_each_body_once() {
+        let mut world = World::new(7);
+        let cut = Cell {
+            x: 19,
+            y: 512,
+            z: -8,
+        };
+        let y = cut.y + 1;
+        let ground = world.column(cut.x, cut.z).ground_height_cells();
+        world.set_batch((ground - 1..=cut.y).map(|y| (Cell { y, ..cut }, Material::Stone)));
+        world.set_batch((0..6).map(|i| {
+            (
+                Cell {
+                    x: cut.x + i,
+                    y,
+                    ..cut
+                },
+                Material::Stone,
+            )
+        }));
+        world.set(cut, Material::Air);
+        let mut queue = ImpactSupport::default();
+        queue.request(&world, vec![cut], Vec3::X);
+        let intervening = Cell {
+            x: cut.x + 150,
+            y: ground - 1,
+            ..cut
+        };
+        world.set(intervening, Material::Air);
+        queue.request(&world, vec![cut, intervening], Vec3::ZERO);
+        let mut bodies = Vec::new();
+        let start = std::time::Instant::now();
+        while queue.active() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            queue.poll(&mut world, &mut bodies);
+            std::thread::yield_now();
+        }
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].grids.cells.iter().filter(|&&v| v != 0).count(), 6);
+        assert_eq!(world.material(Cell { y, ..cut }), Material::Air);
+        assert_eq!(world.material(intervening), Material::Air);
+    }
+}

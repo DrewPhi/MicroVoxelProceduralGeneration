@@ -24,6 +24,9 @@ pub use grid::{
 pub mod moving_water;
 pub mod native_lattice;
 pub mod module_flora;
+pub mod tree_felling;
+mod structural_support;
+mod terrain_edits;
 pub mod physical_fluid;
 pub mod procedural_water;
 pub mod rock_formation;
@@ -172,9 +175,10 @@ pub struct World {
     terrain: Option<FbmTerrain>,
     vegetation: Option<Arc<vegetation::TileCache>>,
     module_flora: bool,
+    tree_masks: Arc<tree_felling::TreeMasks>,
     topology_base: Option<i64>,
     rock_formations: Arc<[rock_formation::RockFormation]>,
-    edits: Arc<BTreeMap<Cell, Material>>,
+    edits: Arc<terrain_edits::TerrainEdits>,
     fluid: Arc<BTreeMap<Cell, bool>>,
     revision: u64,
     change_token: u64,
@@ -229,6 +233,40 @@ impl WorldColumn<'_> {
             })
         })
     }
+    /// First dry cell above a wet native terrain cell. A cave, a rock shelf
+    /// or a single dry fluid override can divide one column into several runs.
+    pub fn water_top(&self, wet: i64) -> Option<i64> {
+        if self.material(wet) != Material::Water { return None; }
+        if let Some(base) = self.terrain_column.filter(|_| {
+            self.world.topology_base.is_none() && self.world.rock_formations.is_empty()
+        }) {
+            let mut top = i64::MAX;
+            let mut boundary = |y: i64| {
+                if y > wet && y < top && self.material(y) != Material::Water { top = y; }
+            };
+            boundary(base.ground_top);
+            boundary(base.visible_top);
+            if let Some((range,_)) = self.natural_span.get_or_init(|| self.world.natural_span(self.x,self.z)) {
+                boundary(range.start);
+                boundary(range.end);
+            }
+            if !self.world.edits.is_empty() || !self.world.fluid.is_empty() {
+                for cell in self.world.edit_cells_in_columns(
+                    [self.x,self.z], [self.x.saturating_add(1),self.z.saturating_add(1)],
+                ) {
+                    boundary(cell.y);
+                    boundary(cell.y.saturating_add(1));
+                }
+            }
+            return (top != i64::MAX).then_some(top);
+        }
+        let mut y = wet;
+        loop {
+            y = y.checked_add(1)?;
+            if self.material(y) != Material::Water { return Some(y); }
+        }
+    }
+
     /// Terrain plus the module flora ground band. Woody models are queried separately.
     pub fn terrain_and_ground_cover(&self, y: i64) -> Material {
         let base = self.material_without_fluid(y);
@@ -238,7 +276,7 @@ impl WorldColumn<'_> {
         }
         self.terrain_column
             .zip(self.world.fbm_terrain())
-            .and_then(|(column, terrain)| module_flora::grass_material(c, terrain, column))
+            .and_then(|(column, terrain)| self.world.rooted_grass(c, terrain, column))
             .unwrap_or(base)
     }
 
@@ -288,6 +326,7 @@ impl World {
             terrain: None,
             vegetation: None,
             module_flora: false,
+            tree_masks: Arc::default(),
             topology_base: None,
             rock_formations: Arc::default(),
             edits: Arc::default(),
@@ -359,7 +398,8 @@ impl World {
     }
     /// Exact sorted unique override addresses inside half-open native bounds.
     /// The shared lineage index is disposable; candidates are checked against
-    /// this snapshot's canonical maps, and capacity exhaustion uses a full scan.
+    /// this snapshot's canonical maps. On index exhaustion the ordered maps
+    /// still exclude all addresses outside the requested coordinate interval.
     pub fn edit_cells_in_bounds(&self, min: Cell, max: Cell) -> Vec<Cell> {
         self.edit_cells_in_bounds_with_stats(min, max).0
     }
@@ -371,6 +411,7 @@ impl World {
         self.indexed_edit_cells(
             [min.x, min.y, min.z].map(i128::from),
             [max.x, max.y, max.z].map(i128::from),
+            true,
         )
     }
     /// Metre-column consumers need every height, including the i64::MAX cell.
@@ -379,17 +420,27 @@ impl World {
         self.indexed_edit_cells(
             [min[0] as i128, i64::MIN as i128, min[1] as i128],
             [max[0] as i128, i64::MAX as i128 + 1, max[1] as i128],
+            true,
         )
         .0
     }
-    fn indexed_edit_cells(&self, min: [i128; 3], max: [i128; 3]) -> (Vec<Cell>, EditQueryStats) {
+    fn indexed_edit_cells(&self, min: [i128; 3], max: [i128; 3], include_fluid: bool) -> (Vec<Cell>, EditQueryStats) {
         let (candidates, mut stats) = self.edit_index.lock().unwrap().query(min, max, |c| {
-            self.edits.contains_key(&c) || self.fluid.contains_key(&c)
+            self.edits.contains_key(&c) || (include_fluid && self.fluid.contains_key(&c))
         });
         let mut cells = if let Some(candidates) = candidates {
             candidates
         } else {
-            self.edit_cells()
+            let cell_at = |p: [i128; 3]| {
+                let [x, y, z] = p.map(|v| v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64);
+                Cell { x, y, z }
+            };
+            let first = cell_at(min);
+            let last = cell_at(max.map(|n| n - 1));
+            let fluid = include_fluid.then(|| self.fluid.range(first..=last));
+            self.edits.keys_between(first, last)
+                .chain(fluid.into_iter().flatten().map(|(cell, _)| cell))
+                .copied()
                 .filter(|c| {
                     stats.full_scan_cells += 1;
                     [c.x, c.y, c.z]
@@ -408,7 +459,14 @@ impl World {
     /// edit revision numbers happen to match. Vegetation toggles/replacements
     /// are source changes; material edits preserve these identities.
     pub fn shares_source_lineage(&self, other: &Self) -> bool {
+        self.shares_terrain_source_lineage(other)
+            && (!self.vegetation_enabled() || Arc::ptr_eq(&self.tree_masks, &other.tree_masks))
+    }
+
+    /// Terrain and ground-cover caches exclude the independently owned woody models.
+    pub fn shares_terrain_source_lineage(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.counter, &other.counter)
+            && self.module_flora == other.module_flora
             && self.topology_base == other.topology_base
             && (Arc::ptr_eq(&self.rock_formations, &other.rock_formations)
                 || (self.rock_formations.is_empty() && other.rock_formations.is_empty()))
@@ -418,6 +476,11 @@ impl World {
                 _ => false,
             }
     }
+    /// Equal when both snapshots own precisely the same solid edit map.
+    pub fn shares_terrain_edits(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.edits, &other.edits)
+    }
+
     /// Stored terrain or fluid overrides that differ between two snapshots.
     /// The bounded journal handles recent changes, including reverts. An
     /// evicted journal entry falls back to the complete override maps.
@@ -425,25 +488,30 @@ impl World {
         if Arc::ptr_eq(&self.edits, &other.edits) && Arc::ptr_eq(&self.fluid, &other.fluid) {
             return Vec::new();
         }
-        let candidates = if self.shares_source_lineage(other) {
-            self.changes
-                .lock()
-                .unwrap()
-                .candidates(self.change_token, other.change_token)
-        } else {
-            None
-        };
-        candidates
-            .unwrap_or_else(|| {
-                self.edit_cells()
-                    .chain(other.edit_cells())
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect()
-            })
-            .into_iter()
-            .filter(|c| self.edits.get(c) != other.edits.get(c) || self.fluid.get(c) != other.fluid.get(c))
-            .collect()
+        self.override_differences(other, true)
+    }
+
+    pub fn changed_terrain_overrides(&self, other: &Self) -> Vec<Cell> {
+        if self.shares_terrain_edits(other) {
+            return Vec::new();
+        }
+        self.override_differences(other, false)
+    }
+
+    fn override_differences(&self, other: &Self, include_fluid: bool) -> Vec<Cell> {
+        let recent = self.shares_terrain_source_lineage(other).then(|| {
+            self.changes.lock().unwrap().candidates(self.change_token, other.change_token)
+        }).flatten();
+        let mut cells = recent.unwrap_or_else(|| {
+            let mut candidates: Vec<_> = self.edits.keys().chain(other.edits.keys()).copied().collect();
+            if include_fluid { candidates.extend(self.fluid.keys().chain(other.fluid.keys()).copied()); }
+            candidates.sort_unstable();
+            candidates.dedup();
+            candidates
+        });
+        cells.retain(|c| self.edits.get(c) != other.edits.get(c)
+            || (include_fluid && self.fluid.get(c) != other.fluid.get(c)));
+        cells
     }
 
     /// Exact composed material difference for stored overrides.
@@ -465,8 +533,15 @@ impl World {
     }
 
     /// Terrain edits only, for an atomic terrain/fluid save transaction.
-    pub fn terrain_edits(&self) -> impl Iterator<Item = (Cell, Material)> + '_ {
+    pub fn terrain_edits(&self) -> impl ExactSizeIterator<Item = (Cell, Material)> + '_ {
         self.edits.iter().map(|(&c, &m)| (c, m))
+    }
+
+    /// Globally sorted, nonempty leaves of at most 512 consecutive overrides.
+    /// Retain a previous world snapshot to compare slice addresses and lengths:
+    /// unchanged leaves share storage, while mutations of a shared leaf copy it.
+    pub fn terrain_edit_leaves(&self) -> impl ExactSizeIterator<Item = &[(Cell, Material)]> + '_ {
+        self.edits.leaves()
     }
     /// Physical terrain/vegetation before live water composition. Air edits open
     /// a cell to fluid; solid edits always take precedence over fluid occupancy.
@@ -480,6 +555,25 @@ impl World {
             }
         })
     }
+    /// Point occupancy used by optics and immersion. Plants can displace
+    /// live water, so only an explicit wet fluid override needs a flora query.
+    pub fn contains_water(&self, c: Cell) -> bool {
+        match self.fluid.get(&c) {
+            Some(false) => return false,
+            Some(true) => return matches!(self.material_without_fluid(c), Material::Air | Material::Water),
+            None => {}
+        }
+        if let Some(&material) = self.edits.get(&c) {
+            return material == Material::Water;
+        }
+        let Some(terrain) = self.terrain.as_ref().filter(|t| t.params().recipe.has_static_water()) else {
+            return false;
+        };
+        let column = terrain.column_cells(c.x, c.z);
+        column.material(c.y) == Material::Water
+            && self.source_with_column(c, column.visible_top, Some(column)) == Material::Water
+    }
+
     fn compose_fluid(&self, c: Cell, base: Material) -> Material {
         if base != Material::Air && base != Material::Water {
             return base;
@@ -635,12 +729,42 @@ impl World {
     /// Apply last-write-wins terrain edits atomically in one world revision.
     /// Entries whose final material already matches the snapshot are omitted.
     pub fn set_batch(&mut self, values: impl IntoIterator<Item = (Cell, Material)>) {
-        let updates: Vec<_> = values
-            .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into_iter()
-            .filter(|&(c, m)| self.material(c) != m)
-            .collect();
+        let mut entries: Vec<_> = values.into_iter().collect();
+        if let [(c, m)] = entries.as_slice() {
+            if self.material(*c) != *m {
+                self.apply_terrain_overrides(entries);
+            }
+            return;
+        }
+        // Stable sorting retains the last requested material at each address.
+        // A fracture or excavation usually touches many heights in one column.
+        entries.sort_by_key(|(c, _)| (c.x, c.z, c.y));
+        let mut updates = Vec::new();
+        for group in entries.chunk_by(|(a, _), (b, _)| (a.x, a.z) == (b.x, b.z)) {
+            let first = group[0].0;
+            let mut column = None;
+            for writes in group.chunk_by(|(a, _), (b, _)| a.y == b.y) {
+                let &(c, m) = writes.last().unwrap();
+                let current = if let Some(&edited) = self.edits.get(&c) {
+                    self.compose_fluid(c, edited)
+                } else {
+                    column.get_or_insert_with(|| self.column(first.x, first.z)).canonical_material(c.y)
+                };
+                if current != m { updates.push((c, m)); }
+            }
+        }
+        self.apply_terrain_overrides(updates);
+    }
+
+    /// Replay the stored ownership of a checkpoint. A placed block may look
+    /// identical to a generated one while remaining independently owned.
+    pub fn replay_terrain_edits(&mut self, values: impl IntoIterator<Item = (Cell, Material)>) {
+        let mut updates: Vec<_> = values.into_iter().collect();
+        terrain_edits::TerrainEdits::sort_updates(&mut updates);
+        updates.retain(|(c, m)| self.edits.get(c) != Some(m));
+        self.apply_terrain_overrides(updates);
+    }
+    fn apply_terrain_overrides(&mut self, updates: Vec<(Cell, Material)>) {
         if updates.is_empty() {
             return;
         }
@@ -741,10 +865,10 @@ impl World {
                 }
             }
             let dx = c.x + 48;
-            let dy = c.y - (base - 32);
+            let dy = c.y.saturating_sub(base - 32);
             if (-80..80).contains(&c.z)
                 && dx.abs() <= 24
-                && dy.abs() <= 24
+                && dy.unsigned_abs() <= 24
                 && dx * dx + dy * dy < 24 * 24
             {
                 return Material::Air;
@@ -794,7 +918,7 @@ impl World {
         let dy = c.y as i128 - 48;
         if (-192..256).contains(&c.z)
             && dx.abs() <= 24
-            && dy.abs() <= 24
+            && dy.unsigned_abs() <= 24
             && dx * dx + dy * dy < 24 * 24
         {
             return Material::Air;
@@ -872,6 +996,21 @@ fn raycast_matching(
     max_distance: f64,
     accepts: impl Fn(Material) -> bool,
 ) -> Option<RayHit> {
+    raycast_cells(origin, direction, max_distance, |cell| {
+        let material = world.material(cell);
+        accepts(material).then_some(material)
+    })
+}
+
+/// Native DDA with a caller-provided occupancy lookup. Repeated sweeps can
+/// memoize cells from the same world revision while sharing the exact tie,
+/// boundary, and distance rules used by picking.
+pub fn raycast_cells(
+    origin: [f64; 3],
+    direction: [f64; 3],
+    max_distance: f64,
+    mut sample: impl FnMut(Cell) -> Option<Material>,
+) -> Option<RayHit> {
     if !max_distance.is_finite() || max_distance < 0.0 || !direction.iter().all(|x| x.is_finite()) {
         return None;
     }
@@ -917,8 +1056,7 @@ fn raycast_matching(
             y: c[1],
             z: c[2],
         };
-        let material = world.material(cell);
-        if accepts(material) {
+        if let Some(material) = sample(cell) {
             return Some(RayHit {
                 cell,
                 material,
@@ -948,6 +1086,35 @@ fn raycast_matching(
 #[cfg(test)]
 mod live_water_overlay_tests {
     use super::*;
+    #[test]
+    fn immersion_matches_composed_occupancy_on_banks_and_live_edits() {
+        let params = FbmParams { recipe: FbmRecipe::Eroded, ..Default::default() };
+        let mut world = World::fbm(19, params).unwrap();
+        let mut wet = 0;
+        let mut dry = 0;
+        for x in (1820..1900).step_by(2) {
+            for z in (3600..3700).step_by(2) {
+                let c = Cell::from_meters([x as f64, 0., z as f64]);
+                let col = world.column(c.x, c.z);
+                for y in [col.ground_height_cells()-1, col.ground_height_cells(), col.height_cells()-1, col.height_cells()] {
+                    let cell = Cell { y, ..c };
+                    let expected = world.material(cell) == Material::Water;
+                    assert_eq!(world.contains_water(cell), expected);
+                    if expected { wet += 1; } else { dry += 1; }
+                }
+            }
+        }
+        assert!(wet > 0 && dry > 0);
+        let cell = Cell::from_meters([1840., 400., 3660.]);
+        for material in [Material::Water, Material::Wood, Material::Air] {
+            world.set(cell, material);
+            for flag in [true, false] {
+                world.set_fluid_occupancy([(cell, flag)]);
+                assert_eq!(world.contains_water(cell), world.material(cell) == Material::Water);
+            }
+        }
+    }
+
     #[test]
     fn static_snapshot_retains_edits_without_mutating_live_water() {
         let mut world = World::fbm(7, Default::default()).unwrap();

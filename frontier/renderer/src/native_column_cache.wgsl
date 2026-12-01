@@ -16,7 +16,10 @@ fn local_build(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation
     // Aligned toroidal slots retain every block inside the previous window.
     let block=local_origin()+vec2i(group.xy)*8;
     let previous=lattice_view.eye_cell.zw;
-    if all(block>=previous) && all(block<previous+LOCAL_SIDE) {return;}
+    let dirty_tile=block>>vec2u(7);
+    let changed=lattice_view.dirty_local;
+    let dirty=all(dirty_tile>=changed.xy) && all(dirty_tile<changed.zw);
+    if !dirty && all(block>=previous) && all(block<previous+LOCAL_SIDE) {return;}
     if lane==0u {atomicStore(&local_roof,-2147483647);}
     workgroupBarrier();
     let cell=vec2i(id.xy);
@@ -209,7 +212,7 @@ fn local_interval_edge(n: u32) -> f32 {
 fn local_group_prefix(group: vec2u, lane: u32) -> f32 {
     let size = vec2f(view.size.xy);
     let shape = vec2u(LATTICE_DETAIL_TILE_X, LATTICE_GROUP_THREADS / LATTICE_DETAIL_TILE_X);
-    let lo = vec2f(group * shape);
+    let lo = vec2f(group * shape + lattice_view.visibility_rect.xy);
     let hi = min(lo + vec2f(shape), size);
     let center = lattice_screen_corner((lo + hi) * .5);
     let spread = abs(view.right.xyz) * ((hi.x - lo.x) / size.x)
@@ -227,19 +230,43 @@ fn local_group_prefix(group: vec2u, lane: u32) -> f32 {
 }
 
 @compute @workgroup_size(LATTICE_DETAIL_TILE_X,LATTICE_GROUP_THREADS/LATTICE_DETAIL_TILE_X)
-fn local_visibility(@builtin(global_invocation_id) id:vec3u, @builtin(workgroup_id) group:vec3u,
+fn local_visibility(@builtin(global_invocation_id) invocation:vec3u, @builtin(workgroup_id) group:vec3u,
                     @builtin(local_invocation_index) lane:u32) {
     var near_prefix = NEAR;
     if LOCAL_HIERARCHY && !LATTICE_AIRFRAME {
         near_prefix = max(near_prefix, local_group_prefix(group.xy, lane));
     }
-    if any(id.xy>=view.size.xy) {return;}
+    let id=vec3u(invocation.xy + lattice_view.visibility_rect.xy, invocation.z);
+    if any(id.xy>=lattice_view.visibility_rect.zw) {return;}
     let ray=screen_ray(id.xy);
     let scale=length(ray);
     var start=near_prefix;
     if LATTICE_BEAMS && all(view.size.xy<=vec2u(LATTICE_BEAM_MAX_EXTENT)) {start=max(start,lattice_prefix(id.xy));}
     let dir=ray/scale;
     let limit=lattice_trace_limit(id.xy,scale);
+    if !LATTICE_AIRFRAME && lattice_view.visibility_water_min.w>.5 {
+        let low=lattice_view.visibility_water_min.xyz;
+        let high=lattice_view.visibility_water_max.xyz;
+        let parallel=abs(dir)<vec3f(1e-10);
+        if any(select(vec3<bool>(false),parallel,low>vec3f(0.))) ||
+           any(select(vec3<bool>(false),parallel,high<vec3f(0.))) {return;}
+        let inverse=1./select(dir,vec3f(1.),parallel);
+        let a=low*inverse;
+        let b=high*inverse;
+        let entry_axis=select(min(a,b),vec3f(-INF),parallel);
+        let exit_axis=select(max(a,b),vec3f(INF),parallel);
+        let entry=max(max(entry_axis.x,entry_axis.y),entry_axis.z);
+        let exit=min(min(exit_axis.x,exit_axis.y),exit_axis.z);
+        if entry>exit || exit<NEAR*scale || entry>limit {return;}
+        let previous=bitcast<f32>(lattice_write_hits[id.y*view.size.x+id.x].x);
+        if previous>=0. && previous<entry {return;}
+        // The last exact first hit certifies the unchanged interval before
+        // the swept ripple bounds. Keep the regular solver for uncertain rays.
+        if previous>=0. || previous== -1. {
+            lattice_store_primary(id.xy,lattice_trace(dir,max(start*scale,entry-.004),limit,LATTICE_SPLIT),limit);
+            return;
+        }
+    }
     let hit=local_trace(dir,start*scale,limit);
     if hit.t>=0. {
         lattice_store_primary(id.xy,hit,limit);

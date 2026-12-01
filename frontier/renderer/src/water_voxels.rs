@@ -1,0 +1,952 @@
+//! Whole native units moving between the open boundaries of a supplied reach.
+//! Positions integrate in metres. Collision and rendered occupancy use the world grid.
+use crate::{
+    spillway::{Drop, FlowMap, Spillway, WaterRun},
+    voxel_waves::Surface,
+};
+use frontier_world::{raycast_cells, terrain::WaterfallReach, voxel_size, Cell, Material, World};
+use glam::DVec3;
+use std::{
+    collections::HashSet,
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
+
+const ACTIVE_RANGE: f64 = 68.;
+const RESURVEY_DISTANCE: f64 = 18.;
+const STEP: f64 = 1. / 90.;
+const PARCEL_LIFETIME: f64 = 5.;
+pub(super) const MAX_SOURCES: usize = 4;
+pub(super) const MAX_AIRBORNE: usize = 3072;
+const MAX_CACHE_CELLS: usize = 32768;
+
+#[derive(Default)]
+struct BedCells {
+    entries: Vec<Option<(Cell, Material)>>,
+}
+
+impl BedCells {
+    fn clear(&mut self) {
+        self.entries.fill(None);
+    }
+
+    fn material(&mut self, world: &World, cell: Cell) -> Material {
+        if self.entries.is_empty() {
+            self.entries.resize(MAX_CACHE_CELLS, None);
+        }
+        // Mix the signed coordinates before selecting a bounded slot.
+        // A collision replaces only that slot, so repeated swept contacts
+        // never flush the other exact cells from the reach.
+        let key = (cell.x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (cell.y as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+            ^ (cell.z as u64).wrapping_mul(0x1656_67b1_9e37_79f9);
+        let address = (key ^ (key >> 33) ^ (key >> 17)) as usize & (MAX_CACHE_CELLS - 1);
+        let entry = &mut self.entries[address];
+        if let Some((tag, material)) = *entry {
+            if tag == cell {
+                return material;
+            }
+        }
+        let material = world.material(cell);
+        *entry = Some((cell, material));
+        material
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Jet {
+    origin: DVec3,
+    velocity: DVec3,
+}
+
+struct Source {
+    key: Cell,
+    jets: Vec<Jet>,
+    phase: f64,
+    emitted: usize,
+    rate: f64,
+    spillway: Option<Spillway>,
+}
+
+struct Parcel {
+    position: DVec3,
+    velocity: DVec3,
+    age: f64,
+    owner: Option<Cell>,
+}
+
+#[derive(Default)]
+pub(crate) struct WaterVoxels {
+    survey: Option<DVec3>,
+    pending: Option<Receiver<(DVec3, u64, Vec<Source>)>>,
+    world: Option<World>,
+    time: f64,
+    sources: Vec<Source>,
+    airborne: Vec<Parcel>,
+    solids: BedCells,
+    render_cells: Vec<Cell>,
+    runs: Vec<WaterRun>,
+    flow_maps: [FlowMap; MAX_SOURCES],
+    flow_words: Vec<u32>,
+    flow_generation: u64,
+    drops: Vec<Drop>,
+    landing_clock: f32,
+    landing_anchor: Option<DVec3>,
+    landing_misses: u8,
+    unique: HashSet<Cell>,
+    supplied: u64,
+    returned: u64,
+}
+
+impl WaterVoxels {
+    pub(crate) fn cells(&self) -> &[Cell] {
+        &self.render_cells
+    }
+
+    pub(crate) fn counts(&self) -> [u64; 3] {
+        [self.supplied, self.airborne.len() as u64, self.returned]
+    }
+
+    pub(crate) fn runs(&self) -> &[WaterRun] {
+        &self.runs
+    }
+
+    pub(super) fn flow_columns(&self) -> (u64, [FlowMap; MAX_SOURCES], &[u32]) {
+        (self.flow_generation, self.flow_maps, &self.flow_words)
+    }
+
+    pub(super) fn contains(&self, cell: Cell) -> bool {
+        self.sources.iter().filter_map(|s| s.spillway.as_ref()).any(|s| s.contains(cell))
+    }
+
+    pub(super) fn surface_at(&self, point: DVec3, feet: f64) -> Option<f64> {
+        let foot = Cell::from_meters([point.x, feet + 0.5 * voxel_size(), point.z]);
+        self.sources.iter().filter_map(|s| s.spillway.as_ref())
+            .filter_map(|s| s.surface_at(foot)).max().map(|h| h as f64 * voxel_size())
+    }
+
+    pub(crate) fn spillway_counts(&self) -> [u64; 8] {
+        let mut values = [0; 8];
+        for s in self
+            .sources
+            .iter()
+            .filter_map(|source| source.spillway.as_ref())
+        {
+            let [supplied, upper, pool, outflow] = s.balance();
+            for (all, count) in values.iter_mut().zip([
+                supplied,
+                upper,
+                s.film,
+                pool,
+                outflow,
+                s.received,
+                s.backwater,
+                s.pool_imported,
+            ]) {
+                *all += count;
+            }
+        }
+        values
+    }
+
+    pub(crate) fn apply_landings(
+        &mut self,
+        world: &World,
+        motion: &mut Surface,
+        eye: DVec3,
+        dt: f32,
+    ) {
+        self.landing_clock += dt;
+        if self.landing_clock < 0.10 {
+            return;
+        }
+        self.landing_clock %= 0.10;
+        let mut hits = Vec::new();
+        for spillway in self.sources.iter_mut().filter_map(|s| s.spillway.as_mut()) {
+            hits.extend(
+                std::mem::take(&mut spillway.landings)
+                    .into_values()
+                    .filter_map(|hit| {
+                        let col = world.column(hit.wet.x, hit.wet.z);
+                        let head = col.terrain_column()?.visible_top;
+                        if col.material(head - 1) != Material::Water {
+                            return None;
+                        }
+                        let point = DVec3::from_array(hit.wet.center_m())
+                            .with_y(head as f64 * voxel_size());
+                        (point.distance_squared(eye) < 28. * 28.).then_some((
+                            hit.impulse,
+                            hit.units,
+                            point,
+                        ))
+                    }),
+            );
+        }
+        hits.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        // Keep one resident exact wave patch. Feed the local impacts that
+        // fall inside it, and refocus only when the active outlet moves.
+        let Some(&(strongest, _, leading)) = hits.first() else {
+            self.landing_misses = self.landing_misses.saturating_add(1);
+            return;
+        };
+        let near = |a: DVec3, b: DVec3| {
+            (a.y - b.y).abs() < 0.30 && a.with_y(0.).distance_squared(b.with_y(0.)) < 3.2_f64.powi(2)
+        };
+        let in_anchor = self.landing_anchor.is_some_and(|anchor| {
+            hits.iter().any(|hit| near(anchor, hit.2) && hit.0 >= strongest * 0.12)
+        });
+        if in_anchor {
+            self.landing_misses = 0;
+        } else {
+            self.landing_misses = self.landing_misses.saturating_add(1);
+            if self.landing_anchor.is_none() || self.landing_misses >= 4 {
+                self.landing_anchor = Some(leading);
+                self.landing_misses = 0;
+            } else {
+                return;
+            }
+        }
+        let anchor = self.landing_anchor.unwrap();
+        hits.retain(|hit| near(anchor, hit.2));
+        if !motion.fits_waterfall_contact(anchor) {
+            // Keep an asynchronous request aimed at the same surveyed cells
+            // while forces fluctuate at different points of the pool.
+            let impulse = hits.iter().map(|hit| hit.0).sum::<f64>();
+            motion.waterfall_contact(world, anchor, (impulse as f32 * 0.0035).clamp(0.025, 1.10), 0.48);
+            return;
+        }
+        hits.retain(|hit| motion.fits_waterfall_contact(hit.2));
+        for (impulse, units, point) in hits.into_iter().take(4) {
+            let strength = (impulse as f32 * 0.0035).clamp(0.025, 1.10);
+            let radius = (0.18 + 0.025 * (units as f64).sqrt()).min(0.58);
+            motion.waterfall_contact(world, point, strength, radius);
+        }
+    }
+
+    pub(crate) fn advance(&mut self, world: &World, eye: DVec3, dt: f32, surface: &Surface) {
+        self.advance_with_columns(world, eye, dt, surface, false);
+    }
+
+    pub(crate) fn advance_with_columns(&mut self, world: &World, eye: DVec3, dt: f32, surface: &Surface, native: bool) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| {
+            std::env::var_os("FRONTIER_WATER_VOXELS").is_none_or(|value| value != "0")
+        }) {
+            return;
+        }
+
+        if self
+            .world
+            .as_ref()
+            .is_none_or(|old| !world.shares_terrain_source_lineage(old))
+        {
+            *self = Self {
+                world: Some(world.clone()),
+                ..Self::default()
+            };
+        }
+        let changed = self
+            .world
+            .as_ref()
+            .is_some_and(|old| old.revision() != world.revision());
+        if changed {
+            if self
+                .world
+                .as_ref()
+                .is_some_and(|old| !world.shares_terrain_edits(old))
+            {
+                self.survey = None;
+            }
+            self.solids.clear();
+            self.world = Some(world.clone());
+        }
+        self.survey(world, eye);
+        if self.sources.is_empty() && self.airborne.is_empty() {
+            self.render_cells.clear();
+            self.runs.clear();
+            self.flow_words.clear();
+            self.flow_maps = Default::default();
+            return;
+        }
+        self.time += f64::from(dt).clamp(0., 0.10);
+        let surface = surface.frame().map(|_| surface);
+        while self.time >= STEP {
+            self.time -= STEP;
+            self.step(world, eye, surface);
+        }
+
+        self.render_cells.clear();
+        self.runs.clear();
+        self.flow_words.clear();
+        self.flow_maps = Default::default();
+        self.flow_generation = self.flow_generation.wrapping_add(1);
+        let mut slot = 0;
+        for s in self.sources.iter().filter_map(|source| source.spillway.as_ref()) {
+            if let Some(map) = native.then(|| s.publish_columns(&mut self.flow_words)).flatten() {
+                self.flow_maps[slot] = map;
+                slot += 1;
+            } else {
+                s.runs(&mut self.runs);
+            }
+        }
+        for parcel in &self.airborne {
+            let cell = Cell::from_meters(parcel.position.to_array());
+            if sample(&mut self.solids, world, cell, surface) == Material::Air {
+                self.render_cells.push(cell);
+            }
+        }
+        debug_assert_eq!(self.supplied, self.returned + self.airborne.len() as u64);
+    }
+
+    fn survey(&mut self, world: &World, eye: DVec3) {
+        if let Some(pending) = &self.pending {
+            match pending.try_recv() {
+                Ok((origin, revision, sources)) => {
+                    self.pending = None;
+                    if origin.distance_squared(eye) < 3. * RESURVEY_DISTANCE.powi(2)
+                        && revision == world.revision()
+                    {
+                        self.survey = Some(origin);
+                        let mut previous = std::mem::take(&mut self.sources);
+                        self.sources = sources;
+                        for source in &mut self.sources {
+                            if let Some(old) = previous.iter().position(|old| old.key == source.key)
+                            {
+                                let old = previous.swap_remove(old);
+                                source.phase = old.phase;
+                                source.emitted = old.emitted;
+                                if let (Some(spillway), Some(old)) =
+                                    (&mut source.spillway, old.spillway)
+                                {
+                                    spillway.preserve_water(old);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.pending = None,
+            }
+        }
+        if self
+            .survey
+            .is_some_and(|p| p.distance_squared(eye) <= RESURVEY_DISTANCE.powi(2))
+        {
+            return;
+        }
+        // The worker may cross into a new drainage region. Generation and
+        // native shoreline sampling stay off the frame thread.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let source = world.clone();
+        if std::thread::Builder::new()
+            .name("waterfall sources".into())
+            .spawn(move || {
+                let sources = discover(&source, eye);
+                let _ = tx.send((eye, source.revision(), sources));
+            })
+            .is_ok()
+        {
+            self.pending = Some(rx);
+        }
+    }
+
+    fn step(&mut self, world: &World, eye: DVec3, surface: Option<&Surface>) {
+        let physical = world
+            .fbm_terrain()
+            .is_some_and(|terrain| terrain.physical_waterfalls());
+        self.unique.clear();
+        self.unique.extend(
+            self.airborne
+                .iter()
+                .map(|parcel| Cell::from_meters(parcel.position.to_array())),
+        );
+
+        let supply_scale = if physical {
+            let demand: f64 = self.sources.iter().map(|source| source.rate).sum();
+            // Distribute steady inflow across the active reaches. Filling
+            // the pool of slots in a burst would starve the head of the fall
+            // until the first cohort of voxels reaches the outlet.
+            ((MAX_AIRBORNE - 96) as f64 / (PARCEL_LIFETIME * demand)).min(1.)
+        } else {
+            1.
+        };
+        for source in &mut self.sources {
+            if let Some(spillway) = &mut source.spillway {
+                self.drops.clear();
+                spillway.step(
+                    STEP as f32,
+                    MAX_AIRBORNE.saturating_sub(self.airborne.len()),
+                    &mut self.drops,
+                );
+                for drop in &self.drops {
+                    for offset in 0..drop.units {
+                        let cell = Cell {
+                            y: drop.cell.y + i64::from(offset),
+                            ..drop.cell
+                        };
+                        if !self.unique.insert(cell) {
+                            spillway.return_upstream();
+                            continue;
+                        }
+                        self.airborne.push(Parcel {
+                            position: DVec3::from_array(cell.center_m()),
+                            velocity: drop.velocity,
+                            age: 0.,
+                            owner: Some(source.key),
+                        });
+                        self.supplied += 1;
+                    }
+                }
+                continue;
+            }
+            source.phase += STEP * source.rate * supply_scale;
+            let count = source.phase.floor() as usize;
+            source.phase -= count as f64;
+            for _ in 0..count {
+                if self.airborne.len() == MAX_AIRBORNE {
+                    break;
+                }
+                let jet = source.jets[source.emitted % source.jets.len()];
+                source.emitted = source.emitted.wrapping_add(1);
+                let mut position = jet.origin;
+                let mut velocity = jet.velocity;
+                if physical {
+                    let n = (source.emitted as u32).wrapping_mul(0x9e3779b9);
+                    let jitter = |shift| f64::from((n >> shift) & 255u32) / 255. - 0.5;
+                    position += DVec3::new(jitter(8), 0., jitter(16)) * (0.8 * voxel_size());
+                    velocity = velocity * (1. + 0.25 * jitter(0))
+                        + DVec3::new(jitter(24), jitter(16), jitter(8)) * 0.75;
+                }
+                let c = Cell::from_meters(position.to_array());
+                let bed = Cell { y: c.y - 1, ..c };
+                if jet.origin.distance_squared(eye) > ACTIVE_RANGE.powi(2)
+                    || sample(&mut self.solids, world, c, surface) != Material::Air
+                    || sample(&mut self.solids, world, bed, surface) != Material::Water
+                    || !self.unique.insert(c)
+                {
+                    continue;
+                }
+                self.airborne.push(Parcel {
+                    position,
+                    velocity,
+                    age: 0.,
+                    owner: None,
+                });
+                self.supplied += 1;
+            }
+        }
+
+        let acceleration = DVec3::NEG_Y * 9.80665;
+        let mut i = 0;
+        while i < self.airborne.len() {
+            let p = &self.airborne[i];
+            let position = p.position;
+            let owner = p.owner;
+            let from_cell = Cell::from_meters(position.to_array());
+            let increment = p.velocity * STEP + acceleration * (0.5 * STEP * STEP);
+            // Once outside the active reach, transfer to its downstream boundary.
+            let outside = position.distance_squared(eye) > (ACTIVE_RANGE + 24.).powi(2)
+                || p.age > PARCEL_LIFETIME;
+            let hit = if outside {
+                None
+            } else {
+                raycast_cells(
+                    position.to_array(),
+                    increment.to_array(),
+                    increment.length(),
+                    |cell| {
+                        let material = sample(&mut self.solids, world, cell, surface);
+                        (material != Material::Air).then_some(material)
+                    },
+                )
+            };
+            if let Some(key) = owner {
+                if let Some(s) = self
+                    .sources
+                    .iter_mut()
+                    .find(|source| source.key == key)
+                    .and_then(|source| source.spillway.as_mut())
+                {
+                    let landed = hit.is_some_and(|hit| {
+                        if hit.material == Material::Water {
+                            s.land(1, hit.cell, p.velocity.length());
+                            return true;
+                        }
+                        let height = hit.cell.y + i64::from((hit.normal[1] > 0) as u8);
+                        s.attach(Cell {
+                            y: height,
+                            ..hit.cell
+                        })
+                    });
+                    if landed || outside {
+                        if !landed {
+                            s.return_upstream();
+                        }
+                        self.unique.remove(&from_cell);
+                        self.airborne.swap_remove(i);
+                        self.returned += 1;
+                        continue;
+                    }
+                }
+            }
+            if let Some(hit) =
+                hit.filter(|h| physical && h.material != Material::Water && h.normal != [0; 3])
+            {
+                // Liquid deflects off exposed rock. Keep its tangential
+                // momentum so it can go down stepped beds and leave edges.
+                let normal = DVec3::from_array(hit.normal.map(f64::from));
+                let parcel = &mut self.airborne[i];
+                let velocity = parcel.velocity + acceleration * STEP;
+                let into = velocity.dot(normal).min(0.);
+                // A free liquid sheet keeps flowing over the rock instead
+                // of braking to rest each time gravity presses it downward.
+                let friction = if normal.y > 0. { 0.998 } else { 0.91 };
+                let tangent = (velocity - normal * into) * friction;
+                let contact =
+                    position + increment.normalize_or_zero() * hit.distance + normal * 0.002;
+                let remaining = STEP * (1. - hit.distance / increment.length()).max(0.);
+                let slide = tangent * remaining;
+                let slide_dist = slide.length();
+                let next = if slide_dist > 0.002 {
+                    let collision =
+                        raycast_cells(contact.to_array(), slide.to_array(), slide_dist, |cell| {
+                            let material = sample(&mut self.solids, world, cell, surface);
+                            (material != Material::Air).then_some(material)
+                        });
+                    if let Some(wet) = collision.filter(|h| h.material == Material::Water) {
+                        if let Some(s) = owner
+                            .and_then(|key| {
+                                self.sources.iter_mut().find(|source| source.key == key)
+                            })
+                            .and_then(|source| source.spillway.as_mut())
+                        {
+                            s.land(1, wet.cell, parcel.velocity.length());
+                        }
+                        self.unique.remove(&from_cell);
+                        self.airborne.swap_remove(i);
+                        self.returned += 1;
+                        continue;
+                    }
+                    contact
+                        + slide
+                            * collision.map_or(1., |h| (h.distance - 0.002).max(0.) / slide_dist)
+                } else {
+                    contact
+                };
+                let next_cell = Cell::from_meters(next.to_array());
+                if next_cell == from_cell || self.unique.insert(next_cell) {
+                    if next_cell != from_cell {
+                        self.unique.remove(&from_cell);
+                    }
+                    parcel.position = next;
+                }
+                parcel.velocity = tangent - normal * (0.13 * into);
+                parcel.age += STEP;
+                i += 1;
+            } else if outside || hit.is_some() {
+                if let Some(s) = owner
+                    .and_then(|key| self.sources.iter_mut().find(|source| source.key == key))
+                    .and_then(|source| source.spillway.as_mut())
+                {
+                    s.return_upstream();
+                }
+                self.unique.remove(&from_cell);
+                self.airborne.swap_remove(i);
+                self.returned += 1;
+            } else {
+                let next_cell = Cell::from_meters((position + increment).to_array());
+                let parcel = &mut self.airborne[i];
+                parcel.age += STEP;
+                if next_cell == from_cell || self.unique.insert(next_cell) {
+                    if next_cell != from_cell {
+                        self.unique.remove(&from_cell);
+                    }
+                    parcel.position += increment;
+                    parcel.velocity += acceleration * STEP;
+                } else {
+                    // A wet cell holds one whole unit. Congestion removes
+                    // relative momentum while the occupied neighbour moves.
+                    let damping = if physical { 0.92 } else { 0.62 };
+                    parcel.velocity = (parcel.velocity + acceleration * STEP) * damping;
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+fn sample(
+    cache: &mut BedCells,
+    world: &World,
+    cell: Cell,
+    surface: Option<&Surface>,
+) -> Material {
+    if let Some(wet) = surface.and_then(|water| water.occupancy(cell)) {
+        return if wet { Material::Water } else { Material::Air };
+    }
+    cache.material(world, cell)
+}
+
+fn discover(world: &World, eye: DVec3) -> Vec<Source> {
+    let Some(terrain) = world.fbm_terrain().filter(|t| t.native_lattice_enabled()) else {
+        return Vec::new();
+    };
+    // Ordinary high-altitude flyovers do not need to materialize a local
+    // hydraulic volume. The margin includes the full vertical reach of a fall.
+    if eye.y - world.ground_height_m(eye.x, eye.z) > 110. {
+        return Vec::new();
+    }
+    let mut reaches: Vec<_> = terrain
+        .waterfall_reaches(
+            [eye.x - ACTIVE_RANGE, eye.z - ACTIVE_RANGE],
+            [eye.x + ACTIVE_RANGE, eye.z + ACTIVE_RANGE],
+        )
+        .into_iter()
+        .filter_map(|reach| {
+            let a = DVec3::from_array(reach.upstream);
+            let b = DVec3::from_array(reach.downstream);
+            let ab = b - a;
+            let nearest = a + ab * (ab.dot(eye - a) / ab.length_squared()).clamp(0., 1.);
+            let distance = nearest.distance_squared(eye);
+            (distance <= ACTIVE_RANGE.powi(2)).then_some((distance, reach))
+        })
+        .collect();
+    reaches.sort_by(|a, b| a.0.total_cmp(&b.0));
+    reaches
+        .into_iter()
+        .filter_map(|(_, reach)| Source::for_reach(world, reach))
+        .take(MAX_SOURCES)
+        .collect()
+}
+
+impl Source {
+    fn for_reach(world: &World, reach: WaterfallReach) -> Option<Self> {
+        let start = DVec3::from_array(reach.upstream);
+        let end = DVec3::from_array(reach.downstream);
+        let channel = DVec3::new(end.x - start.x, 0., end.z - start.z).normalize_or_zero();
+        if channel == DVec3::ZERO {
+            return None;
+        }
+        let side = DVec3::Y.cross(channel);
+        if world
+            .fbm_terrain()
+            .is_some_and(|terrain| terrain.physical_waterfalls())
+        {
+            if std::env::var_os("FRONTIER_WATERFALL_SPRAY").is_none() {
+                if let Some(spillway) = Spillway::new(world, reach) {
+                    return Some(Self {
+                        key: Cell::from_meters(reach.upstream),
+                        jets: Vec::new(),
+                        phase: 0.,
+                        emitted: 0,
+                        rate: 0.,
+                        spillway: Some(spillway),
+                    });
+                }
+            }
+            return Self::lip_supply(world, reach, start, end, channel, side);
+        }
+        let mut jets = Vec::new();
+        let edge = voxel_size();
+        // Use the first exposed water voxel found for each lane. A broad
+        // crest feeds several lanes through its steep extent.
+        for t in [0.06, 0.22, 0.38, 0.55, 0.72, 0.84] {
+            for lane in -5_i32..=5 {
+                let lane = f64::from(lane);
+                let p = start.lerp(end, t) + side * (lane * reach.half_width * 0.128);
+                let c = Cell::from_meters(p.to_array());
+                let column = world.column(c.x, c.z);
+                let Some(stage) = column
+                    .terrain_column()
+                    .filter(|v| v.visible_top > v.ground_top)
+                    .map(|v| v.visible_top)
+                else {
+                    continue;
+                };
+                let top = Cell { y: stage, ..c };
+                let bed = Cell { y: stage - 1, ..c };
+                if column.material(bed.y) != Material::Water
+                    || column.material(top.y) != Material::Air
+                {
+                    continue;
+                }
+                let origin = DVec3::from_array(top.center_m());
+                let speed = 2.4 + 0.5 * (lane * 4.19 + t * 77.3).sin();
+                let lift = 0.70 + 0.72 * (lane * 3.89 + t * 31.).cos().abs();
+                jets.push(Jet {
+                    origin,
+                    velocity: channel * speed
+                        + side * (0.38 * (lane + t * 11.).sin())
+                        + DVec3::Y * lift,
+                });
+                debug_assert!((origin.y - stage as f64 * edge).abs() <= edge);
+            }
+        }
+        (!jets.is_empty()).then_some(Self {
+            key: Cell::from_meters(reach.upstream),
+            rate: (jets.len() as f64 * 4.4).clamp(20., 270.),
+            jets,
+            phase: 0.,
+            emitted: 0,
+            spillway: None,
+        })
+    }
+
+    fn lip_supply(
+        world: &World,
+        reach: WaterfallReach,
+        start: DVec3,
+        end: DVec3,
+        channel: DVec3,
+        side: DVec3,
+    ) -> Option<Self> {
+        let length = (end - start).dot(channel);
+        let lanes = (reach.half_width / 0.30).ceil() as i32;
+        let lanes = lanes.clamp(5, 48);
+        let mut jets = Vec::new();
+        for lane in -lanes..=lanes {
+            let across = 0.88 * reach.half_width * f64::from(lane) / f64::from(lanes);
+            let mut inlet = None;
+            for step in 0..=((length + 13.) / 0.25).ceil() as i32 {
+                let along = f64::from(step) * 0.25 - 12.;
+                let p = start + channel * along + side * across;
+                let c = Cell::from_meters(p.to_array());
+                let col = world.column(c.x, c.z);
+                let water = col
+                    .terrain_column()
+                    .filter(|v| v.visible_top > v.ground_top);
+                if let Some(head) = water.map(|v| v.visible_top) {
+                    let top = Cell { y: head, ..c };
+                    if head as f64 * voxel_size() >= start.y - 4.5
+                        && col.material(head - 1) == Material::Water
+                        && col.material(head) == Material::Air
+                    {
+                        inlet = Some(DVec3::from_array(top.center_m()));
+                        continue;
+                    }
+                }
+                if let Some(origin) = inlet.take() {
+                    // A column left the upper reservoir. Give the parcel
+                    // its inlet velocity; gravity and the bed make the fall.
+                    jets.push(Jet {
+                        origin,
+                        velocity: channel * (4.0 + (across * 2.17).sin() * 0.67)
+                            + side * ((across * 3.21).sin() * 0.28)
+                            + DVec3::Y * (0.35 + (across * 5.07).cos().abs() * 0.60),
+                    });
+                    break;
+                }
+            }
+        }
+        (!jets.is_empty()).then_some(Self {
+            key: Cell::from_meters(reach.upstream),
+            rate: (jets.len() as f64 * 23.).clamp(30., 1900.),
+            jets,
+            phase: 0.,
+            emitted: 0,
+            spillway: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supplied_units_cross_air_and_rejoin_water_without_loss() {
+        let mut world = World::new(7);
+        let source = Cell {
+            x: 12,
+            y: 6400,
+            z: 4,
+        };
+        let origin = DVec3::from_array(source.center_m());
+        world.set(
+            Cell {
+                y: source.y - 1,
+                ..source
+            },
+            Material::Water,
+        );
+        for dx in -8..=8 {
+            for dz in -8..=8 {
+                world.set(
+                    Cell {
+                        x: source.x + dx,
+                        y: source.y - 4,
+                        z: source.z + dz,
+                    },
+                    Material::Water,
+                );
+            }
+        }
+        let launcher = Source {
+            key: source,
+            jets: vec![Jet {
+                origin,
+                velocity: DVec3::new(0.20, 1.10, 0.),
+            }],
+            phase: 0.,
+            emitted: 0,
+            rate: 30.,
+            spillway: None,
+        };
+        let mut water = WaterVoxels {
+            sources: vec![launcher],
+            ..Default::default()
+        };
+        for _ in 0..17 {
+            water.step(&world, origin, None);
+        }
+        assert!(water
+            .airborne
+            .iter()
+            .any(|p| p.position.y > origin.y + 0.04));
+        let [supplied, airborne, returned] = water.counts();
+        assert!(supplied > 0 && airborne > 0);
+        assert_eq!(supplied, airborne + returned);
+        water.sources.clear();
+        for _ in 0..90 {
+            water.step(&world, origin, None);
+        }
+        assert_eq!(water.counts(), [supplied, 0, supplied]);
+    }
+    #[test]
+    fn surveyed_alcove_supplies_airborne_native_water() {
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+        for (seed, eye) in [
+            (19, DVec3::new(1851.59375, 149.09375, 3651.34375)),
+            (40961, DVec3::new(3942.03125, 64.28125, 8528.65625)),
+        ] {
+            let terrain = FbmTerrain::new(
+                seed,
+                FbmParams {
+                    recipe: FbmRecipe::Eroded,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .with_native_detail();
+            let world = World::from_fbm_terrain(terrain).with_module_flora(true);
+            let sources = discover(&world, eye);
+            assert!(
+                !sources.is_empty(),
+                "the waterfall should supply from its surveyed river"
+            );
+            let mut state = WaterVoxels {
+                sources,
+                ..Default::default()
+            };
+            let mut peak = 0;
+            let start = std::time::Instant::now();
+            for _ in 0..270 {
+                state.step(&world, eye, None);
+                peak = peak.max(state.airborne.len());
+                assert_eq!(state.unique.len(), state.airborne.len());
+            }
+            let [supplied, airborne, returned] = state.counts();
+            eprintln!("waterfall seed {seed}: {supplied} supplied, {airborne} airborne, {returned} returned, peak {peak}; 270 physics ticks took {:.1} ms",
+                start.elapsed().as_secs_f64()*1000.);
+            assert!(supplied >= 100 && peak >= 20 && returned > 0);
+            assert_eq!(supplied, airborne + returned);
+        }
+    }
+
+    #[test]
+    fn physical_spillway_keeps_a_stream_in_the_open_drop() {
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+        let terrain = FbmTerrain::new(
+            19,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail()
+        .with_physical_waterfalls();
+        let reach = terrain.waterfall_reaches([1820., 3620.], [1880., 3690.])[0];
+        let world = World::from_fbm_terrain(terrain);
+        let eye = DVec3::new(1850.48, 151.05, 3660.75);
+        let sources = discover(&world, eye);
+        assert!(!sources.is_empty());
+        let mut state = WaterVoxels {
+            sources,
+            ..Default::default()
+        };
+        let mut waves = Surface::default();
+        let mut pool_ripple = 0;
+        let start = std::time::Instant::now();
+        for _ in 0..1350 {
+            state.step(&world, eye, None);
+            waves.observe(&world);
+            waves.advance(STEP as f32);
+            state.apply_landings(&world, &mut waves, eye, STEP as f32);
+            if let Some((_, _, cells)) = waves
+                .frame()
+                .filter(|(_, b, _)| f64::from(b.max[1]) * voxel_size() < reach.downstream[1] + 2.)
+            {
+                pool_ripple = pool_ripple.max(cells.iter().filter(|&&d| d != 0).count());
+            }
+            let [supplied, upper, film, pool, exported, _, backwater, pool_imported] = state.spillway_counts();
+            assert_eq!(
+                supplied + backwater + pool_imported,
+                upper + film + pool + exported + state.airborne.len() as u64
+            );
+        }
+        let counts = state.spillway_counts();
+        let mut runs = Vec::new();
+        let mut peaks = 0;
+        let head = DVec3::from_array(reach.upstream);
+        let downstream = (DVec3::from_array(reach.downstream) - head)
+            .with_y(0.)
+            .normalize();
+        let cross = DVec3::Y.cross(downstream);
+        let mut wet_sections = 0;
+        for source in state
+            .sources
+            .iter()
+            .filter_map(|source| source.spillway.as_ref())
+        {
+            source.runs(&mut runs);
+            source.check_published_volume();
+            source.check_water_joins(reach);
+            peaks = peaks.max(source.isolated_crest());
+            wet_sections += (0..12)
+                .filter(|&section| {
+                    [-0.5, 0., 0.5].into_iter().all(|across| {
+                        let p = head + downstream * f64::from(section) + cross * across;
+                        let cell = Cell::from_meters(p.to_array());
+                        let bed = world.column(cell.x, cell.z).ground_height_cells();
+                        source.contains(Cell { y: bed, ..cell })
+                    })
+                })
+                .count();
+        }
+        let extent = runs.iter().fold([i64::MAX, i64::MIN], |[lo, hi], run| {
+            [
+                lo.min(run.cell.y),
+                hi.max(run.cell.y + i64::from(run.height)),
+            ]
+        });
+        eprintln!("dense spillway {counts:?}, {} runs, {} moving 3D voxels, height {extent:?}, {wet_sections}/12 wet center sections, {peaks} cell isolated crest, {pool_ripple} active pool ripple columns, 1350 steps in {:.1} ms",runs.len(),state.airborne.len(),start.elapsed().as_secs_f64()*1000.);
+        assert!(
+            counts[2] > 1000,
+            "the spillway must contain a full moving body"
+        );
+        assert!(counts[5] > 0, "the lower pool must receive the inflow");
+        assert!(
+            wet_sections >= 10,
+            "the central channel should carry the flow"
+        );
+        assert!(
+            peaks < 8,
+            "a single column should not tower over all four neighbors"
+        );
+        assert!(
+            pool_ripple >= 32,
+            "the actual pool should show a distributed wave"
+        );
+        assert!(runs.iter().any(|r| r.face == 2 && r.width > 1));
+    }
+}

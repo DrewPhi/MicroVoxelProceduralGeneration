@@ -205,7 +205,7 @@ fn node(w: &World, mut key: Key, cancel: &mut impl FnMut() -> bool) -> Result<Su
                     ^ (c.z as u64).rotate_left(19)
                     ^ (c.y as u64).rotate_left(37)
                     ^ (w.material(c) as u64 + 1)
-            });
+            }) ^ w.legacy_ground_mask_id(min, max);
     }
     let producer = loop {
         match cache().request(key) {
@@ -362,6 +362,7 @@ fn leaf(
             }
             let model =
                 vegetation::model_for_cancellable(&p, || false).ok_or("cancelled plant source")?;
+            let mask = w.legacy_plant_mask(&p);
             let stem = model
                 .voxels
                 .iter()
@@ -374,6 +375,7 @@ fn leaf(
                 })
                 .map(|v| v.color);
             for v in &model.voxels {
+                if mask.is_some_and(|m| m.removes(v.cell)) { continue; }
                 let c = p.world_cell(v.cell);
                 let x = c.x - min[0];
                 let z = c.z - min[1];

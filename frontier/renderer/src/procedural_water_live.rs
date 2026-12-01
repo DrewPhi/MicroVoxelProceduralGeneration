@@ -3,7 +3,7 @@
 use crate::{Camera, Result};
 use frontier_world::{
     discrete_water::{coupled::CoupledWater, DiscreteWater, OpenBoundary, StepStats},
-    edit::{EditTransaction, Inventory, MATERIALS},
+    edit::{EditTransaction, Inventory},
     procedural_water::{ProceduralWater, TileGeometry, TileKey},
     voxel_size, Cell, Material, World,
 };
@@ -14,6 +14,7 @@ use std::{
     time::Instant,
 };
 
+#[derive(Clone)]
 struct State {
     coupled: CoupledWater,
     registry: ProceduralWater,
@@ -285,6 +286,7 @@ struct Completed {
     ms: f64,
 }
 pub struct ProceduralWaterLive {
+    pub(super) pending_support: crate::discrete_water_live::PendingSupport,
     pub inventory: Inventory,
     state: Option<State>,
     tx: SyncSender<(State, u64, f64)>,
@@ -338,6 +340,7 @@ impl ProceduralWaterLive {
             static_world: None,
             clock: Instant::now(),
             debt: 0.,
+            pending_support: Default::default(),
             epoch: 0,
             generation: 0,
             simtime: 0.,
@@ -578,6 +581,20 @@ impl ProceduralWaterLive {
         self.epoch += 1;
         Ok(())
     }
+    pub(super) fn release_solids(&mut self, w: &World, cells: impl Iterator<Item=Cell>) -> Result<()> {
+        let state=self.state.as_mut().ok_or("Water step pending")?;
+        let mut staged=state.clone();
+        for cell in cells {
+            if staged.coupled.simulation().contains(cell) {
+                staged.coupled.set_solid(cell,fluid_solid(w.material(cell)))?;
+            }
+        }
+        staged.rebuild_ports(w)?;
+        *state=staged;
+        self.static_world=Some(w.without_fluid_snapshot());
+        self.epoch+=1;
+        Ok(())
+    }
     pub fn edit(&mut self, w: &mut World, c: Cell, m: Material) -> Result<()> {
         self.poll(w)?;
         let state = self
@@ -621,15 +638,8 @@ impl ProceduralWaterLive {
             return Ok(());
         };
         let state = self.state.as_ref().ok_or("missing procedural save state")?;
-        let mut b = crate::grid_checkpoint::header(b"FVPWATR1");
-        let edits: Vec<_> = w.terrain_edits().collect();
-        b.extend((edits.len() as u64).to_le_bytes());
-        for (c, m) in edits {
-            for v in [c.x, c.y, c.z] {
-                b.extend(v.to_le_bytes())
-            }
-            b.push(m as u8)
-        }
+        let mut b = self.pending_support.write_header(b"FVPWATR1", w);
+        crate::grid_checkpoint::write_terrain_edits(&mut b, w.terrain_edits());
         b.extend(self.inventory.encode());
         for v in [self.simtime, self.debt, self.wall_elapsed] {
             b.extend(v.to_bits().to_le_bytes())
@@ -652,28 +662,12 @@ impl ProceduralWaterLive {
         Ok(())
     }
     fn restore(&mut self, w: &mut World, b: &[u8]) -> Result<()> {
-        let b = crate::grid_checkpoint::payload(b)?;
+        let (trees, mut saved, b) = crate::grid_checkpoint::payload(b, w)?;
         if b.get(..8) != Some(b"FVPWATR1") {
             return Err("expected procedural water save; CA/discrete saves remain separate".into());
         }
         let mut p = 8;
-        let n = read(b, &mut p)?;
-        if n > 1_048_576 {
-            return Err("procedural terrain edit limit".into());
-        }
-        let mut edits = Vec::new();
-        for _ in 0..n {
-            let c = Cell {
-                x: read(b, &mut p)? as i64,
-                y: read(b, &mut p)? as i64,
-                z: read(b, &mut p)? as i64,
-            };
-            let m = *MATERIALS
-                .get(*b.get(p).ok_or("truncated material")? as usize)
-                .ok_or("invalid material")?;
-            p += 1;
-            edits.push((c, m));
-        }
+        let edits = crate::grid_checkpoint::read_terrain_edits(b, &mut p)?;
         self.inventory = Inventory::read_from(b, &mut p).ok_or("invalid inventory")?;
         let mut numbers = [0.; 6];
         for v in &mut numbers {
@@ -692,8 +686,9 @@ impl ProceduralWaterLive {
         }
         let state = State::restore(w, b.get(p..).ok_or("truncated procedural state")?)?;
         let mut staged_world = w.clone();
-        staged_world.set_batch(edits);
+        crate::grid_checkpoint::restore_terrain(&mut staged_world, trees, edits, &mut saved);
         state.validate_solids(&staged_world)?;
+        self.pending_support.restore_saved(saved);
         *w = staged_world;
         self.simtime = numbers[0];
         self.debt = numbers[1];

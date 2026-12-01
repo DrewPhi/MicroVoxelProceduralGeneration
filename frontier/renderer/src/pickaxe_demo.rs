@@ -41,6 +41,25 @@ pub(crate) struct Grid {
     size_offset: [u32; 4],
 }
 
+impl Grid {
+    pub(crate) fn block(&self) -> (IVec3, [u32; 4]) {
+        (IVec3::new(self.min[0],self.min[1],self.min[2]),self.size_offset)
+    }
+    pub(crate) fn address(&self, cell: IVec3) -> Option<usize> {
+        let p = cell - IVec3::from_array([self.min[0], self.min[1], self.min[2]]);
+        let [sx, sy, sz, start] = self.size_offset;
+        if p.min_element() < 0 || p.x >= sx as i32 || p.y >= sy as i32 || p.z >= sz as i32 {
+            return None;
+        }
+        Some((start + p.x as u32 + sx * (p.y as u32 + sy * p.z as u32)) as usize)
+    }
+    pub(crate) fn sample(&self, cell: IVec3, cells: &[u32]) -> u32 {
+        self.address(cell).map_or(0,|i|cells[i])
+    }
+
+
+}
+
 #[derive(Default)]
 pub(crate) struct Grids {
     pub(crate) grid: Vec<Grid>,
@@ -54,23 +73,33 @@ impl Grids {
         edge: f32,
         voxels: impl Iterator<Item = Voxel> + Clone,
     ) {
-        let Some(first) = voxels.clone().next() else {
+        self.push_packed(pose, edge, voxels.map(|v| (v.cell, v.color.packed())));
+    }
+
+    pub(crate) fn push_packed(
+        &mut self,
+        pose: Pose,
+        edge: f32,
+        voxels: impl Iterator<Item = (IVec3, u32)> + Clone,
+    ) {
+        let Some((first, _)) = voxels.clone().next() else {
             return;
         };
-        let (lo, hi) = voxels
-            .clone()
-            .fold((first.cell, first.cell), |(lo, hi), voxel| {
-                (lo.min(voxel.cell), hi.max(voxel.cell))
-            });
+        let (lo, hi) = voxels.clone().fold((first, first), |(lo, hi), (c, _)| {
+            (lo.min(c), hi.max(c))
+        });
+        self.reserve_block(pose, edge, lo, hi);
+        let [sx, sy, _, offset] = self.grid.last().unwrap().size_offset;
+        for (cell, value) in voxels {
+            let p = (cell - lo).as_uvec3();
+            self.cells[(offset + p.x + sx * (p.y + sy * p.z)) as usize] = value;
+        }
+    }
+
+    pub(crate) fn reserve_block(&mut self, pose: Pose, edge: f32, lo: IVec3, hi: IVec3) {
         let size = (hi - lo + IVec3::ONE).as_uvec3();
         let offset = self.cells.len();
-        self.cells
-            .resize(offset + (size.x * size.y * size.z) as usize, 0);
-        for voxel in voxels {
-            let p = (voxel.cell - lo).as_uvec3();
-            self.cells[offset + (p.x + size.x * (p.y + size.y * p.z)) as usize] =
-                voxel.color.packed();
-        }
+        self.cells.resize(offset + (size.x * size.y * size.z) as usize, 0);
         self.grid.push(Grid {
             origin: pose.position.extend(edge).to_array(),
             inverse_rotation: pose.rotation.conjugate().to_array(),

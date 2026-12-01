@@ -6,7 +6,7 @@ pub mod detail;
 
 pub const PITCH_CELLS: i64 = 128;
 pub const RELIEF_MAX: i64 = 3;
-pub const DRY_HEAD_DROP: i64 = 12;
+pub const DRY_HEAD_DROP: i64 = 1;
 pub const MAX_COVER_DEPTH: u16 = 2047;
 
 pub fn relief_seed(seed: u64) -> u32 {
@@ -22,20 +22,42 @@ pub fn interpolate(corners: [i64; 4], local: [i64; 2], width: i64) -> i64 {
     (north * (d - v) + south * v).div_euclid(d * d)
 }
 
-fn water_heads(corners: [TerrainColumn; 4]) -> [i64; 4] {
-    let ceiling = corners.iter()
-        .filter(|c| c.visible_top > c.ground_top)
-        .map(|c| c.visible_top)
-        .max()
-        .expect("a wet corner supplies the water stage");
-    corners.map(|c| {
-        if c.visible_top > c.ground_top {
-            c.visible_top
-        } else {
-            // A dry cliff must not lift the adjacent water surface.
-            (c.ground_top - DRY_HEAD_DROP).min(ceiling)
+/// Extend channel heads to dry controls across the bank. A high cliff carries
+/// the neighboring water plane along the shore. A dry lowland stays dry.
+pub fn patch_water_heads(heights: [i64; 4], stages: [Option<i64>; 4]) -> [i64; 4] {
+    std::array::from_fn(|i| {
+        if let Some(stage) = stages[i] {
+            return stage;
         }
+        let (across, lower) = match (stages[i ^ 1], stages[i ^ 2]) {
+            (Some(x), Some(z)) => {
+                let level = stages[i ^ 3].map_or((x + z).div_euclid(2), |opposite| {
+                    (x + z - opposite).clamp(x.min(z), x.max(z))
+                });
+                (level, x.min(z))
+            }
+            (Some(h), None) | (None, Some(h)) => (h, h),
+            (None, None) => {
+                let h = stages[i ^ 3].unwrap_or(heights[i]);
+                (h, h)
+            }
+        };
+        // A dry control well below the neighboring stage lies on an
+        // unsupported slope. Its signed dry depth must stop the shoreline
+        // before a thin film stretches down the full lattice interval.
+        // At a waterfall a dry lip beside the lower pool can also see
+        // the much higher upper channel. The lowest incident wet stage
+        // determines whether this dry control really hangs off a cliff.
+        let unsupported = (lower - heights[i] - 16).max(0);
+        across.min(heights[i] - DRY_HEAD_DROP - unsupported)
     })
+}
+
+fn water_heads(corners: [TerrainColumn; 4]) -> [i64; 4] {
+    patch_water_heads(
+        corners.map(|c| c.ground_top),
+        corners.map(|c| (c.visible_top > c.ground_top).then_some(c.visible_top)),
+    )
 }
 
 fn hash(x: i64, z: i64, seed: u32) -> i32 {
@@ -52,6 +74,24 @@ pub(crate) fn band([x, z]: [i64; 2], power: u32, seed: u32) -> i32 {
     let a = hash(x, z, seed) * (width - u) + hash(x + 1, z, seed) * u;
     let b = hash(x, z + 1, seed) * (width - u) + hash(x + 1, z + 1, seed) * u;
     (a * (width - v) + b * v) >> (2 * power)
+}
+
+pub(crate) fn streambed_surface(column: &mut TerrainColumn, cell: [i64; 2], seed: u32) {
+    if column.visible_top <= column.ground_top {
+        return;
+    }
+    if column.ground_surface == Material::Grass {
+        // A dry bank control can own the nearest material inside a shallow
+        // wet cell. The rooted surface ends at the actual waterline.
+        column.ground_surface = column.ground_subsurface;
+    } else if column.ground_surface == Material::Sand && column.ground_subsurface == Material::Stone
+    {
+        let cobbles =
+            2 * band(cell, 2, seed ^ 0xa71f_92d3) + hash(cell[0], cell[1], seed ^ 0x17f3_41a9);
+        if cobbles > 20 {
+            column.ground_surface = Material::Stone;
+        }
+    }
 }
 
 pub fn relief(cell: [i64; 2], seed: u32) -> i64 {
@@ -103,25 +143,15 @@ pub(crate) fn column(terrain: &FbmTerrain, identity: u64, cell: [i64; 2]) -> Ter
     sample(terrain, identity, cell).0
 }
 
-pub(crate) fn sample(
-    terrain: &FbmTerrain,
-    identity: u64,
-    cell: [i64; 2],
-) -> (TerrainColumn, i64, [i64; 2], i64) {
-    let local = cell.map(|p| p.rem_euclid(PITCH_CELLS));
-    let origin = [cell[0] - local[0], cell[1] - local[1]];
-    let corners = CONTROLS.with(|cache| {
+fn control_stencil<const N: usize>(terrain: &FbmTerrain, identity: u64, origin: [i64;2],
+                                  offsets: [[i64;2];N]) -> [CachedControl;N] {
+    CONTROLS.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.0 != identity {
             cache.0 = identity;
             cache.1.fill(None);
         }
-        [
-            [0, 0],
-            [PITCH_CELLS, 0],
-            [0, PITCH_CELLS],
-            [PITCH_CELLS, PITCH_CELLS],
-        ]
+        offsets
         .map(|delta| {
             let point = [origin[0] + delta[0], origin[1] + delta[1]];
             let slot = &mut cache.1[hash(point[0] / PITCH_CELLS, point[1] / PITCH_CELLS, 0)
@@ -136,7 +166,49 @@ pub(crate) fn sample(
             *slot = Some(sample);
             sample
         })
-    });
+    })
+}
+
+/// An already-aligned native control for bounded source-region consumers.
+/// A feature overlapping a recently sampled site can reuse its terrain and
+/// drainage work through the same per-thread cache as normal cell queries.
+pub(crate) fn cached_control(terrain: &FbmTerrain, point: [i64;2]) -> TerrainColumn {
+    control_stencil(terrain, terrain.lattice_identity(), point, [[0,0]])[0].column
+}
+
+// The surface renderer uses this same centered derivative at each wet
+// control. A dry bank contributes no fictitious hydraulic head.
+pub(crate) fn channel_gradient(terrain: &FbmTerrain, identity: u64, cell: [i64;2]) -> [f64;2] {
+    let n = PITCH_CELLS;
+    let local = cell.map(|p| p.rem_euclid(n));
+    let origin = [cell[0]-local[0],cell[1]-local[1]];
+    let [a,b,c,d,aw,bn,cn,de,an,be,cs,ds] = control_stencil(terrain,identity,origin,[
+        [0,0],[n,0],[0,n],[n,n],[-n,0],[n,-n],[-n,n],[2*n,n],
+        [0,-n],[2*n,0],[0,2*n],[n,2*n],
+    ]).map(|c| (c.column.visible_top>c.column.ground_top).then_some(c.column.visible_top));
+    let slope = |left: Option<i64>, mid: Option<i64>, right: Option<i64>| {
+        mid.map_or(0., |mid| {
+            let span = if left.is_some() && right.is_some() {2*n} else {n};
+            (left.unwrap_or(mid)-right.unwrap_or(mid)) as f64 / span as f64
+        })
+    };
+    let x=(local[0] as f64+0.5)/n as f64;
+    let z=(local[1] as f64+0.5)/n as f64;
+    let lerp=|a:f64,b:f64,t:f64| a+(b-a)*t;
+    [lerp(lerp(slope(aw,a,b),slope(a,b,be),x),lerp(slope(cn,c,d),slope(c,d,de),x),z),
+     lerp(lerp(slope(an,a,c),slope(bn,b,d),x),lerp(slope(a,c,cs),slope(b,d,ds),x),z)]
+}
+
+pub(crate) fn sample(
+    terrain: &FbmTerrain,
+    identity: u64,
+    cell: [i64; 2],
+) -> (TerrainColumn, i64, [i64; 2], i64) {
+    let local = cell.map(|p| p.rem_euclid(PITCH_CELLS));
+    let origin = [cell[0] - local[0], cell[1] - local[1]];
+    let corners = control_stencil(terrain,identity,origin,[
+        [0,0], [PITCH_CELLS,0], [0,PITCH_CELLS], [PITCH_CELLS,PITCH_CELLS],
+    ]);
     let detailed = terrain.native_detail_enabled();
     let seed = relief_seed(terrain.seed());
     let woodland = interpolate(corners.map(|c| c.woodland), local, PITCH_CELLS);
@@ -179,11 +251,16 @@ pub(crate) fn sample(
             // Maintain connected channels through small-scale bed relief.
             result.ground_top = result.ground_top.min(water - 1);
         }
-        result.visible_top = result.ground_top.max(water);
+        if water > result.ground_top && !terrain.waterfall_open_at(cell, water) {
+            result.visible_top = water;
+        } else {
+            result.visible_top = result.ground_top;
+        }
         if result.visible_top > result.ground_top && result.cover_depth > 0 {
             result.ground_surface = result.ground_subsurface;
             result.cover_depth = 0;
         }
+        streambed_surface(&mut result, cell, seed);
     }
     (result, woodland, climate, wet_margin)
 }
@@ -193,6 +270,25 @@ mod tests {
     use super::*;
     use crate::affine_bounds::{bound_native_height, BoundBudget, ColumnBox};
     use crate::{voxel_size, DirtRunway, FbmParams, FbmRecipe, Material};
+
+    #[test]
+    fn dry_control_between_two_pools_keeps_the_lower_shore_level() {
+        let heads = patch_water_heads([64, 48, 118, 48], [None, Some(64), Some(128), Some(64)]);
+        assert_eq!(heads, [63, 64, 128, 64]);
+    }
+
+    #[test]
+    fn low_dry_ledge_ends_water_before_it_can_follow_the_cliff_face() {
+        let ground = [0, -96, 0, -96];
+        let heads = patch_water_heads(ground, [Some(32), None, Some(32), None]);
+        let wet_at = |x| {
+            let cell = [x, PITCH_CELLS / 2];
+            interpolate(heads, cell, PITCH_CELLS) > interpolate(ground, cell, PITCH_CELLS)
+        };
+        assert!(wet_at(0));
+        assert!(!wet_at(PITCH_CELLS / 3));
+        assert!(!wet_at(PITCH_CELLS - 1));
+    }
 
     #[test]
     fn dry_cliff_cannot_lift_an_ocean_surface() {

@@ -19,6 +19,7 @@ struct Receiver {
 
 pub(crate) struct AircraftShadow {
     pub(crate) depth: wgpu::TextureView,
+    pub(crate) texture: wgpu::Texture,
     receiver: wgpu::Buffer,
     sampler: wgpu::Sampler,
     active: Cell<bool>,
@@ -43,7 +44,8 @@ impl AircraftShadow {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -60,6 +62,7 @@ impl AircraftShadow {
         });
         Self {
             depth: texture.create_view(&Default::default()),
+            texture,
             receiver,
             sampler,
             active: Cell::new(false),

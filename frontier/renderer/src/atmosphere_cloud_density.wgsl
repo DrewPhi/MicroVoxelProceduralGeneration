@@ -34,8 +34,10 @@ fn density(p:vec3<f32>, octave_weights:vec2f)->f32 {
         let phase=atmosphere.cloud_phase.xyz;
         let weather_band=cloud_texture(vec3f(horizontal.x*.36,.31,horizontal.y*.36)+phase);
         let column=cloud_texture(vec3f(horizontal.x,.27,horizontal.y)+phase);
-        let moisture=mix(.45,.69*column.r+.31*weather_band.r,octave_weights.x);
-        let threshold=mix(.779,.294,atmosphere.weather.x);
+        let moisture=mix(.45,.62*column.r+.38*weather_band.r,octave_weights.x);
+        // The broad weather field groups towers into banks with open space.
+        // Its other channels carry independent base and cap variation.
+        let threshold=mix(.779,.294,atmosphere.weather.x)+.13*(.5-weather_band.r)*octave_weights.x;
         let buoyancy=smoothstep(threshold-.16,threshold+.15,moisture);
         let shear=height*(.027+.053*height);
         if THERMAL_CLOUD_DETAIL {
@@ -44,19 +46,21 @@ fn density(p:vec3<f32>, octave_weights:vec2f)->f32 {
             // concentrate smaller eroded lobes toward the upper boundary.
             let form=select(.0,.076,atmosphere.cloud_phase.w>.5);
             let drift=form*vec2f(weather_band.g-.5,weather_band.b-.5);
-            let axis=horizontal*1.57+vec2f(shear,-.49*shear)+drift;
+            let axis=horizontal*1.57+vec2f(shear,-.49*shear)*(1.+weather_band.g)+drift;
             let q=vec3f(axis.x,.141*height+.21,axis.y)+phase;
             let shape=cloud_texture(q);
             let billows=mix(shape.r-.49,shape.g-.44,.72)*octave_weights.y;
             let pocket=(.48-.80*shape.b-.20*shape.a)*octave_weights.y;
             let tower=select(.0,(column.g-.47)*.27,atmosphere.cloud_phase.w>.5);
-            let depth=clamp(.13+.85*buoyancy+.39*billows-.21*pocket+tower,.14,1.);
-            let base=.015+.10*(1.-weather_band.r);
-            let column=smoothstep(base,base+.092,height);
-            let top=1.-smoothstep(.78*depth,depth,height);
+            let base=clamp(.08+.19*(1.-weather_band.r)+.16*(column.b-.45)
+                +.12*billows+.014*pocket,.025,.38);
+            let depth=clamp(.12+.76*buoyancy+.40*billows-.24*pocket+tower,.15,.91);
+            let top_height=min(1.,base+depth);
+            let body_base=smoothstep(base,base+.13,height);
+            let top=1.-smoothstep(mix(base,top_height,.70),top_height,height);
             let lifting=smoothstep(.12,.77,height);
-            let body=moisture+(.32+.46*lifting)*billows-(.16+.29*lifting)*pocket;
-            return smoothstep(threshold-.061,threshold+.070,body)*column*top;
+            let body=moisture+(.47+.38*lifting)*billows-(.22+.27*lifting)*pocket;
+            return smoothstep(threshold-.061,threshold+.070,body)*body_base*top;
         }
         let q=vec3f(horizontal.x+shear,.34*height+.21,horizontal.y-.49*shear)+phase;
         let shape=cloud_texture(q);

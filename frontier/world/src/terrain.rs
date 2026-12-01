@@ -5,11 +5,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[path = "runway.rs"]
 mod runway;
 pub use runway::DirtRunway;
+#[path = "waterfall.rs"]
+mod waterfall;
+pub use waterfall::WaterfallMask;
 #[path = "seeded_world.rs"]
 pub(crate) mod seeded_world;
 pub use seeded_world::{
     SeededBiome, SeededFields, SEEDED_WORLD_APPEARANCE_VERSION, SEEDED_WORLD_SOURCE_VERSION,
 };
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SurfaceFlow {
+    /// Positive components follow the downhill direction, in metres per metre.
+    pub downhill_grade: [f64; 2],
+    pub velocity_mps: [f64; 2],
+}
+
+/// A steep, supplied reach from the procedural drainage graph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaterfallReach {
+    pub upstream: [f64; 3],
+    pub downstream: [f64; 3],
+    pub half_width: f64,
+    /// Perennial discharge from the accumulated procedural runoff.
+    pub discharge_m3s: f64,
+}
 
 /// Canonical solid and static-water ownership of one native column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +188,7 @@ pub struct FbmTerrain {
     runway: Option<DirtRunway>,
     lattice_identity: u64,
     native_detail: bool,
+    physical_waterfalls: bool,
 }
 impl FbmTerrain {
     pub fn new(seed: u64, params: FbmParams) -> Result<Self, FbmError> {
@@ -178,6 +199,7 @@ impl FbmTerrain {
             runway: None,
             lattice_identity: 0,
             native_detail: false,
+            physical_waterfalls: false,
         })
     }
     pub fn with_dirt_runway(mut self, runway: DirtRunway) -> Self {
@@ -205,6 +227,28 @@ impl FbmTerrain {
 
     pub fn native_detail_enabled(&self) -> bool {
         self.native_detail
+    }
+
+    pub fn with_physical_waterfalls(mut self) -> Self {
+        if self.native_detail && !self.physical_waterfalls {
+            self.physical_waterfalls = true;
+            self.lattice_identity = next_lattice_identity();
+        }
+        self
+    }
+
+    pub fn physical_waterfalls(&self) -> bool {
+        self.native_detail && self.physical_waterfalls
+    }
+
+    /// The surveyed head is part of the bedrock formation input. Moving
+    /// water changes occupancy without selecting a different formation.
+    pub(crate) fn hydraulic_column_cells(&self, x: i64, z: i64) -> TerrainColumn {
+        Self {
+            physical_waterfalls: false,
+            ..self.clone()
+        }
+        .column_cells(x, z)
     }
 
     pub fn native_lattice_enabled(&self) -> bool {
@@ -262,6 +306,36 @@ impl FbmTerrain {
         !runway.intersects(min, max)
     }
 
+    /// Downhill surface current in metres per second at a wet native column.
+    /// Edited pools and flat lakes have no imposed upstream flow. Speed uses
+    /// the local hydraulic depth and slope with a bounded rough-channel law.
+    pub fn surface_flow(&self, cell: [i64; 2], stage_m: f64) -> SurfaceFlow {
+        if !self.native_lattice_enabled() {
+            return SurfaceFlow::default();
+        }
+        let column = self.column_cells(cell[0], cell[1]);
+        let edge = crate::voxel_size();
+        if column.visible_top <= column.ground_top
+            || (column.visible_top as f64 * edge - stage_m).abs() > edge
+        {
+            return SurfaceFlow::default();
+        }
+        let downhill_grade = native_lattice::channel_gradient(self, self.lattice_identity, cell);
+        let grade = downhill_grade[0].hypot(downhill_grade[1]);
+        if grade <= 1e-9 {
+            return SurfaceFlow::default();
+        }
+        let depth = (column.visible_top - column.ground_top) as f64 * edge;
+        let speed = (2.1 * (9.80665 * depth * grade).sqrt()).min(5.);
+        SurfaceFlow { downhill_grade, velocity_mps: downhill_grade.map(|v| v * speed / grade) }
+    }
+
+    pub fn shares_native_lattice_source(&self, other: &Self) -> bool {
+        self.lattice_identity != 0 && self.lattice_identity == other.lattice_identity
+    }
+
+    pub(crate) fn lattice_identity(&self) -> u64 { self.lattice_identity }
+
     pub(crate) fn native_flora_ecology(&self, x: i64, z: i64) -> (TerrainColumn, i64, [i64; 2], i64) {
         native_lattice::sample(self, self.lattice_identity, [x, z])
     }
@@ -271,6 +345,11 @@ impl FbmTerrain {
             return None;
         }
         crate::rock_formation::NaturalRock::at(self, self.lattice_identity, x, z)
+    }
+
+    pub(crate) fn natural_root_is_carved(&self, x: i64, z: i64, ground_top: i64) -> bool {
+        self.natural_rock_at(x, z).and_then(|rock| rock.run(x, z))
+            .is_some_and(|(span, material)| material == Material::Air && span.contains(&(ground_top-1)))
     }
 
     pub fn natural_rocks_in_columns(
@@ -297,12 +376,15 @@ impl FbmTerrain {
     /// source/cache identity. Elevation and material recipes evolve separately.
     pub fn source_version(&self) -> u32 {
         if self.native_lattice_enabled() {
-            return if self.native_detail { 0x1_0010 } else { 0x1_000f };
+            if self.physical_waterfalls() {
+                return 0x1_001b;
+            }
+            return if self.native_detail { 0x1_001a } else { 0x1_0019 };
         }
         match self.params.recipe {
             FbmRecipe::SeededWorld => SEEDED_WORLD_SOURCE_VERSION,
             FbmRecipe::Watershed | FbmRecipe::Landscapes | FbmRecipe::Landforms => 1,
-            FbmRecipe::Eroded => 16,
+            FbmRecipe::Eroded => 21,
             FbmRecipe::Legacy => FBM_SOURCE_VERSION,
             FbmRecipe::Alpine => ALPINE_FBM_SOURCE_VERSION,
             FbmRecipe::Regional | FbmRecipe::RegionalUnwarped => REGIONAL_FBM_SOURCE_VERSION,
@@ -313,7 +395,7 @@ impl FbmTerrain {
             FbmRecipe::SeededWorld => SEEDED_WORLD_APPEARANCE_VERSION,
             FbmRecipe::Watershed => 2,
             FbmRecipe::Landscapes | FbmRecipe::Landforms => 1,
-            FbmRecipe::Eroded => 11,
+            FbmRecipe::Eroded => 12,
             FbmRecipe::Legacy => 0,
             FbmRecipe::Alpine => ALPINE_APPEARANCE_VERSION,
             FbmRecipe::Regional | FbmRecipe::RegionalUnwarped => REGIONAL_APPEARANCE_VERSION,
@@ -633,6 +715,37 @@ impl FbmTerrain {
     pub(crate) fn seeded_reaches(&self, min: [f64; 2], max: [f64; 2]) -> Vec<seeded_world::Reach> {
         seeded_world::reaches_intersecting(self.seed, self.params, min, max)
     }
+    /// Find steep river reaches close to a local fluid simulation. This uses
+    /// the same surveyed reaches as the generated beds and reservoirs.
+    pub fn waterfall_reaches(&self, min: [f64; 2], max: [f64; 2]) -> Vec<WaterfallReach> {
+        if !self.params.recipe.has_watershed_drainage() {
+            return Vec::new();
+        }
+        self.seeded_reaches(min, max)
+            .into_iter()
+            .filter_map(|r| {
+                let drop = r.a.stage - r.b.stage;
+                let run = (r.b.x - r.a.x).hypot(r.b.z - r.a.z);
+                let left = [r.a.x.min(r.b.x), r.a.z.min(r.b.z)];
+                let right = [r.a.x.max(r.b.x), r.a.z.max(r.b.z)];
+                let width = r.width.max(r.width_b);
+                let nearby = (0..2).all(|i| right[i] + width >= min[i] && left[i] - width <= max[i]);
+                (r.wet && !r.lake && r.spillway && nearby && run > voxel_size()
+                    && drop > 16. * voxel_size() && drop / run > 0.38)
+                    .then_some(WaterfallReach {
+                        upstream: [r.a.x, r.a.stage, r.a.z],
+                        downstream: [r.b.x, r.b.stage, r.b.z],
+                        half_width: r.width.min(r.width_b),
+                        // The procedural runoff is dimensionless. Use the
+                        // same square-root scaling as channel width to set
+                        // the perennial boundary discharge in this world.
+                        discharge_m3s: 4.5 * r.runoff.sqrt()
+                            * (self.params.horizontal_scale / 1800.).powi(2),
+                    })
+            })
+            .collect()
+    }
+
     /// Conservative river/lake core-support spacing hint, in meters. This is
     /// a display sampling rule, not a height certificate or water-area estimate.
     /// Segment endpoint AABBs expanded by maximum width contain every possible
@@ -808,7 +921,12 @@ impl FbmTerrain {
             };
             (column, cover)
         } else {
-            let (column, cover, _) = self.raw_column_and_cover(x, z, sample_cover);
+            let (mut column, cover, _) = self.raw_column_and_cover(x, z, sample_cover);
+            if self.params.recipe == FbmRecipe::Eroded {
+                native_lattice::streambed_surface(
+                    &mut column, [x, z], native_lattice::relief_seed(self.seed),
+                );
+            }
             (column, cover)
         }
     }
