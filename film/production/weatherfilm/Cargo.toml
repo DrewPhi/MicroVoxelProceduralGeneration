@@ -1,0 +1,8 @@
+[package]
+name="weatherfilm"
+version="0.1.0"
+edition="2021"
+[workspace]
+[dependencies]
+glam="=0.29.3"
+frontier-world={path="/workspace/MicroVoxelProceduralGeneration/frontier/world"}

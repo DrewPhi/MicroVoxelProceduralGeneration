@@ -1,0 +1,6 @@
+Regional weather
+Arctic tundra site in Eroded seed 1601932663 at world X −37,984 m, Z +23,824 m, latitude 43° N. Day 183 with initial local solar clock 09:00. Exact regional surface sampled from FbmTerrain::sample_climate_surface using the branch's Eroded preset. Center biome validated by FbmTerrain::sample_fields with native detail.
+The regional solver is sourced from frontier/runtime/src/weather/regional.rs. Model integration uses the branch's native 20 s timestep. 91 snapshots captured every four simulated minutes, from 09:20 to 15:20. Output is a six-hour time lapse rendered as 900 1080p frames at 60 fps. Fields are interpolated between snapshots for video playback.
+Full 3,072 km × 2,304 km regional grid. Colors are surface rain rate. Isobars are drawn every 2 hPa. Flow markers advect in world metres using the actual horizontal wind at 10 km MSL. A–B follows an east–west transect through the world anchor. The inset maps sampled cloud and rain mixing ratios on the native 1.5 km vertical spacing; height is exaggerated for legibility.
+The map and section have been typeset specifically for the film. The visualization samples the model numerically; it is not a screen capture of the F4 control panel.
+34b7b94322d99815ceca99c008ebb2548b18190c

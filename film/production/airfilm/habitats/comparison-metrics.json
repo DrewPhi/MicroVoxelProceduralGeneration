@@ -1,0 +1,30 @@
+[
+  {
+    "region": "snow slope",
+    "rect_xyxy": [
+      1470,
+      615,
+      1890,
+      935
+    ],
+    "mean_abs_neighbor_luma_difference_0_255": [
+      6.570537567138672,
+      6.557353496551514
+    ],
+    "reduction_percent": 0.20065436735490216
+  },
+  {
+    "region": "distant crags",
+    "rect_xyxy": [
+      220,
+      322,
+      640,
+      642
+    ],
+    "mean_abs_neighbor_luma_difference_0_255": [
+      9.460521697998047,
+      6.130177021026611
+    ],
+    "reduction_percent": 35.202547843383456
+  }
+]

@@ -1,0 +1,302 @@
+diff --git a/frontier/renderer/src/atmosphere.rs b/frontier/renderer/src/atmosphere.rs
+index b00cf6f..34618f3 100644
+--- a/frontier/renderer/src/atmosphere.rs
++++ b/frontier/renderer/src/atmosphere.rs
+@@ -113,6 +113,7 @@ pub(crate) struct Atmosphere {
+     moon_ready: std::cell::Cell<bool>,
+     scene: wgpu::TextureView,
+     depth: wgpu::TextureView,
++    pub(crate) source_depth: wgpu::Texture,
+     msaa: Option<wgpu::TextureView>,
+     composite: wgpu::TextureView,
+     uniform: wgpu::Buffer,
+@@ -186,14 +187,14 @@ fn write_weather_snapshots(
+     );
+ }
+ 
+-fn texture(
++fn raw_texture(
+     device: &wgpu::Device,
+     label: &str,
+     format: wgpu::TextureFormat,
+     width: u32,
+     height: u32,
+     sample_count: u32,
+-) -> wgpu::TextureView {
++) -> wgpu::Texture {
+     device
+         .create_texture(&wgpu::TextureDescriptor {
+             label: Some(label),
+@@ -206,10 +207,20 @@ fn texture(
+             sample_count,
+             dimension: wgpu::TextureDimension::D2,
+             format,
+-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
++            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | if sample_count == 1 { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
+             view_formats: &[],
+         })
+-        .create_view(&Default::default())
++
++}
++fn texture(
++    device: &wgpu::Device,
++    label: &str,
++    format: wgpu::TextureFormat,
++    width: u32,
++    height: u32,
++    sample_count: u32,
++) -> wgpu::TextureView {
++    raw_texture(device,label,format,width,height,sample_count).create_view(&Default::default())
+ }
+ fn make_pipeline(
+     device: &wgpu::Device,
+@@ -408,7 +419,7 @@ impl Atmosphere {
+                 sample_count,
+             )
+         });
+-        let depth = texture(
++        let source_depth = raw_texture(
+             device,
+             "atmosphere scene depth",
+             wgpu::TextureFormat::Depth32Float,
+@@ -416,6 +427,7 @@ impl Atmosphere {
+             height,
+             sample_count,
+         );
++        let depth = source_depth.create_view(&Default::default());
+         let sky = texture(
+             device,
+             "half resolution volumetric clouds",
+@@ -901,6 +913,7 @@ impl Atmosphere {
+             beauty_enabled: std::cell::Cell::new(false),
+             medium_ground_height: std::cell::Cell::new(0.0),
+             scene,
++            source_depth,
+             depth,
+             msaa,
+             composite,
+diff --git a/frontier/renderer/src/lib.rs b/frontier/renderer/src/lib.rs
+index df4009e..728355c 100644
+--- a/frontier/renderer/src/lib.rs
++++ b/frontier/renderer/src/lib.rs
+@@ -317,6 +317,7 @@ struct BrickCacheMetrics {
+ }
+ 
+ struct Gpu {
++    film_atmosphere: std::cell::RefCell<Option<atmosphere::Atmosphere>>,
+     airframe: Option<aircraft_model::Model>,
+     airframe_pose: Option<aircraft::Presentation>,
+     fragments: Option<destruction_gpu::Display>,
+@@ -589,6 +590,7 @@ impl Gpu {
+         });
+         let naadf_gpu_stages = naadf::gpu_stages::Profiler::new(&device, &queue);
+         Ok(Self {
++            film_atmosphere: Default::default(),
+             naadf_gpu_stages,
+             naadf_pipelines: Default::default(),
+             visual_settings: None,
+@@ -1586,7 +1588,10 @@ impl Gpu {
+         });
+         let mut post_attachment_bytes = 0u64;
+         if let Some(settings) = post_settings {
+-            let atmosphere = atmosphere::Atmosphere::new_with_scene_format(
++            let mut cached = self.film_atmosphere.borrow_mut();
++            if std::env::var_os("FRONTIER_FILM_DIR").is_none() { *cached = None; }
++            let reuse_opaque = cached.is_some() && std::env::var_os("FRONTIER_WEATHER_LAPSE").is_some() && std::env::var_os("FRONTIER_FILM_RELIGHT").is_none();
++            let atmosphere = cached.get_or_insert_with(|| atmosphere::Atmosphere::new_with_scene_format(
+                 &self.device,
+                 self.format,
+                 width,
+@@ -1594,7 +1599,7 @@ impl Gpu {
+                 settings.render_scale,
+                 self.sample_count,
+                 self.scene_format,
+-            );
++            ));
+             post_attachment_bytes = atmosphere.attachment_bytes();
+             let (rw, rh) = atmosphere.dimensions();
+             atmosphere.set_medium_ground_height(self.medium_ground_height);
+@@ -1610,7 +1615,7 @@ impl Gpu {
+                 self.weather_frame.as_deref(),
+                 camera.position,
+                 self.weather_fraction,
+-                false,
++                std::env::var_os("FRONTIER_WEATHER_LAPSE").is_some(),
+             );
+             atmosphere.prepare(
+                 &self.queue,
+@@ -1627,6 +1632,7 @@ impl Gpu {
+                     0.
+                 },
+             );
++            if !reuse_opaque {
+             self.draw(
+                 &mut encoder,
+                 atmosphere.msaa_view().unwrap_or(atmosphere.scene_view()),
+@@ -1638,6 +1644,7 @@ impl Gpu {
+                 None,
+                 None,
+             );
++            }
+             atmosphere.encode_with_shadows(&mut encoder, &target, self.adaptive.as_ref());
+         } else {
+             self.draw(
+@@ -1674,9 +1681,12 @@ impl Gpu {
+             },
+         );
+         let probe = self.rolling_probe_depth.get().is_some();
+-        let depth_buffer = ((diagnostics || probe)
++        let post_depth = if post_settings.is_some() && std::env::var_os("FRONTIER_FILM_DEPTH").is_some() {
++            self.film_atmosphere.borrow().as_ref().map(|atmo| atmo.source_depth.clone())
++        } else { None };
++        let depth_buffer = ((diagnostics || probe || post_depth.is_some())
+             && self.sample_count == 1
+-            && post_settings.is_none())
++            && (post_settings.is_none() || post_depth.is_some()))
+         .then(|| {
+             self.device.create_buffer(&wgpu::BufferDescriptor {
+                 label: Some("depth capture readback"),
+@@ -1688,7 +1698,7 @@ impl Gpu {
+         if let Some(buffer) = &depth_buffer {
+             encoder.copy_texture_to_buffer(
+                 wgpu::TexelCopyTextureInfo {
+-                    texture: &depth,
++                    texture: post_depth.as_ref().unwrap_or(&depth),
+                     mip_level: 0,
+                     origin: wgpu::Origin3d::ZERO,
+                     aspect: wgpu::TextureAspect::DepthOnly,
+@@ -1749,7 +1759,7 @@ impl Gpu {
+                     bytes[offset..offset + 4].try_into().unwrap(),
+                 )));
+             }
+-            if diagnostics {
++            if diagnostics || post_depth.is_some() {
+                 let mut packed = Vec::with_capacity((width * height * 4) as usize);
+                 for row_bytes in bytes.chunks_exact(depth_row as usize) {
+                     packed.extend_from_slice(&row_bytes[..width as usize * 4]);
+@@ -4909,17 +4919,18 @@ pub fn run() -> Result<()> {
+     } else {
+         None
+     };
+-    let world_weather = weather_config
++    let lapse = std::env::var_os("FRONTIER_WEATHER_LAPSE").is_some();
++    let mut world_weather = weather_config
+         .map(|config| {
+             let [x, z] = config.center.unwrap_or(start_xz);
+-            world_weather::Session::new(&world, config, DVec3::new(x, 0., z), capture.is_none())
++            world_weather::Session::new(&world, config, DVec3::new(x, 0., z), capture.is_none() || lapse)
+         })
+         .transpose()?;
+     let solar = frontier_runtime::weather::SolarClock::new(
+         visual_settings.clock_start,
+         visual_settings.day_length,
+     );
+-    let weather_clock = world_weather::Clock::new(
++    let mut weather_clock = world_weather::Clock::new(
+         world_weather
+             .as_ref()
+             .map_or(visual_settings.clock_start, |weather| {
+@@ -5101,6 +5112,90 @@ pub fn run() -> Result<()> {
+             let mining = mining::Mining::new(true);
+             gpu.update_mining(Some(&mining), display, true, Instant::now());
+         }
++
++        if let Ok(directory) = std::env::var("FRONTIER_FILM_DIR") {
++            let count = std::env::var("FRONTIER_FILM_FRAMES").unwrap_or_else(|_| "600".into()).parse::<usize>()?;
++            let step = std::env::var("FRONTIER_FILM_STEP").unwrap_or_else(|_| "0.016666666666667".into()).parse::<f64>()?;
++            let orbit = std::env::var("FRONTIER_FILM_ORBIT").is_ok();
++            let mut plane = aircraft;
++            let origin = camera;
++            let mut writer = camera;
++            let mut shot_track: Vec<[f64; 6]> = Vec::new();
++            if let Ok(path) = std::env::var("FRONTIER_NATIVE_CAMERA_PATH") {
++                for line in std::fs::read_to_string(path)?.lines() {
++                    let values = line.split_whitespace().map(str::parse::<f64>)
++                        .collect::<std::result::Result<Vec<_>,_>>()?;
++                    shot_track.push(values.try_into().map_err(|_| "Camera frame requires six values")?);
++                }
++                if shot_track.len() != count { return Err("Camera track length mismatch".into()); }
++            }
++            let dir = std::path::Path::new(&directory);
++            std::fs::create_dir_all(dir)?;
++            let timer = std::time::Instant::now();
++            let begin_at = weather_clock.seconds;
++            let sim_step = std::env::var("FRONTIER_WEATHER_STEP").unwrap_or_else(|_| "0.5".into()).parse::<f64>()?;
++            for frame in 0..count {
++                let t = frame as f64 * step;
++                let mut display;
++                if let Some(p) = plane.as_mut() {
++                    if frame > 0 {
++                        let input = aircraft::FlightInput { roll: if (1.0..4.0).contains(&t) {0.12} else {0.}, pitch: 0., rudder: 0., throttle_rate: 0., brake: false, keyboard: false };
++                        if !p.advance(&mut camera, &world, input, step as f32) { return Err("flight ended during capture".into()); }
++                    }
++                    gpu.set_aircraft_pose(&world, Some(p), None, camera);
++                    display = p.display_camera(camera);
++                    if orbit {
++                        if let Some(pose) = p.exterior_pose() {
++                            let axes = aircraft::axes(pose);
++                            let a = (-1.02 + 0.093*t) as f32;
++                            let offset = axes * Vec3::new(a.sin()*15.8, 3.0 + 0.9*(a*2.).cos(), -a.cos()*15.8);
++                            display.position = pose.position + offset.as_dvec3();
++                            let direction = (pose.position + (axes * Vec3::new(0.,0.4,1.5)).as_dvec3() - display.position).normalize();
++                            display.yaw = direction.x.atan2(direction.z) as f32;
++                            display.pitch = direction.y.asin() as f32;
++                            display.roll = pose.roll * 0.22;
++                        }
++                    }
++                } else if lapse {
++                    display = origin;
++                    let session = world_weather.as_mut().ok_or("weather session required for time-lapse")?;
++                    weather_clock.seconds = begin_at + sim_step * frame as f64;
++                    let mut solved = session.frame();
++                    while solved.current.time < weather_clock.seconds {
++                        session.request_step(&solved, &weather_clock, 1., display.position);
++                        std::thread::sleep(std::time::Duration::from_millis(2));
++                        solved = session.frame();
++                    }
++                    gpu.weather_fraction = solved.fraction(weather_clock.seconds);
++                    if let Some(settings) = &mut gpu.visual_settings {
++                        if settings.day_night { settings.celestial = Some(solved.sky_light(&weather_clock)); }
++                    }
++                    gpu.weather_frame = Some(solved);
++                } else {
++                    let speed = route_speed.unwrap_or(1.2);
++                    let right = Vec3::Y.cross(origin.direction()).normalize().as_dvec3();
++                    writer.position = origin.position + origin.direction().as_dvec3()*speed*t*0.42 + right*speed*t*0.76;
++                    writer.yaw = origin.yaw + (0.009*t) as f32;
++                    if let Some(&[x,y,z,tx,ty,tz]) = shot_track.get(frame) {
++                        writer.position = DVec3::new(x,y,z);
++                        let direction = (DVec3::new(tx,ty,tz)-writer.position).normalize();
++                        writer.yaw = direction.x.atan2(direction.z) as f32;
++                        writer.pitch = direction.y.asin() as f32;
++                    }
++                    display = writer;
++                    camera = writer;
++                }
++                gpu.observe_water_camera(&display, &world, t as f32);
++                if !lapse {
++                if rolling_terrain { gpu.update_rolling(&world, camera)?; }
++                gpu.update_vegetation(&world, display, width, height)?;
++                gpu.update_naadf(&world, camera);
++                }
++                gpu.capture_frame(&world, &display, &dir.join(format!("{frame:05}.png")), width, height, false)?;
++                if frame % 15 == 0 { eprintln!("FILM frame {frame} in {:.2}s",timer.elapsed().as_secs_f64()); }
++            }
++            return Ok(());
++        }
+         gpu.capture(&world, &display, &path, width, height)?;
+         let metadata_path = path.with_extension("capture.json");
+         let mut metadata = std::fs::read_to_string(&metadata_path)?;
+diff --git a/frontier/renderer/src/options.rs b/frontier/renderer/src/options.rs
+index 147ee21..4635591 100644
+--- a/frontier/renderer/src/options.rs
++++ b/frontier/renderer/src/options.rs
+@@ -1423,7 +1423,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
+         return Err("--benchmark-flight requires an airborne aircraft".into());
+     }
+     if flight_chase.is_some() {
+-        if !rolling_terrain
++        if (!rolling_terrain && std::env::var_os("FRONTIER_FILM_DIR").is_none())
+             || route != frontier_runtime::routes::Route::Stationary
+             || rolling_walk_frames.is_some()
+         {

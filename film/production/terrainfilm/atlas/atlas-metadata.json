@@ -1,0 +1,82 @@
+{
+  "seed": 1601932663,
+  "world": "Eroded",
+  "source": "FbmTerrain::sample_fields",
+  "world_x0_m": -65536.0,
+  "world_z0_m": -65536.0,
+  "spacing_m": 128.0,
+  "samples_per_side": 1024,
+  "biomes": {
+    "Ocean": 118366,
+    "Coast": 13813,
+    "Wetland": 24618,
+    "Woodland": 131565,
+    "Boreal fringe": 104532,
+    "Plains": 129933,
+    "Steppe": 148441,
+    "Desert": 127581,
+    "Arctic tundra": 92707,
+    "Alpine tundra": 15604,
+    "Mountains": 42967,
+    "Rocky alpine": 61105,
+    "Glacier": 34729,
+    "Polar desert": 2615
+  },
+  "map_labels": [
+    {
+      "name": "Glacier",
+      "world_x_m": -33792.0,
+      "world_z_m": 10752.0
+    },
+    {
+      "name": "Arctic tundra",
+      "world_x_m": -17920.0,
+      "world_z_m": 33280.0
+    },
+    {
+      "name": "Boreal fringe",
+      "world_x_m": 4096.0,
+      "world_z_m": 6656.0
+    },
+    {
+      "name": "Steppe",
+      "world_x_m": 22528.0,
+      "world_z_m": 1024.0
+    },
+    {
+      "name": "Woodland",
+      "world_x_m": 43008.0,
+      "world_z_m": 13312.0
+    },
+    {
+      "name": "Desert",
+      "world_x_m": -14336.0,
+      "world_z_m": 10240.0
+    }
+  ],
+  "timing_seconds": {
+    "temperature_wipe_to_moisture": [
+      3.45,
+      4.75
+    ],
+    "moisture_wipe_to_habitats": [
+      7.08,
+      8.67
+    ],
+    "duration": 15
+  },
+  "color_layers": [
+    "normalized surface temperature",
+    "normalized regional moisture",
+    "SeededBiome enum"
+  ],
+  "overlays": {
+    "minor_grid_m": 10000,
+    "major_grid_m": 20000,
+    "elevation_contours_m": 200,
+    "scale_bar_m": 20000
+  },
+  "repository": "DrewPhi/MicroVoxelProceduralGeneration",
+  "default_branch": "frontier-voxel-engine",
+  "commit": "34b7b94322d99815ceca99c008ebb2548b18190c"
+}

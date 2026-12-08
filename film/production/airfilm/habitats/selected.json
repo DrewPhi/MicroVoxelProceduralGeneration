@@ -1,0 +1,198 @@
+[
+  {
+    "plate": "glacier-depth",
+    "biome_or_feature": "Glacier",
+    "seed": 1601932663,
+    "recipe": "Eroded",
+    "eye": [
+      -40079.0,
+      1582.1,
+      -20934.0
+    ],
+    "target": [
+      -40079.25107091665,
+      1581.8830552011727,
+      -20934.94334423542
+    ],
+    "size": [
+      1920,
+      1080
+    ],
+    "native_voxel_m": 0.0625,
+    "vegetation_mode": "shared_native_modules",
+    "weather_regime": "regional",
+    "cloud_cells": 0,
+    "rain_at_camera_mm_h": 1.11167485e-32,
+    "weather_inside_domain_at_camera": true,
+    "paired_depth": true,
+    "command_file": "glacier-depth.command"
+  },
+  {
+    "plate": "coast-depth",
+    "biome_or_feature": "Coast",
+    "seed": 1601932663,
+    "recipe": "Eroded",
+    "eye": [
+      62932.0,
+      6.56,
+      -43664.0
+    ],
+    "target": [
+      62932.19500091672,
+      6.569750045835971,
+      -43663.019245386124
+    ],
+    "size": [
+      1920,
+      1080
+    ],
+    "native_voxel_m": 0.0625,
+    "vegetation_mode": "shared_native_modules",
+    "weather_regime": "regional",
+    "cloud_cells": 0,
+    "rain_at_camera_mm_h": 1.4401521e-09,
+    "weather_inside_domain_at_camera": false,
+    "paired_depth": true,
+    "command_file": "coast-depth.command"
+  },
+  {
+    "plate": "polar-depth",
+    "biome_or_feature": "PolarDesert",
+    "seed": 1601932663,
+    "recipe": "Eroded",
+    "eye": [
+      -53656.0,
+      248.6,
+      80162.0
+    ],
+    "target": [
+      -53656.99920094013,
+      248.56003196388482,
+      80161.99999995633
+    ],
+    "size": [
+      1920,
+      1080
+    ],
+    "native_voxel_m": 0.0625,
+    "vegetation_mode": "shared_native_modules",
+    "weather_regime": "regional",
+    "cloud_cells": 0,
+    "rain_at_camera_mm_h": 0,
+    "weather_inside_domain_at_camera": true,
+    "paired_depth": true,
+    "command_file": "polar-depth.command"
+  },
+  {
+    "plate": "ocean-depth",
+    "biome_or_feature": "Ocean",
+    "seed": 1601932663,
+    "recipe": "Eroded",
+    "eye": [
+      -12142.0,
+      5.0,
+      -85681.0
+    ],
+    "target": [
+      -12142.382624864578,
+      4.980506371706724,
+      -85681.92369812727
+    ],
+    "size": [
+      1920,
+      1080
+    ],
+    "native_voxel_m": 0.0625,
+    "vegetation_mode": "shared_native_modules",
+    "weather_regime": "regional",
+    "cloud_cells": 0,
+    "rain_at_camera_mm_h": 1.4045924e-26,
+    "weather_inside_domain_at_camera": true,
+    "paired_depth": true,
+    "command_file": "ocean-depth.command"
+  },
+  {
+    "plate": "arctic",
+    "biome_or_feature": "ArcticTundra",
+    "seed": 1601932663,
+    "recipe": "Eroded",
+    "eye": [
+      -26827.0,
+      44.69,
+      41459.0
+    ],
+    "target": [
+      -26827.83144646883,
+      44.67750080447644,
+      41459.55546426773
+    ],
+    "size": [
+      1920,
+      1080
+    ],
+    "native_voxel_m": 0.0625,
+    "vegetation_mode": "shared_native_modules",
+    "weather_regime": "regional",
+    "cloud_cells": 0,
+    "rain_at_camera_mm_h": 3.3552306e-32,
+    "weather_inside_domain_at_camera": true,
+    "paired_depth": true,
+    "command_file": "arctic.command"
+  },
+  {
+    "plate": "storm-alpine",
+    "biome_or_feature": "RockyAlpine",
+    "seed": 9,
+    "recipe": "Eroded",
+    "eye": [
+      42634.0,
+      1434.25,
+      57955.0
+    ],
+    "target": [
+      42634.92697989941,
+      1434.006370678544,
+      57954.71477544308
+    ],
+    "size": [
+      1920,
+      1080
+    ],
+    "native_voxel_m": 0.0625,
+    "vegetation_mode": "shared_native_modules",
+    "weather_regime": "regional",
+    "cloud_cells": 11824,
+    "rain_at_camera_mm_h": 17.621529,
+    "weather_inside_domain_at_camera": true,
+    "paired_depth": true,
+    "command_file": "storm-alpine.command"
+  },
+  {
+    "plate": "pond",
+    "biome_or_feature": "Documented shallow pond",
+    "seed": 83,
+    "recipe": "Eroded",
+    "eye": [
+      -10990.8,
+      103.6,
+      -28155.93
+    ],
+    "target": [
+      -10991.797630357742,
+      103.53119790405034,
+      -28155.93000004361
+    ],
+    "size": [
+      1920,
+      1080
+    ],
+    "native_voxel_m": 0.0625,
+    "vegetation_mode": "shared_native_modules",
+    "weather_regime": "regional",
+    "cloud_cells": 0,
+    "rain_at_camera_mm_h": 0,
+    "weather_inside_domain_at_camera": true,
+    "paired_depth": true,
+    "command_file": "pond.command"
+  }
+]

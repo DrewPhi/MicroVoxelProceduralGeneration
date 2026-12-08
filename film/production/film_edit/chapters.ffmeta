@@ -1,0 +1,49 @@
+;FFMETADATA1
+title=Frontier — The Eroded World
+artist=DrewPhi / Frontier
+comment=Engine showcase rendered from DrewPhi/MicroVoxelProceduralGeneration, default branch frontier-voxel-engine, commit 34b7b94322d99815ceca99c008ebb2548b18190c. Eroded native terrain and vegetation, 6.25 cm cells, regional weather. Includes native motion, depth-animated engine captures, timed weather simulations, and world-data studies. Original music: Lattice.
+[CHAPTER]
+TIMEBASE=1/60
+START=0
+END=450
+title=Frontier
+[CHAPTER]
+TIMEBASE=1/60
+START=450
+END=1800
+title=The native voxel grid
+[CHAPTER]
+TIMEBASE=1/60
+START=1800
+END=2700
+title=Habitat atlas
+[CHAPTER]
+TIMEBASE=1/60
+START=2700
+END=5400
+title=Coast to boreal fringe
+[CHAPTER]
+TIMEBASE=1/60
+START=5400
+END=7200
+title=Regional weather
+[CHAPTER]
+TIMEBASE=1/60
+START=7200
+END=8550
+title=Wetlands and tundra
+[CHAPTER]
+TIMEBASE=1/60
+START=8550
+END=9225
+title=The alpine storm
+[CHAPTER]
+TIMEBASE=1/60
+START=9225
+END=10125
+title=Glacial ice
+[CHAPTER]
+TIMEBASE=1/60
+START=10125
+END=10800
+title=Estuary at sunset
