@@ -1,5 +1,13 @@
 # MicroVoxel Procedural Generation
 
+## Frontier — The Eroded World
+
+A three-minute, 60 fps film of Frontier’s native voxel terrain, vegetation, biomes and regional weather.
+
+[Download the 1080p60 MP4 (326 MB)](https://github.com/DrewPhi/MicroVoxelProceduralGeneration/raw/refs/heads/video/frontier-eroded-world/film/Frontier-The-Eroded-World-1080p60.mp4?download=1) · [Illustrated visual development notes (PDF)](film/Frontier-Visual-Development-Notes.pdf) · [Film production files](film/)
+
+[![Glacial ridgeline in Frontier’s Eroded world](film/Frontier-Ridge-Flight.jpg)](https://github.com/DrewPhi/MicroVoxelProceduralGeneration/releases/tag/frontier-film-1080p60)
+
 ## Play Frontier
 
 The Frontier game engine lives in [`frontier/`](frontier/). By default it
