@@ -106,8 +106,16 @@ pub(crate) fn apply(
             } else {
                 2
             };
-            if body.propagate_impact(site.cell, site.offset, load, work, patch) {
-                fractures.enqueue(site.id);
+            let local = body.propagate_impact(site.cell, site.offset, load, work, patch);
+            let joint = if body.stone.is_some()
+                && crate::woodland_volume::render_option("FRONTIER_IMPACT_JOINTS", false)
+            {
+                super::rock_runs::Joint::from_contact(body, site.cell, load, *work)
+            } else {
+                None
+            };
+            if local || joint.is_some() {
+                fractures.queue_contact(site.id, joint);
             }
         };
         let mut mover_work = impact.joules * 0.5;

@@ -69,12 +69,82 @@ fn join(parent: &mut [usize], i: usize, j: usize) {
     parent[a.max(b)] = a.min(b);
 }
 
+/// A candidate weathered joint across the more highly stressed horizontal axis.
+/// The contact chooses the loaded side. The worker intersects the stepped
+/// plane with occupied intervals, including any holes or earlier cracks.
+#[derive(Clone, Copy)]
+pub(super) struct Joint {
+    along_x: bool,
+    at: i32,
+    center: i32,
+    slope: i32,
+    pub work: f32,
+}
+
+impl Joint {
+    fn side(self, x: i32, z: i32) -> bool {
+        let (p, q) = if self.along_x { (x, z) } else { (z, x) };
+        p >= self.at + (self.slope * (q - self.center)).div_euclid(4)
+    }
+
+    pub(super) fn from_contact(
+        body: &FallingBody,
+        hit: Cell,
+        force: Vec3,
+        remaining: f32,
+    ) -> Option<Self> {
+        body.stone.as_ref()?;
+        if !force.is_finite() || !remaining.is_finite() || remaining <= 0. {
+            return None;
+        }
+        let [offset, half] = body.local_box;
+        let center = body.center_local + offset;
+        let edge = voxel_size() as f32;
+        let p = fracture::coord(hit).as_vec3() * edge;
+        // The resultant could lie anywhere on the contacted native face.
+        // A face touching the centerline cannot prove an eccentric load.
+        let arms = ((p - center).abs() - Vec3::splat(edge * 0.5)).max(Vec3::ZERO);
+        let (axis, other) = if arms.x * half.x >= arms.z * half.z {
+            (0, 2)
+        } else {
+            (2, 0)
+        };
+        let reach = arms[axis];
+        let depth = 2. * half.y;
+        let width = 2. * half[other];
+        // Bending of a rectangular section under an eccentric landing.
+        // Reserve half of the distance to the loaded end as a moment arm.
+        // A centered compression alone does not open this tensile joint.
+        let moment = force.y.abs() * reach * 0.5;
+        let strength = frontier_world::mechanics::joint_strength(Material::Stone).1 as f32;
+        if moment * 6. <= strength * width * depth * depth {
+            return None;
+        }
+        // Charge a triangular traction law over a half-cell opening.
+        // Each transverse row has one crossing and at most one side step.
+        // The bounding section therefore overcharges holes and old cracks.
+        let required = strength * (edge * 0.25) * (2. * width * depth);
+        if remaining < required {
+            return None;
+        }
+        let at = ((p[axis] + center[axis]) * 0.5 / edge).round() as i32;
+        Some(Self {
+            along_x: axis == 0,
+            at,
+            center: (center[other] / edge).round() as i32,
+            slope: if p[other] < center[other] { -1 } else { 1 },
+            work: remaining,
+        })
+    }
+}
+
 pub(super) fn split(
     spans: &[Span],
     cracks: &HashSet<[IVec3; 2]>,
     direction: Vec3,
+    joint: Option<Joint>,
 ) -> Vec<FallingBody> {
-    if cracks.is_empty() {
+    if cracks.is_empty() && joint.is_none() {
         return Vec::new();
     }
     let mut vertical = HashMap::<_, Vec<_>>::new();
@@ -120,6 +190,9 @@ pub(super) fn split(
             }
         }
         for (u, v) in [(x - 1, z), (x, z - 1)] {
+            if joint.is_some_and(|j| j.side(x, z) != j.side(u, v)) {
+                continue;
+            }
             let Some(&(mut i, limit)) = columns.get(&(u, v)) else {
                 continue;
             };
@@ -205,9 +278,9 @@ mod tests {
         let cut = |y| [IVec3::new(-1, y, 0), IVec3::new(0, y, 0)];
         let internal = [IVec3::ZERO, IVec3::Y];
         let mut cracks = HashSet::from([cut(-1), cut(0), cut(1), internal]);
-        assert!(split(&spans, &cracks, Vec3::X).is_empty());
+        assert!(split(&spans, &cracks, Vec3::X, None).is_empty());
         cracks.insert(cut(2));
-        let chunks = split(&spans, &cracks, Vec3::X);
+        let chunks = split(&spans, &cracks, Vec3::X, None);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[1].cracks.as_ref(), &HashSet::from([internal]));
         assert_eq!(chunks[0].grids.cells.len(), 4);
@@ -244,6 +317,29 @@ mod tests {
         }
         let mut b = rebuild(&spans, Vec3::X);
         assert_eq!(b.grids.cells.len(), 8192);
+        let contact = Cell {
+            x: 60,
+            y: -64,
+            z: 0,
+        };
+        let force = Vec3::Y * 1e10;
+        assert!(Joint::from_contact(&b, contact, force, 1.).is_none());
+        assert!(Joint::from_contact(&b, contact, Vec3::Y, 1e10).is_none());
+        assert!(Joint::from_contact(&b, Cell { x: 0, ..contact }, force, 1e10).is_none());
+        let joint = Joint::from_contact(&b, contact, force, 1e10).unwrap();
+        let children = split(&spans, &HashSet::new(), Vec3::X, Some(joint));
+        assert_eq!(children.len(), 2);
+        assert!((children.iter().map(|c| c.mass).sum::<f32>() - b.mass).abs() < 0.5);
+        assert_eq!(
+            children
+                .iter()
+                .filter(|c| c.local_material(contact).is_some())
+                .count(),
+            1
+        );
+        assert!(!children
+            .iter()
+            .any(|c| c.local_material(Cell { x: 1, y: 3, z: 2 }).is_some()));
         assert_eq!(b.local_material(Cell { x: 1, y: 3, z: 2 }), None);
         for x in -64..64 {
             for z in -64..64 {
@@ -410,6 +506,11 @@ fn hundred_metre_slab_impacts_native_mountain() {
     let final_mass: f64 = m.detached.iter().map(|b| f64::from(b.mass)).sum();
     let edits = world.terrain_edits().len();
     eprintln!("{} cells, {} bodies, {cracks} cracks, {edits} ground edits, fall {:.3} m, mass {final_mass}, update median {:?} p95 {:?} max {:?}, workers {:?}", cells,m.detached.len(), start_y-m.detached[0].center.y,step[step.len()/2],step[step.len()*95/100],step.last().unwrap(),waited);
+    let masses: Vec<_> = m.detached.iter().map(|b| b.mass).collect();
+    eprintln!("child masses {masses:?}");
+    if crate::woodland_volume::render_option("FRONTIER_IMPACT_JOINTS", false) {
+        assert!(masses.iter().filter(|&&kg| kg > mass * 0.1).count() >= 2);
+    }
     assert!(m.detached.len() > 1 && edits > 0);
     assert!(m
         .detached

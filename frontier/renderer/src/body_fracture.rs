@@ -223,13 +223,7 @@ impl FallingBody {
         let mut lattice = Lattice::new(voxels);
         lattice.apply_cracks(|[a, b]| self.cracks.contains(&key(root + a, root + b)));
         let i = lattice.index(IVec3::ZERO).unwrap();
-        let result = lattice.fracture_scaled(
-            i,
-            offset,
-            load,
-            work,
-            voxel_size() as f32,
-        );
+        let result = lattice.fracture_scaled(i, offset, load, work, voxel_size() as f32);
         if result.severed.is_empty() {
             return false;
         }
@@ -298,9 +292,9 @@ impl Source {
                 .map(|i| (n, i))
         })
     }
-    fn split(&self) -> Vec<FallingBody> {
+    fn split(&self, joint: Option<rock_runs::Joint>) -> Vec<FallingBody> {
         if let Some(spans) = &self.stone {
-            return rock_runs::split(spans, &self.cracks, self.direction);
+            return rock_runs::split(spans, &self.cracks, self.direction, joint);
         }
         let mut occupied = Vec::new();
         for g in &self.grids.grid {
@@ -422,6 +416,7 @@ impl Source {
 }
 
 struct Pending {
+    joint: Option<rock_runs::Joint>,
     id: u64,
     cracks: Arc<HashSet<[IVec3; 2]>>,
     worker: JoinHandle<Vec<FallingBody>>,
@@ -429,7 +424,7 @@ struct Pending {
 
 #[derive(Default)]
 pub(crate) struct Fractures {
-    pending: VecDeque<u64>,
+    pending: VecDeque<(u64, Option<rock_runs::Joint>)>,
     worker: Option<Pending>,
 }
 
@@ -439,8 +434,15 @@ impl Fractures {
     }
 
     pub(crate) fn enqueue(&mut self, id: u64) {
-        if !self.pending.contains(&id) {
-            self.pending.push_back(id);
+        self.queue_contact(id, None);
+    }
+    pub(super) fn queue_contact(&mut self, id: u64, joint: Option<rock_runs::Joint>) {
+        if let Some((_, queued)) = self.pending.iter_mut().find(|(old, _)| *old == id) {
+            if joint.is_some_and(|j| queued.is_none_or(|q| j.work > q.work)) {
+                *queued = joint;
+            }
+        } else {
+            self.pending.push_back((id, joint));
         }
     }
 
@@ -467,16 +469,16 @@ impl Fractures {
                 let pieces = job
                     .worker
                     .join()
-                    .unwrap_or_else(|_| Source::read(&bodies[i]).split());
+                    .unwrap_or_else(|_| Source::read(&bodies[i]).split(job.joint));
                 if Arc::ptr_eq(&job.cracks, &bodies[i].cracks) {
                     changed |= Self::install(bodies, i, pieces);
-                } else if !self.pending.contains(&job.id) {
-                    self.pending.push_back(job.id);
+                } else {
+                    self.queue_contact(job.id, job.joint);
                 }
             }
         }
         while self.worker.is_none() {
-            let Some(id) = self.pending.pop_front() else {
+            let Some((id, joint)) = self.pending.pop_front() else {
                 break;
             };
             let Some(i) = bodies.iter().position(|b| b.id == id) else {
@@ -484,15 +486,24 @@ impl Fractures {
             };
             let source = Source::read(&bodies[i]);
             if source.grids.cells.len() <= 2048 || wait {
-                changed |= Self::install(bodies, i, source.split());
+                changed |= Self::install(bodies, i, source.split(joint));
             } else {
                 let cracks = source.cracks.clone();
                 match thread::Builder::new()
                     .name("frontier-fracture-body".into())
-                    .spawn(move || source.split())
+                    .spawn(move || source.split(joint))
                 {
-                    Ok(worker) => self.worker = Some(Pending { id, cracks, worker }),
-                    Err(_) => changed |= Self::install(bodies, i, Source::read(&bodies[i]).split()),
+                    Ok(worker) => {
+                        self.worker = Some(Pending {
+                            id,
+                            joint,
+                            cracks,
+                            worker,
+                        })
+                    }
+                    Err(_) => {
+                        changed |= Self::install(bodies, i, Source::read(&bodies[i]).split(joint))
+                    }
                 }
             }
         }
@@ -712,9 +723,9 @@ mod tests {
         let mass = bodies.iter().map(|b| b.mass).sum::<f32>();
         let momentum = bodies.iter().map(|b| b.mass * b.velocity).sum::<Vec3>();
         let energy = bodies.iter().map(FallingBody::kinetic_energy).sum::<f32>();
-        assert!((mass-body.mass).abs() < 1e-6);
-        assert!((momentum-body.velocity*body.mass).length() < 1e-5);
-        assert!((energy-body.kinetic_energy()).abs() < 1e-5);
+        assert!((mass - body.mass).abs() < 1e-6);
+        assert!((momentum - body.velocity * body.mass).length() < 1e-5);
+        assert!((energy - body.kinetic_energy()).abs() < 1e-5);
         for child in &bodies {
             assert_eq!(child.rotation, body.rotation);
             assert_eq!(child.angular, body.angular);
