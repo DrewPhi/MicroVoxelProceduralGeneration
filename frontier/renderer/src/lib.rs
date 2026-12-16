@@ -5430,7 +5430,7 @@ pub fn run() -> Result<()> {
         if water_path.is_some() || viewer.live_water.is_some() || viewer.play_water.is_none() || (viewer.mining.is_none() && !viewer.fixed_replay) {
             return Err("FRONTIER_WORLD_SAVE needs native play without separate water saves or the discrete driver".into());
         }
-        let (world, mining, water) = mining::session::start(path, &viewer.world, red_pickaxe)?;
+        let (world, mining, water) = mining::session::start(path, &viewer.world, red_pickaxe, viewer.camera.position)?;
         viewer.world = world;
         viewer.mining = Some(mining);
         viewer.play_water = Some(water);

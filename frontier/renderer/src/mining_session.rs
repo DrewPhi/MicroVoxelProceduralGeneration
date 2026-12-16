@@ -14,11 +14,13 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"FVPLAY01";
+const SURVEY: &[u8; 8] = b"FVREACH1";
 const MAX_BYTES: u64 = 2 << 30;
 
 #[derive(Default)]
 pub(crate) struct RubbleBed {
     enabled: bool,
+    selected: Vec<DVec3>,
     source: Option<World>,
     projected: Option<World>,
     snapshots: Vec<(u64, (DVec3, Quat), Arc<crate::pickaxe_demo::Grids>)>,
@@ -152,6 +154,15 @@ pub(super) fn encode(world: &World, m: &Mining, water: &mut Interactions) -> Res
     }
     water.write_local(world, &mut out)?;
     if water.rubble.enabled {
+        if !water.rubble.selected.is_empty() {
+            out.extend(SURVEY);
+            out.extend((water.rubble.selected.len() as u64).to_le_bytes());
+            for anchor in &water.rubble.selected {
+                for value in anchor.to_array() {
+                    out.extend(value.to_le_bytes());
+                }
+            }
+        }
         let bed = water.rubble.update(world, Some(m), &water.voxels);
         water
             .voxels
@@ -266,7 +277,7 @@ impl Reader<'_> {
 pub(super) fn load(
     mut world: World,
     red: bool,
-    anchors: Vec<DVec3>,
+    mut anchors: Vec<DVec3>,
     file: Option<&[u8]>,
 ) -> Result<(World, Mining, Interactions)> {
     let mut m = Mining::new(red);
@@ -313,11 +324,36 @@ pub(super) fn load(
             m.fractures.push(reader.chip()?);
         }
         water.read_local(&world, &mut reader.0)?;
+        if let Some(rest) = reader.0.strip_prefix(SURVEY) {
+            reader.0 = rest;
+            let count = reader.count(24)?;
+            if !(1..=crate::water_voxels::MAX_SOURCES).contains(&count) {
+                return Err("Invalid waterfall count".into());
+            }
+            for _ in 0..count {
+                let mut p = DVec3::ZERO;
+                for axis in 0..3 {
+                    p[axis] = f64::from_le_bytes(reader.bytes()?);
+                }
+                if !p.is_finite() || p.abs().max_element() >= 1e10 {
+                    return Err("Invalid saved waterfall anchor".into());
+                }
+                water.rubble.selected.push(p);
+            }
+            if !anchors.is_empty() && anchors != water.rubble.selected {
+                return Err("This save owns its waterfall locations".into());
+            }
+            anchors.clone_from(&water.rubble.selected);
+        }
         hydraulics = reader.0;
         if anchors.is_empty() != hydraulics.is_empty() {
             return Err("Use the original FRONTIER_WATER_ANCHORS for this save".into());
         }
         m.contacts.advance(&mut m.detached, &world, 0.);
+    } else {
+        // The first edits can precede the first fluid tick. Set the same
+        // clean observation point as a freshly loaded checkpoint.
+        water.read_local(&world, &mut &[][..])?;
     }
     if !anchors.is_empty() {
         water.voxels = WaterVoxels::fixed_reaches(&world, anchors)?;
@@ -337,8 +373,14 @@ pub(crate) fn start(
     path: &Path,
     world: &World,
     red: bool,
+    spawn: DVec3,
 ) -> Result<(World, Mining, Interactions)> {
-    let anchors = if std::env::var_os("FRONTIER_WATER_ANCHORS").is_some() {
+    let setting = std::env::var("FRONTIER_WATER_ANCHORS").unwrap_or_default();
+    let automatic = setting == "auto" || setting.starts_with("auto:");
+    let anchors = if automatic && !path.try_exists()? {
+        let limit = setting.strip_prefix("auto:").unwrap_or("1").parse()?;
+        WaterVoxels::survey_anchors(world, spawn, limit)?
+    } else if !automatic && std::env::var_os("FRONTIER_WATER_ANCHORS").is_some() {
         WaterVoxels::requested_anchors()?
     } else {
         Vec::new()
@@ -351,7 +393,17 @@ pub(crate) fn start(
     } else {
         None
     };
-    load(world.clone(), red, anchors, file.as_deref())
+    let selected = automatic.then(|| anchors.clone());
+    let (world, m, mut water) = load(world.clone(), red, anchors, file.as_deref())?;
+    if let Some(selected) = selected {
+        if file.is_none() {
+            water.rubble.selected = selected;
+        } else if water.rubble.selected.is_empty() {
+            return Err("Use a fresh save for automatic waterfall discovery".into());
+        }
+        eprintln!("Persistent waterfalls at {:?}", water.rubble.selected);
+    }
+    Ok((world, m, water))
 }
 
 pub(crate) fn save(
@@ -375,6 +427,9 @@ pub(crate) fn save(
 
 #[cfg(test)]
 mod tests {
+    mod release_replay {
+        include!("release_replay.rs");
+    }
     use super::*;
     use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
 
@@ -427,6 +482,124 @@ mod tests {
     fn flow(world: &World, m: &Mining, w: &mut Interactions, eye: DVec3, dt: f32) {
         let bed = w.rubble.update(world, Some(m), &w.voxels);
         w.voxels.advance_with_columns(bed, eye, dt, &w.motion, true);
+    }
+
+    #[test]
+    fn generated_reach_is_selected_at_creation_and_resumes_without_coordinates() {
+        let terrain = FbmTerrain::new(
+            19,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail()
+        .with_physical_waterfalls();
+        let base = World::from_fbm_terrain(terrain);
+        let lip = DVec3::new(1845.53, 158.65, 3651.22);
+        let spawn = lip + DVec3::new(450., 200., 300.);
+        let anchors = WaterVoxels::survey_anchors(&base, spawn, 1).unwrap();
+        assert_eq!(anchors.len(), 1);
+        assert!(anchors[0].distance(lip) < 1.);
+        let (world, m, mut w) = load(base.clone(), true, anchors.clone(), None).unwrap();
+        w.rubble.selected = anchors.clone();
+        for _ in 0..120 {
+            flow(&world, &m, &mut w, lip + DVec3::Y * 6000., 1. / 30.);
+        }
+        assert!(w.voxels.counts()[0] > 0);
+        let bytes = encode(&world, &m, &mut w).unwrap();
+        let (restored, n, mut v) = load(base, true, Vec::new(), Some(&bytes)).unwrap();
+        assert_eq!(v.rubble.selected, anchors);
+        for _ in 0..10 {
+            flow(&world, &m, &mut w, spawn, 1. / 30.);
+            flow(&restored, &n, &mut v, lip, 1. / 30.);
+        }
+        assert_eq!(
+            fingerprint(&encode(&world, &m, &mut w).unwrap()),
+            fingerprint(&encode(&restored, &n, &mut v).unwrap())
+        );
+    }
+
+    #[test]
+    #[ignore = "seed 19 entire inlet dam, drain, distant restart and breach"]
+    fn river_dam_stops_supply_and_reopens_at_a_distant_camera() {
+        let terrain = FbmTerrain::new(
+            19,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail()
+        .with_physical_waterfalls();
+        let base = World::from_fbm_terrain(terrain);
+        let lip = DVec3::new(1850.48, 151.05, 3660.75);
+        let far = lip + DVec3::X * 5999.;
+        let (mut world, m, mut w) = load(base.clone(), true, vec![lip], None).unwrap();
+        let check = |w: &Interactions| {
+            let [imports, upper, film, pool, export, _, initial, back] = w.voxels.spillway_counts();
+            assert_eq!(
+                imports + initial + back,
+                upper + film + pool + export + w.voxels.counts()[1]
+            );
+        };
+        for _ in 0..120 {
+            flow(&world, &m, &mut w, far, 1. / 30.);
+            check(&w);
+        }
+        let before = w.voxels.upstream_faces();
+        let mut gate = std::collections::BTreeMap::new();
+        for &(p, head, _) in &before {
+            // Close the full receiving column, including deep unsupported
+            // steps where the surveyed sill is above the bed.
+            let bottom = world.column(p.x, p.z).ground_height_cells();
+            for y in bottom..head + 1 {
+                let c = Cell { y, ..p };
+                gate.insert(c, world.material_without_fluid(c));
+            }
+        }
+        let airborne = w.voxels.counts()[1];
+        assert!(airborne > 0);
+        world.set_batch(gate.keys().map(|&c| (c, Material::Stone)));
+        flow(&world, &m, &mut w, far, 0.);
+        let closed = w.voxels.upstream_faces();
+        eprintln!(
+            "{} gate cells, {} open faces -> {}, {airborne} airborne",
+            gate.len(),
+            before.len(),
+            closed.len()
+        );
+        assert!(closed.is_empty());
+        let incoming = w.voxels.spillway_counts()[0];
+        let bytes = encode(&world, &m, &mut w).unwrap();
+        let (mut other, n, mut v) = load(base, true, vec![lip], Some(&bytes)).unwrap();
+        for _ in 0..240 {
+            flow(&world, &m, &mut w, far, 1. / 30.);
+            flow(&other, &n, &mut v, lip, 1. / 30.);
+            assert_eq!(w.voxels.spillway_counts()[0], incoming);
+            check(&w);
+            check(&v);
+        }
+        eprintln!(
+            "after 8 seconds {:?}, ledger {:?}",
+            w.voxels.counts(),
+            w.voxels.spillway_counts()
+        );
+        assert!(w.voxels.counts()[1] < airborne);
+        assert!(encode(&world, &m, &mut w).unwrap() == encode(&other, &n, &mut v).unwrap());
+        world.set_batch(gate.iter().map(|(&c, &material)| (c, material)));
+        other.set_batch(gate.into_iter());
+        for _ in 0..90 {
+            flow(&world, &m, &mut w, far, 1. / 30.);
+            flow(&other, &n, &mut v, lip, 1. / 30.);
+            check(&w);
+        }
+        assert_eq!(w.voxels.upstream_faces(), before);
+        assert!(w.voxels.spillway_counts()[0] > incoming);
+        assert!(w.voxels.counts()[1] > 0);
+        assert!(encode(&world, &m, &mut w).unwrap() == encode(&other, &n, &mut v).unwrap());
     }
 
     #[test]
@@ -504,7 +677,7 @@ mod tests {
         let initial = m.detached[0].world_pose().0.y;
         eprintln!(
             "{} native cells released, support/preparation {:?} ms",
-            m.detached[0].grids.cells.len(),
+            m.detached[0].native_cells(),
             m.support.times_ms
         );
         if let Some(path) = std::env::var_os("FRONTIER_EXPORT_RIVER_FIXTURE") {

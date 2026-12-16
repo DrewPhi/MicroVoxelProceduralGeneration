@@ -20,6 +20,62 @@ impl WaterVoxels {
         Ok(())
     }
 
+    /// Discover once when creating a world. The selected reaches are part
+    /// of that world, independent of future camera positions or headings.
+    pub(crate) fn survey_anchors(
+        world: &World,
+        spawn: DVec3,
+        limit: usize,
+    ) -> crate::Result<Vec<DVec3>> {
+        let terrain = world
+            .fbm_terrain()
+            .filter(|t| t.physical_waterfalls())
+            .ok_or("Automatic spillways need native physical terrain")?;
+        if !(1..=MAX_SOURCES).contains(&limit) {
+            return Err("Use auto or auto:1 through auto:5 for waterfall discovery".into());
+        }
+        // One large terrain query can exceed the watershed coverage bound.
+        // Tile the view, deduplicate shared channels, then verify each key
+        // against a survey at the actual upper lip before allocating a bed.
+        const RANGE: f64 = 6000.;
+        let side = 2400. * terrain.params().horizontal_scale / 1800.;
+        let divisions = (2. * RANGE / side).ceil().clamp(1., 64.) as usize;
+        let mut candidates = std::collections::BTreeMap::new();
+        let step = 2. * RANGE / divisions as f64;
+        for x in 0..divisions {
+            for z in 0..divisions {
+                let a = spawn.x - RANGE + x as f64 * step;
+                let b = spawn.z - RANGE + z as f64 * step;
+                for reach in terrain.waterfall_reaches([a, b], [a + step, b + step]) {
+                    let p = DVec3::from_array(reach.upstream);
+                    let distance = (p.x - spawn.x).hypot(p.z - spawn.z);
+                    if distance <= RANGE {
+                        candidates.insert(Cell::from_meters(reach.upstream), (distance, p));
+                    }
+                }
+            }
+        }
+        let mut ordered: Vec<_> = candidates.into_iter().collect();
+        ordered.sort_by(|a, b| a.1 .0.total_cmp(&b.1 .0));
+        let mut selected = Vec::new();
+        for (key, (_, p)) in ordered {
+            if terrain
+                .waterfall_reaches([p.x - 1., p.z - 1.], [p.x + 1., p.z + 1.])
+                .iter()
+                .any(|r| Cell::from_meters(r.upstream) == key)
+            {
+                selected.push(p);
+                if selected.len() == limit {
+                    break;
+                }
+            }
+        }
+        if selected.is_empty() {
+            return Err("No physical waterfall found within 6 km of spawn".into());
+        }
+        Ok(selected)
+    }
+
     pub(crate) fn requested_anchors() -> crate::Result<Vec<DVec3>> {
         let anchors = water_anchors();
         let requested = std::env::var("FRONTIER_WATER_ANCHORS").unwrap_or_default();

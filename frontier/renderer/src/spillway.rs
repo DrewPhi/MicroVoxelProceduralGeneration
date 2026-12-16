@@ -409,7 +409,7 @@ impl Spillway {
         self.upper += 1;
     }
 
-    pub fn preserve_water(&mut self, old: Self) {
+    pub fn preserve_water(&mut self, mut old: Self) {
         debug_assert_eq!((self.origin, self.size), (old.origin, old.size));
         self.upper = old.upper;
         self.supply_limit = old.supply_limit;
@@ -422,8 +422,8 @@ impl Spillway {
         self.released = old.released;
         self.received = old.received;
         if self.cols == old.cols {
-            self.faces = old.faces;
-            self.inlets = old.inlets;
+            self.faces = std::mem::take(&mut old.faces);
+            self.inlets = std::mem::take(&mut old.inlets);
         } else {
             // A dam invalidates the touching faces, not momentum throughout
             // the entire river. Preserve both speed and fractional transport
@@ -455,11 +455,14 @@ impl Spillway {
                 }
             }
         }
-        self.landings = old.landings;
+        self.landings = std::mem::take(&mut old.landings);
         self.depth.fill(0);
         self.active.clear();
         self.film = 0;
-        for i in old.active {
+        let mut displaced = Vec::new();
+        // Reserve the surviving film first. No displacement may take space
+        // already owned by a cell that will be visited later in active order.
+        for &i in &old.active {
             let blocked = (self.cols[i].bottom - old.cols[i].bottom).max(0);
             let count = old.depth[i]
                 .saturating_sub(blocked.min(i32::from(u16::MAX)) as u16)
@@ -469,7 +472,42 @@ impl Spillway {
                 self.active.push(i);
             }
             self.film += u64::from(count);
-            self.upper += u64::from(old.depth[i] - count);
+            if old.depth[i] > count {
+                displaced.push((i, old.depth[i] - count));
+            }
+        }
+        // Contact displaces water through the faces open immediately before
+        // impact. Break ties by world column, independent of activation order.
+        displaced.sort_unstable();
+        for (i, units) in displaced {
+            let low = old.cols[i].bottom;
+            let high = low + i32::from(old.depth[i]);
+            let mut outlets = [OUTSIDE; 5];
+            outlets[0] = i;
+            for dir in 0..4 {
+                outlets[dir + 1] = old.neighbor(i, dir);
+            }
+            for n in 0..units {
+                let best = outlets.iter().copied().filter(|&j| {
+                    if j == OUTSIDE || self.depth[j] >= self.cols[j].room {
+                        return false;
+                    }
+                    let c = self.cols[j];
+                    // The old wetted interval must overlap an open face.
+                    // Never push through a roof or teleport onto a tall dam.
+                    c.bottom < high && c.bottom + i32::from(c.room) > low
+                }).min_by_key(|&j| (self.cols[j].bottom + i32::from(self.depth[j]), j));
+                let Some(j) = best else {
+                    // Fully enclosed excess remains in the pressure store.
+                    self.upper += u64::from(units - n);
+                    break;
+                };
+                if self.depth[j] == 0 {
+                    self.active.push(j);
+                }
+                self.depth[j] += 1;
+                self.film += 1;
+            }
         }
     }
 
@@ -916,6 +954,45 @@ impl Spillway {
 mod tests {
     use super::*;
     use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+
+    #[test]
+    fn rubble_displaces_film_into_available_faces_before_pressure_storage() {
+        let terrain = FbmTerrain::new(19, FbmParams {
+            recipe: FbmRecipe::Eroded,
+            ..Default::default()
+        }).unwrap().with_native_detail().with_physical_waterfalls();
+        let reach = terrain.waterfall_reaches([1820., 3620.], [1880., 3690.])[0];
+        let world = World::from_fbm_terrain(terrain);
+        let make = || Spillway::new(&world, reach).unwrap();
+        let mut old = make();
+        let mut next = make();
+        let i = old.size[0] + 1;
+        let left = i - 1;
+        let right = i + 1;
+        let open = Column { bottom: 100, room: 8, ..Column::default() };
+        old.depth.fill(0);
+        old.active = vec![i, right];
+        old.cols[i] = open;
+        old.neighbors[i] = 15;
+        old.depth[i] = 7;
+        old.depth[right] = 3;
+        old.film = 10;
+        old.upper = 0;
+        old.cols[right] = open;
+        next.cols[i] = Column::default();
+        next.cols[right] = Column {room: 4, ..open};
+        next.cols[left] = Column {room: 4, ..open};
+        next.cols[i + old.size[0]] = Column {bottom: 107, ..open};
+        next.cols[i - old.size[0]] = Column {bottom: 92, ..open};
+        next.preserve_water(old);
+        assert_eq!((next.film, next.upper), (8, 2));
+        assert_eq!((next.depth[left], next.depth[i], next.depth[right]), (4, 0, 4));
+        assert_eq!(next.active, [right, left]);
+        let mut bytes = Vec::new();
+        next.encode_state(&mut bytes);
+        next.decode_state(&mut bytes.as_slice()).unwrap();
+        assert_eq!((next.film, next.upper), (8, 2));
+    }
 
     #[test]
     fn a_voxel_dam_closes_inlet_faces_and_preserves_water() {
