@@ -1,0 +1,146 @@
+{
+  "720": {
+    "route": [
+      "53d8adc3312ee2812d2b7f33fd30333434174d9d523ae13b4d2e5540470ee4e2",
+      "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }"
+    ],
+    "runs": {
+      "baseline": [
+        {
+          "p50_ms": 29.390743,
+          "p95_ms": 31.809502000000002,
+          "p99_ms": 33.525737,
+          "gpu_full_render": 28.74413421096039,
+          "native_placement_depth_gpu": 0.21749323984909058,
+          "native_trace_gpu": 13.217593591506958,
+          "peak_rss": 461869056,
+          "worst_ms": 33.830151
+        },
+        {
+          "p50_ms": 30.412378,
+          "p95_ms": 31.080977999999998,
+          "p99_ms": 33.625015,
+          "gpu_full_render": 29.763951877155304,
+          "native_placement_depth_gpu": 0.23039775859451295,
+          "native_trace_gpu": 13.627372175891876,
+          "peak_rss": 462802944,
+          "worst_ms": 33.733759
+        },
+        {
+          "p50_ms": 30.248549999999998,
+          "p95_ms": 31.451095,
+          "p99_ms": 34.000221999999994,
+          "gpu_full_render": 29.51235383776474,
+          "native_placement_depth_gpu": 0.21685202152633667,
+          "native_trace_gpu": 13.622242429309845,
+          "peak_rss": 461676544,
+          "worst_ms": 34.006733
+        }
+      ],
+      "candidate": [
+        {
+          "p50_ms": 29.378310000000003,
+          "p95_ms": 31.388709000000002,
+          "p99_ms": 32.848639,
+          "gpu_full_render": 28.74437466783142,
+          "native_placement_depth_gpu": 0.21761346828460693,
+          "native_trace_gpu": 13.206732956165313,
+          "peak_rss": 460025856,
+          "worst_ms": 34.132431
+        },
+        {
+          "p50_ms": 29.917867,
+          "p95_ms": 31.566394,
+          "p99_ms": 33.192548,
+          "gpu_full_render": 29.160886044605256,
+          "native_placement_depth_gpu": 0.23676986567687988,
+          "native_trace_gpu": 13.448632568424225,
+          "peak_rss": 462983168,
+          "worst_ms": 34.631441
+        },
+        {
+          "p50_ms": 30.752419,
+          "p95_ms": 31.862443999999996,
+          "p99_ms": 33.99550300000001,
+          "gpu_full_render": 30.011902987335205,
+          "native_placement_depth_gpu": 0.2298767687072754,
+          "native_trace_gpu": 13.879090443717956,
+          "peak_rss": 463081472,
+          "worst_ms": 34.450348999999996
+        }
+      ]
+    }
+  },
+  "1080": {
+    "route": [
+      "53d8adc3312ee2812d2b7f33fd30333434174d9d523ae13b4d2e5540470ee4e2",
+      "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }"
+    ],
+    "runs": {
+      "baseline": [
+        {
+          "p50_ms": 57.183511,
+          "p95_ms": 60.08077299999999,
+          "p99_ms": 62.219404,
+          "gpu_full_render": 56.19537190252304,
+          "native_placement_depth_gpu": 0.46384130422210695,
+          "native_trace_gpu": 27.114998833568574,
+          "peak_rss": 461406208,
+          "worst_ms": 63.56205500000001
+        },
+        {
+          "p50_ms": 57.479498,
+          "p95_ms": 59.204139000000005,
+          "p99_ms": 59.701466,
+          "gpu_full_render": 56.19340817140961,
+          "native_placement_depth_gpu": 0.4638012280769348,
+          "native_trace_gpu": 27.232462015068055,
+          "peak_rss": 462192640,
+          "worst_ms": 61.043306
+        },
+        {
+          "p50_ms": 55.785534999999996,
+          "p95_ms": 59.24205,
+          "p99_ms": 60.108834,
+          "gpu_full_render": 54.83799286554336,
+          "native_placement_depth_gpu": 0.4654443500289917,
+          "native_trace_gpu": 26.473900739250183,
+          "peak_rss": 463060992,
+          "worst_ms": 60.47788
+        }
+      ],
+      "candidate": [
+        {
+          "p50_ms": 57.928106,
+          "p95_ms": 62.781714,
+          "p99_ms": 68.828412,
+          "gpu_full_render": 56.64354343398285,
+          "native_placement_depth_gpu": 0.47750726972579954,
+          "native_trace_gpu": 28.07983202858734,
+          "peak_rss": 463478784,
+          "worst_ms": 70.568122
+        },
+        {
+          "p50_ms": 57.588494,
+          "p95_ms": 60.876302,
+          "p99_ms": 61.59663,
+          "gpu_full_render": 56.74177006579971,
+          "native_placement_depth_gpu": 0.4531810496063232,
+          "native_trace_gpu": 27.850716706638337,
+          "peak_rss": 462389248,
+          "worst_ms": 62.192524
+        },
+        {
+          "p50_ms": 56.658831,
+          "p95_ms": 59.176457,
+          "p99_ms": 60.782844000000004,
+          "gpu_full_render": 55.59727551197434,
+          "native_placement_depth_gpu": 0.46480313170623777,
+          "native_trace_gpu": 26.79839728670883,
+          "peak_rss": 459530240,
+          "worst_ms": 60.948597
+        }
+      ]
+    }
+  }
+}

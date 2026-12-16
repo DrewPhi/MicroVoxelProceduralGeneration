@@ -1,6 +1,7 @@
 """Build a local, lossless inspection page for the native footprint recordings."""
 import argparse
 import json
+import os
 from pathlib import Path
 
 from phase0 import digest
@@ -24,12 +25,13 @@ def main():
     parser.add_argument("--launch", type=Path, help="Waterfall at launch")
     args = parser.parse_args()
     results = json.loads((args.study / "results.json").read_text())
-    pairs, photos = [], {}
+    pairs, photos, urls = [], {}, {}
 
     def store(path):
         key = path.name
         if key not in photos:
             photos[key] = picture(path)
+            urls[key] = Path(os.path.relpath(path, args.study)).as_posix()
         return key
 
     for key, title in TERMS.items():
@@ -57,11 +59,31 @@ def main():
         pairs.insert(0, dict(name="Spillway  /  Seed 19", labels=["Launch", "Flowing"],
                              left=store(args.launch), right=store(args.live),
                              note="Same viewpoint at two times. Follow the water from the lip to the pool."))
-    page = HTML.replace("const pairs=PAIRS;", "const pairs=" + json.dumps(pairs) +
-                        ";const photos=" + json.dumps(photos) + ";")
-    page = page.replace(".src=p.left;", ".src=photos[p.left];").replace(".src=p.right;", ".src=photos[p.right];")
-    page = page.replace("Drag the slider", "Use the scene menu to isolate one change. Drag the slider")
-    (args.study / "review.html").write_text(page)
+    template = HTML.replace("const pairs=PAIRS;", "const pairs=" + json.dumps(pairs) +
+                            ";const photos=PHOTO_URLS;")
+    template = template.replace(".src=p.left;", ".src=photos[p.left];").replace(
+        ".src=p.right;", ".src=photos[p.right];")
+    template = template.replace("Drag the slider", "Use the scene menu to isolate one change. "
+                                "Press space to flip between images. Drag the slider")
+    template = template.replace("</script>", """
+document.addEventListener('keydown',event=>{
+ if(event.code==='Space' && !['SELECT','BUTTON'].includes(event.target.tagName)){
+   event.preventDefault();move(Number(slider.value)===100?0:100);
+ }
+});
+const stage=get('stage');
+function scrub(event){
+ const box=stage.getBoundingClientRect();
+ move(Math.min(100,Math.max(0,Math.round((event.clientX-box.left)*100/box.width))));
+}
+stage.style.touchAction='pan-y';
+stage.style.cursor='ew-resize';
+stage.onpointerdown=event=>{stage.setPointerCapture(event.pointerId);scrub(event)};
+stage.onpointermove=event=>{if(stage.hasPointerCapture(event.pointerId))scrub(event)};
+stage.ondragstart=()=>false;
+</script>""")
+    for name, images in (("index.html", urls), ("review.html", photos)):
+        (args.study / name).write_text(template.replace("PHOTO_URLS", json.dumps(images)))
 
 
 if __name__ == "__main__":

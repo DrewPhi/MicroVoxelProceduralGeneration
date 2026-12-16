@@ -1,0 +1,162 @@
+{
+  "snow-reference": {
+    "changed_pixels": 0,
+    "mean_abs_rgb": 0.0,
+    "maximum": 0
+  },
+  "snow-normals": {
+    "changed_pixels": 792785,
+    "mean_abs_rgb": 1.687379597479424,
+    "maximum": 130
+  },
+  "snow-lighting": {
+    "changed_pixels": 923004,
+    "mean_abs_rgb": 3.0853446502057613,
+    "maximum": 29
+  },
+  "snow-pigment": {
+    "changed_pixels": 807525,
+    "mean_abs_rgb": 1.6906521669238683,
+    "maximum": 59
+  },
+  "snow-floor": {
+    "changed_pixels": 0,
+    "mean_abs_rgb": 0.0,
+    "maximum": 0
+  },
+  "snow-foliage": {
+    "changed_pixels": 1845,
+    "mean_abs_rgb": 0.002318512088477366,
+    "maximum": 14
+  },
+  "snow-residual": {
+    "changed_pixels": 895034,
+    "mean_abs_rgb": 1.1758966692386832,
+    "maximum": 18
+  },
+  "snow-geology": {
+    "changed_pixels": 93092,
+    "mean_abs_rgb": 0.22309188528806584,
+    "maximum": 45
+  },
+  "woods-reference": {
+    "changed_pixels": 0,
+    "mean_abs_rgb": 0.0,
+    "maximum": 0
+  },
+  "woods-normals": {
+    "changed_pixels": 2628,
+    "mean_abs_rgb": 0.000807934670781893,
+    "maximum": 7
+  },
+  "woods-lighting": {
+    "changed_pixels": 128652,
+    "mean_abs_rgb": 0.12189316486625515,
+    "maximum": 21
+  },
+  "woods-pigment": {
+    "changed_pixels": 99851,
+    "mean_abs_rgb": 0.04454073431069959,
+    "maximum": 20
+  },
+  "woods-floor": {
+    "changed_pixels": 1627,
+    "mean_abs_rgb": 0.003396186985596708,
+    "maximum": 47
+  },
+  "woods-foliage": {
+    "changed_pixels": 3,
+    "mean_abs_rgb": 4.822530864197531e-07,
+    "maximum": 1
+  },
+  "woods-residual": {
+    "changed_pixels": 2305,
+    "mean_abs_rgb": 0.0016419110082304526,
+    "maximum": 7
+  },
+  "woods-geology": {
+    "changed_pixels": 0,
+    "mean_abs_rgb": 0.0,
+    "maximum": 0
+  },
+  "coast-reference": {
+    "changed_pixels": 0,
+    "mean_abs_rgb": 0.0,
+    "maximum": 0
+  },
+  "coast-normals": {
+    "changed_pixels": 398182,
+    "mean_abs_rgb": 0.9061014660493827,
+    "maximum": 108
+  },
+  "coast-lighting": {
+    "changed_pixels": 513371,
+    "mean_abs_rgb": 1.0217351466049382,
+    "maximum": 29
+  },
+  "coast-pigment": {
+    "changed_pixels": 435850,
+    "mean_abs_rgb": 0.5137085262345679,
+    "maximum": 32
+  },
+  "coast-floor": {
+    "changed_pixels": 152400,
+    "mean_abs_rgb": 0.32563432355967076,
+    "maximum": 119
+  },
+  "coast-foliage": {
+    "changed_pixels": 206433,
+    "mean_abs_rgb": 0.15181729038065844,
+    "maximum": 14
+  },
+  "coast-residual": {
+    "changed_pixels": 486499,
+    "mean_abs_rgb": 0.4546071244855967,
+    "maximum": 17
+  },
+  "coast-geology": {
+    "changed_pixels": 18505,
+    "mean_abs_rgb": 0.039284818672839505,
+    "maximum": 46
+  },
+  "walk-reference": {
+    "changed_pixels": 0,
+    "mean_abs_rgb": 0.0,
+    "maximum": 0
+  },
+  "walk-normals": {
+    "changed_pixels": 30439,
+    "mean_abs_rgb": 0.013669142232510288,
+    "maximum": 22
+  },
+  "walk-lighting": {
+    "changed_pixels": 201614,
+    "mean_abs_rgb": 0.3455034722222222,
+    "maximum": 24
+  },
+  "walk-pigment": {
+    "changed_pixels": 203239,
+    "mean_abs_rgb": 0.15503134645061728,
+    "maximum": 42
+  },
+  "walk-floor": {
+    "changed_pixels": 18510,
+    "mean_abs_rgb": 0.05191229423868313,
+    "maximum": 81
+  },
+  "walk-foliage": {
+    "changed_pixels": 140,
+    "mean_abs_rgb": 3.08641975308642e-05,
+    "maximum": 2
+  },
+  "walk-residual": {
+    "changed_pixels": 29426,
+    "mean_abs_rgb": 0.010634323559670781,
+    "maximum": 11
+  },
+  "walk-geology": {
+    "changed_pixels": 0,
+    "mean_abs_rgb": 0.0,
+    "maximum": 0
+  }
+}

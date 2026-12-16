@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Run from a Vulkan host. Normal tests plus the selected larger native fixtures.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+unset FRONTIER_WATER_ANCHORS FRONTIER_WATER_SAVE FRONTIER_SPILLWAY_DISCHARGE
+unset FRONTIER_GEOLOGY FRONTIER_FILTER_GROUP FRONTIER_SECTION_LOAD FRONTIER_WATERFALL_SPRAY
+unset FRONTIER_FLORA_HIT_BOUND
+profile=(--config 'profile.release.package.frontier-renderer.codegen-units=16'
+         --config 'profile.release.package.frontier-renderer.opt-level=1')
+cargo test --release --locked --workspace --lib "${profile[@]}" --no-fail-fast -- --test-threads=3
+tools/phase0_replays.sh
+cargo test --release --locked -p frontier-renderer --lib "${profile[@]}" -- \
+    --ignored --nocapture --test-threads=1 five_pinned_spillways \
+    repeated_swings_on_uncut_mountain sleeping_native_bodies_skip_water_probes \
+    settled_and_moving_voxel_groups_with_a_walker detached_alder_dropped_from_a_ledge
+python3 -B -m unittest discover -s tools -p test_phase0.py

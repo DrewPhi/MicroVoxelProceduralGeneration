@@ -1,0 +1,68 @@
+{
+  "launch": {
+    "tick": 495,
+    "bytes": 1683458,
+    "sha256": "2edd9fcf87fc043e6ce74d0a8e30fc40881f51cb3e0949e481ac1927699b1cbd",
+    "airborne": {
+      "supplied_voxels": 6925,
+      "airborne_voxels": 2950,
+      "returned_voxels": 3975
+    },
+    "spillway": {
+      "inflow": 215099,
+      "upstream_storage": 80,
+      "film_voxels": 449601,
+      "pool_storage": 0,
+      "exported": 6316,
+      "pool_received": 6316,
+      "initial_backwater": 241978,
+      "pool_imported": 1870
+    },
+    "png": "9d29313b21745c645e7f96eb8bd42246aea407c9663d01258080cbe10bc1cce8",
+    "linear_rgb": "b1735874da8d0e8d3348a1067d44cf5ad0d24d06ab1aac9a6fdc2c32653a0345"
+  },
+  "resume": {
+    "tick": 742,
+    "bytes": 2211016,
+    "sha256": "08d1f85f12703d996b4e5326385cb368003fe460452546bd2cf5f2a5321db162",
+    "airborne": {
+      "supplied_voxels": 15572,
+      "airborne_voxels": 2952,
+      "returned_voxels": 12620
+    },
+    "spillway": {
+      "inflow": 283532,
+      "upstream_storage": 93,
+      "film_voxels": 518015,
+      "pool_storage": 0,
+      "exported": 7338,
+      "pool_received": 7338,
+      "initial_backwater": 241978,
+      "pool_imported": 2888
+    },
+    "png": "a93b5d1ee4536b798456e0a9f54441df9c037681688986c420d8eafc2d0d661f",
+    "linear_rgb": "888cce9c62a9f3ffc8a0ad67698194465980da49f329e945805eeaa6ec91358d"
+  },
+  "continuous": {
+    "tick": 742,
+    "bytes": 2211016,
+    "sha256": "08d1f85f12703d996b4e5326385cb368003fe460452546bd2cf5f2a5321db162",
+    "airborne": {
+      "supplied_voxels": 15572,
+      "airborne_voxels": 2952,
+      "returned_voxels": 12620
+    },
+    "spillway": {
+      "inflow": 283532,
+      "upstream_storage": 93,
+      "film_voxels": 518015,
+      "pool_storage": 0,
+      "exported": 7338,
+      "pool_received": 7338,
+      "initial_backwater": 241978,
+      "pool_imported": 2888
+    },
+    "png": "a93b5d1ee4536b798456e0a9f54441df9c037681688986c420d8eafc2d0d661f",
+    "linear_rgb": "888cce9c62a9f3ffc8a0ad67698194465980da49f329e945805eeaa6ec91358d"
+  }
+}
