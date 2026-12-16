@@ -182,7 +182,10 @@ pub(super) fn split(
         nodes.push(Span { low, ..s });
     }
     let mut parent: Vec<_> = (0..nodes.len()).collect();
-    let mut columns = HashMap::with_capacity(nodes.len());
+    // Both sequences of neighbor keys are monotone in (x,z) span order.
+    // A pair of cursors replaces a hash table of every occupied column.
+    debug_assert!(nodes.is_sorted());
+    let mut cursors = [0usize; 2];
     let mut start = 0;
     for col in nodes.chunk_by(|a, b| (a.x, a.z) == (b.x, b.z)) {
         let end = start + col.len();
@@ -195,13 +198,21 @@ pub(super) fn split(
                 join(&mut parent, i - 1, i);
             }
         }
-        for (u, v) in [(x - 1, z), (x, z - 1)] {
+        for (cursor, (u, v)) in cursors.iter_mut().zip([(x - 1, z), (x, z - 1)]) {
             if joint.is_some_and(|j| j.side(x, z) != j.side(u, v)) {
                 continue;
             }
-            let Some(&(mut i, limit)) = columns.get(&(u, v)) else {
+            while *cursor < start && (nodes[*cursor].x, nodes[*cursor].z) < (u, v) {
+                *cursor += 1;
+            }
+            let mut i = *cursor;
+            while *cursor < start && (nodes[*cursor].x, nodes[*cursor].z) == (u, v) {
+                *cursor += 1;
+            }
+            let limit = *cursor;
+            if i == limit {
                 continue;
-            };
+            }
             let mut j = start;
             let damaged = horizontal.contains(&(u, v, x, z));
             while i < limit && j < end {
@@ -224,27 +235,25 @@ pub(super) fn split(
                 }
             }
         }
-        columns.insert((x, z), (start, end));
         start = end;
     }
     if (1..parent.len()).all(|i| root(&mut parent, i) == 0) {
         return Vec::new();
     }
-    let mut ids = HashMap::new();
+    let mut ids = vec![usize::MAX; nodes.len()];
     let mut groups: Vec<Vec<Span>> = Vec::new();
     for (i, &s) in nodes.iter().enumerate() {
         let r = root(&mut parent, i);
-        let id = *ids.entry(r).or_insert_with(|| {
+        if ids[r] == usize::MAX {
+            ids[r] = groups.len();
             groups.push(Vec::new());
-            groups.len() - 1
-        });
-        groups[id].push(s);
+        }
+        groups[ids[r]].push(s);
     }
     let mut pieces: Vec<_> = groups.iter().map(|g| rebuild(g, direction)).collect();
     let owner = |p: IVec3| {
-        let (i, j) = columns[&(p.x, p.z)];
-        let k = i + nodes[i..j].partition_point(|s| s.high < p.y);
-        ids[&parent[k]]
+        let k = nodes.partition_point(|s| (s.x, s.z, s.high) < (p.x, p.z, p.y));
+        ids[parent[k]]
     };
     for &[a, b] in cracks {
         let id = owner(a);
@@ -264,19 +273,36 @@ mod tests {
         let mut spans = Vec::new();
         for x in -12..12 {
             for z in -8..8 {
-                spans.push(Span {x, z, low: -30, high: 20 + (x+z).rem_euclid(9)});
+                spans.push(Span {
+                    x,
+                    z,
+                    low: -30,
+                    high: 20 + (x + z).rem_euclid(9),
+                });
             }
         }
         let body = rebuild(&spans, Vec3::X);
         let count = spans.iter().map(|s| s.len()).sum::<usize>();
         assert!(body.stone.is_some() && count < JOINT_CELLS);
         let (dense, water) = Inertia::from_grids(&body.grids, body.center_local, count);
-        assert!(body.inertia.world(Quat::IDENTITY).abs_diff_eq(dense.world(Quat::IDENTITY), 1e-10));
+        assert!(body
+            .inertia
+            .world(Quat::IDENTITY)
+            .abs_diff_eq(dense.world(Quat::IDENTITY), 1e-10));
         assert_eq!(body.immersion.volume, water.volume);
         assert_eq!(body.immersion.samples.len(), water.samples.len());
         for &sample in &body.immersion.samples {
-            let p = ((body.center_local + sample) / voxel_size() as f32).round().as_ivec3();
-            assert_eq!(body.local_material(Cell {x:p.x.into(), y:p.y.into(), z:p.z.into()}), Some(Material::Stone));
+            let p = ((body.center_local + sample) / voxel_size() as f32)
+                .round()
+                .as_ivec3();
+            assert_eq!(
+                body.local_material(Cell {
+                    x: p.x.into(),
+                    y: p.y.into(),
+                    z: p.z.into()
+                }),
+                Some(Material::Stone)
+            );
         }
         let mut bytes = Vec::new();
         checkpoint::write(&mut bytes, std::slice::from_ref(&body), std::iter::empty());
@@ -284,7 +310,10 @@ mod tests {
         assert!(tail.is_empty());
         assert_eq!(saved.bodies[0].immersion.samples, body.immersion.samples);
         assert_eq!(saved.bodies[0].stone, body.stone);
-        assert_eq!(saved.bodies[0].inertia.world(Quat::IDENTITY), body.inertia.world(Quat::IDENTITY));
+        assert_eq!(
+            saved.bodies[0].inertia.world(Quat::IDENTITY),
+            body.inertia.world(Quat::IDENTITY)
+        );
     }
 
     #[test]
