@@ -421,7 +421,13 @@ impl WaterVoxels {
             1.
         };
         let mut remaining = self.sources.iter().filter(|s| s.spillway.is_some()).count();
-        for source in &mut self.sources {
+        // When fewer slots open than there are falls, rotate the first
+        // claimant. The saved tick makes allocation identical after restart.
+        // Keep the publication order and the single-reach path unchanged.
+        let count = self.sources.len();
+        let first = if remaining > 1 { self.ticks as usize % count } else { 0 };
+        let (head, tail) = self.sources.split_at_mut(first);
+        for source in tail.iter_mut().chain(head) {
             if let Some(spillway) = &mut source.spillway {
                 self.drops.clear();
                 spillway.step(
@@ -1017,6 +1023,21 @@ mod tests {
                 spill.released
             );
             assert!(spill.film > 0 || spill.released > 0);
+            if spill.released == 0 {
+                // Some beds carry the entire flow as supported film.
+                // Compare with a dedicated parcel budget before diagnosing starvation.
+                let mut solo = WaterVoxels {
+                    sources: anchored_sources(&world, &[DVec3::from_array(s.key.center_m())]),
+                    ..Default::default()
+                };
+                assert_eq!(solo.sources[0].key, s.key);
+                for _ in 0..360 {
+                    solo.step(&world, DVec3::ZERO, None);
+                }
+                let alone = solo.sources[0].spillway.as_ref().unwrap().released;
+                eprintln!("solo {:?}, {} airborne releases", s.key, alone);
+                assert_eq!(alone, 0, "a supplied drop was starved by the shared budget");
+            }
             spill.publish_columns(&mut words).unwrap();
         }
         eprintln!(

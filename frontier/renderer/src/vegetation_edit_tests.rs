@@ -489,9 +489,16 @@ fn legacy_floor_mesh_stays_removed_after_rebuilding_the_original_soil() {
     .unwrap()
     .with_native_detail();
     let mut world = World::from_fbm_terrain(terrain).with_vegetation();
-    let x = -95166;
-    let z = -123933;
-    let plant = world.vegetation_records_species([x, z], [x + 1, z + 1], Species::Edelweiss)[0];
+    // Seed 19's current meadow contains this complete native flower.
+    let x = -95323;
+    let z = -123717;
+    let plant = world
+        .vegetation_records_species([x, z], [x + 1, z + 1], Species::Edelweiss)
+        .into_iter()
+        .next()
+        .expect("seed 19 meadow fixture");
+    let count = frontier_world::vegetation::model_for(&plant).voxels.len();
+    assert_eq!(count, 114);
     let tile = Cell {
         x: x.div_euclid(128) * 128,
         y: plant.root.y,
@@ -499,7 +506,7 @@ fn legacy_floor_mesh_stays_removed_after_rebuilding_the_original_soil() {
     };
     let empty = BTreeSet::new();
     let original = standing_ground_cells(&world, &[plant], tile, &empty, || false).unwrap();
-    assert_eq!(original.len(), 117);
+    assert_eq!(original.len(), count);
     let soil = Cell {
         y: plant.root.y - 1,
         ..plant.root
@@ -508,7 +515,9 @@ fn legacy_floor_mesh_stays_removed_after_rebuilding_the_original_soil() {
     assert!(material.is_blocking());
     world.set(soil, Material::Water);
     let bodies = world.detach_unsupported_voxels(&[soil]);
-    assert!(bodies.iter().any(|b| b.voxels.len() == 117));
+    assert!(bodies
+        .iter()
+        .any(|b| b.voxels.len() == count && b.voxels.iter().any(|v| v.cell == plant.root)));
     world.set(soil, material);
     assert!(world.detach_unsupported_voxels(&[soil]).is_empty());
     assert!(world.legacy_plant_mask(&plant).is_some());
