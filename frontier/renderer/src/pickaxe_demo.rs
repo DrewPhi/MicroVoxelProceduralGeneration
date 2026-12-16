@@ -116,17 +116,31 @@ impl Grids {
         let mut unique = std::collections::HashMap::<&[u32], u32>::new();
         let mut packed = Self::default();
         let mut sources = Vec::new();
+        // Compact stone uses prefixes of the same 4096 words for all
+        // solid bricks. Hash each prefix once, even for different shapes.
+        let mut prefixes = std::collections::HashMap::new();
         let mut count = 0usize;
         for &original in &self.grid {
             let mut g = original;
             let [x, y, z, address] = g.size_offset;
-            let words = &self.cells[address as usize..(address + x * y * z) as usize];
+            let len = x * y * z;
+            if address == 0 {
+                if let Some(&offset) = prefixes.get(&len) {
+                    g.size_offset[3] = offset;
+                    packed.grid.push(g);
+                    continue;
+                }
+            }
+            let words = &self.cells[address as usize..(address + len) as usize];
             g.size_offset[3] = *unique.entry(words).or_insert_with(|| {
                 let offset = count as u32;
                 sources.push(words);
                 count += words.len();
                 offset
             });
+            if address == 0 {
+                prefixes.insert(len, g.size_offset[3]);
+            }
             packed.grid.push(g);
         }
         // Do not retain a second large copy for a low-redundancy body.

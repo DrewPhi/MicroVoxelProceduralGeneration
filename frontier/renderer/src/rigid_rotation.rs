@@ -25,6 +25,9 @@ impl Inertia {
         let mut mass = 0.;
         let edge = voxel_size();
         let cube = DMat3::from_diagonal(DVec3::splat(edge * edge / 6.));
+        // Check the immutable shared prefix once. Individual boundary
+        // bricks may still contain holes and need their own exact test.
+        let mut uniform_prefix = 0;
         for grid in &grids.grid {
             let (lo, [sx, sy, sz, offset]) = grid.block();
             // Sum an exactly uniform brick as a rectangular solid. Its
@@ -32,7 +35,12 @@ impl Inertia {
             // Immersion still uses the same native indices in the same order.
             let len = (sx * sy * sz) as usize;
             let words = &grids.cells[offset as usize..][..len];
-            if len >= 64 && words.iter().all(|&w| w == words[0]) {
+            if len >= 64 && ((offset == 0 && len <= uniform_prefix)
+                || words.iter().all(|&w| w == words[0]))
+            {
+                if offset == 0 {
+                    uniform_prefix = uniform_prefix.max(len);
+                }
                 if words[0] == 0 {
                     continue;
                 }

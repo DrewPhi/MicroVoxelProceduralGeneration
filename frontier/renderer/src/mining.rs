@@ -528,14 +528,27 @@ impl Mining {
         );
     }
 
+    fn profile_physics() -> Option<std::time::Instant> {
+        static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        PROFILE.get_or_init(|| crate::woodland_volume::render_option("FRONTIER_PHYSICS_TIMING", false))
+            .then(std::time::Instant::now)
+    }
+
     pub(crate) fn pending(&self) -> bool {
         self.support.active() || self.body_fractures.active()
     }
 
     pub(crate) fn finish_pending(&mut self, world: &mut World) -> crate::Result<()> {
+        let start = Self::profile_physics();
         self.support.finish(world, &mut self.detached)?;
+        let support = Self::profile_physics();
         self.body_fractures.finish(&mut self.detached);
+        let split = Self::profile_physics();
         self.contacts.advance(&mut self.detached, world, 0.);
+        if let (Some(t), Some(a), Some(b)) = (start, support, split) {
+            eprintln!("physics_drain bodies={} support_us={} fracture_us={} refresh_us={}",
+                self.detached.len(), (a-t).as_micros(), (b-a).as_micros(), b.elapsed().as_micros());
+        }
         self.aim_signature = None;
         Ok(())
     }
@@ -972,13 +985,20 @@ impl Mining {
             self.contacts.edited();
             self.aim_signature = None;
         }
+        let start = Self::profile_physics();
         self.contacts.advance_observed(&mut self.detached, world, dt, Some(camera.position));
+        let contact = Self::profile_physics();
+        let count = self.contacts.impacts.len();
         let cuts = crate::falling_body::impact::apply(
             &mut self.contacts.impacts,
             world,
             &mut self.detached,
             &mut self.body_fractures,
         );
+        if let (Some(t), Some(a)) = (start, contact) {
+            eprintln!("physics_tick bodies={} contacts_us={} impacts={} damage_us={} cuts={}",
+                self.detached.len(), (a-t).as_micros(), count, a.elapsed().as_micros(), cuts.len());
+        }
         if !cuts.is_empty() {
             self.support.request(world, cuts, Vec3::ZERO);
             self.aim_signature = None;

@@ -22,6 +22,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--keep-frames", action="store_true")
     mode.add_argument("--timing", action="store_true", help="disable recording for frame timing")
+    parser.add_argument("--physics-timing", action="store_true", help="log per-tick contact, damage and worker times")
     parser.add_argument("--joint", action="store_true", help="enable large impact fracture")
     parser.add_argument("--clouds", action="store_true", help="double cloud integration samples")
     parser.add_argument("--cut-light", action="store_true")
@@ -54,6 +55,7 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.startswith("FRONTIER_")}
     env["FRONTIER_FIXED_REPLAY"] = "1"
     switches = [key for key,on in [
+        ("FRONTIER_PHYSICS_TIMING",args.physics_timing),
         ("FRONTIER_CLOUD_INTEGRATION",args.clouds), ("FRONTIER_IMPACT_JOINTS",args.joint),
         ("FRONTIER_CUT_LIGHT",args.cut_light), ("FRONTIER_SOLID_INTERVALS",args.interval)
     ] if on]
