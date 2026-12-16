@@ -1,6 +1,7 @@
 # Frontier 6.3 development plan
 
 Branch `6.3-changes` starts at `34b7b94322d99815ceca99c008ebb2548b18190c`. This document proposes work and acceptance tests. See the [Phase 0 measurements and replay guide](PHASE0_6_3.md) for the first inspection checkpoint.
+[Branch status, measured costs and replay instructions](STATUS_6_3.md) track which parts are playable and which release checks remain open.
 
 ## What stays fixed
 

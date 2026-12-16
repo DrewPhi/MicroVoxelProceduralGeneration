@@ -1,0 +1,51 @@
+{
+  "cpu": "AMD Ryzen 5 7640U",
+  "renderer_test_profile": "release, opt-level 1, codegen-units 16",
+  "arch": [
+    {
+      "cells": 912464,
+      "bricks": 462,
+      "packed_bytes": 4737572,
+      "probes": 584,
+      "extraction_ms": 578.03,
+      "prepare_ms": 38.456,
+      "steps": 449,
+      "p50_p95_max_ms": [
+        0.116,
+        0.2453,
+        0.8134
+      ],
+      "max_rss_kib": 111020
+    },
+    {
+      "cells": 912464,
+      "bricks": 462,
+      "packed_bytes": 4737572,
+      "probes": 584,
+      "extraction_ms": 391.391,
+      "prepare_ms": 31.709,
+      "steps": 449,
+      "p50_p95_max_ms": [
+        0.0956,
+        0.2134,
+        1.2891
+      ],
+      "max_rss_kib": 111248
+    },
+    {
+      "cells": 912464,
+      "bricks": 462,
+      "packed_bytes": 4737572,
+      "probes": 584,
+      "extraction_ms": 380.055,
+      "prepare_ms": 31.315,
+      "steps": 449,
+      "p50_p95_max_ms": [
+        0.0937,
+        0.2031,
+        0.7433
+      ],
+      "max_rss_kib": 110976
+    }
+  ]
+}

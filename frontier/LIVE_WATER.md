@@ -65,16 +65,24 @@ player immersion and wading.
 
 Generated water stage provides the upper and lower boundary geometry. The
 local reservoirs track storage and discharge while a reach is active.
-Discovery and bed sampling run on a worker. One reach uses an integer depth
-per occupied column. Up to 3,072 detached parcels
-are shared among a maximum of four nearby reaches. The fixed camera can
+Local discovery and bed sampling run on a worker. A reach uses an integer
+depth per occupied column. Up to 3,072 detached parcels are shared among a
+maximum of five reaches. The first allocation rotates every simulation tick. The fixed camera can
 refresh native terrain visibility in just the projected area of the old
 and new ripple positions. A moving camera still updates visibility across
 the frame.
 
+A physical reach can remain active independently of the camera. Set
+`FRONTIER_WATER_ANCHORS=1850.48,151.05,3660.75` for the seed 19 spillway.
+Adding `FRONTIER_WATER_SAVE=output/seed19-water.bin` creates a fixed session
+and stores its supported columns, face transport, clock and airborne water.
+Its beds are initialized synchronously. Intersecting edits rebuild the
+affected bed before the next tick. Use a matching terrain and source list
+when resuming. The [6.3 review](STATUS_6_3.md) includes a tested launch example.
+
 `FRONTIER_WATER_VOXELS=0` exposes the dry bed for diagnostics and
 `FRONTIER_WATERFALL_SPRAY=1` selects the earlier sparse falling water.
-`FRONTIER_SPILLWAY_DISCHARGE` optionally prescribes an upstream supply in
+`FRONTIER_SPILLWAY_DISCHARGE` optionally caps upstream supply in
 cubic metres per second for diagnostics. The CLI reports supplied, supported, stored,
 airborne and exported whole units. `initial_backwater` counts the resting
 pool water connected to the exposed bed below its stage. `inflow` and
@@ -320,8 +328,11 @@ counted supply/outlet boundaries. This is a bounded 48 × 40 × 48 cell (3 × 2.
 initial shallow pool. It is not procedural river activation or a validated
 continuum solver. Region borders are sealed; digging the basin redirects water
 within this region. Terrain pickup/placement also works outside it, where this
-demo does not simulate water. Source and outlet cells are protected against
-placement; wet-cell placement rejects rather than silently deleting water.
+demo does not simulate water. Sources, outlets and boundary ports stay
+protected. A solid placed into ordinary simulated water displaces its unit
+along a connected wet path to the nearest free cell. A sealed full volume
+rejects the edit without spending inventory. A wet placement stages one
+bounded copy until the terrain and inventory transaction succeeds.
 
 Simulation runs on a dedicated worker with one owned state and at most one
 completed response. Terrain/inventory transactions are accepted only while the

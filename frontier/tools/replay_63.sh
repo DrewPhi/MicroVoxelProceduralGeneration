@@ -8,6 +8,8 @@ unset FRONTIER_FLORA_HIT_BOUND
 profile=(--config 'profile.release.package.frontier-renderer.codegen-units=16'
          --config 'profile.release.package.frontier-renderer.opt-level=1')
 cargo test --release --locked --workspace --lib "${profile[@]}" --no-fail-fast -- --test-threads=3
+cargo test --locked -p frontier-world -p frontier-reference --test configurable_voxel_grid --test affine_enclosure --test cli
+cargo test --release --locked -p frontier-tools --test native_parity
 tools/phase0_replays.sh
 cargo test --release --locked -p frontier-renderer --lib "${profile[@]}" -- \
     --ignored --nocapture --test-threads=1 five_pinned_spillways \
