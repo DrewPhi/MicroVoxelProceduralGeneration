@@ -716,6 +716,24 @@ impl RollingTerrain {
         } else {
             ""
         };
+        // Diagnostic groups isolate existing footprint terms without altering
+        // visibility. The ordinary flag continues to control the full filter.
+        let group = match std::env::var("FRONTIER_FILTER_GROUP").as_deref() {
+            Ok("normals") => 1,
+            Ok("lighting") => 2,
+            Ok("pigment") => 3,
+            Ok("floor") => 4,
+            Ok("foliage") => 5,
+            Ok("residual") => 6,
+            _ => 0,
+        };
+        let geology = crate::woodland_volume::render_option("FRONTIER_GEOLOGY", false);
+        let lattice_source = lattice_source
+            .replace(
+                "const FILTER_GROUP=0u;",
+                &format!("const FILTER_GROUP={group}u;"),
+            )
+            .replace("const GEOLOGY=false;", &format!("const GEOLOGY={geology};"));
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rolling terrain composition"),
             source: wgpu::ShaderSource::Wgsl(crate::terrain_light::specialize_shader(

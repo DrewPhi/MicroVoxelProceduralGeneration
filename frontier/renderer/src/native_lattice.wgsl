@@ -1,3 +1,8 @@
+const FILTER_GROUP=0u;
+const GEOLOGY=false;
+fn filter_group(group:u32)->bool {
+    return (FILTER_GROUP==0u && NATIVE_SHADING_FILTER) || FILTER_GROUP==group;
+}
 // Exact first hits against the fixed world-space voxel-column source.
 // The maximum hierarchy only rejects ray intervals. Leaf intersections use
 // canonical integer heights and the native column faces.
@@ -23,7 +28,7 @@ struct LatticeView {
     visibility_rect:vec4u,
     visibility_water_min:vec4f,
     visibility_water_max:vec4f,
-    flowing_water:array<FlowView,4>,
+    flowing_water:array<FlowView,5>,
 }
 @group(0) @binding(32) var<uniform> lattice_view:LatticeView;
 @group(0) @binding(59) var<uniform> water_surface_cells: array<vec4u,1024>;
@@ -1536,7 +1541,7 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
         return vec4f(native_water_color(ray,relative,center,face,hit,local_cell),distance);
     }
     var slope=face;
-    var detail_footprint=select(0.,.0625,NATIVE_SHADING_FILTER);
+    var detail_footprint=select(0.,.0625,NATIVE_SHADING_FILTER || (FILTER_GROUP>0u && FILTER_GROUP<5u));
     var pigment=native_view.palette[hit.material].rgb;
     var climate=vec2f(0.);
     var woodland=0.;
@@ -1581,11 +1586,11 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
         var gradient=lattice_lighting_gradient(column,position,h,side);
         if LATTICE_DETAIL {
             let carrier=normalize(vec3f(-gradient.x,1.,-gradient.y));
-            if NATIVE_SHADING_FILTER {
+            if NATIVE_SHADING_FILTER || (FILTER_GROUP>0u && FILTER_GROUP<5u) {
                 detail_footprint=lattice_pixel_span(center,center_depth,carrier)
                     *select(.5,1.,center_sample);
             }
-            let passband=1.-smoothstep(.24,1.45,detail_footprint);
+            let passband=1.-smoothstep(.24,1.45,select(0.,detail_footprint,filter_group(1u)));
             if passband>0. {
                 let cell=clamp(vec2i(position*128.),vec2i(0),vec2i(127));
                 let weight=f32(lattice_small(lattice_relief_weights(tags),cell))/64.;
@@ -1622,6 +1627,9 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
 
         }
     }
+    let light_span=select(0.,detail_footprint,filter_group(2u));
+    let ground_span=select(0.,detail_footprint,filter_group(4u));
+    detail_footprint=select(0.,detail_footprint,filter_group(3u));
     var resolved=1.;
     var blend_normal=face;
     if !LATTICE_DETAIL {
@@ -1630,7 +1638,7 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
     }
     if (native_view.source.w&4u)!=0u {
         if LATTICE_DETAIL {
-            return vec4f(vec3f(.38)*lattice_detail_light(slope,face,detail_footprint,1.,1.),distance);
+            return vec4f(vec3f(.38)*lattice_detail_light(slope,face,light_span,1.,1.),distance);
         }
         return vec4f(vec3f(.38)*rolling_light_visible(blend_normal,1.),distance);
     }
@@ -1654,14 +1662,19 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
             let surface=mix(mix(h.x,h.y,frac.x),mix(h.z,h.w,frac.x),frac.y);
             let burial=smoothstep(.16,3.3,surface-material_center.y);
             let strata=sin((material_center.y+.028*material_center.x-.017*material_center.z)*1.23);
-            let bed=select(1.,.97+.12*strata,hit.material==3u);
+            var bed=select(1.,.97+.12*strata,hit.material==3u);
+            if GEOLOGY && hit.material==3u {
+                // World-locked joints continue across exposed cut faces.
+                let cleavage=abs(fract(dot(material_center,vec3f(.086,.73,-.043))+.11*grain)-.5);
+                bed*=1.05-.31*(1.-smoothstep(.01,.065,cleavage));
+            }
             let shaded=lattice_daylight(face,visibility*(1.-.93*burial),irradiance.y)*(1.-.65*burial);
             return vec4f(bed*material*(shaded+cached_ground_bounce(relative,face,irradiance.y*(1.-burial))+torch_irradiance(relative,face))+torch_emission(center,hit.material),distance);
         }
         // A pigment keyed to one cell has no coherent contrast once several
         // cells fit across the pixel. Preserve the authored larger bands.
         let pixel_width=center_depth*view.up.w*select(.5,1.,center_sample);
-        let fine_weight=1.-smoothstep(.06,.17,max(detail_footprint,pixel_width));
+        let fine_weight=1.-smoothstep(.06,.17,max(detail_footprint,select(pixel_width,0.,FILTER_GROUP==6u)));
         var low_grain=0.;
         if detail_footprint<4.0 {
             low_grain=(pigment_noise(material_center.xz/3.2,0x20a90ab4u)-.5)
@@ -1722,6 +1735,14 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
         }
         if rock {
             albedo=bedrock;
+            if GEOLOGY {
+                let joint=abs(fract(dot(material_center,vec3f(.086,.73,-.043))+.11*grain)-.5);
+                let seam=1.-smoothstep(.01,.065,joint);
+                let moisture=smoothstep(.04,.52,bank)*clamp(1.-snow_cover,0.,1.);
+                let stain=smoothstep(.03,.4,low_grain-.33*relief_grain)*seam;
+                albedo=mix(albedo,albedo*vec3f(1.14,.78,.56),stain);
+                albedo*=mix(vec3f(1.),vec3f(.54,.62,.69),moisture)*(1.-.19*seam);
+            }
         } else if hit.material==8u {
             let sand=mix(vec3f(.47,.36,.224),vec3f(.49,.275,.135),arid);
             // Sand ripples are bands of different-colored cubes.
@@ -1776,7 +1797,7 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
         }
         let pigment_grain=vec3f(.23*micro.x+.12*micro.y,.20*micro.x,.22*micro.x-.10*micro.y);
         albedo*=vec3f(1.)+pigment_grain*fine_weight;
-        let floor=lattice_forest_floor(center,detail_footprint,woodland);
+        let floor=lattice_forest_floor(center,ground_span,woodland);
         let moss=smoothstep(.12,.34,low_grain+.32*relief_grain+.22*bank);
         let humus=mix(vec3f(.107,.061,.034),vec3f(.229,.135,.069),.52+relief_grain);
         let humus_grain=mix(humus,vec3f(.285,.151,.063),
@@ -1789,7 +1810,7 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
         let sky=irradiance.y*(1.-.30*floor.x);
         let bounce_normal=mix(slope,face,.54);
         let bounce=cached_ground_bounce(relative,bounce_normal,sky);
-        let diffuse=lattice_detail_light(slope,face,detail_footprint,sun_visibility,sky)+bounce;
+        let diffuse=lattice_detail_light(slope,face,light_span,sun_visibility,sky)+bounce;
         return vec4f(albedo*(diffuse+torch_irradiance(relative,face)),distance);
     }
     let footprint=2.*native_view.voxel.w*center_depth/f32(view.size.y)

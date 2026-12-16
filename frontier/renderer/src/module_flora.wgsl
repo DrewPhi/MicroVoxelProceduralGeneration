@@ -872,7 +872,7 @@ fn flora_color(root:vec4i,hit:FloraHit,ray:vec3f,scale:f32)->RollingFragment {
     let footprint=max(NEAR,hit.t/scale)*view.up.w;
     let cluster_detail=1.-smoothstep(.18,.75,footprint);
     let cell_detail=1.-smoothstep(.06,.17,footprint);
-    var variation=1.+.34*group*select(1.,cluster_detail,NATIVE_SHADING_FILTER);
+    var variation=1.+.34*group*select(1.,cluster_detail,filter_group(5u));
     if cell_detail>0. {
         let micro=flora_hash(hit.cell.xz,u32(hit.cell.y)*0x141fa329u+seed);
         let fine=f32(micro&255u)/255.-.5;
