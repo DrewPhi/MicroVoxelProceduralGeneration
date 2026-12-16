@@ -1221,7 +1221,21 @@ mod tests {
         .with_native_detail();
         let world = World::from_fbm_terrain(terrain).with_vegetation();
         let (x, z) = (-95166, -123933);
-        let plant = world.vegetation_records_species([x, z], [x + 1, z + 1], Species::Edelweiss)[0];
+        // Select a real, unclipped plant. Recipe updates can move a root
+        // without changing the support and mask contract being exercised.
+        let plant = world
+            .vegetation_records_species([x - 128, z - 128], [x + 128, z + 128], Species::Edelweiss)
+            .into_iter()
+            .find(|record| {
+                let model = vegetation::model_for(record);
+                model.voxels.len() > 1
+                    && model
+                        .voxels
+                        .iter()
+                        .all(|v| world.material(record.world_cell(v.cell)) == v.material)
+            })
+            .expect("a complete native flower in this meadow");
+        let model = vegetation::model_for(&plant);
         let under = Cell {
             y: plant.root.y - 1,
             ..plant.root
@@ -1237,7 +1251,7 @@ mod tests {
                 .iter()
                 .find(|b| b.voxels.iter().any(|v| v.cell == plant.root))
                 .unwrap();
-            assert_eq!(body.voxels.len(), 117);
+            assert_eq!(body.voxels.len(), model.voxels.len());
             let mut restored = world.clone();
             restored.set(under, soil);
             assert!(restored.detach_unsupported_voxels(&[under]).is_empty());

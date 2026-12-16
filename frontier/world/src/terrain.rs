@@ -878,7 +878,19 @@ impl FbmTerrain {
 
     /// The canonical column and a display-only expected grove density.
     pub fn column_with_tree_cover(&self, x: i64, z: i64) -> (TerrainColumn, f64) {
-        self.column_and_cover(x, z, self.params.recipe.has_landscape_relief())
+        let (column, cover) =
+            self.column_and_cover(x, z, self.params.recipe.has_landscape_relief());
+        // The overstory recipe applies litter when estimating dense groves.
+        // Sampling display cover must not change the authoritative substrate.
+        if !self.native_lattice_enabled()
+            && self.params.recipe == FbmRecipe::Eroded
+            && cover > 0.
+            && column.ground_surface == Material::Soil
+        {
+            (self.column_cells(x, z), cover)
+        } else {
+            (column, cover)
+        }
     }
 
     pub(crate) fn eroded_plant_site(
