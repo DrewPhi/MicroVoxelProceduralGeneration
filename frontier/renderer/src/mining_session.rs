@@ -670,8 +670,21 @@ mod tests {
         for _ in 0..30 {
             flow(&world, &m, &mut w, far, 1. / 30.);
         }
-        world.set_batch(prop.map(|p| (p, Material::Air)));
-        m.support.request(&world, prop.to_vec(), Vec3::ZERO);
+        if radius == 40 {
+            // Aim down the air slot at the lower end of the temporary
+            // support, using the exact same operation as the live X key.
+            let camera = Camera {
+                position: center(prop[0]) - DVec3::Z * 0.5,
+                yaw: 0.,
+                pitch: 0.,
+                ..Camera::fixture()
+            };
+            assert_eq!(m.quarry_cut(&mut world, camera, false), 2);
+            assert!(prop.iter().all(|&p| world.material_without_fluid(p) == Material::Air));
+        } else {
+            world.set_batch(prop.map(|p| (p, Material::Air)));
+            m.support.request(&world, prop.to_vec(), Vec3::ZERO);
+        }
         m.finish_pending(&mut world).unwrap();
         assert_eq!(m.detached.len(), 1);
         let initial = m.detached[0].world_pose().0.y;

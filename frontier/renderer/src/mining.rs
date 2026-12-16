@@ -17,6 +17,8 @@ use std::{
 
 #[path = "mining_debris.rs"]
 mod debris;
+#[path = "quarry_saw.rs"]
+mod quarry_saw;
 #[path = "mining_session.rs"]
 pub(crate) mod session;
 
@@ -735,6 +737,20 @@ impl Mining {
         voxels
     }
 
+    fn remove_terrain(&mut self, world: &mut World, removed: Vec<Cell>, impulse: Vec3) {
+        self.mined += removed.len();
+        world.set_batch(removed.iter().map(|&c| (c, Material::Air)));
+        self.debris.wake_near(&mut self.fractures, &removed);
+        // Only six adjacent face keys can reference a removed voxel.
+        for &c in &removed {
+            for direction in [IVec3::X, IVec3::Y, IVec3::Z] {
+                self.broken_faces.remove(&[c, offset(c, direction)]);
+                self.broken_faces.remove(&[offset(c, -direction), c]);
+            }
+        }
+        self.support.request(world, removed, impulse);
+    }
+
     fn break_terrain(
         &mut self,
         world: &mut World,
@@ -791,18 +807,8 @@ impl Mining {
             .flatten()
             .map(|v| offset(root, v.cell))
             .collect();
-        self.mined += removed.len();
-        world.set_batch(removed.iter().map(|&c| (c, Material::Air)));
-        self.debris.wake_near(&mut self.fractures, &removed);
-        // Only six adjacent face keys can reference a removed voxel.
-        for &c in &removed {
-            for direction in [IVec3::X, IVec3::Y, IVec3::Z] {
-                self.broken_faces.remove(&[c, offset(c, direction)]);
-                self.broken_faces.remove(&[offset(c, -direction), c]);
-            }
-        }
         let mass = removed.len() as f32 * VOXEL_MASS * (edge / EDGE).powi(3);
-        self.support.request(world, removed, impulse);
+        self.remove_terrain(world, removed, impulse);
         let momentum = (impulse * 0.24).clamp_length_max((2. * mass * *work * 0.25).sqrt());
         let velocity = momentum / mass;
         *work = (*work - 0.5 * mass * velocity.length_squared()).max(0.);

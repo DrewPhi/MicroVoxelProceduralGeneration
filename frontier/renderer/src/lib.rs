@@ -4162,6 +4162,15 @@ impl ApplicationHandler for Viewer {
                                 live.inventory_mut().select_slot(slot);
                             }
                         }
+                        if matches!(key, KeyCode::KeyX | KeyCode::KeyZ)
+                            && !event.repeat && !self.player_edit.enabled && self.can_mine()
+                            && self.visual_settings.native_lattice
+                            && woodland_volume::render_option("FRONTIER_QUARRY_SAW", false)
+                        {
+                            let count = self.mining.as_mut().unwrap().quarry_cut(
+                                &mut self.world, self.camera, key == KeyCode::KeyZ);
+                            eprintln!("Quarry cut removed {count} native stone cells");
+                        }
                         if key == KeyCode::KeyB && !event.repeat && self.can_mine()
                             && self.visual_settings.native_lattice {
                             let changed = settings::PlacedTorch::toggle(&mut self.visual_settings.torches,
