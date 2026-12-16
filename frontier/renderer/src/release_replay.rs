@@ -56,9 +56,13 @@ fn quarry_release_with_a_running_river() {
     let prop = at(0, -1, 0);
     assert_eq!(source.material(prop), Material::Stone);
     let (mut world, mut m, mut w) = load(source, true, vec![lip], None).unwrap();
-    for _ in 0..45 {
+    for _ in 0..150 {
         flow(&world, &m, &mut w, lip, 1. / 30.);
     }
+    assert!(
+        w.voxels.counts()[1] > 0,
+        "the river must be running before the cut"
+    );
     world.cut_stone_columns(&[(at(0, -16, 0), prop.y)]).unwrap();
     m.support.request(&world, vec![prop], Vec3::ZERO);
     m.finish_pending(&mut world).unwrap();
@@ -102,10 +106,14 @@ fn many_falling_stones_close_the_inlet() {
     let lip = DVec3::new(1850.48, 151.05, 3660.75);
     let far = lip + DVec3::X * 5999.;
     let (mut world, mut m, mut w) = load(base.clone(), true, vec![lip], None).unwrap();
-    for _ in 0..90 {
+    for _ in 0..150 {
         flow(&world, &m, &mut w, far, 1. / 30.);
     }
     let before = w.voxels.upstream_faces();
+    assert!(
+        w.voxels.counts()[1] > 0,
+        "the river must be running before impact"
+    );
     let mut rubble = std::collections::BTreeMap::new();
     for &(p, head, _) in &before {
         let y = world.column(p.x, p.z).ground_height_cells();
@@ -163,9 +171,10 @@ fn many_falling_stones_close_the_inlet() {
             .map(FallingBody::native_cells)
             .sum::<usize>()
     );
-    assert!(closed.len() * 10 < before.len());
+    assert!(closed.is_empty());
+    let supply = w.voxels.spillway_counts()[0];
     let save = encode(&world, &m, &mut w).unwrap();
-    let (other, n, mut v) = load(base, true, vec![lip], Some(&save)).unwrap();
+    let (mut other, mut n, mut v) = load(base, true, vec![lip], Some(&save)).unwrap();
     assert_eq!(v.voxels.upstream_faces(), closed);
     assert!(encode(&other, &n, &mut v).unwrap() == save);
     for _ in 0..30 {
@@ -173,4 +182,28 @@ fn many_falling_stones_close_the_inlet() {
         flow(&other, &n, &mut v, lip, 1. / 30.);
     }
     assert!(encode(&world, &m, &mut w).unwrap() == encode(&other, &n, &mut v).unwrap());
+    assert_eq!(v.voxels.spillway_counts()[0], supply);
+    let (&p, &head) = rubble.iter().max_by_key(|(c, h)| **h - c.y).unwrap();
+    let top = Cell { y: head, ..p };
+    assert_eq!(n.settled_material(top), Some(Material::Stone));
+    let eye = center(top) + DVec3::Y;
+    let (id, hit) = n
+        .detached
+        .iter()
+        .find_map(|b| b.ray(eye, -Vec3::Y, 1.5).map(|hit| (b.id, hit)))
+        .unwrap();
+    n.strike_body(
+        id,
+        hit.cell,
+        eye - DVec3::Y * hit.distance,
+        Vec3::X * 80.,
+        &mut 500.,
+    );
+    n.finish_pending(&mut other).unwrap();
+    flow(&other, &n, &mut v, lip, 0.);
+    eprintln!(
+        "{} faces reopened by mining after restart",
+        v.voxels.upstream_faces().len()
+    );
+    assert!(!v.voxels.upstream_faces().is_empty());
 }

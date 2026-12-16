@@ -14,6 +14,7 @@ def main():
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/frontier")
     parser.add_argument("--reference", type=Path, help="existing 150-frame recording")
+    parser.add_argument("--recoil", action="store_true")
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -24,7 +25,8 @@ def main():
         subprocess.run([sys.executable, "-B", ROOT / "tools/film_63.py", dst, "cliff",
                         "--binary", args.binary.resolve(), "--fixture", fixture.resolve(),
                         "--eye=1936,1220,-147", "--target=1875,1185,-250",
-                        "--frames", str(count), "--joint", "--cut-light"], cwd=ROOT, check=True)
+                        "--frames", str(count), "--joint", "--cut-light",
+                        *(["--recoil"] if args.recoil else [])], cwd=ROOT, check=True)
         return dst
 
     def record(folder):

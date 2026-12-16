@@ -82,6 +82,7 @@ pub(super) struct Joint {
     center: i32,
     slope: i32,
     pub work: f32,
+    pub surplus: f32,
 }
 
 impl Joint {
@@ -140,6 +141,7 @@ impl Joint {
             center: (center[other] / edge).round() as i32,
             slope: if p[other] < center[other] { -1 } else { 1 },
             work: remaining,
+            surplus: remaining - required,
         })
     }
 }

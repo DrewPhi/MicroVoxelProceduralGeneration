@@ -471,7 +471,7 @@ impl Fractures {
                     .join()
                     .unwrap_or_else(|_| Source::read(&bodies[i]).split(job.joint));
                 if Arc::ptr_eq(&job.cracks, &bodies[i].cracks) {
-                    changed |= Self::install(bodies, i, pieces);
+                    changed |= Self::install(bodies, i, pieces, job.joint);
                 } else {
                     self.queue_contact(job.id, job.joint);
                 }
@@ -486,7 +486,7 @@ impl Fractures {
             };
             let source = Source::read(&bodies[i]);
             if source.grids.cells.len() <= 2048 || wait {
-                changed |= Self::install(bodies, i, source.split(joint));
+                changed |= Self::install(bodies, i, source.split(joint), joint);
             } else {
                 let cracks = source.cracks.clone();
                 match thread::Builder::new()
@@ -502,7 +502,7 @@ impl Fractures {
                         })
                     }
                     Err(_) => {
-                        changed |= Self::install(bodies, i, Source::read(&bodies[i]).split(joint))
+                        changed |= Self::install(bodies, i, Source::read(&bodies[i]).split(joint), joint)
                     }
                 }
             }
@@ -510,7 +510,49 @@ impl Fractures {
         changed
     }
 
-    fn install(bodies: &mut Vec<FallingBody>, index: usize, mut pieces: Vec<FallingBody>) -> bool {
+    // Equal and opposite impulses along the line joining the two large
+    // fragments preserve linear and angular momentum. Ignore minor spalls.
+    fn separate(pieces: &mut [FallingBody], mass: f32, surplus: f32) {
+        if pieces.len() < 2 || surplus <= 0. || !surplus.is_finite() {
+            return;
+        }
+        let mut a = 0;
+        let mut b = 1;
+        if pieces[b].mass > pieces[a].mass {
+            std::mem::swap(&mut a, &mut b);
+        }
+        for i in 2..pieces.len() {
+            if pieces[i].mass > pieces[a].mass {
+                b = a;
+                a = i;
+            } else if pieces[i].mass > pieces[b].mass {
+                b = i;
+            }
+        }
+        if pieces[b].mass < mass * 0.05 {
+            return;
+        }
+        let Some(axis) = (pieces[a].center - pieces[b].center).try_normalize() else {
+            return;
+        };
+        let reduced = 1. / (1. / f64::from(pieces[a].mass) + 1. / f64::from(pieces[b].mass));
+        let speed = (pieces[a].velocity - pieces[b].velocity).as_dvec3().dot(axis);
+        // Delta kinetic energy = J * speed + J² / (2 * reduced mass).
+        // Return six percent of the mover's remaining dissipated work.
+        let energy = f64::from(surplus) * 0.06;
+        let impulse = axis * (reduced * ((speed * speed + 2. * energy / reduced).sqrt() - speed));
+        for (i, sign) in [(a, 1.), (b, -1.)] {
+            let body = &mut pieces[i];
+            body.velocity += (impulse * (sign / f64::from(body.mass))).as_vec3();
+        }
+    }
+
+    fn install(
+        bodies: &mut Vec<FallingBody>,
+        index: usize,
+        mut pieces: Vec<FallingBody>,
+        joint: Option<rock_runs::Joint>,
+    ) -> bool {
         if pieces.is_empty() {
             return false;
         }
@@ -523,6 +565,11 @@ impl Fractures {
             piece.angular = parent.angular;
             piece.velocity = parent.velocity + parent.angular.cross(arm);
             piece.clock = parent.clock;
+        }
+        if let Some(joint) = joint {
+            if crate::woodland_volume::render_option("FRONTIER_JOINT_RECOIL", false) {
+                Self::separate(&mut pieces, parent.mass, joint.surplus);
+            }
         }
         let mut iter = pieces.into_iter();
         bodies[index] = iter.next().unwrap();
@@ -557,6 +604,38 @@ mod tests {
             7,
         )
     }
+    #[test]
+    fn joint_recoil_balances_momentum_and_charges_only_remaining_work() {
+        let mut pieces = [2, 16, 24].map(|n| rod(n, Cell::default(), Material::Stone));
+        let mass = pieces.iter().map(|p| p.mass).sum::<f32>();
+        for (i, p) in pieces.iter_mut().enumerate() {
+            p.center = DVec3::new(i as f64, 3., 2. * i as f64);
+            p.velocity = Vec3::new(i as f32, 2., -0.1);
+        }
+        let totals = |bodies: &[FallingBody]| {
+            let mut linear = DVec3::ZERO;
+            let mut angular = DVec3::ZERO;
+            let mut energy = 0.;
+            for p in bodies {
+                let v = p.velocity.as_dvec3();
+                let momentum = v * f64::from(p.mass);
+                linear += momentum;
+                angular += p.center.cross(momentum);
+                energy += 0.5 * momentum.dot(v);
+            }
+            (linear, angular, energy)
+        };
+        let (p, l, e) = totals(&pieces);
+        let chip = pieces[0].velocity;
+        Fractures::separate(&mut pieces, mass, 100.);
+        let (q, j, k) = totals(&pieces);
+        assert_eq!(chip, pieces[0].velocity);
+        assert!((p - q).length() < 1e-5 && (l - j).length() < 1e-4);
+        assert!((k - e - 6.).abs() < 1e-5);
+        Fractures::separate(&mut pieces, mass, 0.);
+        assert_eq!(totals(&pieces), (q, j, k));
+    }
+
     fn geometry(bodies: &[FallingBody]) -> Vec<(IVec3, u32)> {
         let mut out = Vec::new();
         for b in bodies {
