@@ -1,6 +1,6 @@
 # Frontier 6.3 development plan
 
-Branch `6.3-changes` starts at `34b7b94322d99815ceca99c008ebb2548b18190c`. This document proposes work and acceptance tests. No runtime changes are included in the planning commit.
+Branch `6.3-changes` starts at `34b7b94322d99815ceca99c008ebb2548b18190c`. This document proposes work and acceptance tests. See the [Phase 0 measurements and replay guide](PHASE0_6_3.md) for the first inspection checkpoint.
 
 ## What stays fixed
 
@@ -11,6 +11,17 @@ Branch `6.3-changes` starts at `34b7b94322d99815ceca99c008ebb2548b18190c`. This 
 - Separate optimization commits from intentional art changes. Compare art changes against the locked baseline before adopting any new reference.
 
 ## Phase 0 — Lock the reference and establish costs
+
+- [x] Reproduce the legacy primary check and lock repeated native stills at two resolutions.
+- [x] Detect deliberately wrong hits and preserve original 720p image bytes.
+- [x] Run CPU ray, GPU terrain, thin vegetation, water, structural and edit fixtures.
+- [x] Diagnose the historical stuck walking camera and fix the benchmark clock.
+- [x] Record three cold and warm shader-cache pairs at both resolutions on the corrected lane.
+- [x] Compare the footprint switch on matched frames and prepare the visual inspection.
+- [ ] Review snow, coast and water with Drew before changing the visual baseline.
+- [ ] Expand timing beyond the walking lane and cover the full stop, return and teleport in continuous native playback.
+- [ ] Add per-pixel final water, cell and plant identity, simulation tick, queue age and peak device memory telemetry.
+- [ ] Record the modified-cliff sequence and repeat on a discrete GPU when available.
 
 Start with [the existing primary check](PRIMARY_VISUAL_CHECK.md) and its exact spiky-terrain comparison. Add full-range Eroded replays for trees (271), waterfall (19), coastal flight (3173833221548272236), walking (14834147253706129668), snow ridges and the modified cliff. Include spawn, walking, a slow subpixel pan, stop, reverse, rapid turn, low flight and teleport. Cross the same landmarks in both directions. Include a one-cell hole, thin trunk, bridge, overhang, edited tower and grazing sunlight.
 

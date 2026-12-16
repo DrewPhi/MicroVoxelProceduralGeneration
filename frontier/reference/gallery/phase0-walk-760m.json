@@ -1,0 +1,715 @@
+{
+  "binary_sha256": "d1d73d9a157c1e6153c66ce243babb55658bc9069a44ddcb39c94d263d5df95e",
+  "adapter": "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+  "route_hash": "53d8adc3312ee2812d2b7f33fd30333434174d9d523ae13b4d2e5540470ee4e2",
+  "runs": {
+    "walk-720-0-0": {
+      "travel_m": 5.994740286350233,
+      "route": "WalkStopResume",
+      "frames": {
+        "sample_count": 123,
+        "accepted_frames": 123,
+        "missed_budget_frames": 88,
+        "rejected_inputs": 0,
+        "p50_ms": 31.014868,
+        "p95_ms": 32.495491,
+        "p99_ms": 34.184746000000004
+      },
+      "worst_measured_ms": 34.798696,
+      "worst_prepare_ms": 0.6068239999999999,
+      "peak_rss": 552075264,
+      "stream_upload_bytes": 0,
+      "rolling_gpu_bytes": 143352340,
+      "vegetation_gpu_bytes": 72967584,
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 90,
+        "p50_ms": 30.29604285660553,
+        "p95_ms": 31.93684039224243,
+        "p99_ms": 33.93543775197601,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "native_trace_gpu": {
+        "samples": 64,
+        "p50_ms": 14.105801196956634,
+        "p95_ms": 14.693397637470245
+      },
+      "native_placement_gpu": {
+        "samples": 64,
+        "p50_ms": 12.613726236053466,
+        "p95_ms": 13.143813408245087
+      },
+      "native_placement_tiles_gpu": {
+        "samples": 64,
+        "p50_ms": 12.243222273937226,
+        "p95_ms": 12.751267566284179
+      },
+      "native_placement_sites_gpu": {
+        "samples": 64,
+        "p50_ms": 0.15373209288024903,
+        "p95_ms": 0.16218815951156615
+      },
+      "native_placement_depth_gpu": {
+        "samples": 64,
+        "p50_ms": 0.21861537191390992,
+        "p95_ms": 0.24734996800231934
+      },
+      "native_repair_gpu": {
+        "samples": 64,
+        "p50_ms": 0.22719166698074342,
+        "p95_ms": 0.2642220251197815
+      },
+      "process_seconds": 10.952832568000304,
+      "cache": "cold"
+    },
+    "walk-720-1-0": {
+      "travel_m": 5.994740286350233,
+      "route": "WalkStopResume",
+      "frames": {
+        "sample_count": 123,
+        "accepted_frames": 123,
+        "missed_budget_frames": 88,
+        "rejected_inputs": 0,
+        "p50_ms": 30.959831,
+        "p95_ms": 31.822981,
+        "p99_ms": 34.283552
+      },
+      "worst_measured_ms": 34.667176,
+      "worst_prepare_ms": 0.650627,
+      "peak_rss": 462073856,
+      "stream_upload_bytes": 0,
+      "rolling_gpu_bytes": 143352340,
+      "vegetation_gpu_bytes": 72967584,
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 90,
+        "p50_ms": 30.329386209388733,
+        "p95_ms": 31.055646112197877,
+        "p99_ms": 33.845106120758054,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "native_trace_gpu": {
+        "samples": 64,
+        "p50_ms": 13.876004580539703,
+        "p95_ms": 14.287506439167023
+      },
+      "native_placement_gpu": {
+        "samples": 64,
+        "p50_ms": 12.550405926681519,
+        "p95_ms": 12.87153607794571
+      },
+      "native_placement_tiles_gpu": {
+        "samples": 64,
+        "p50_ms": 12.18394965522766,
+        "p95_ms": 12.502675237781524
+      },
+      "native_placement_sites_gpu": {
+        "samples": 64,
+        "p50_ms": 0.15321110299301147,
+        "p95_ms": 0.16471295665740968
+      },
+      "native_placement_depth_gpu": {
+        "samples": 64,
+        "p50_ms": 0.21721270683288574,
+        "p95_ms": 0.2301172255783081
+      },
+      "native_repair_gpu": {
+        "samples": 64,
+        "p50_ms": 0.21685202152633667,
+        "p95_ms": 0.23877367293548585
+      },
+      "process_seconds": 6.593563794005604,
+      "cache": "warm"
+    },
+    "walk-720-2-0": {
+      "travel_m": 5.994740286350233,
+      "route": "WalkStopResume",
+      "frames": {
+        "sample_count": 123,
+        "accepted_frames": 123,
+        "missed_budget_frames": 88,
+        "rejected_inputs": 0,
+        "p50_ms": 30.937949999999997,
+        "p95_ms": 32.508333,
+        "p99_ms": 34.132126
+      },
+      "worst_measured_ms": 35.371514,
+      "worst_prepare_ms": 0.546411,
+      "peak_rss": 571838464,
+      "stream_upload_bytes": 0,
+      "rolling_gpu_bytes": 143352340,
+      "vegetation_gpu_bytes": 72967584,
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 90,
+        "p50_ms": 30.164673252731323,
+        "p95_ms": 31.757419490306855,
+        "p99_ms": 33.46526441681671,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "native_trace_gpu": {
+        "samples": 64,
+        "p50_ms": 13.958841972610474,
+        "p95_ms": 14.537421280460357
+      },
+      "native_placement_gpu": {
+        "samples": 64,
+        "p50_ms": 12.596493493629456,
+        "p95_ms": 13.248211766418457
+      },
+      "native_placement_tiles_gpu": {
+        "samples": 64,
+        "p50_ms": 12.226630749835968,
+        "p95_ms": 12.856347218925476
+      },
+      "native_placement_sites_gpu": {
+        "samples": 64,
+        "p50_ms": 0.15429315891265868,
+        "p95_ms": 0.16198777878570556
+      },
+      "native_placement_depth_gpu": {
+        "samples": 64,
+        "p50_ms": 0.23103897691726685,
+        "p95_ms": 0.24406372409820556
+      },
+      "native_repair_gpu": {
+        "samples": 64,
+        "p50_ms": 0.2168920976715088,
+        "p95_ms": 0.23672978953170776
+      },
+      "process_seconds": 11.003650138998637,
+      "cache": "cold"
+    },
+    "walk-720-3-0": {
+      "travel_m": 5.994740286350233,
+      "route": "WalkStopResume",
+      "frames": {
+        "sample_count": 123,
+        "accepted_frames": 123,
+        "missed_budget_frames": 88,
+        "rejected_inputs": 0,
+        "p50_ms": 30.827461,
+        "p95_ms": 32.121922,
+        "p99_ms": 34.020655
+      },
+      "worst_measured_ms": 34.607350000000004,
+      "worst_prepare_ms": 0.656949,
+      "peak_rss": 458764288,
+      "stream_upload_bytes": 0,
+      "rolling_gpu_bytes": 143352340,
+      "vegetation_gpu_bytes": 72967584,
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 90,
+        "p50_ms": 30.042360857666015,
+        "p95_ms": 31.32575933065796,
+        "p99_ms": 33.94573732128525,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "native_trace_gpu": {
+        "samples": 64,
+        "p50_ms": 13.861336711406707,
+        "p95_ms": 14.399719645648956
+      },
+      "native_placement_gpu": {
+        "samples": 64,
+        "p50_ms": 12.521430873722077,
+        "p95_ms": 12.977297025054932
+      },
+      "native_placement_tiles_gpu": {
+        "samples": 64,
+        "p50_ms": 12.142871606426239,
+        "p95_ms": 12.601382783340455
+      },
+      "native_placement_sites_gpu": {
+        "samples": 64,
+        "p50_ms": 0.15289049383163453,
+        "p95_ms": 0.15906222018814087
+      },
+      "native_placement_depth_gpu": {
+        "samples": 64,
+        "p50_ms": 0.2175333159942627,
+        "p95_ms": 0.22626991564178467
+      },
+      "native_repair_gpu": {
+        "samples": 64,
+        "p50_ms": 0.21633103163909911,
+        "p95_ms": 0.2305179870300293
+      },
+      "process_seconds": 6.550742293999065,
+      "cache": "warm"
+    },
+    "walk-720-4-0": {
+      "travel_m": 5.994740286350233,
+      "route": "WalkStopResume",
+      "frames": {
+        "sample_count": 123,
+        "accepted_frames": 123,
+        "missed_budget_frames": 88,
+        "rejected_inputs": 0,
+        "p50_ms": 30.726148,
+        "p95_ms": 32.64141,
+        "p99_ms": 33.525579
+      },
+      "worst_measured_ms": 36.821476,
+      "worst_prepare_ms": 0.6904819999999999,
+      "peak_rss": 551485440,
+      "stream_upload_bytes": 0,
+      "rolling_gpu_bytes": 143352340,
+      "vegetation_gpu_bytes": 72967584,
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 90,
+        "p50_ms": 29.87087503247452,
+        "p95_ms": 32.05161847201538,
+        "p99_ms": 36.25869196374893,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "native_trace_gpu": {
+        "samples": 64,
+        "p50_ms": 13.913515852420806,
+        "p95_ms": 14.65432339592743
+      },
+      "native_placement_gpu": {
+        "samples": 64,
+        "p50_ms": 12.45454378742981,
+        "p95_ms": 13.285682962154388
+      },
+      "native_placement_tiles_gpu": {
+        "samples": 64,
+        "p50_ms": 12.072057057907104,
+        "p95_ms": 12.89954930342102
+      },
+      "native_placement_sites_gpu": {
+        "samples": 64,
+        "p50_ms": 0.1538923974609375,
+        "p95_ms": 0.16130648431777955
+      },
+      "native_placement_depth_gpu": {
+        "samples": 64,
+        "p50_ms": 0.2181344581718445,
+        "p95_ms": 0.2372107032737732
+      },
+      "native_repair_gpu": {
+        "samples": 64,
+        "p50_ms": 0.23725077941894532,
+        "p95_ms": 0.25981364915084837
+      },
+      "process_seconds": 11.003474320998066,
+      "cache": "cold"
+    },
+    "walk-720-5-0": {
+      "travel_m": 5.994740286350233,
+      "route": "WalkStopResume",
+      "frames": {
+        "sample_count": 123,
+        "accepted_frames": 123,
+        "missed_budget_frames": 88,
+        "rejected_inputs": 0,
+        "p50_ms": 30.620639,
+        "p95_ms": 32.103426,
+        "p99_ms": 33.488168
+      },
+      "worst_measured_ms": 36.858354000000006,
+      "worst_prepare_ms": 0.554375,
+      "peak_rss": 461791232,
+      "stream_upload_bytes": 0,
+      "rolling_gpu_bytes": 143352340,
+      "vegetation_gpu_bytes": 72967584,
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 90,
+        "p50_ms": 29.871275793926237,
+        "p95_ms": 31.388799107013703,
+        "p99_ms": 35.343032198856356,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "native_trace_gpu": {
+        "samples": 64,
+        "p50_ms": 13.76567495288086,
+        "p95_ms": 14.594529787330627
+      },
+      "native_placement_gpu": {
+        "samples": 64,
+        "p50_ms": 12.367017486373902,
+        "p95_ms": 13.05708863009262
+      },
+      "native_placement_tiles_gpu": {
+        "samples": 64,
+        "p50_ms": 11.99462994543457,
+        "p95_ms": 12.68810756149292
+      },
+      "native_placement_sites_gpu": {
+        "samples": 64,
+        "p50_ms": 0.15140767646026612,
+        "p95_ms": 0.15858130644607543
+      },
+      "native_placement_depth_gpu": {
+        "samples": 64,
+        "p50_ms": 0.21761346828460693,
+        "p95_ms": 0.22979661641693117
+      },
+      "native_repair_gpu": {
+        "samples": 64,
+        "p50_ms": 0.21597034633255005,
+        "p95_ms": 0.235126743724823
+      },
+      "process_seconds": 6.543880746998184,
+      "cache": "warm"
+    },
+    "walk-1080-0-0": {
+      "travel_m": 5.994740286350233,
+      "route": "WalkStopResume",
+      "frames": {
+        "sample_count": 123,
+        "accepted_frames": 123,
+        "missed_budget_frames": 88,
+        "rejected_inputs": 0,
+        "p50_ms": 56.518445,
+        "p95_ms": 58.542383,
+        "p99_ms": 60.563807
+      },
+      "worst_measured_ms": 61.209744,
+      "worst_prepare_ms": 0.787726,
+      "peak_rss": 570654720,
+      "stream_upload_bytes": 0,
+      "rolling_gpu_bytes": 152553236,
+      "vegetation_gpu_bytes": 86336928,
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 90,
+        "p50_ms": 55.53139032931137,
+        "p95_ms": 57.100692021961216,
+        "p99_ms": 59.58645500240707,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "native_trace_gpu": {
+        "samples": 64,
+        "p50_ms": 26.610119556690215,
+        "p95_ms": 27.184811478458403
+      },
+      "native_placement_gpu": {
+        "samples": 64,
+        "p50_ms": 20.731429973682403,
+        "p95_ms": 21.501653407745362
+      },
+      "native_placement_tiles_gpu": {
+        "samples": 64,
+        "p50_ms": 20.11501878479004,
+        "p95_ms": 20.87750752283478
+      },
+      "native_placement_sites_gpu": {
+        "samples": 64,
+        "p50_ms": 0.15353171215438843,
+        "p95_ms": 0.16294960626983643
+      },
+      "native_placement_depth_gpu": {
+        "samples": 64,
+        "p50_ms": 0.463200085899353,
+        "p95_ms": 0.4801122191619873
+      },
+      "native_repair_gpu": {
+        "samples": 64,
+        "p50_ms": 0.48472097585678103,
+        "p95_ms": 0.4966235909729004
+      },
+      "process_seconds": 14.278324053004326,
+      "cache": "cold"
+    },
+    "walk-1080-1-0": {
+      "travel_m": 5.994740286350233,
+      "route": "WalkStopResume",
+      "frames": {
+        "sample_count": 123,
+        "accepted_frames": 123,
+        "missed_budget_frames": 88,
+        "rejected_inputs": 0,
+        "p50_ms": 56.632209,
+        "p95_ms": 59.86202,
+        "p99_ms": 61.240671000000006
+      },
+      "worst_measured_ms": 61.423375,
+      "worst_prepare_ms": 0.784319,
+      "peak_rss": 461778944,
+      "stream_upload_bytes": 0,
+      "rolling_gpu_bytes": 152553236,
+      "vegetation_gpu_bytes": 86336928,
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 90,
+        "p50_ms": 55.48983136676788,
+        "p95_ms": 58.32990754668045,
+        "p99_ms": 59.22937654892349,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "native_trace_gpu": {
+        "samples": 64,
+        "p50_ms": 26.66746852043152,
+        "p95_ms": 28.388939336299895
+      },
+      "native_placement_gpu": {
+        "samples": 64,
+        "p50_ms": 20.909247829811097,
+        "p95_ms": 21.307043646789552
+      },
+      "native_placement_tiles_gpu": {
+        "samples": 64,
+        "p50_ms": 20.287266056739806,
+        "p95_ms": 20.69107329549408
+      },
+      "native_placement_sites_gpu": {
+        "samples": 64,
+        "p50_ms": 0.15393247360610962,
+        "p95_ms": 0.16258892096328736
+      },
+      "native_placement_depth_gpu": {
+        "samples": 64,
+        "p50_ms": 0.46448252254486083,
+        "p95_ms": 0.5039976016845703
+      },
+      "native_repair_gpu": {
+        "samples": 64,
+        "p50_ms": 0.4809538182106018,
+        "p95_ms": 0.526760852142334
+      },
+      "process_seconds": 10.014792209003645,
+      "cache": "warm"
+    },
+    "walk-1080-2-0": {
+      "travel_m": 5.994740286350233,
+      "route": "WalkStopResume",
+      "frames": {
+        "sample_count": 123,
+        "accepted_frames": 123,
+        "missed_budget_frames": 88,
+        "rejected_inputs": 0,
+        "p50_ms": 56.464137,
+        "p95_ms": 60.328778,
+        "p99_ms": 60.994433
+      },
+      "worst_measured_ms": 63.401031999999994,
+      "worst_prepare_ms": 0.861695,
+      "peak_rss": 569499648,
+      "stream_upload_bytes": 0,
+      "rolling_gpu_bytes": 152553236,
+      "vegetation_gpu_bytes": 86336928,
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 90,
+        "p50_ms": 55.603126629169466,
+        "p95_ms": 59.08093450720596,
+        "p99_ms": 59.595391982780455,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "native_trace_gpu": {
+        "samples": 64,
+        "p50_ms": 26.694600070713044,
+        "p95_ms": 28.16327056283569
+      },
+      "native_placement_gpu": {
+        "samples": 64,
+        "p50_ms": 20.84276150497055,
+        "p95_ms": 22.24165942834854
+      },
+      "native_placement_tiles_gpu": {
+        "samples": 64,
+        "p50_ms": 20.224667117980957,
+        "p95_ms": 21.61567004076004
+      },
+      "native_placement_sites_gpu": {
+        "samples": 64,
+        "p50_ms": 0.1550946818161011,
+        "p95_ms": 0.1614267127532959
+      },
+      "native_placement_depth_gpu": {
+        "samples": 64,
+        "p50_ms": 0.4630397813186646,
+        "p95_ms": 0.47285843688583373
+      },
+      "native_repair_gpu": {
+        "samples": 64,
+        "p50_ms": 0.487406077583313,
+        "p95_ms": 0.5013124999580383
+      },
+      "process_seconds": 14.376011098000163,
+      "cache": "cold"
+    },
+    "walk-1080-3-0": {
+      "travel_m": 5.994740286350233,
+      "route": "WalkStopResume",
+      "frames": {
+        "sample_count": 123,
+        "accepted_frames": 123,
+        "missed_budget_frames": 88,
+        "rejected_inputs": 0,
+        "p50_ms": 56.387172,
+        "p95_ms": 58.620032,
+        "p99_ms": 60.305943
+      },
+      "worst_measured_ms": 60.332682999999996,
+      "worst_prepare_ms": 0.787065,
+      "peak_rss": 458657792,
+      "stream_upload_bytes": 0,
+      "rolling_gpu_bytes": 152553236,
+      "vegetation_gpu_bytes": 86336928,
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 90,
+        "p50_ms": 55.40695389855194,
+        "p95_ms": 57.03043853947449,
+        "p99_ms": 59.41821534497452,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "native_trace_gpu": {
+        "samples": 64,
+        "p50_ms": 26.733153322368622,
+        "p95_ms": 27.217553689064026
+      },
+      "native_placement_gpu": {
+        "samples": 64,
+        "p50_ms": 20.59064247569275,
+        "p95_ms": 21.542170390514375
+      },
+      "native_placement_tiles_gpu": {
+        "samples": 64,
+        "p50_ms": 19.975513723445893,
+        "p95_ms": 20.926640876815796
+      },
+      "native_placement_sites_gpu": {
+        "samples": 64,
+        "p50_ms": 0.15385232131576537,
+        "p95_ms": 0.16046488526916505
+      },
+      "native_placement_depth_gpu": {
+        "samples": 64,
+        "p50_ms": 0.4631600097541809,
+        "p95_ms": 0.5023544797325135
+      },
+      "native_repair_gpu": {
+        "samples": 64,
+        "p50_ms": 0.4833183107757568,
+        "p95_ms": 0.5083258253631592
+      },
+      "process_seconds": 9.917795346002094,
+      "cache": "warm"
+    },
+    "walk-1080-4-0": {
+      "travel_m": 5.994740286350233,
+      "route": "WalkStopResume",
+      "frames": {
+        "sample_count": 123,
+        "accepted_frames": 123,
+        "missed_budget_frames": 88,
+        "rejected_inputs": 0,
+        "p50_ms": 57.894690999999995,
+        "p95_ms": 59.984213000000004,
+        "p99_ms": 61.830725
+      },
+      "worst_measured_ms": 63.028794999999995,
+      "worst_prepare_ms": 0.8836459999999999,
+      "peak_rss": 570318848,
+      "stream_upload_bytes": 0,
+      "rolling_gpu_bytes": 152553236,
+      "vegetation_gpu_bytes": 86336928,
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 90,
+        "p50_ms": 56.79731560300827,
+        "p95_ms": 58.87694692827988,
+        "p99_ms": 60.98306858551025,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "native_trace_gpu": {
+        "samples": 64,
+        "p50_ms": 27.531149525035858,
+        "p95_ms": 28.17681629990387
+      },
+      "native_placement_gpu": {
+        "samples": 64,
+        "p50_ms": 21.24352295669174,
+        "p95_ms": 22.070814821479797
+      },
+      "native_placement_tiles_gpu": {
+        "samples": 64,
+        "p50_ms": 20.619296919490814,
+        "p95_ms": 21.442340712890626
+      },
+      "native_placement_sites_gpu": {
+        "samples": 64,
+        "p50_ms": 0.15878168717193603,
+        "p95_ms": 0.16419196677017212
+      },
+      "native_placement_depth_gpu": {
+        "samples": 64,
+        "p50_ms": 0.4640016088027954,
+        "p95_ms": 0.5021140228614807
+      },
+      "native_repair_gpu": {
+        "samples": 64,
+        "p50_ms": 0.4819957979850769,
+        "p95_ms": 0.5094479574279785
+      },
+      "process_seconds": 14.378029147002962,
+      "cache": "cold"
+    },
+    "walk-1080-5-0": {
+      "travel_m": 5.994740286350233,
+      "route": "WalkStopResume",
+      "frames": {
+        "sample_count": 123,
+        "accepted_frames": 123,
+        "missed_budget_frames": 88,
+        "rejected_inputs": 0,
+        "p50_ms": 56.530798,
+        "p95_ms": 60.192374,
+        "p99_ms": 61.052366
+      },
+      "worst_measured_ms": 61.982921000000005,
+      "worst_prepare_ms": 0.842819,
+      "peak_rss": 459485184,
+      "stream_upload_bytes": 0,
+      "rolling_gpu_bytes": 152553236,
+      "vegetation_gpu_bytes": 86336928,
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 90,
+        "p50_ms": 55.37946166296387,
+        "p95_ms": 59.36715833602524,
+        "p99_ms": 59.95764025899124,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "native_trace_gpu": {
+        "samples": 64,
+        "p50_ms": 26.621821791080475,
+        "p95_ms": 28.195050945957185
+      },
+      "native_placement_gpu": {
+        "samples": 64,
+        "p50_ms": 21.097164874523163,
+        "p95_ms": 22.34637839568329
+      },
+      "native_placement_tiles_gpu": {
+        "samples": 64,
+        "p50_ms": 20.477467441726684,
+        "p95_ms": 21.664763318595885
+      },
+      "native_placement_sites_gpu": {
+        "samples": 64,
+        "p50_ms": 0.15513475796127318,
+        "p95_ms": 0.16262899710845946
+      },
+      "native_placement_depth_gpu": {
+        "samples": 64,
+        "p50_ms": 0.46388138036727905,
+        "p95_ms": 0.49105300679397584
+      },
+      "native_repair_gpu": {
+        "samples": 64,
+        "p50_ms": 0.508926967540741,
+        "p95_ms": 0.5460374779701233
+      },
+      "process_seconds": 9.911070432994165,
+      "cache": "warm"
+    }
+  }
+}

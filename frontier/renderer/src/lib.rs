@@ -1708,6 +1708,27 @@ impl Gpu {
                 },
             );
         }
+        // Copy the native center rays from this draw, before any later frame can
+        // reuse the storage. This diagnostic deliberately excludes final compositing.
+        let lattice = self.rolling.as_ref().and_then(|r| r.lattice.as_ref());
+        let hit_copy = if native_lattice::capture_hits_enabled() {
+            if post_settings.is_some_and(|s| s.render_scale != 1.) {
+                return Err("native ray capture requires render scale 1".into());
+            }
+            let hits = lattice.and_then(|l| l.center_hits(width, height))
+                .ok_or("native ray capture requires a full-resolution compute hit buffer")?;
+            let size = u64::from(width) * u64::from(height) * 8;
+            let copy = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("diagnostic native center rays"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_buffer_to_buffer(hits, 0, &copy, 0, size);
+            Some(copy)
+        } else {
+            None
+        };
         self.queue.submit(Some(encoder.finish()));
         if let Some(stages) = &self.naadf_gpu_stages {
             stages.submitted_render();
@@ -1722,6 +1743,16 @@ impl Gpu {
         rx.recv()??;
         if let Some(stages) = &self.naadf_gpu_stages {
             stages.flush(&self.device);
+        }
+        if let Some(copy) = &hit_copy {
+            let (tx, rx) = std::sync::mpsc::channel();
+            copy.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            self.device.poll(wgpu::Maintain::Wait);
+            rx.recv()??;
+            std::fs::write(path.with_extension("hits.bin"), &*copy.slice(..).get_mapped_range())?;
+            copy.unmap();
         }
         let mapped = buffer.slice(..).get_mapped_range();
         let mut pixels = Vec::with_capacity((width * height * 4) as usize);
@@ -1844,7 +1875,7 @@ impl Gpu {
             * height as u64
             * (bpp as u64 + samples * 4 + if samples > 1 { samples * bpp as u64 } else { 0 });
         capture_render_texture_bytes += post_attachment_bytes;
-        let capture_readback_bytes = (row as u64
+        let capture_readback_bytes = hit_copy.as_ref().map_or(0, wgpu::Buffer::size) + (row as u64
             + if depth_buffer.is_some() {
                 depth_row as u64
             } else {
@@ -1913,6 +1944,14 @@ impl Gpu {
         metadata.push_str(&format!(
             ",\"naadf_gpu_stages\":{}}}",
             naadf::gpu_stages::json(self.naadf_gpu_stages.as_deref(), &self.device)
+        ));
+        let matrix = camera.matrix(camera.position, width as f32 / height as f32);
+        let hits = if hit_copy.is_some() { r#""lattice_encode_hit_v1_le""# } else { "null" };
+        let native = lattice.map_or_else(|| "null".to_owned(), |l| l.report());
+        metadata.pop();
+        metadata.push_str(&format!(
+            r#","native_lattice":{native},"native_hits":{hits},"eye_relative_view_projection_columns":{:?},"water_time_s":{elapsed}}}"#,
+            matrix.to_cols_array()
         ));
         if let Some(n) = &self.naadf {
             metadata.pop();
@@ -2157,6 +2196,7 @@ struct Viewer {
     adaptive_wait_quality: bool,
     last_preparation_present: Option<Instant>,
     benchmark_input_lock: bool,
+    fixed_replay: bool,
     benchmark_flight: bool,
     route_frame_origin: u64,
     renderer: String,
@@ -2881,7 +2921,10 @@ impl Viewer {
         if measure_interval {
             self.stats.record(interval.as_secs_f64() * 1000.);
         }
-        let dt = if self.benchmark_flight { self.route_step as f32 } else { interval.as_secs_f32().min(0.1) };
+        // A frame-clock route alone does not fix the walking integrator.
+        // Keep measured presentation intervals real in either mode.
+        let fixed_step = self.fixed_replay || self.benchmark_flight;
+        let dt = if fixed_step { self.route_step as f32 } else { interval.as_secs_f32().min(0.1) };
         self.last_frame = now;
         if self.player_edit.enabled {
             self.retry_queued_player_action();
@@ -2903,7 +2946,7 @@ impl Viewer {
         }
         let weather_frame = self.world_weather.as_ref().map(|weather| weather.frame());
         self.weather_clock.tick(
-            if self.benchmark_flight { self.route_step } else { interval.as_secs_f64().min(0.25) },
+            if fixed_step { self.route_step } else { interval.as_secs_f64().min(0.25) },
             self.visual_settings.time_speed,
             self.visual_settings.day_length,
             weather_frame.as_ref().map(|frame| frame.current.time),
@@ -3582,11 +3625,15 @@ impl Viewer {
             Err(wgpu::SurfaceError::Timeout) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
+        let visual_time = self.fixed_replay.then(|| {
+            ((self.total_frames.saturating_sub(self.route_frame_origin) + 1) as f64
+                * self.route_step) as f32
+        });
         if benchmark_preparing {
             gpu.observe_water_camera(
                 &self.camera,
                 &self.world,
-                self.visual_started.elapsed().as_secs_f32(),
+                visual_time.unwrap_or_else(|| self.visual_started.elapsed().as_secs_f32()),
             );
             let target = frame.texture.create_view(&Default::default());
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -3631,7 +3678,7 @@ impl Viewer {
         gpu.observe_water_camera(
             &display,
             &self.world,
-            self.visual_started.elapsed().as_secs_f32(),
+            visual_time.unwrap_or_else(|| self.visual_started.elapsed().as_secs_f32()),
         );
         if let Some(water)=&self.play_water {
             let cell=Cell::from_meters(display.position.to_array());
@@ -3652,7 +3699,7 @@ impl Viewer {
                 gpu.adaptive.as_ref(),
                 self.adaptive_view.as_ref(),
                 gpu.camera_submerged.get(),
-                self.visual_started.elapsed().as_secs_f32(),
+                visual_time.unwrap_or_else(|| self.visual_started.elapsed().as_secs_f32()),
             );
             atmosphere.set_world_weather(
                 &gpu.queue,
@@ -3669,7 +3716,7 @@ impl Viewer {
                 Vec3::ZERO,
                 display.position,
                 &self.visual_settings,
-                self.visual_started.elapsed().as_secs_f32(),
+                visual_time.unwrap_or_else(|| self.visual_started.elapsed().as_secs_f32()),
                 if gpu.rolling.is_some() {
                     display.far
                 } else {
@@ -5249,6 +5296,8 @@ pub fn run() -> Result<()> {
         adaptive_wait_quality,
         last_preparation_present: None,
         benchmark_input_lock: benchmark_input_lock || adaptive_wait_quality,
+        fixed_replay: benchmark_input_lock && !route_realtime
+            && std::env::var("FRONTIER_FIXED_REPLAY").as_deref() == Ok("1"),
         benchmark_flight,
         route_frame_origin: 0,
         renderer,
@@ -5494,6 +5543,11 @@ pub fn run() -> Result<()> {
             json.pop();
             json.push_str(&format!(",\"hybrid_scope\":{{\"native_half_extent_m\":32,\"approximate_collar_outer_m\":34,\"moving_native_ownership\":true,\"edits_supported\":{},\"volume_handoff_passed\":false,\"proxy_error_bound_certified\":false}}}}",scene=="hybrid-topology"));
         }
+        json.pop();
+        json.push_str(&format!(
+            r#","fixed_replay":{},"native_shading_filter":{}}}"#,
+            viewer.fixed_replay, viewer.visual_settings.native_shading_filter
+        ));
         let streaming = viewer
             .terrain_streamer
             .as_ref()

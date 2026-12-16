@@ -51,11 +51,15 @@ fn support_radius(far: f64) -> f64 {
     (far + SUPPORT_PADDING_M).max(256.)
 }
 
+pub(super) fn capture_hits_enabled() -> bool {
+    std::env::var("FRONTIER_CAPTURE_HITS").as_deref() == Ok("1")
+}
+
 fn screen_hits(device: &wgpu::Device, pixels: u32) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("native lattice full-resolution hit buffer"),
         size: 8 * u64::from(pixels),
-        usage: if cfg!(test) {
+        usage: if cfg!(test) || capture_hits_enabled() {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC
         } else {
             wgpu::BufferUsages::STORAGE
@@ -2919,8 +2923,10 @@ mod tests {
         capture_native_fixture(
             true,
             Some((
-                DVec3::new(-7520.37, 149.02, 6850.07),
-                DVec3::new(-7448.28, 128.70, 6912.18),
+                // The former river at (-7448.28, 6912.18) is now dry.
+                // Aim at a verified 27-cell water column in the same seed.
+                DVec3::new(-7289.37, 455., 7067.07),
+                DVec3::new(-7285.96875, 432.125, 7074.03125),
                 256.,
                 true,
             )),
@@ -3169,7 +3175,31 @@ mod tests {
         });
         world.set_batch(raised);
         gpu.update_rolling(&world, camera).unwrap();
-        assert!(check(&gpu, &world, "placed") < original - 2.);
+        let placed = check(&gpu, &world, "placed");
+        assert!(placed < original - 2.);
+        // Cut just the cells crossed by the center ray through the one-layer
+        // shelf. Oblique rays can touch more than one column in this layer.
+        let mut aperture = Vec::new();
+        for _ in 0..7 {
+            let hit = raycast(&world, eye.to_array(), camera.direction().as_dvec3().to_array(),
+                f64::from(far)).unwrap();
+            if hit.cell.y != p.y {
+                break;
+            }
+            assert!((hit.cell.x - p.x).abs() <= 3 && (hit.cell.z - p.z).abs() <= 3);
+            aperture.push(hit.cell);
+            world.set(hit.cell, Material::Air);
+        }
+        assert!(!aperture.is_empty());
+        gpu.update_rolling(&world, camera).unwrap();
+        assert_eq!(check(&gpu, &world, "open").to_bits(), carved.to_bits());
+        world.set_batch(aperture.into_iter().map(|cell| (cell, Material::Stone)));
+        gpu.update_rolling(&world, camera).unwrap();
+        assert_eq!(check(&gpu, &world, "restored").to_bits(), placed.to_bits());
+        for extension in ["linear_rgb.f32", "coverage.f32"] {
+            let read = |name: &str| std::fs::read(directory.join(format!("{name}.{extension}"))).unwrap();
+            assert!(read("placed") == read("restored"), "restoration changed {extension}");
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 }
