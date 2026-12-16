@@ -8,6 +8,7 @@ const FLORA_BIN_LARGE=32u;
 const FLORA_BIN_MAX=256u;
 override FLORA_OVERDRAW_GATE:u32=0u;
 override FLORA_BIN_MASKS:bool=false;
+override FLORA_HIT_BOUND:bool=false;
 override FLORA_TILE_ENTRY:bool=false;
 override FLORA_PROFILE_BINS:bool=false;
 override FLORA_SPILL_LOCAL:bool=false;
@@ -493,7 +494,9 @@ fn flora_bin_trace(@builtin(global_invocation_id) invocation:vec3u, @builtin(wor
         }
         let model=flora_read[instance];
         let nearest=f32(flora_instance_minimum(model))*.0625;
-        if nearest>far || projected_depth(nearest/scale,view.eye.w)>best {
+        // With stable hits, stop already includes the tie margin. The
+        // sorted key rounds the nearest box distance down to whole cells.
+        if nearest>select(far,stop,FLORA_HIT_BOUND) || projected_depth(nearest/scale,view.eye.w)>best {
             if full_scan || FLORA_TILE_ENTRY || FLORA_DEPTH_BANDS {continue;}
             if FLORA_POOLED {i|=255u;continue;}
             break;

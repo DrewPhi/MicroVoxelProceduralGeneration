@@ -217,6 +217,10 @@ impl FloraVisibility {
             crate::woodland_volume::render_option("FRONTIER_FLORA_TRACE_PROFILE", false);
         let mut trace_constants = constants.clone();
         trace_constants.insert(
+            "FLORA_HIT_BOUND".to_owned(),
+            f64::from(crate::woodland_volume::render_option("FRONTIER_FLORA_HIT_BOUND", false)),
+        );
+        trace_constants.insert(
             "FLORA_STABLE_HITS".to_owned(),
             f64::from(
                 pooled && crate::woodland_volume::render_option("FRONTIER_FLORA_STABLE_HITS", true),
