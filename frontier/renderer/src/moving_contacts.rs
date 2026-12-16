@@ -105,6 +105,35 @@ fn sweep(mover: &FallingBody, from: State, shape: &FallingBody, previous: State)
     let [offset, half] = shape.local_box.map(|v| v.as_dvec3());
     let min = origin + offset - half - DVec3::splat(0.001);
     let max = origin + offset + half + DVec3::splat(0.001);
+    // A small rotating target can require many angular substeps, even
+    // when most probes on a long moving piece cannot possibly touch it.
+    // For each endpoint, bound the world displacement relative to the
+    // target center by translation plus the mover tip's rotational travel.
+    // Holding that initial relative vector fixed, the chord between its
+    // two target-frame rotations retains at least cos(pi / (2 * N)) of
+    // its length. The additional endpoint errors interpolate convexly.
+    // Keep original probe order so simultaneous contacts never change.
+    let mut nearby = Vec::new();
+    let probes = if segments > 1 && probes.len() >= 32 && shape.radius < mover.radius {
+        let relative = mover_from.center - shape_from.center;
+        let translation = (mover_to.center - shape_to.center - relative).length();
+        let cosine = mover_from.orientation.dot(mover_to.orientation).abs().min(1.) as f64;
+        let motion = translation + 2. * f64::from(mover.radius) * (1. - cosine*cosine).sqrt();
+        // Include the padded DDA box and a scale-dependent margin for f32
+        // quaternion normalization, conversion, and small-angle slerp.
+        let radius = (offset.abs() + half + DVec3::splat(0.001)).length();
+        let limit = (radius + motion + 0.002 * (1. + f64::from(reach)))
+            / (std::f64::consts::FRAC_PI_2 / segments as f64).cos();
+        nearby.extend(probes.iter().copied().filter(|&p| {
+            (relative + (mover_from.orientation * p).as_dvec3()).length_squared() <= limit * limit
+        }));
+        if nearby.is_empty() {
+            return None;
+        }
+        &nearby
+    } else {
+        probes
+    };
     let mut start = before;
     let mut contact = None;
     let mut point = DVec3::ZERO;
@@ -240,23 +269,14 @@ pub(super) struct Event {
     hit: Hit,
 }
 
-pub(super) fn collide(
-    bodies: &mut [FallingBody],
-    active: &mut [Travel],
+fn detect(
+    bodies: &[FallingBody],
+    active: &[Travel],
+    indices: std::ops::Range<usize>,
     events: &mut Vec<Event>,
-    impacts: &mut Vec<impact::CollisionWork>,
 ) {
-    if active.len() < 2 {
-        return;
-    }
-    active.sort_unstable_by(|a, b| {
-        a.min
-            .x
-            .total_cmp(&b.min.x)
-            .then_with(|| bodies[a.index].id.cmp(&bodies[b.index].id))
-    });
-    events.clear();
-    for (n, &a) in active.iter().enumerate() {
+    for n in indices {
+        let a = active[n];
         for &b in &active[n + 1..] {
             if b.min.x > a.max.x {
                 break;
@@ -283,6 +303,57 @@ pub(super) fn collide(
                 });
             }
         }
+    }
+}
+
+pub(super) fn collide(
+    bodies: &mut [FallingBody],
+    active: &mut [Travel],
+    events: &mut Vec<Event>,
+    impacts: &mut Vec<impact::CollisionWork>,
+) {
+    if active.len() < 2 {
+        return;
+    }
+    active.sort_unstable_by(|a, b| {
+        a.min
+            .x
+            .total_cmp(&b.min.x)
+            .then_with(|| bodies[a.index].id.cmp(&bodies[b.index].id))
+    });
+    events.clear();
+    // Detection reads a single immutable post-integration snapshot.
+    // Resolve only after sorting by TOI and stable body IDs, independent
+    // of worker completion order. Small scenes stay entirely inline.
+    if active.len() < 96 {
+        detect(bodies, active, 0..active.len(), events);
+    } else {
+        let bodies = &*bodies;
+        let active = &*active;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let collect = || {
+            let mut hits = Vec::new();
+            loop {
+                let i = next.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+                if i >= active.len() {
+                    break;
+                }
+                detect(bodies, active, i..(i + 2).min(active.len()), &mut hits);
+            }
+            hits
+        };
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..3 {
+                if let Ok(job) = std::thread::Builder::new().spawn_scoped(scope, collect) {
+                    workers.push(job);
+                }
+            }
+            events.extend(collect());
+            for job in workers {
+                events.extend(job.join().expect("rigid contact detection"));
+            }
+        });
     }
     events.sort_unstable_by(|a, b| {
         a.hit.fraction.total_cmp(&b.hit.fraction).then_with(|| {

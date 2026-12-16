@@ -16,7 +16,10 @@ pub(super) fn pack(spans: &[Span], word: u32, edge: f32) -> (Grids, HashMap<IVec
     grids.cells.resize(4096, word);
     for (_, tile) in tiles {
         let first = tile[0];
-        if tile.iter().all(|s| s.low == first.low && s.high == first.high) {
+        if tile
+            .iter()
+            .all(|s| s.low == first.low && s.high == first.high)
+        {
             let mut template = None;
             for by in (first.low >> 4)..=(first.high >> 4) {
                 let y = by * 16;
@@ -45,7 +48,12 @@ pub(super) fn pack(spans: &[Span], word: u32, edge: f32) -> (Grids, HashMap<IVec
         }
     }
     grids.grid.sort_unstable_by_key(|g| g.block().0.to_array());
-    let addresses = grids.grid.iter().enumerate().map(|(i,g)| (g.block().0 >> 4, i)).collect();
+    let addresses = grids
+        .grid
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (g.block().0 >> 4, i))
+        .collect();
     (grids, addresses)
 }
 
@@ -66,7 +74,15 @@ fn write(grids: &mut Grids, spans: &[Span], low: i32, high: i32, word: u32, edge
         return;
     }
     let offset = grids.cells.len();
-    grids.reserve_block(pickaxe::Pose { position: Vec3::ZERO, rotation: Quat::IDENTITY }, edge, a, b);
+    grids.reserve_block(
+        pickaxe::Pose {
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+        },
+        edge,
+        a,
+        b,
+    );
     for s in spans {
         let base = s.x - a.x + (s.z - a.z) * size.x * size.y;
         for y in low.max(s.low)..=high.min(s.high) {
@@ -85,26 +101,48 @@ mod tests {
         for x in -16..16 {
             for z in -16..=x {
                 if x == 3 && z == 0 {
-                    spans.push(Span {x, z, low: -37, high: -1});
-                    spans.push(Span {x, z, low: 1, high: 65});
+                    spans.push(Span {
+                        x,
+                        z,
+                        low: -37,
+                        high: -1,
+                    });
+                    spans.push(Span {
+                        x,
+                        z,
+                        low: 1,
+                        high: 65,
+                    });
                 } else {
-                    spans.push(Span {x, z, low: -37, high: 65});
+                    spans.push(Span {
+                        x,
+                        z,
+                        low: -37,
+                        high: 65,
+                    });
                 }
             }
         }
         let (grid, index) = pack(&spans, 123, voxel_size() as f32);
         assert_eq!(grid.grid.len(), index.len());
-        assert!(grid.grid.windows(2).all(|w| w[0].block().0.to_array() < w[1].block().0.to_array()));
-        let address = |y| grid.grid[index[&IVec3::new(-1,y,-1)]].block().1[3];
+        assert!(grid
+            .grid
+            .windows(2)
+            .all(|w| w[0].block().0.to_array() < w[1].block().0.to_array()));
+        let address = |y| grid.grid[index[&IVec3::new(-1, y, -1)]].block().1[3];
         assert_eq!(address(-2), address(2));
         for x in -17..17 {
             for z in -17..17 {
                 for y in -38..67 {
-                    let p = IVec3::new(x,y,z);
-                    let got = index.get(&(p >> 4)).map_or(0, |&i| grid.grid[i].sample(p,&grid.cells));
-                    let inside = (-16..16).contains(&x) && (-16..=x).contains(&z) && (-37..=65).contains(&y)
-                        && (x,y,z) != (3,0,0);
-                    assert_eq!(got, if inside {123} else {0}, "{p:?}");
+                    let p = IVec3::new(x, y, z);
+                    let got = index
+                        .get(&(p >> 4))
+                        .map_or(0, |&i| grid.grid[i].sample(p, &grid.cells));
+                    let inside = (-16..16).contains(&x)
+                        && (-16..=x).contains(&z)
+                        && (-37..=65).contains(&y)
+                        && (x, y, z) != (3, 0, 0);
+                    assert_eq!(got, if inside { 123 } else { 0 }, "{p:?}");
                 }
             }
         }
