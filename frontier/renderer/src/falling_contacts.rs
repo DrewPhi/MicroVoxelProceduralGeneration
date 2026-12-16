@@ -246,7 +246,8 @@ impl SettledBodies {
         }
         self.awake.clear();
         let mut candidates = Vec::new();
-        for i in 0..bodies.len() {
+        let bodies_count = bodies.len();
+        for i in 0..bodies_count {
             let (left, tail) = bodies.split_at_mut(i);
             let (body, right) = tail.split_first_mut().unwrap();
             if body.resting
@@ -260,9 +261,15 @@ impl SettledBodies {
             let reach = body.radius + body.velocity.length() * dt + 0.1;
             candidates.clear();
             if !self.buckets.is_empty() {
-                for bucket in Self::buckets(center, reach) {
-                    if let Some(occupants) = self.buckets.get(&bucket) {
-                        candidates.extend_from_slice(occupants);
+                // For a fast sweep consider every resting body directly if
+                // visiting all the (mostly empty) 2 m buckets costs more.
+                if reach * reach > bodies_count as f32 {
+                    candidates.extend(0..bodies_count);
+                } else {
+                    for bucket in Self::buckets(center, reach) {
+                        if let Some(occupants) = self.buckets.get(&bucket) {
+                            candidates.extend_from_slice(occupants);
+                        }
                     }
                 }
                 candidates.sort_unstable();

@@ -829,6 +829,7 @@ impl FallingBody {
         self.rotation = rotation
             .slerp(next_rotation, hit.fraction as f32)
             .normalize();
+        self.angular = self.spin_at(next_rotation, self.rotation);
         self.center = self.center.lerp(next_center, hit.fraction) + hit.normal.as_dvec3() * 0.001;
         let r = self.rotation * hit.local;
         let closing_speed = -(self.velocity + self.angular.cross(r))
@@ -904,7 +905,7 @@ impl FallingBody {
             // and torsion within that contact patch.
             let n = hit.normal;
             let tangent = self.velocity - n * self.velocity.dot(n);
-            let twist = self.angular.dot(n);
+            let twist = self.supported_twist(n);
             let contact_radius = self
                 .anchors
                 .iter()

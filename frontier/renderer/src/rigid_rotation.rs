@@ -209,6 +209,26 @@ fn pinned_spin(tensor: DMat3, momentum: DVec3, anchors: &[Support]) -> DVec3 {
 }
 
 impl FallingBody {
+    // A swept impact rewinds the predicted pose. Keeping world-space omega
+    // unchanged across this rewind can turn cheap axial spin into end-over-end
+    // rotation of a long splinter, multiplying its energy at every contact.
+    // Transport the spin in body coordinates to the actual impact pose.
+    pub(super) fn spin_at(&self, predicted: Quat, at: Quat) -> Vec3 {
+        if predicted == at || self.angular == Vec3::ZERO {
+            return self.angular;
+        }
+        let local = predicted.as_dquat().normalize().conjugate() * self.angular.as_dvec3();
+        (at.as_dquat().normalize() * local).as_vec3()
+    }
+
+    // Project angular momentum in the inertia metric. A Euclidean projection
+    // of angular velocity onto an oblique contact normal can add energy.
+    pub(super) fn supported_twist(&self, normal: Vec3) -> f32 {
+        let n = normal.as_dvec3();
+        let axis = self.inertia.world(self.rotation) * n;
+        (axis.dot(self.angular.as_dvec3()) / axis.dot(n)) as f32
+    }
+
     pub(super) fn predicted_motion(&mut self) -> (Quat, DVec3) {
         let gravity = -DVec3::Y * f64::from(destruction::GRAVITY);
         let dt = f64::from(STEP);
@@ -416,6 +436,23 @@ mod tests {
             Vec3::ZERO,
             7,
         )
+    }
+
+    #[test]
+    fn rewinding_a_spinning_splinter_and_projecting_onto_a_support_never_adds_energy() {
+        let mut b = mixed_rod();
+        b.angular = Vec3::X * 70.;
+        let initial = b.kinetic_energy();
+        let q = Quat::from_rotation_z(0.72);
+        b.angular = b.spin_at(b.rotation, q);
+        b.rotation = q;
+        assert!((b.kinetic_energy() / initial - 1.).abs() < 1e-5);
+        let axis = Vec3::Y;
+        let before = b.inertia.world(q) * b.angular.as_dvec3();
+        b.angular = axis * b.supported_twist(axis);
+        let after = b.inertia.world(q) * b.angular.as_dvec3();
+        assert!((before.y - after.y).abs() < 1e-5);
+        assert!(b.kinetic_energy() <= initial);
     }
 
     #[test]

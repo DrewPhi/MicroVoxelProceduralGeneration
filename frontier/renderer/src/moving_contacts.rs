@@ -233,22 +233,24 @@ fn impact(a: &mut FallingBody, pa: State, b: &mut FallingBody, pb: State, hit: H
     let inverse = |body: &FallingBody| if body.resting { 0. } else { body.mass.recip() };
     let ia = inverse(a);
     let ib = inverse(b);
-    let va = a.velocity + a.angular.cross(ra);
-    let vb = b.velocity + b.angular.cross(rb);
+    let wa = a.spin_at(a.rotation, qa);
+    let wb = b.spin_at(b.rotation, qb);
+    let va = a.velocity + wa.cross(ra);
+    let vb = b.velocity + wb.cross(rb);
     let closing = (va - vb).dot(normal);
     if closing >= 0. || ia + ib == 0. {
         return None;
     }
     let impulse = -closing / (ia * (1. + arm_a.dot(dwa)) + ib * (1. + arm_b.dot(dwb)));
     let skin = 0.0005 / (ia + ib);
-    for (body, q, center, im, dw, sign) in [(&mut *a, qa, ca, ia, dwa, 1.), (&mut *b, qb, cb, ib, dwb, -1.)] {
+    for (body, q, center, im, spin, dw, sign) in [(&mut *a, qa, ca, ia, wa, dwa, 1.), (&mut *b, qb, cb, ib, wb, dwb, -1.)] {
         if im == 0. {
             continue;
         }
         body.center = center + (normal * (sign * im * skin)).as_dvec3();
         body.rotation = q;
         body.velocity += normal * (sign * impulse * im);
-        body.angular += dw * (sign * impulse * im);
+        body.angular = spin + dw * (sign * impulse * im);
         body.anchors.clear();
     }
     if !impact::CollisionWork::active(-closing, impulse) {
