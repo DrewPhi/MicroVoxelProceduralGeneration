@@ -793,7 +793,7 @@ impl Window {
                     }
                 }
             }
-            for cell in world.edit_cells_in_columns(min, max) {
+            for cell in world.edit_boundaries_in_columns(min, max) {
                 insert(cell.x, cell.z, cell.y, cell.y.saturating_add(1), false);
             }
         }

@@ -430,8 +430,25 @@ impl World {
         let mut soft_seeds = HashSet::new();
         while !dirty.is_empty() {
             let groups = SupportSearch::default().components(self, &dirty);
-            let total = groups.iter().flatten().map(|s| (s.top - s.bottom + 1) as usize).sum();
-            let mut removed = Vec::with_capacity(total);
+            let total: usize = groups.iter().flatten().map(|s| (s.top - s.bottom + 1) as usize).sum();
+            // Deep, homogeneous generated rock can be cleared by its two
+            // column boundaries. Existing point overrides, fixtures, surface
+            // strata and short runs keep the ordinary exact material path.
+            let compact = total >= 1_000_000 && packed.is_some()
+                && self.fbm_terrain().is_some() && self.topology_base.is_none()
+                && self.rock_formations().is_empty()
+                && (!self.vegetation_enabled() || self.module_flora_enabled())
+                && !self.edits.iter().any(|(_,m)| matches!(m, Material::Leaf | Material::Flower));
+            let mut exceptions: HashMap<Column, Vec<i64>> = HashMap::new();
+            if compact {
+                for (&c, &m) in self.edits.iter() {
+                    if m != Material::Air {
+                        exceptions.entry((c.x,c.z)).or_default().push(c.y);
+                    }
+                }
+            }
+            let mut cavities = Vec::new();
+            let mut removed = Vec::with_capacity(total.min(1_000_000));
             // nearby_plants depends only on the horizontal column. Prove a
             // whole span cannot touch a template before visiting individual
             // plant cells. Grass can start one cell above a removed support.
@@ -444,6 +461,26 @@ impl World {
                 };
                 for span in group {
                     let column = self.column(span.x, span.z);
+                    if compact && span.top.abs_diff(span.bottom) >= 63
+                        && span.top.abs_diff(span.bottom) <= 65536
+                        && [span.x, span.z, span.bottom, span.top].iter().all(|v| v.unsigned_abs() < 1 << 48)
+                        && span.top < column.ground_height_cells() - 160
+                        && column.terrain_column().is_none_or(|c|
+                            span.top < c.ground_top - i64::from(c.cover_depth) - 12)
+                        && !exceptions.get(&(span.x, span.z)).is_some_and(|ys|
+                            ys.iter().any(|&y| (span.bottom..=span.top).contains(&y)))
+                        && !self.edits.overlaps_void(span.x, span.z, span.bottom, span.top)
+                    {
+                        let run = crate::terrain_edits::Cavity {
+                            x:span.x, z:span.z, low:span.bottom, high:span.top
+                        };
+                        let endpoints = run.endpoints();
+                        piece.runs.push((endpoints[0], span.top, Material::Stone));
+                        piece.count += (span.top - span.bottom + 1) as usize;
+                        removed.extend(endpoints);
+                        cavities.push(run);
+                        continue;
+                    }
                     if restrict_plants {
                         let base = Cell{x: span.x, y: span.bottom, z: span.z};
                         let ground = column.ground_height_cells();
@@ -485,7 +522,13 @@ impl World {
                 // These source cells have just been verified solid and each
                 // finite component is disjoint. Avoid a second material query.
                 self.record_changes(removed.clone());
-                std::sync::Arc::make_mut(&mut self.edits).clear_disjoint(&mut removed);
+                let edits = std::sync::Arc::make_mut(&mut self.edits);
+                edits.clear_disjoint(&mut removed);
+                if !cavities.is_empty() {
+                    let stored = std::sync::Arc::make_mut(&mut edits.cavities);
+                    stored.extend(cavities);
+                    stored.sort_unstable();
+                }
                 self.bump_revision();
                 removed.append(&mut dirty);
                 dirty = removed;

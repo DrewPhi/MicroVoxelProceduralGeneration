@@ -206,7 +206,7 @@ impl Waves {
         let min = self.meters().map(|v| (v / edge).floor() as i64);
         let max = self.meters().map(|v| ((v + WAVE_SIDE as f64 * WAVE_PITCH) / edge).ceil() as i64);
         let mut columns = BTreeSet::new();
-        for cell in previous.edit_cells_in_columns(min,max).into_iter().chain(world.edit_cells_in_columns(min,max)) {
+        for cell in previous.edit_boundaries_in_columns(min,max).into_iter().chain(world.edit_boundaries_in_columns(min,max)) {
             columns.insert((cell.x,cell.z));
         }
         for (x,z) in columns {

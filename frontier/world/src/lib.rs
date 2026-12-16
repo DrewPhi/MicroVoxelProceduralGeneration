@@ -29,6 +29,7 @@ mod structural_support;
 pub mod mechanics;
 pub use structural_support::TerrainPiece;
 mod terrain_edits;
+mod stone_cuts;
 pub mod physical_fluid;
 pub mod procedural_water;
 pub mod rock_formation;
@@ -262,7 +263,7 @@ impl WorldColumn<'_> {
                 boundary(range.end);
             }
             if !self.world.edits.is_empty() || !self.world.fluid.is_empty() {
-                for cell in self.world.edit_cells_in_columns(
+                for cell in self.world.edit_boundaries_in_columns(
                     [self.x,self.z], [self.x.saturating_add(1),self.z.saturating_add(1)],
                 ) {
                     boundary(cell.y);
@@ -419,15 +420,25 @@ impl World {
         min: Cell,
         max: Cell,
     ) -> (Vec<Cell>, EditQueryStats) {
-        self.indexed_edit_cells(
+        let (mut cells, stats) = self.indexed_edit_cells(
             [min.x, min.y, min.z].map(i128::from),
             [max.x, max.y, max.z].map(i128::from),
             true,
-        )
+        );
+        self.expand_cavities(&mut cells, min, max);
+        (cells, stats)
     }
     /// Metre-column consumers need every height, including the i64::MAX cell.
     /// X/Z bounds remain half open; no unrepresentable MAX+1 native Cell is needed.
     pub fn edit_cells_in_columns(&self, min: [i64; 2], max: [i64; 2]) -> Vec<Cell> {
+        let mut cells = self.edit_boundaries_in_columns(min, max);
+        self.expand_cavities(&mut cells, Cell{x:min[0],y:i64::MIN,z:min[1]}, Cell{x:max[0],y:i64::MAX,z:max[1]});
+        cells
+    }
+
+    /// All point writes and both ends of every compact air interval. Consumers
+    /// must resample the canonical material between adjacent vertical edges.
+    pub fn edit_boundaries_in_columns(&self, min: [i64; 2], max: [i64; 2]) -> Vec<Cell> {
         self.indexed_edit_cells(
             [min[0] as i128, i64::MIN as i128, min[1] as i128],
             [max[0] as i128, i64::MAX as i128 + 1, max[1] as i128],
@@ -561,7 +572,8 @@ impl World {
             .collect()
     }
 
-    /// Terrain edits only, for an atomic terrain/fluid save transaction.
+    /// Point overrides for a save transaction. Pair with write_tree_history,
+    /// which also stores the interiors of excavated rock intervals.
     pub fn terrain_edits(&self) -> impl ExactSizeIterator<Item = (Cell, Material)> + '_ {
         self.edits.iter().map(|(&c, &m)| (c, m))
     }
@@ -795,7 +807,7 @@ impl World {
     pub fn replay_terrain_edits(&mut self, values: impl IntoIterator<Item = (Cell, Material)>) {
         let mut updates: Vec<_> = values.into_iter().collect();
         terrain_edits::TerrainEdits::sort_updates(&mut updates);
-        updates.retain(|(c, m)| self.edits.get(c) != Some(m));
+        updates.retain(|(c, m)| self.edits.point(c) != Some(m));
         self.apply_terrain_overrides(updates);
     }
     fn apply_terrain_overrides(&mut self, updates: Vec<(Cell, Material)>) {

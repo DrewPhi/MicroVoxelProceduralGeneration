@@ -804,13 +804,23 @@ fn split_tree(
 /// Serialized alongside terrain overrides. The procedural template is already
 /// part of world source identity, so its cells and pigments need no copies.
 #[derive(Debug, Default)]
-pub struct TreeHistory(TreeMasks, bool);
+pub struct TreeHistory(TreeMasks, bool, Vec<crate::terrain_edits::Cavity>);
 const SEEDED_PLANT_HISTORY: &[u8; 8] = b"FVFELL03";
 const HISTORY: &[u8; 8] = b"FVFELL02";
 const GROUPED_UNDERSTORY_HISTORY: &[u8; 8] = b"FVFELL01";
 
 impl World {
     pub fn write_tree_history(&self, bytes: &mut Vec<u8>) {
+        if !self.edits.cavities.is_empty() {
+            bytes.extend(b"FVVOID01");
+            bytes.extend(self.seed().to_le_bytes());
+            bytes.extend((self.edits.cavities.len() as u64).to_le_bytes());
+            for c in self.edits.cavities.iter() {
+                for n in [c.x, c.z, c.low, c.high] {
+                    bytes.extend(n.to_le_bytes());
+                }
+            }
+        }
         let seeded = self.legacy_plant_masks().next().is_some()
             || (self.vegetation_enabled()
                 && !self.module_flora_enabled()
@@ -843,6 +853,29 @@ impl World {
         &self,
         bytes: &'a [u8],
     ) -> Result<(TreeHistory, &'a [u8]), &'static str> {
+        let mut cavities = Vec::new();
+        let mut bytes = bytes;
+        if let Some(mut tail) = bytes.strip_prefix(b"FVVOID01") {
+            if u64::from_le_bytes(take(&mut tail)?) != self.seed() {
+                return Err("cavity seed mismatch");
+            }
+            let count = u64::from_le_bytes(take(&mut tail)?);
+            if count == 0 || count > (tail.len() / 32) as u64 {
+                return Err("truncated cavity history");
+            }
+            for _ in 0..count {
+                let mut coord = || Ok::<_, &'static str>(i64::from_le_bytes(take(&mut tail)?));
+                let c = crate::terrain_edits::Cavity { x:coord()?, z:coord()?, low:coord()?, high:coord()? };
+                if c.low >= c.high || c.high.abs_diff(c.low) > 65536
+                    || [c.x,c.z,c.low,c.high].iter().any(|v| v.unsigned_abs() >= 1 << 48)
+                    || cavities.last().is_some_and(|a: &crate::terrain_edits::Cavity|
+                        *a >= c || ((a.x,a.z) == (c.x,c.z) && a.high >= c.low)) {
+                    return Err("invalid cavity history");
+                }
+                cavities.push(c);
+            }
+            bytes = tail;
+        }
         let legacy = bytes.starts_with(GROUPED_UNDERSTORY_HISTORY);
         let seeded = bytes.starts_with(SEEDED_PLANT_HISTORY);
         let version = if seeded {
@@ -853,7 +886,7 @@ impl World {
             HISTORY
         };
         let Some(mut rest) = bytes.strip_prefix(version) else {
-            return Ok((TreeHistory(TreeMasks::default(), true), bytes));
+            return Ok((TreeHistory(TreeMasks::default(), true, cavities), bytes));
         };
         let mut old_models = HashMap::new();
         fn take<const N: usize>(rest: &mut &[u8]) -> Result<[u8; N], &'static str> {
@@ -918,7 +951,7 @@ impl World {
                 return Err("duplicate felled tree");
             }
         }
-        Ok((TreeHistory(masks, !seeded), rest))
+        Ok((TreeHistory(masks, !seeded, cavities), rest))
     }
 
     /// Replay the saved static archive and return real plant edits that an older
@@ -1101,6 +1134,12 @@ impl World {
     }
 
     pub fn restore_tree_history(&mut self, history: TreeHistory) {
+        if history.2 != *self.edits.cavities {
+            let endpoints: Vec<_> = history.2.iter().flat_map(|c| c.endpoints()).collect();
+            self.apply_terrain_overrides(endpoints.into_iter().map(|p| (p, Material::Air)).collect());
+            Arc::make_mut(&mut self.edits).cavities = Arc::new(history.2);
+            self.bump_revision();
+        }
         if history.0 != *self.tree_masks {
             self.tree_masks = Arc::new(history.0);
             self.bump_revision();

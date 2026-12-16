@@ -263,9 +263,9 @@ impl Surface {
                 let min = patch.origin;
                 let max = min.map(|v| v + SIDE as i64);
                 let changed = world
-                    .edit_cells_in_columns(min, max)
+                    .edit_boundaries_in_columns(min, max)
                     .into_iter()
-                    .chain(old.edit_cells_in_columns(min, max))
+                    .chain(old.edit_boundaries_in_columns(min, max))
                     .any(|c| old.material(c) != world.material(c));
                 if changed {
                     self.patch = None;
@@ -366,7 +366,7 @@ impl Patch {
         // Edited/voxel-cavity columns stay with the solid+fluid edit solver.
         // No dynamic surface layer can overlap an explicitly owned interval.
         let edited: std::collections::HashSet<_> = world
-            .edit_cells_in_columns(origin, max)
+            .edit_boundaries_in_columns(origin, max)
             .into_iter()
             .map(|c| (c.x, c.z))
             .collect();

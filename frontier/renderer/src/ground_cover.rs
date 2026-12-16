@@ -197,7 +197,7 @@ fn node(w: &World, mut key: Key, cancel: &mut impl FnMut() -> bool) -> Result<Su
         let min = [key.x * span - 8, key.z * span - 8];
         let max = [(key.x + 1) * span + 8, (key.z + 1) * span + 8];
         key.edits = w
-            .edit_cells_in_columns(min, max)
+            .edit_boundaries_in_columns(min, max)
             .into_iter()
             .fold(0u64, |h, c| {
                 h.wrapping_mul(0x100000001b3)
@@ -348,7 +348,7 @@ fn leaf(
     let center = [min[0] + EDGE / 2, min[1] + EDGE / 2];
     out.data[1][4][3] = w.column(center[0], center[1]).height_m() as f32;
     let edited: HashSet<_> = w
-        .edit_cells_in_columns(min, min.map(|v| v.saturating_add(EDGE)))
+        .edit_boundaries_in_columns(min, min.map(|v| v.saturating_add(EDGE)))
         .into_iter()
         .collect();
     let mut cells = vec![None::<Paint>; (EDGE * EDGE) as usize * HEIGHT];

@@ -88,6 +88,24 @@ impl Leaf {
 pub(crate) struct TerrainEdits {
     leaves: Vec<Leaf>,
     count: usize,
+    // Inclusive endpoints are also point edits. This keeps the spatial
+    // index, native profile edges and column invalidation proportional to
+    // the number of runs, while newer point writes can refill any voxel.
+    pub(crate) cavities: Arc<Vec<Cavity>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct Cavity {
+    pub x: i64,
+    pub z: i64,
+    pub low: i64,
+    pub high: i64,
+}
+
+impl Cavity {
+    pub fn endpoints(self) -> [Cell; 2] {
+        [self.low, self.high].map(|y| Cell { x: self.x, y, z: self.z })
+    }
 }
 
 impl TerrainEdits {
@@ -100,6 +118,19 @@ impl TerrainEdits {
     }
 
     pub fn get(&self, cell: &Cell) -> Option<&Material> {
+        self.point(cell).or_else(|| {
+            let n = self.cavities.partition_point(|s| (s.x, s.z, s.low) <= (cell.x, cell.z, cell.y));
+            let s = self.cavities.get(n.checked_sub(1)?)?;
+            (s.x == cell.x && s.z == cell.z && cell.y <= s.high).then_some(&Material::Air)
+        })
+    }
+
+    pub fn overlaps_void(&self, x: i64, z: i64, low: i64, high: i64) -> bool {
+        let n = self.cavities.partition_point(|c| (c.x,c.z,c.high) < (x,z,low));
+        self.cavities.get(n).is_some_and(|c| c.x == x && c.z == z && c.low <= high)
+    }
+
+    pub(crate) fn point(&self, cell: &Cell) -> Option<&Material> {
         let leaf = self.leaves.get(self.leaf(cell))?;
         let data = &leaf.data;
         let index = data.slots[data.slot(*cell)].checked_sub(1)?;
@@ -299,7 +330,7 @@ impl Index<&Cell> for TerrainEdits {
 
 impl PartialEq for TerrainEdits {
     fn eq(&self, other: &Self) -> bool {
-        self.count == other.count && self.iter().eq(other.iter())
+        self.count == other.count && self.cavities == other.cavities && self.iter().eq(other.iter())
     }
 }
 
