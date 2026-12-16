@@ -3,6 +3,41 @@
 use crate::{tree_felling::DetachedVoxelBody, vegetation::PlantVoxel, Cell, Material, World};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// Exact vertical runs of one material. Ownership stays with the worker until
+/// publication. The renderer streams the runs directly into occupied bricks.
+pub struct TerrainPiece {
+    runs: Vec<(Cell, i64, Material)>,
+    count: usize,
+}
+
+impl TerrainPiece {
+    pub fn pivot(&self) -> Cell {
+        self.runs[0].0
+    }
+    pub fn len(&self) -> usize {
+        self.count
+    }
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+    /// Each interval is inclusive and uses absolute world Y.
+    pub fn runs(&self) -> &[(Cell, i64, Material)] {
+        &self.runs
+    }
+    pub fn cells(&self) -> impl Iterator<Item = PlantVoxel> + Clone + '_ {
+        self.runs.iter().flat_map(|&(base, top, material)| {
+            (base.y..=top).map(move |y| PlantVoxel {
+                cell: Cell { y, ..base },
+                material,
+                color: material.color(),
+            })
+        })
+    }
+}
+
+#[path = "section_load.rs"]
+mod section_load;
+
 type Column = (i64, i64);
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -287,14 +322,49 @@ impl SupportSearch {
 impl World {
     /// Commit a worker's structural changes while preserving live fluid history,
     /// including hidden dry/wet tombstones which need no visible revision.
-    pub fn publish_support_result(&mut self, source: &World, next: World) -> bool {
+    pub fn publish_support_result(&mut self, source: &World, mut next: World) -> bool {
         if !self.shares_source_lineage(source)
             || !source.shares_terrain_source_lineage(&next)
             || !std::sync::Arc::ptr_eq(&self.tree_masks, &source.tree_masks)
-            || !std::sync::Arc::ptr_eq(&self.edits, &source.edits)
             || !std::sync::Arc::ptr_eq(&source.fluid, &next.fluid)
         {
             return false;
+        }
+        if !self.shares_terrain_edits(source) {
+            // A second removal cannot reconnect a detached component. Only
+            // rebase disjoint solid cuts. Additions, tree releases, conflicting
+            // cells or an evicted journal require a fresh support search.
+            if !std::sync::Arc::ptr_eq(&source.tree_masks, &next.tree_masks) {
+                return false;
+            }
+            let Some(recent) = self
+                .changes
+                .lock()
+                .unwrap()
+                .candidates(self.change_token, source.change_token)
+            else {
+                return false;
+            };
+            if recent.len() > crate::CHANGE_JOURNAL_CELLS {
+                return false;
+            }
+            let mut cuts = Vec::new();
+            for c in recent {
+                if self.edits.get(&c) == source.edits.get(&c) {
+                    continue;
+                }
+                if self.edits.get(&c) != Some(&Material::Air)
+                    || next.edits.get(&c) != source.edits.get(&c)
+                    || !source
+                        .column(c.x, c.z)
+                        .material_without_fluid(c.y)
+                        .is_blocking()
+                {
+                    return false;
+                }
+                cuts.push((c, Material::Air));
+            }
+            next.apply_terrain_overrides(cuts);
         }
         if std::sync::Arc::ptr_eq(&next.edits, &source.edits)
             && std::sync::Arc::ptr_eq(&next.tree_masks, &source.tree_masks)
@@ -327,20 +397,30 @@ impl World {
     /// world. Ground reaches the continuous deep substrate. A span crossing a
     /// search tile or render window continues at its exact neighboring column.
     pub fn detach_unsupported_voxels(&mut self, changed: &[Cell]) -> Vec<DetachedVoxelBody> {
-        self.resolve_support(changed, true)
+        self.resolve_support(changed, true, None)
     }
 
     /// An old checkpoint may already contain several layers of a severed stem.
     /// A local path between today's neighboring cells cannot certify yesterday's
     /// support. Walk each adjacent component to an actual footing.
     pub fn recheck_unsupported_voxels(&mut self, changed: &[Cell]) -> Vec<DetachedVoxelBody> {
-        self.resolve_support(changed, false)
+        self.resolve_support(changed, false, None)
+    }
+
+    pub fn detach_packed(
+        &mut self,
+        changed: &[Cell],
+    ) -> (Vec<TerrainPiece>, Vec<DetachedVoxelBody>) {
+        let mut pieces = Vec::new();
+        let plants = self.resolve_support(changed, true, Some(&mut pieces));
+        (pieces, plants)
     }
 
     fn resolve_support(
         &mut self,
         changed: &[Cell],
         known_previous_support: bool,
+        mut packed: Option<&mut Vec<TerrainPiece>>,
     ) -> Vec<DetachedVoxelBody> {
         if changed.is_empty() {
             return Vec::new();
@@ -352,9 +432,13 @@ impl World {
             let groups = SupportSearch::default().components(self, &dirty);
             let mut removed = Vec::new();
             for group in groups {
-                let mut voxels = Vec::new();
+                let mut piece = TerrainPiece {
+                    runs: Vec::with_capacity(group.len()),
+                    count: 0,
+                };
                 for span in group {
                     let column = self.column(span.x, span.z);
+                    let mut last = None;
                     for y in span.bottom..=span.top {
                         let cell = Cell {
                             x: span.x,
@@ -362,19 +446,25 @@ impl World {
                             z: span.z,
                         };
                         let material = column.material_without_fluid(y);
-                        voxels.push(PlantVoxel {
-                            cell,
-                            material,
-                            color: material.color(),
-                        });
+                        if last == Some(material) {
+                            piece.runs.last_mut().unwrap().1 = y;
+                        } else {
+                            piece.runs.push((cell, y, material));
+                            last = Some(material);
+                        }
+                        piece.count += 1;
                         removed.push(cell);
                     }
                 }
-                detached.push(DetachedVoxelBody {
-                    pivot: voxels[0].cell,
-                    voxels,
-                    module: None,
-                });
+                if let Some(out) = packed.as_deref_mut() {
+                    out.push(piece);
+                } else {
+                    detached.push(DetachedVoxelBody {
+                        pivot: piece.pivot(),
+                        voxels: piece.cells().collect(),
+                        module: None,
+                    });
+                }
             }
             if !removed.is_empty() {
                 // These source cells have just been verified solid and each
@@ -388,11 +478,21 @@ impl World {
                     .get(&p)
                     .is_some_and(|m| matches!(m, Material::Leaf | Material::Flower))
             };
-            for &c in &dirty {
-                if touching_soft(c) {
-                    soft_seeds.insert(c);
+            // Bulk rock removal can otherwise issue millions of negative
+            // lookups. A linear absence proof is cheap when edits are mostly
+            // this very cut. A small change still uses just its neighborhood.
+            if self.edits.iter().len() > dirty.len().saturating_mul(8)
+                || self
+                    .edits
+                    .iter()
+                    .any(|(_, m)| matches!(m, Material::Leaf | Material::Flower))
+            {
+                for &c in &dirty {
+                    if touching_soft(c) {
+                        soft_seeds.insert(c);
+                    }
+                    soft_seeds.extend(neighbors(c).filter(|&p| touching_soft(p)));
                 }
-                soft_seeds.extend(neighbors(c).filter(|&p| touching_soft(p)));
             }
             dirty.clear();
             // Only player/terrain solids directly above a vacated plant cell
@@ -502,9 +602,15 @@ mod tests {
     #[test]
     #[ignore = "full-scale procedural arch excavation and 912k-voxel rigid-body transfer"]
     fn natural_arch_releases_every_exposed_voxel_at_its_last_terrain_contact() {
-        let terrain = crate::FbmTerrain::new(5000165341421166568, FbmParams {
-            recipe: FbmRecipe::Eroded, ..Default::default()
-        }).unwrap().with_native_detail();
+        let terrain = crate::FbmTerrain::new(
+            5000165341421166568,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail();
         let center = Cell::from_meters([-5997.84375, 680.9875, 31288.28125]);
         let rock = terrain.natural_rock_at(center.x, center.z).unwrap();
         let (lo, hi) = rock.overlay_columns();
@@ -518,12 +624,18 @@ mod tests {
         let mut contacts = HashSet::new();
         for z in lo[1]..hi[1] {
             for x in lo[0]..hi[0] {
-                let Some((run, Material::Stone)) = rock.run(x, z) else { continue };
+                let Some((run, Material::Stone)) = rock.run(x, z) else {
+                    continue;
+                };
                 let bed = ground[&(x, z)];
                 let bottom = run.start.max(bed);
-                if bottom >= run.end { continue; }
+                if bottom >= run.end {
+                    continue;
+                }
                 exposed += (run.end - bottom) as usize;
-                if bottom == bed { contacts.insert(c(x, bed - 1, z)); }
+                if bottom == bed {
+                    contacts.insert(c(x, bed - 1, z));
+                }
                 for (a, b) in sides(x, z) {
                     contacts.extend((bottom..run.end.min(ground[&(a, b)])).map(|y| c(a, y, b)));
                 }
@@ -534,14 +646,19 @@ mod tests {
         let mut cuts: Vec<_> = contacts.into_iter().collect();
         cuts.sort_unstable();
         assert!(cuts.len() > 1000 && exposed > 700_000);
-        let mut world = World::from_fbm_terrain(terrain).with_vegetation().with_module_flora(true);
+        let mut world = World::from_fbm_terrain(terrain)
+            .with_vegetation()
+            .with_module_flora(true);
         world.set_batch(cuts.iter().map(|&p| (p, Material::Air)));
         assert!(world.detach_unsupported_voxels(&cuts).is_empty());
         world.set(last, Material::Air);
         let bodies = world.detach_unsupported_voxels(&[last]);
         assert_eq!(bodies.len(), 1);
         assert_eq!(bodies[0].voxels.len(), exposed);
-        assert!(bodies[0].voxels.iter().all(|v| v.material == Material::Stone));
+        assert!(bodies[0]
+            .voxels
+            .iter()
+            .all(|v| v.material == Material::Stone));
         assert!(world.detach_unsupported_voxels(&[last]).is_empty());
     }
 

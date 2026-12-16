@@ -72,13 +72,14 @@ fn giant_arch_mass_properties_and_native_contacts() {
     assert!(world.detach_unsupported_voxels(&cuts).is_empty());
     world.set(last, Material::Air);
     let t = Instant::now();
-    let mut groups = world.detach_unsupported_voxels(&[last]);
+    let (mut groups, plants) = world.detach_packed(&[last]);
+    assert!(plants.is_empty());
     let extraction = t.elapsed().as_secs_f64() * 1000.;
     assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].voxels.len(), count);
+    assert_eq!(groups[0].len(), count);
     assert!(count > 700_000);
     let t = Instant::now();
-    let mut b = FallingBody::new(groups.pop().unwrap(), Vec3::ZERO, world.seed());
+    let mut b = FallingBody::from_runs(groups.pop().unwrap(), Vec3::ZERO);
     let prepare = t.elapsed().as_secs_f64() * 1000.;
     // Give the exposed stone room to rotate and return to its excavated native seat.
     let origin = b.center;

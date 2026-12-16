@@ -9,6 +9,7 @@ use crate::{
     Camera,
 };
 use frontier_world::{
+    mechanics::density,
     module_flora::hash,
     native_lattice::relief_seed,
     tree_felling::DetachedVoxelBody,
@@ -46,7 +47,15 @@ struct Support {
     cell: Cell,
 }
 
+struct Immersion {
+    samples: Vec<Vec3>,
+    cache: Vec<(Cell, bool)>,
+    revision: Option<u64>,
+    volume: f32,
+}
+
 pub(crate) struct FallingBody {
+    immersion: Immersion,
     pub(crate) id: u64,
     pub(crate) grids: Arc<Grids>,
     cracks: Arc<HashSet<[IVec3; 2]>>,
@@ -149,20 +158,6 @@ fn module_pigment(voxel: PlantVoxel, record: PlantRecord, kind: usize, seed: u32
     (color * variation).to_array()
 }
 
-fn density(material: Material) -> f64 {
-    match material {
-        Material::Stone => 2650.,
-        Material::Sand => 1600.,
-        Material::Soil | Material::Grass => 1400.,
-        Material::Ice => 917.,
-        Material::Wood => 600.,
-        Material::Snow => 220.,
-        Material::Leaf | Material::Flower => 25.,
-        Material::Water => 1000.,
-        Material::Air => 0.,
-    }
-}
-
 // For small parts the full corner manifold is inexpensive and gives a
 // centered face impulse even on multi-cell blocks. Larger bodies reuse their
 // existing occupied-boundary probes for the moving-pair torque estimate.
@@ -237,12 +232,47 @@ impl FallingBody {
         world_seed: u64,
         inherited_direction: Option<Vec3>,
     ) -> Self {
+        Self::pack(
+            tree.pivot,
+            tree.module,
+            tree.voxels.len(),
+            tree.voxels.iter().copied(),
+            None,
+            impulse,
+            world_seed,
+            inherited_direction,
+        )
+    }
+
+    pub(crate) fn from_runs(rock: frontier_world::TerrainPiece, impulse: Vec3) -> Self {
+        Self::pack(
+            rock.pivot(),
+            None,
+            rock.len(),
+            rock.cells(),
+            Some(rock.runs()),
+            impulse,
+            0,
+            None,
+        )
+    }
+
+    fn pack(
+        pivot: Cell,
+        module: Option<(Cell, usize, u8)>,
+        count: usize,
+        voxels: impl Iterator<Item = PlantVoxel> + Clone,
+        runs: Option<&[(Cell, i64, Material)]>,
+        impulse: Vec3,
+        world_seed: u64,
+        inherited_direction: Option<Vec3>,
+    ) -> Self {
         let edge = voxel_size() as f32;
-        let local_cell = |v: &PlantVoxel| {
+        let local = |c: Cell| {
             IVec3::new(
-                (v.cell.x - tree.pivot.x) as i32,
-                (v.cell.y - tree.pivot.y) as i32,
-                (v.cell.z - tree.pivot.z) as i32,
+                (c.x - pivot.x) as i32,
+                (c.y - pivot.y) as i32,
+                (c.z - pivot.z) as i32,
             )
         };
         let mut weighted = DVec3::ZERO;
@@ -251,23 +281,33 @@ impl FallingBody {
         let mut min = IVec3::splat(i32::MAX);
         let mut max = IVec3::splat(i32::MIN);
         let mut solid = false;
-        for v in &tree.voxels {
-            let cell = local_cell(v);
-            min = min.min(cell);
-            max = max.max(cell);
-            let p = cell.as_dvec3() * f64::from(edge);
-            solid |= v.material.is_blocking();
-            let weight = density(v.material);
-            weighted += p * weight;
+        let mut accumulate = |base: Cell, top, material: Material| {
+            let a = local(base);
+            let b = local(Cell { y: top, ..base });
+            min = min.min(a);
+            max = max.max(b);
+            let p = a.as_dvec3() * f64::from(edge);
+            let q = b.as_dvec3() * f64::from(edge);
+            solid |= material.is_blocking();
+            let weight = density(material) * (top - base.y + 1) as f64;
+            weighted += (p + q) * (weight * 0.5);
             mass += weight;
-            radius = radius.max(p.length() as f32);
+            radius = radius.max(p.length().max(q.length()) as f32);
+        };
+        if let Some(runs) = runs {
+            for &(base, top, material) in runs {
+                accumulate(base, top, material);
+            }
+        } else {
+            for v in voxels.clone() {
+                accumulate(v.cell, v.cell.y, v.material);
+            }
         }
         let center_local = (weighted / mass).as_vec3();
         let lean = center_local * Vec3::new(1., 0., 1.);
         let hit = (impulse * Vec3::new(1., 0., 1.)).normalize_or_zero();
-        let tall_tree = tree
-            .module
-            .is_some_and(|(_, kind, _)| frontier_world::module_flora::is_mature_tree(kind));
+        let tall_tree =
+            module.is_some_and(|(_, kind, _)| frontier_world::module_flora::is_mature_tree(kind));
         let direction = if tall_tree {
             lean + hit * (2. * edge)
         } else {
@@ -281,9 +321,28 @@ impl FallingBody {
         .unwrap_or(Vec3::X);
         let direction = inherited_direction.unwrap_or(direction);
         let axis = Vec3::Y.cross(direction);
-        let mut layout = geometry::PackedBuilder::new(min, max, tree.voxels.len());
-        for v in &tree.voxels {
-            layout.include(local_cell(v));
+        let mut layout = geometry::PackedBuilder::new(min, max, count);
+        if let Some(runs) = runs {
+            // Each occupied brick needs only the extrema of its intersection.
+            for &(base, top, _) in runs {
+                let mut p = local(base);
+                let last = local(Cell { y: top, ..base }).y;
+                loop {
+                    layout.include(p);
+                    let end = (p.y | 15).min(last);
+                    if p.y != end {
+                        layout.include(p.with_y(end));
+                    }
+                    if end == last {
+                        break;
+                    }
+                    p.y = end + 1;
+                }
+            }
+        } else {
+            for v in voxels.clone() {
+                layout.include(local(v.cell));
+            }
         }
         let (mut grids, addresses) = layout.allocate(edge);
         // The sampling bins span at most fourteen per axis for any body radius.
@@ -299,7 +358,7 @@ impl FallingBody {
             Vec3::new((i & 1) as f32, ((i >> 1) & 1) as f32, ((i >> 2) & 1) as f32) * 2. - Vec3::ONE
         });
         let seed = relief_seed(world_seed);
-        let module = tree.module.map(|(root, kind, rotation)| {
+        let module = module.map(|(root, kind, rotation)| {
             (
                 PlantRecord {
                     species: Species::Rowan,
@@ -312,8 +371,8 @@ impl FallingBody {
             )
         });
         let mut center_radius_sq = 0f32;
-        for v in &tree.voxels {
-            let cell = local_cell(v);
+        for v in voxels.clone() {
+            let cell = local(v.cell);
             let p = cell.as_vec3() * edge;
             let arm = p - center_local;
             center_radius_sq = center_radius_sq.max(arm.length_squared());
@@ -328,7 +387,7 @@ impl FallingBody {
                 }
             }
             let color = if let Some((record, kind)) = module {
-                linear_rgb(module_pigment(*v, record, kind, seed)).packed()
+                linear_rgb(module_pigment(v, record, kind, seed)).packed()
             } else if v.color == v.material.color() {
                 native_colors[v.material as usize]
             } else {
@@ -347,8 +406,8 @@ impl FallingBody {
         }
         corners.sort_unstable_by_key(|p| p.to_array().map(f32::to_bits));
         corners.dedup();
-        let pair_probes = small_body_corners(&grids, center_local, tree.voxels.len());
-        let inertia = Inertia::from_grids(&grids, center_local);
+        let pair_probes = small_body_corners(&grids, center_local, count);
+        let (inertia, immersion) = Inertia::from_grids(&grids, center_local, count);
         let mass = (mass * f64::from(edge).powi(3)) as f32;
         let local_box = local_box(&grids, center_local);
         Self {
@@ -358,7 +417,7 @@ impl FallingBody {
             grids: Arc::new(grids),
             cracks: Arc::default(),
             center_local,
-            center: DVec3::from_array(tree.pivot.center_m()) + center_local.as_dvec3(),
+            center: DVec3::from_array(pivot.center_m()) + center_local.as_dvec3(),
             radius: center_radius_sq.sqrt() + edge,
             direction,
             rotation: Quat::IDENTITY,
@@ -370,6 +429,7 @@ impl FallingBody {
             },
             velocity: Vec3::ZERO,
             inertia,
+            immersion,
             overlapping: vec![false; corners.len()],
             probes: corners,
             pair_probes,
@@ -499,7 +559,11 @@ impl FallingBody {
                 .anchors
                 .iter()
                 .all(|p| world.blocking_material(p.cell).is_blocking() || rigid(p.world));
-            if !supported {
+            let flooded = self.resting
+                && self.immersion.revision != self.revision
+                && self.immersion.volume * density(Material::Water) as f32 > self.mass
+                && self.submerged(world).is_some_and(|(ratio, _)| ratio > 1.);
+            if !supported || flooded {
                 self.anchors.clear();
                 self.resting = false;
             }
@@ -520,6 +584,50 @@ impl FallingBody {
         0.5 * self.mass * (self.velocity.length_squared() + spin as f32)
     }
 
+    fn submerged(&mut self, world: &World) -> Option<(f32, Vec3)> {
+        let mut offset = Vec3::ZERO;
+        let mut wet = 0;
+        let water = &mut self.immersion;
+        let current = water.revision == Some(world.revision());
+        water.revision = Some(world.revision());
+        for (i, &p) in water.samples.iter().enumerate() {
+            let arm = self.rotation * p;
+            let cell = Cell::from_meters((self.center + arm.as_dvec3()).to_array());
+            if !current || water.cache[i].0 != cell {
+                water.cache[i] = (cell, world.contains_water(cell));
+            }
+            if water.cache[i].1 {
+                offset += arm;
+                wet += 1;
+            }
+        }
+        if wet == 0 {
+            return None;
+        }
+        let fraction = wet as f32 / self.immersion.samples.len() as f32;
+        let ratio = density(Material::Water) as f32 * self.immersion.volume * fraction / self.mass;
+        Some((ratio, offset / wet as f32))
+    }
+
+    fn apply_water_forces(&mut self, world: &World) {
+        let Some((ratio, arm)) = self.submerged(world) else {
+            return;
+        };
+        let lift = Vec3::Y * (destruction::GRAVITY * STEP * ratio);
+        // Exponential damping cannot reverse momentum on a long step.
+        let decay = (-3.0 * ratio * STEP).exp();
+        if ratio > 1.0 {
+            self.anchors.clear();
+        }
+        if self.anchors.is_empty() {
+            self.velocity = self.velocity * decay + lift;
+            self.angular =
+                self.angular * decay + self.inertia.inverse_world(self.rotation, arm.cross(lift));
+        } else {
+            self.angular *= decay;
+        }
+    }
+
     fn tick(
         &mut self,
         world: &World,
@@ -528,6 +636,7 @@ impl FallingBody {
         impacts: &mut Vec<impact::CollisionWork>,
     ) {
         let rotation = self.rotation;
+        self.apply_water_forces(world);
         let (next_rotation, next_center) = self.predicted_motion();
         let before = Pose {
             orientation: rotation,
@@ -578,7 +687,9 @@ impl FallingBody {
             .normalize();
         self.center = self.center.lerp(next_center, hit.fraction) + hit.normal.as_dvec3() * 0.001;
         let r = self.rotation * hit.local;
-        let closing_speed = -(self.velocity + self.angular.cross(r)).dot(hit.normal).min(0.);
+        let closing_speed = -(self.velocity + self.angular.cross(r))
+            .dot(hit.normal)
+            .min(0.);
         let side = hit.normal.y < 0.45;
         let mut landing = None;
         if side || impact::CollisionWork::active(closing_speed, self.mass * closing_speed) {
@@ -594,7 +705,10 @@ impl FallingBody {
                 };
                 let work = impact::CollisionWork::new(
                     impact::BodySite::at(self, self.impact_cell(hit.local), hit.point),
-                    target, hit.normal * magnitude, closing_speed, self.radius * 2.,
+                    target,
+                    hit.normal * magnitude,
+                    closing_speed,
+                    self.radius * 2.,
                 );
                 if side {
                     impacts.push(work);
@@ -778,6 +892,62 @@ impl BodyCollider<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_rises_and_replays_from_a_submerged_checkpoint() {
+        let mut world = World::new(7);
+        let pivot = Cell {
+            x: 10,
+            y: 900,
+            z: 10,
+        };
+        world.set_fluid_occupancy((0..16).flat_map(|x| {
+            (-20..=8).map(move |y| {
+                (
+                    Cell {
+                        x: pivot.x + x,
+                        y: pivot.y + y,
+                        ..pivot
+                    },
+                    true,
+                )
+            })
+        }));
+        let mut log = FallingBody::new(
+            DetachedVoxelBody {
+                pivot,
+                module: None,
+                voxels: (0..16)
+                    .map(|x| PlantVoxel {
+                        cell: Cell {
+                            x: pivot.x + x,
+                            ..pivot
+                        },
+                        material: Material::Wood,
+                        color: Material::Wood.color(),
+                    })
+                    .collect(),
+            },
+            Vec3::ZERO,
+            7,
+        );
+        let start = log.center;
+        log.resting = true;
+        for _ in 0..15 {
+            log.advance(&world, STEP);
+        }
+        assert!(log.center.y > start.y);
+        let mut bytes = Vec::new();
+        checkpoint::write(&mut bytes, std::slice::from_ref(&log), std::iter::empty());
+        let mut restored = checkpoint::read(&bytes).unwrap().0.bodies.pop().unwrap();
+        for _ in 0..300 {
+            log.advance(&world, STEP);
+            restored.advance(&world, STEP);
+        }
+        assert_eq!(restored.center, log.center);
+        assert_eq!(restored.velocity, log.velocity);
+        assert!((log.center.y - start.y - 8.5 * voxel_size()).abs() < voxel_size());
+    }
 
     #[test]
     fn a_loose_stone_crosses_canonical_water_until_solid_bed_contact() {
@@ -1078,5 +1248,5 @@ pub(crate) mod crater_replay;
 mod scale_replay;
 
 #[cfg(test)]
-#[path="falling_water_replay.rs"]
+#[path = "falling_water_replay.rs"]
 mod water_replay;

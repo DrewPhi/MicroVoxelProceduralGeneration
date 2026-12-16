@@ -15,7 +15,12 @@ fn parallel_axis(r: DVec3) -> DMat3 {
 }
 
 impl Inertia {
-    pub(super) fn from_grids(grids: &Grids, center_local: Vec3) -> Self {
+    pub(super) fn from_grids(grids: &Grids, center_local: Vec3, count: usize) -> (Self, Immersion) {
+        // Stratify by occupied volume, in checkpoint-stable grid order.
+        // Every occupied voxel contributes for bodies up to 96 cells.
+        let n = count.min(96);
+        let mut samples = Vec::with_capacity(n);
+        let mut occupied = 0usize;
         let mut tensor = DMat3::ZERO;
         let mut mass = 0.;
         let edge = voxel_size();
@@ -32,6 +37,12 @@ impl Inertia {
                         let weight = density(Material::ALL[(word >> 24) as usize]);
                         let p = (lo + IVec3::new(x as i32, y as i32, z as i32)).as_dvec3() * edge
                             - center_local.as_dvec3();
+                        if samples.len() < n
+                            && occupied == (2 * samples.len() + 1) * count / (2 * n)
+                        {
+                            samples.push(p.as_vec3());
+                        }
+                        occupied += 1;
                         tensor += (cube + parallel_axis(p)) * weight;
                         mass += weight;
                     }
@@ -39,10 +50,19 @@ impl Inertia {
             }
         }
         tensor *= mass.recip();
-        Self {
-            inverse: tensor.inverse(),
-            tensor,
-        }
+        debug_assert_eq!(occupied, count);
+        (
+            Self {
+                inverse: tensor.inverse(),
+                tensor,
+            },
+            Immersion {
+                cache: vec![(Cell { x: 0, y: 0, z: 0 }, false); samples.len()],
+                revision: None,
+                samples,
+                volume: (edge.powi(3) * occupied as f64) as f32,
+            },
+        )
     }
     pub(super) fn world(self, rotation: Quat) -> DMat3 {
         let r = DMat3::from_quat(rotation.as_dquat());

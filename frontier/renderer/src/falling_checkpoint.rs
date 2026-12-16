@@ -310,7 +310,7 @@ impl<'a> Reader<'a> {
             }
         }
         let pair_probes = super::small_body_corners(&grids, center_local, native_count);
-        let inertia = super::Inertia::from_grids(&grids, center_local);
+        let (inertia, immersion) = super::Inertia::from_grids(&grids, center_local, native_count);
         if let Some(cell) = old_second {
             // Early checkpoints retained only the second supporting voxel. Recover
             // its occupied boundary sample from the saved native probe positions.
@@ -341,6 +341,7 @@ impl<'a> Reader<'a> {
             angular,
             velocity,
             inertia,
+            immersion,
             probes,
             overlapping,
             anchors,

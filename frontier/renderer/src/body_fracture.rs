@@ -700,6 +700,12 @@ mod tests {
         jobs.finish(&mut bodies);
         assert_eq!(bodies.len(), 2);
         assert_eq!(geometry(&bodies), geometry(std::slice::from_ref(&body)));
+        let mass = bodies.iter().map(|b| b.mass).sum::<f32>();
+        let momentum = bodies.iter().map(|b| b.mass * b.velocity).sum::<Vec3>();
+        let energy = bodies.iter().map(FallingBody::kinetic_energy).sum::<f32>();
+        assert!((mass-body.mass).abs() < 1e-6);
+        assert!((momentum-body.velocity*body.mass).length() < 1e-5);
+        assert!((energy-body.kinetic_energy()).abs() < 1e-5);
         for child in &bodies {
             assert_eq!(child.rotation, body.rotation);
             assert_eq!(child.angular, body.angular);

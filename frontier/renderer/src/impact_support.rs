@@ -60,30 +60,42 @@ impl ImpactSupport {
                 changed.dedup();
                 #[cfg(test)]
                 let start = std::time::Instant::now();
-                let parts = next.detach_unsupported_voxels(&changed);
+                let (rocks, parts) =
+                    if crate::woodland_volume::render_option("FRONTIER_SECTION_LOAD", true) {
+                        next.excavate_loaded(&changed)
+                    } else {
+                        next.detach_packed(&changed)
+                    };
                 #[cfg(test)]
                 let split = std::time::Instant::now();
-                let bodies = parts
+                let impulse = |cell: Cell| {
+                    if task_cuts.len() == 1 {
+                        return task_cuts[0].impulse;
+                    }
+                    let pivot = DVec3::from_array(cell.center_m());
+                    task_cuts
+                        .iter()
+                        .flat_map(|cut| {
+                            cut.cells.iter().map(move |p| {
+                                (
+                                    DVec3::from_array(p.center_m()).distance_squared(pivot),
+                                    cut.impulse,
+                                )
+                            })
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map_or(Vec3::ZERO, |p| p.1)
+                };
+                let bodies = rocks
                     .into_iter()
-                    .map(|part| {
-                        let impulse = if task_cuts.len() == 1 {
-                            task_cuts[0].impulse
-                        } else {
-                            let pivot = DVec3::from_array(part.pivot.center_m());
-                            task_cuts
-                                .iter()
-                                .flat_map(|cut| {
-                                    cut.cells.iter().map(move |cell| {
-                                        let distance = DVec3::from_array(cell.center_m())
-                                            .distance_squared(pivot);
-                                        (distance, cut.impulse)
-                                    })
-                                })
-                                .min_by(|a, b| a.0.total_cmp(&b.0))
-                                .map_or(Vec3::ZERO, |p| p.1)
-                        };
-                        FallingBody::new(part, impulse, next.seed())
+                    .map(|rock| {
+                        let impact = impulse(rock.pivot());
+                        FallingBody::from_runs(rock, impact)
                     })
+                    .chain(parts.into_iter().map(|part| {
+                        let impact = impulse(part.pivot);
+                        FallingBody::new(part, impact, next.seed())
+                    }))
                     .collect();
                 Prepared {
                     world: next,
@@ -184,6 +196,48 @@ impl ImpactSupport {
 mod tests {
     use super::*;
     use frontier_world::Material;
+
+    #[test]
+    fn continuous_cuts_publish_before_the_last_request() {
+        let mut w = World::new(8);
+        let mut q = ImpactSupport::default();
+        let mut bodies = Vec::new();
+        let bases: Vec<_> = (0..24)
+            .map(|n| Cell {
+                x: 32 * n,
+                y: 520,
+                z: -22,
+            })
+            .collect();
+        for &c in &bases {
+            let ground = w.column(c.x, c.z).ground_height_cells();
+            w.set_batch((ground - 1..=c.y + 8).map(|y| (Cell { y, ..c }, Material::Stone)));
+        }
+        for (i, &c) in bases.iter().enumerate() {
+            w.set(c, Material::Air);
+            q.request(&w, vec![c], Vec3::ZERO);
+            if i == 1 {
+                // Hold publication until the second edit has already landed.
+                let start = std::time::Instant::now();
+                while bodies.is_empty() {
+                    q.poll(&mut w, &mut bodies);
+                    assert!(start.elapsed().as_secs() < 5);
+                    std::thread::yield_now();
+                }
+                assert_eq!(bodies.len(), 1);
+                assert_eq!(w.material(c), Material::Air);
+            }
+            q.poll(&mut w, &mut bodies);
+        }
+        q.finish(&mut w, &mut bodies).unwrap();
+        assert_eq!(bodies.len(), bases.len());
+        assert!(bodies
+            .iter()
+            .all(|b| b.grids.cells.iter().filter(|&&v| v != 0).count() == 8));
+        for c in bases {
+            assert!((c.y..=c.y + 8).all(|y| w.material(Cell { y, ..c }) == Material::Air));
+        }
+    }
 
     #[test]
     fn intervening_cut_retries_and_publishes_each_body_once() {

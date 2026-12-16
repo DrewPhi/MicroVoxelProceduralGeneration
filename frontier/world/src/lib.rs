@@ -26,6 +26,8 @@ pub mod native_lattice;
 pub mod module_flora;
 pub mod tree_felling;
 mod structural_support;
+pub mod mechanics;
+pub use structural_support::TerrainPiece;
 mod terrain_edits;
 pub mod physical_fluid;
 pub mod procedural_water;
