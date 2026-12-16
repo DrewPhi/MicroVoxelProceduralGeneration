@@ -47,9 +47,11 @@ impl Display {
             (MAX_AIRBORNE * size_of::<Instance>()) as u64,
             wgpu::BufferUsages::VERTEX,
         );
+        let spray = crate::woodland_volume::render_option("FRONTIER_BACKLIT_SPRAY", false);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("native airborne water voxels"),
-            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("water.wgsl"), "\n", include_str!("water_voxel_gpu.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl(format!("const BACKLIT_SPRAY={spray};\n{}\n{}",
+                include_str!("water.wgsl"), include_str!("water_voxel_gpu.wgsl")).into()),
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("native airborne water voxels"),

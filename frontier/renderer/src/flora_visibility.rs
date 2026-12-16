@@ -421,7 +421,11 @@ impl FloraVisibility {
                     buffer(0, view),
                     buffer(9, native_view),
                     buffer(32, lattice),
+                    // Color can query local canopy visibility. The shader
+                    // layout retains these bindings even with the flag off.
+                    buffer(41, atlas),
                     buffer(43, instances),
+                    buffer(45, edits),
                     buffer(65, &self.table),
                     buffer(67, &self.results),
                 ],

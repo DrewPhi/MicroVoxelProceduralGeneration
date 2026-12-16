@@ -1,5 +1,7 @@
 const FILTER_GROUP=0u;
 const GEOLOGY=false;
+const CUT_LIGHT=false;
+const CANOPY_LIGHT=false;
 fn filter_group(group:u32)->bool {
     return (FILTER_GROUP==0u && NATIVE_SHADING_FILTER) || FILTER_GROUP==group;
 }
@@ -1502,6 +1504,35 @@ fn lattice_material_cell(relative:vec3f,face:vec3f) -> vec3i {
     return vec3i(xz.x,y,xz.y);
 }
 
+// For cut faces use the same native interval lookup as the primary ray.
+// Unedited columns contribute no extra occlusion. No filtered normal or
+// distance-dependent weight participates in these local lighting probes.
+fn cut_blocker(cell:vec3i) -> f32 {
+    let local=cell.xz-lattice_view.origin.xy;
+    let side=i32(lattice_view.config.x);
+    if any(local<vec2i(0)) || any(local>=vec2i(side*LATTICE_WIDTH)) {return 0.;}
+    let tile=local/LATTICE_WIDTH;
+    let section=lattice_find_edit(tile.x+side*tile.y,1,lattice_edits[0].x);
+    if section.z==0 {return 0.;}
+    let p=local&vec2i(127);
+    let column=lattice_edit_column(section,p.x+p.y*LATTICE_WIDTH);
+    if column.y<=0 {return 0.;}
+    let level=(f32(cell.y)+.5)*.0625;
+    let hit=lattice_edit_hit(column,level,level,0.,0.,0.,0u);
+    return select(0.,1.,hit.t>=0. && hit.material!=7u);
+}
+
+fn cut_exposure(voxel:vec3i,face:vec3f) -> vec2f {
+    let n=vec3i(face);
+    let open_cell=voxel+n;
+    let a=vec3i(abs(n.yzx));
+    let b=vec3i(abs(n.zxy));
+    let edges=cut_blocker(open_cell+a)+cut_blocker(open_cell-a)
+        +cut_blocker(open_cell+b)+cut_blocker(open_cell-b);
+    let sky=max(cut_blocker(open_cell+vec3i(0,2,0)),cut_blocker(open_cell+vec3i(0,6,0)));
+    return vec2f(1.-.11*edges,1.-.72*sky);
+}
+
 fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:bool) -> vec4f {
     let scale=length(direction);
     let ray=direction/scale;
@@ -1667,6 +1698,15 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
                 // World-locked joints continue across exposed cut faces.
                 let cleavage=abs(fract(dot(material_center,vec3f(.086,.73,-.043))+.11*grain)-.5);
                 bed*=1.05-.31*(1.-smoothstep(.01,.065,cleavage));
+            }
+            if CUT_LIGHT {
+                let contact=cut_exposure(voxel,face);
+                let ambient=irradiance.y*contact.x*contact.y;
+                let source=lattice_daylight(face,visibility*(1.-.93*burial)*contact.y,ambient);
+                let scattered=source*contact.x*(1.-.76*burial)+cached_ground_bounce(relative,face,ambient*(1.-burial));
+                let light=scattered+torch_irradiance(relative,face);
+                let fresh=select(vec3f(1.),vec3f(1.09,1.065,1.04),hit.material==3u);
+                return vec4f(fresh*bed*material*light+torch_emission(center,hit.material),distance);
             }
             let shaded=lattice_daylight(face,visibility*(1.-.93*burial),irradiance.y)*(1.-.65*burial);
             return vec4f(bed*material*(shaded+cached_ground_bounce(relative,face,irradiance.y*(1.-burial))+torch_irradiance(relative,face))+torch_emission(center,hit.material),distance);

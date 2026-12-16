@@ -61,5 +61,12 @@ fn fragment(v: Vertex) -> @location(0) vec4f {
         let color = (fresnel * sky + light_loss * water_deep()) / max(.001, alpha);
         return mix(vec4f(color, alpha), flowing, aeration * aeration);
     }
+    if BACKLIT_SPRAY {
+        let sun=view.sun_and_edge.xyz;
+        let sky=water_sky(reflect(-to_eye,v.normal),sun,0.);
+        let forward=pow(max(0.,-dot(to_eye,sun)),5.)*max(sun.y,0.);
+        let scattered=transmission+vec3f(.57,.50,.38)*forward;
+        return vec4f(mix(scattered,sky,fresnel),.65+.33*fresnel);
+    }
     return vec4f(mix(transmission, reflection, fresnel), .65 + .33 * fresnel);
 }

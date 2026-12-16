@@ -14,10 +14,11 @@ struct Hit {
     distance: f32,
     color: u32,
     normal: vec3<f32>,
+    cell: vec3i,
 }
 
 fn intersect_grid(grid: Grid, origin: vec3<f32>, ray: vec3<f32>, limit: f32) -> Hit {
-    let miss = Hit(limit, 0u, vec3(0.0));
+    let miss = Hit(limit, 0u, vec3(0.0), vec3i(0));
     let lo = vec3<f32>(grid.minimum.xyz) - 0.5;
     let extent = vec3<f32>(grid.size_offset.xyz);
     let local_origin = rotate(grid.inverse_rotation, origin - grid.origin.xyz) / grid.origin.w - lo;
@@ -49,7 +50,7 @@ fn intersect_grid(grid: Grid, origin: vec3<f32>, ray: vec3<f32>, limit: f32) -> 
             var normal = vec3(0.0);
             normal[axis] = -f32(sign_step[axis]);
             let q = grid.inverse_rotation;
-            return Hit(distance, color, rotate(vec4(-q.xyz, q.w), normal));
+            return Hit(distance, color, rotate(vec4(-q.xyz, q.w), normal), cell+grid.minimum.xyz);
         }
         axis = select(select(2u, 1u, next.y <= next.z), 0u, next.x <= min(next.y, next.z));
         distance = next[axis];

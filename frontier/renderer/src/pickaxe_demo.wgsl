@@ -26,7 +26,7 @@ fn vertex(@builtin(vertex_index) i: u32) -> VertexOutput {
 }
 
 fn trace(origin: vec3<f32>, ray: vec3<f32>, distance: f32) -> Hit {
-    var hit = Hit(distance, 0u, vec3(0.0));
+    var hit = Hit(distance, 0u, vec3(0.0), vec3i(0));
     for (var i = 0u; i < camera.counts.x; i++) {
         let candidate = intersect_grid(grids[i], origin, ray, hit.distance);
         if candidate.color != 0u {

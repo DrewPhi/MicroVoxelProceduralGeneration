@@ -728,7 +728,11 @@ impl RollingTerrain {
             _ => 0,
         };
         let geology = crate::woodland_volume::render_option("FRONTIER_GEOLOGY", false);
+        let cuts = crate::woodland_volume::render_option("FRONTIER_CUT_LIGHT", false);
+        let canopy = crate::woodland_volume::render_option("FRONTIER_CANOPY_LIGHT", false);
         let lattice_source = lattice_source
+            .replace("const CUT_LIGHT=false;", &format!("const CUT_LIGHT={cuts};"))
+            .replace("const CANOPY_LIGHT=false;", &format!("const CANOPY_LIGHT={canopy};"))
             .replace(
                 "const FILTER_GROUP=0u;",
                 &format!("const FILTER_GROUP={group}u;"),

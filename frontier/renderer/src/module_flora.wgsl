@@ -856,8 +856,19 @@ fn flora_color(root:vec4i,hit:FloraHit,ray:vec3f,scale:f32)->RollingFragment {
     let palette=array<vec3f,3>(bark,leaves,vec3f(.52,.105,.038));
     let position=hit.t*ray;
     let facing=dot(hit.normal,native_view.sun.xyz);
-    let sun_visibility=woodland_sun_visibility(position+hit.normal*.20);
-    let openness=select(.80,.95,hit.normal.y>.5);
+    var sun_visibility=woodland_sun_visibility(position+hit.normal*.20);
+    var openness=select(.80,.95,hit.normal.y>.5);
+    if CANOPY_LIGHT {
+        // The same tree and live removal mask supply local canopy shadows.
+        // Ground contact is strongest on the first layers of the trunk.
+        if facing>0. && sun_visibility>0. {
+            let shade=flora_trace(root,position+.002*hit.normal,native_view.sun.xyz,.001,3.);
+            if shade.t>=0. {sun_visibility*=select(.36,.65,shade.material==2u);}
+        }
+        if !rock && hit.material==1u {
+            openness*=mix(.66,1.,smoothstep(-1.,9.,f32(hit.cell.y)));
+        }
+    }
     var light=lattice_daylight(hit.normal,sun_visibility,openness)+torch_irradiance(position,hit.normal);
     if hit.material==2u && native_view.sun.w>.5 {
         let scattered=max(-facing,0.)*mix(.25,1.,sun_visibility);

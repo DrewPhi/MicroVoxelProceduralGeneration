@@ -71,6 +71,21 @@ struct Fragment {
     @location(0) color: vec4<f32>,
 }
 
+const FRESH_ROCK=false;
+
+// Keep the native pigment on the fragment as it rotates and fractures.
+// Each surviving cell has the same body-local address after a split.
+fn mineral_tint(cell:vec3i) -> vec3f {
+    let p=vec3u(cell);
+    var h=p.x*0x9e3779b9u ^ p.y*0x85ebca6bu ^ p.z*0xc2b2ae35u;
+    h=(h^(h>>16u))*0x7feb352du;
+    let grain=f32((h^(h>>15u))&255u)/255.-.5;
+    let bedding=dot(vec3f(cell),vec3f(.086,.73,-.043))*.0625;
+    let seam=1.-smoothstep(.012,.065,abs(fract(bedding+.025*grain+.38)-.5));
+    let quartz=vec3f(1.11,1.075,1.025)*(1.+.19*grain);
+    return mix(quartz,vec3f(.76,.71,.66),.78*seam);
+}
+
 @fragment
 fn fragment(input: Vertex) -> Fragment {
     let ray = normalize(view.forward.xyz + input.ndc.x * view.right.xyz + input.ndc.y * view.up.xyz);
@@ -96,6 +111,9 @@ fn fragment(input: Vertex) -> Fragment {
             if material == 5u {
                 light += vec3f(.12,.145,.047)*max(-facing,0.)*mix(.25,1.,visibility)*(1.-.72*view.sky.x);
             }
+        }
+        if FRESH_ROCK && material==3u {
+            return Fragment(clip.z / clip.w, vec4(rgb*mineral_tint(hit.cell)*light,1.));
         }
         return Fragment(clip.z / clip.w, vec4(rgb * light, 1.0));
     }

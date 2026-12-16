@@ -62,6 +62,7 @@ impl Display {
         samples: u32,
         receiver: Option<&AircraftShadow>,
     ) -> Self {
+        let cuts = crate::woodland_volume::render_option("FRONTIER_CUT_LIGHT", false);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Native held pick and loose voxel grids"),
             source: wgpu::ShaderSource::Wgsl(crate::voxel_shader(concat!(
@@ -71,7 +72,7 @@ impl Display {
                 include_str!("pickaxe_grid.wgsl"),
                 include_str!("falling_pose.wgsl"),
                 include_str!("game_mining.wgsl"),
-            ))),
+            ).replace("const FRESH_ROCK=false;", &format!("const FRESH_ROCK={cuts};")))),
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Native mining foreground"),
