@@ -137,6 +137,19 @@ impl TerrainEdits {
         }
     }
 
+    /// Every cell in a disconnected component is distinct and receives the
+    /// same material. No ordering between writes or duplicate resolution.
+    pub fn clear_disjoint(&mut self, cells: &mut [Cell]) {
+        if cells.len() < LEAF_CAPACITY {
+            for &c in cells.iter() { self.insert((c,Material::Air)); }
+        } else {
+            cells.sort_unstable();
+            debug_assert!(cells.windows(2).all(|w| w[0] < w[1]));
+            let updates:Vec<_> = cells.iter().map(|&c|(c,Material::Air)).collect();
+            self.merge(&updates);
+        }
+    }
+
     pub fn extend(&mut self, mut updates: Vec<Edit>) {
         if updates.len() < LEAF_CAPACITY {
             for edit in updates {

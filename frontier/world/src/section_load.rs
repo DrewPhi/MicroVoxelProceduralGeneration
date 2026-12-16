@@ -41,7 +41,7 @@ impl World {
                     },
                     self.column(s.x, s.z).material_without_fluid(seed.y),
                 ));
-                if feet.len() > 64 {
+                if feet.len() > 512 {
                     return None;
                 }
             }
@@ -113,9 +113,13 @@ impl World {
         let mut broken = Vec::new();
         let mut search = SupportSearch::default();
         let mut tried = HashSet::new();
+        // Disjoint caps at the same level share no loaded columns. Across
+        // levels a broken lower joint changes the upper load path, so only
+        // evaluate the first failing horizon in this snapshot.
+        let mut failing_y = None;
         let mut searches = 0;
         for &seed in &candidates {
-            if searches >= 8 {
+            if searches >= 8 || failing_y.is_some_and(|y| y != seed.y) {
                 break;
             }
             if tried.contains(&seed) || self.edits.get(&seed) != Some(&Material::Air) {
@@ -130,9 +134,9 @@ impl World {
             }
             searches += 1;
             if let Some(failures) = self.failed_section(seed, &mut search, &mut tried) {
-                broken.extend(failures);
-                if !broken.is_empty() {
-                    break;
+                if !failures.is_empty() {
+                    failing_y = Some(seed.y);
+                    broken.extend(failures);
                 }
             }
         }
@@ -216,6 +220,35 @@ mod tests {
             .all(|v| w.material(v.cell) == Material::Air));
         let (mut w, c) = slab(true);
         assert!(w.excavate_loaded(&[c]).0.is_empty());
+    }
+
+    #[test]
+    fn same_level_disjoint_overhangs_fail_together_in_either_input_order() {
+        let (mut w, c) = slab(false);
+        let shift = |p: Cell| Cell { z: p.z + 20, ..p };
+        let other = w
+            .terrain_edits()
+            .map(|(p, m)| (shift(p), m))
+            .collect::<Vec<_>>();
+        w.set_batch(other);
+        let d = shift(c);
+        // Setting an already empty cell is a no-op. Excavate the second
+        // prop as well so both seeds have a real removal in the edit map.
+        w.set(d, Material::Stone);
+        w.set(d, Material::Air);
+        let mut copy = w.clone();
+        let (parts, _) = w.excavate_loaded(&[c, d]);
+        let (reverse, _) = copy.excavate_loaded(&[d, c]);
+        assert_eq!(parts.len(), 4);
+        assert_eq!(
+            parts.iter().map(TerrainPiece::len).sum::<usize>(),
+            2 * (49 * 8 * 9 + 1)
+        );
+        assert!(parts
+            .iter()
+            .map(TerrainPiece::runs)
+            .eq(reverse.iter().map(TerrainPiece::runs)));
+        assert!(w.terrain_edits().eq(copy.terrain_edits()));
     }
 
     #[test]

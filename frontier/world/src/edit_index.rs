@@ -45,9 +45,10 @@ impl EditIndex {
         if !self.complete {
             return;
         }
-        for &c in cells {
-            let p = [c.x, c.y, c.z];
-            let bucket = p.map(|x| x.div_euclid(16));
+        let key = |c: &Cell| [c.x >> 4, c.y >> 4, c.z >> 4];
+        // Vertical spans typically issue sixteen writes to one bucket.
+        for group in cells.chunk_by(|a,b| key(a) == key(b)) {
+            let bucket = key(&group[0]);
             if !self.buckets.contains_key(&bucket) {
                 if self.buckets.len() >= self.budget.saturating_sub(FIXED_OVERHEAD) / BUCKET_BUDGET
                 {
@@ -66,9 +67,12 @@ impl EditIndex {
                     self.extent = Some([bucket, bucket]);
                 }
             }
-            let local = p.map(|x| x.rem_euclid(16) as usize);
-            let bit = local[0] + 16 * (local[1] + 16 * local[2]);
-            self.buckets.get_mut(&bucket).unwrap()[bit / 64] |= 1 << (bit % 64);
+            let words = self.buckets.get_mut(&bucket).unwrap();
+            for &c in group {
+                let local = [c.x,c.y,c.z].map(|x| x.rem_euclid(16) as usize);
+                let bit = local[0] + 16 * (local[1] + 16 * local[2]);
+                words[bit / 64] |= 1 << (bit % 64);
+            }
         }
     }
     /// i128 upper bounds permit an all-height query including i64::MAX, while

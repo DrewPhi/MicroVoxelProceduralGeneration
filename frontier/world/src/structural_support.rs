@@ -430,7 +430,13 @@ impl World {
         let mut soft_seeds = HashSet::new();
         while !dirty.is_empty() {
             let groups = SupportSearch::default().components(self, &dirty);
-            let mut removed = Vec::new();
+            let total = groups.iter().flatten().map(|s| (s.top - s.bottom + 1) as usize).sum();
+            let mut removed = Vec::with_capacity(total);
+            // nearby_plants depends only on the horizontal column. Prove a
+            // whole span cannot touch a template before visiting individual
+            // plant cells. Grass can start one cell above a removed support.
+            let restrict_plants = total > 1024 && self.module_flora_enabled() && self.fbm_terrain().is_some();
+            let mut plant_cuts = if restrict_plants { dirty.clone() } else { Vec::new() };
             for group in groups {
                 let mut piece = TerrainPiece {
                     runs: Vec::with_capacity(group.len()),
@@ -438,6 +444,15 @@ impl World {
                 };
                 for span in group {
                     let column = self.column(span.x, span.z);
+                    if restrict_plants {
+                        let base = Cell{x: span.x, y: span.bottom, z: span.z};
+                        let ground = column.ground_height_cells();
+                        let all = crate::module_flora::nearby_plants(self.fbm_terrain().unwrap(), base).next().is_some();
+                        let range = if all {span.bottom..=span.top} else {
+                            span.bottom.max(ground-1)..=span.top.min(ground+crate::module_flora::GRASS_HEIGHT-1)
+                        };
+                        plant_cuts.extend(range.map(|y| Cell{y,..base}));
+                    }
                     let mut last = None;
                     for y in span.bottom..=span.top {
                         let cell = Cell {
@@ -469,10 +484,16 @@ impl World {
             if !removed.is_empty() {
                 // These source cells have just been verified solid and each
                 // finite component is disjoint. Avoid a second material query.
-                self.apply_terrain_overrides(removed.iter().map(|&c| (c, Material::Air)).collect());
-                dirty.extend(removed);
+                self.record_changes(removed.clone());
+                std::sync::Arc::make_mut(&mut self.edits).clear_disjoint(&mut removed);
+                self.bump_revision();
+                removed.append(&mut dirty);
+                dirty = removed;
             }
-            let plants = self.detach_affected_plants(&dirty, known_previous_support);
+            let plants = self.detach_affected_plants(
+                if restrict_plants { &plant_cuts } else { &dirty },
+                known_previous_support,
+            );
             let touching_soft = |p| {
                 self.edits
                     .get(&p)
