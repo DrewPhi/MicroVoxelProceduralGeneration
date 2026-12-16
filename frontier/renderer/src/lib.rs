@@ -2530,6 +2530,7 @@ impl Viewer {
                 self.walking
                     .physical_eye()
                     .unwrap_or(self.camera.position.to_array()),
+                matches!(live, discrete_water_live::WaterDriver::Discrete(_)),
                 native,
             ),
             _ => None,
@@ -5397,7 +5398,14 @@ pub fn run() -> Result<()> {
         world,
         pending_edit: None,
     };
+    let water_path = std::env::var_os("FRONTIER_WATER_SAVE").map(std::path::PathBuf::from);
+    if let (Some(path), Some(water)) = (&water_path, &mut viewer.play_water) {
+        water.voxels.start_session(&viewer.world, path)?;
+    }
     EventLoop::new()?.run_app(&mut viewer)?;
+    if let (Some(path), Some(water)) = (&water_path, &viewer.play_water) {
+        if viewer.error.is_none() { water.voxels.save_session(&viewer.world, path)?; }
+    }
     if let Some(live) = &mut viewer.live_water {
         let loose = live.take_released_bodies();
         if !loose.is_empty() {

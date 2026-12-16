@@ -3,6 +3,8 @@
 use frontier_world::{terrain::WaterfallReach, voxel_size, Cell, Material, World};
 use glam::DVec3;
 use std::collections::{BTreeMap, VecDeque};
+#[path = "spillway_checkpoint.rs"]
+pub(super) mod checkpoint;
 
 const G: f32 = 9.80665;
 const MAX_DEPTH: u16 = 64;
@@ -414,13 +416,17 @@ impl Spillway {
     pub fn step(&mut self, seconds: f32, drop_room: usize, drops: &mut Vec<Drop>) {
         let edge = voxel_size() as f32;
         let cfl_speed = 0.80 * edge / seconds;
-        if let Some(limit) = self.supply_limit {
-            let prior_credit = self.feed_credit + f64::from(seconds) * limit;
-            let added = prior_credit.floor() as u64;
-            self.feed_credit = prior_credit.fract();
-            self.upper += added;
-            self.supplied += added;
-        }
+        // A prescribed source is a maximum rate, not an upstream tank.
+        // Suppress blocked attempts and only book units on an accepted face.
+        let mut budget = self
+            .supply_limit
+            .map(|limit| {
+                let prior_credit = self.feed_credit + f64::from(seconds) * limit;
+                let added = prior_credit.floor() as u64;
+                self.feed_credit = prior_credit.fract();
+                self.upper.saturating_add(added)
+            })
+            .unwrap_or(u64::MAX);
         // A blocked lip stores real volume upstream, which raises its head.
         let backwater = (self.upper as f64 * f64::from(edge).powi(2) / self.upper_area) as f32;
         let supply_fraction = if self.supply_limit.is_some() {
@@ -428,7 +434,7 @@ impl Spillway {
                 let receiver = self.cols[f.index].bottom + i32::from(self.depth[f.index]);
                 f.rate(f.head as f32 + backwater, receiver, edge) * seconds
             }).sum::<f32>();
-            (self.upper as f32 / total_capacity.max(1.)).min(1.)
+            (budget as f32 / total_capacity.max(1.)).min(1.)
         } else {
             1.
         };
@@ -450,8 +456,10 @@ impl Spillway {
             let available = limit - depth;
             let admitted = if f.from_pool { 1. } else { supply_fraction };
             let credit = f.credit + admitted * f.rate(head, receiver, edge) * seconds;
-            let budget = if self.supply_limit.is_some() && !f.from_pool { self.upper } else { u64::MAX };
-            let units = (credit.floor() as u64).min(budget).min(available.max(0) as u64);
+            let capacity = if f.from_pool { u64::MAX } else { budget };
+            let units = (credit.floor() as u64)
+                .min(capacity)
+                .min(available.max(0) as u64);
             self.inlets[n].credit = credit.fract();
             if units == 0 {
                 continue;
@@ -476,6 +484,7 @@ impl Spillway {
                 });
                 slots -= units as usize;
                 self.released += units;
+                budget -= units;
                 let recycled = units.min(self.upper);
                 self.upper -= recycled;
                 self.supplied += units - recycled;
@@ -484,6 +493,7 @@ impl Spillway {
                 if f.from_pool {
                     self.pool_imported += units;
                 } else {
+                    budget -= units;
                     let recycled = units.min(self.upper);
                     self.upper -= recycled;
                     self.supplied += units - recycled;
@@ -906,6 +916,7 @@ mod tests {
             count - open
         );
         after.inlets.clear();
+        after.supply_limit = Some(4096.);
         let upper = after.upper;
         let supplied = after.supplied;
         for _ in 0..90 {

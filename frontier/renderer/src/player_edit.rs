@@ -124,6 +124,7 @@ impl PlayerEdit {
         inventory: &Inventory,
         camera: Camera,
         physical_eye: [f64; 3],
+        can_displace: bool,
         native: Option<&naadf::Experiment>,
     ) -> Option<EditTransaction> {
         self.cancel();
@@ -149,7 +150,7 @@ impl PlayerEdit {
             self.message = "Placement blocked: reach, player or native ownership".into();
             return None;
         }
-        if world.material(cell) == Material::Water {
+        if !can_displace && world.material(cell) == Material::Water {
             self.message = "Placement into water needs supported displacement".into();
             return None;
         }

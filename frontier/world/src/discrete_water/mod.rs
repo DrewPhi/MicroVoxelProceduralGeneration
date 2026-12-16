@@ -4,6 +4,7 @@
 //! outlets remove whole cells. Neither represents an infinite mass reservoir in
 //! the occupancy ledger. No renderer state is authoritative.
 mod boundary;
+mod displacement;
 mod native;
 pub use native::{NativeBlock, NativeBoundaryState, NativeCellState, NativeFaceState, SourceClock};
 pub mod coupled;
@@ -15,6 +16,41 @@ pub use boundary::{BoundaryGhost, BoundaryTransfer, OpenBoundary};
 
 use crate::{voxel_size, Cell};
 use std::collections::{BTreeMap, BTreeSet};
+
+// Derived, never serialized. Iterate set bits in exactly the same order as
+// a dense flags scan to preserve deterministic transfer and reduction order.
+#[derive(Clone, Debug)]
+struct WetIndex(Vec<u64>);
+
+impl WetIndex {
+    fn set(&mut self, i: usize, wet: bool) {
+        let bit = 1 << (i % 64);
+        let word = &mut self.0[i / 64];
+        if wet {
+            *word |= bit;
+        } else {
+            *word &= !bit;
+        }
+    }
+
+    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| **w != 0)
+            .flat_map(|(k, &word)| {
+                let mut bits = word;
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let i = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some(k * 64 + i)
+                })
+            })
+    }
+}
 
 const MAX_CELLS: usize = 2_000_000;
 const MAX_SUBSTEPS: usize = 32;
@@ -68,6 +104,7 @@ pub struct DiscreteWater {
     // One byte state, cell momentum/pressure, implicit positive-axis face fields.
     // 41 bytes/cell excluding Vec headers; no per-cell adjacency allocations.
     flags: Vec<u8>,
+    wet: WetIndex,
     momentum: Vec<[f32; 3]>,
     pressure: Vec<f32>,
     velocity: Vec<[f32; 3]>,
@@ -105,6 +142,7 @@ impl DiscreteWater {
             origin,
             dims: dimensions,
             flags: vec![0; n],
+            wet: WetIndex(vec![0; n.div_ceil(64)]),
             momentum: vec![[0.; 3]; n],
             pressure: vec![0.; n],
             velocity: vec![[0.; 3]; n],
@@ -149,11 +187,7 @@ impl DiscreteWater {
         self.index(c).is_some_and(|i| self.outlets.contains(&i))
     }
     pub fn occupied_cells(&self) -> impl Iterator<Item = Cell> + '_ {
-        self.flags
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| **v == 1)
-            .map(|(i, _)| self.cell(i))
+        self.wet.indices().map(|i| self.cell(i))
     }
     fn index(&self, c: Cell) -> Option<usize> {
         let d = [
@@ -205,6 +239,7 @@ impl DiscreteWater {
         }
         if water != (self.flags[i] == 1) {
             self.flags[i] = u8::from(water);
+            self.wet.set(i, water);
             self.reset_cell(i);
             if water {
                 self.mass += 1;
@@ -280,6 +315,7 @@ impl DiscreteWater {
         for &i in &self.outlets {
             if self.flags[i] == 1 {
                 self.flags[i] = 0;
+                self.wet.set(i, false);
                 self.momentum[i] = [0.; 3];
                 self.pressure[i] = 0.;
                 self.mass -= 1;
@@ -293,6 +329,7 @@ impl DiscreteWater {
             source.phase = (source.phase - attempts as f64).max(0.);
             let added = if attempts > 0 && self.flags[i] == 0 {
                 self.flags[i] = 1;
+                self.wet.set(i, true);
                 self.momentum[i] = [0.; 3];
                 self.mass += 1;
                 self.ledger.source_added += 1;
@@ -314,9 +351,9 @@ impl DiscreteWater {
         let mut remaining = dt;
         while remaining > 1e-9 && stats.substeps < MAX_SUBSTEPS && self.tick < u64::MAX {
             let vmax = self
-                .momentum
-                .iter()
-                .flat_map(|v| v.iter())
+                .wet
+                .indices()
+                .flat_map(|i| self.momentum[i].iter())
                 .fold(0f64, |m, &v| m.max((v as f64).abs()));
             // CFL including gravity; no velocity clamp. Excess time is explicit.
             let exterior_speed = self
@@ -353,7 +390,8 @@ impl DiscreteWater {
     fn substep_with_gravity(&mut self, dt: f64, stats: &mut StepStats, gravity: f32) {
         let n = self.flags.len();
         let h = dt as f32;
-        let wet: Vec<usize> = (0..n).filter(|&i| self.flags[i] == 1).collect();
+        let mut wet = Vec::with_capacity(self.mass);
+        wet.extend(self.wet.indices());
         let mut div = vec![0f32; n];
         let mut boundary_degree = vec![0u8; n];
         for b in &mut self.boundaries {
@@ -684,6 +722,7 @@ impl DiscreteWater {
         for m in &moves {
             if m.from < n {
                 self.flags[m.from] = 0;
+                self.wet.set(m.from, false);
                 self.momentum[m.from] = [0.; 3];
                 self.pressure[m.from] = 0.;
             }
@@ -691,6 +730,7 @@ impl DiscreteWater {
         for (m, momentum) in moves.iter().zip(transported) {
             if m.to < n {
                 self.flags[m.to] = 1;
+                self.wet.set(m.to, true);
                 self.momentum[m.to] = momentum;
             }
             if m.face < n {
@@ -732,6 +772,10 @@ impl DiscreteWater {
             }
         }
         debug_assert_eq!(self.flags.iter().filter(|&&f| f == 1).count(), self.mass);
+        debug_assert!(self
+            .wet
+            .indices()
+            .eq((0..n).filter(|&i| self.flags[i] == 1)));
     }
     /// Complete bit-exact deterministic restart, including transported momentum.
     pub fn snapshot(&self) -> Vec<u8> {
@@ -872,6 +916,7 @@ impl DiscreteWater {
         }
         for i in 0..w.flags.len() {
             w.flags[i] = bytes[pos];
+            w.wet.set(i, w.flags[i] == 1);
             let endpoints = bytes[pos + 1];
             pos += 2;
             if w.flags[i] > 2 || endpoints > 2 || (endpoints != 0 && w.flags[i] == 2) {

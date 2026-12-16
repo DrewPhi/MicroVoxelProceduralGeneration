@@ -504,7 +504,11 @@ impl DiscreteWaterLive {
         self.poll(w)?;
         let s = self.sim.as_mut().ok_or("Water step pending; retry edit")?;
         if s.contains(c) {
-            s.set_solid(c, m.is_blocking())?;
+            if m.is_blocking() {
+                s.place_solid(c)?;
+            } else {
+                s.set_solid(c, false)?;
+            }
         }
         w.set(c, m);
         self.static_world = Some(w.without_fluid_snapshot());
@@ -520,21 +524,38 @@ impl DiscreteWaterLive {
     ) -> std::result::Result<(), &'static str> {
         self.poll(w).map_err(|_| "Water worker unavailable")?;
         let s = self.sim.as_mut().ok_or("Water step pending; retry edit")?;
-        if t.place.is_some()
-            && t.expected.iter().any(|&(c, _)| {
-                s.water_at(c)
-                    || s.is_source(c)
-                    || s.is_outlet(c)
-                    || w.material(c) == Material::Water
-            })
-        {
-            return Err("Placement into water needs supported displacement");
+        // Reserve the free surface before spending inventory. Only a single
+        // placement can move water. Keep pickup and dry edits allocation-free.
+        let mut displaced = None;
+        if t.place.is_some() {
+            let &[(c, expected)] = t.expected.as_slice() else {
+                return Err("invalid placement");
+            };
+            if expected != Material::Air || (!s.contains(c) && w.contains_water(c)) {
+                return Err("Placement into water needs supported displacement");
+            }
+            if s.contains(c) {
+                if s.water_at(c) {
+                    let mut staged = s.clone();
+                    staged
+                        .place_solid(c)
+                        .map_err(|_| "No connected capacity for water")?;
+                    displaced = Some(staged);
+                } else if s.is_source(c) || s.is_outlet(c) || s.is_boundary_cell(c) {
+                    return Err("Cannot place over a water boundary");
+                }
+            }
         }
         let changed = t.apply(w, &mut self.inventory, owns)?;
-        for c in changed {
-            if s.contains(c) {
-                s.set_solid(c, solid(w, c))
-                    .expect("validated dry bounded edit");
+        if let Some(staged) = displaced {
+            *s = staged;
+            self.publish(w);
+        } else {
+            for c in changed {
+                if s.contains(c) {
+                    s.set_solid(c, solid(w, c))
+                        .expect("validated dry bounded edit");
+                }
             }
         }
         self.static_world = Some(w.without_fluid_snapshot());
@@ -943,6 +964,21 @@ mod tests {
         assert_eq!(w.revision(), revision);
         assert_eq!(v.sim.as_ref().unwrap().snapshot(), before);
         assert_eq!(v.sim.as_ref().unwrap().mass(), 1);
+        let place = EditTransaction::placement(&v.inventory, wet, Material::Air);
+        assert!(v
+            .apply_player_transaction(&mut w, &place, |_| false)
+            .is_err());
+        assert_eq!(v.inventory, inventory);
+        assert_eq!(v.sim.as_ref().unwrap().snapshot(), before);
+        v.apply_player_transaction(&mut w, &place, |_| true)
+            .unwrap();
+        assert_eq!(w.material(wet), Material::Stone);
+        assert_eq!(v.sim.as_ref().unwrap().mass(), 1);
+        assert_eq!(v.inventory.total(), 1);
+        assert!(w.contains_water(Cell {
+            y: wet.y + 1,
+            ..wet
+        }));
     }
     #[test]
     fn disk_save_finishes_pending_worker_and_reload_is_identical() {

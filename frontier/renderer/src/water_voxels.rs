@@ -11,11 +11,14 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
 };
 
+#[path = "water_resume.rs"]
+mod resume;
+
 const ACTIVE_RANGE: f64 = 68.;
 const RESURVEY_DISTANCE: f64 = 18.;
 const STEP: f64 = 1. / 90.;
 const PARCEL_LIFETIME: f64 = 5.;
-pub(super) const MAX_SOURCES: usize = 4;
+pub(super) const MAX_SOURCES: usize = 5;
 pub(super) const MAX_AIRBORNE: usize = 3072;
 const MAX_CACHE_CELLS: usize = 32768;
 
@@ -60,6 +63,7 @@ struct Jet {
 
 struct Source {
     key: Cell,
+    pinned: bool,
     jets: Vec<Jet>,
     phase: f64,
     emitted: usize,
@@ -77,6 +81,9 @@ struct Parcel {
 #[derive(Default)]
 pub(crate) struct WaterVoxels {
     survey: Option<DVec3>,
+    pinned: usize,
+    fixed: bool,
+    ticks: u64,
     pending: Option<Receiver<(DVec3, u64, Vec<Source>)>>,
     world: Option<World>,
     time: f64,
@@ -249,17 +256,40 @@ impl WaterVoxels {
             .as_ref()
             .is_some_and(|old| old.revision() != world.revision());
         if changed {
-            if self
-                .world
-                .as_ref()
-                .is_some_and(|old| !world.shares_terrain_edits(old))
-            {
+            let old = self.world.as_ref().unwrap();
+            if !world.shares_terrain_edits(old) {
                 self.survey = None;
+                if self.fixed {
+                    // A fixed session can edit unrelated terrain without
+                    // touching a single bed. Reconcile a changed reach before
+                    // advancing its next tick or accepting a checkpoint.
+                    let changed = world.changed_terrain_overrides(old);
+                    for (source, anchor) in self.sources.iter_mut().zip(water_anchors()) {
+                        let old = source.spillway.as_ref().unwrap();
+                        if !changed.iter().any(|&c| old.index(c).is_some()) {
+                            continue;
+                        }
+                        let Some(mut next) = anchored_sources(world, &[anchor])
+                            .pop()
+                            .filter(|s| s.key == source.key)
+                        else {
+                            // Keep the last valid state, retry and refuse a stale save.
+                            return;
+                        };
+                        next.spillway
+                            .as_mut()
+                            .unwrap()
+                            .preserve_water(source.spillway.take().unwrap());
+                        *source = next;
+                    }
+                }
             }
             self.solids.clear();
             self.world = Some(world.clone());
         }
-        self.survey(world, eye);
+        if !self.fixed {
+            self.survey(world, eye);
+        }
         if self.sources.is_empty() && self.airborne.is_empty() {
             self.render_cells.clear();
             self.runs.clear();
@@ -268,7 +298,12 @@ impl WaterVoxels {
             return;
         }
         self.time += f64::from(dt).clamp(0., 0.10);
-        let surface = surface.frame().map(|_| surface);
+        // A viewer-local wave patch must never alter pinned parcel paths.
+        let surface = if self.pinned == 0 {
+            surface.frame().map(|_| surface)
+        } else {
+            None
+        };
         while self.time >= STEP {
             self.time -= STEP;
             self.step(world, eye, surface);
@@ -302,12 +337,25 @@ impl WaterVoxels {
             match pending.try_recv() {
                 Ok((origin, revision, sources)) => {
                     self.pending = None;
-                    if origin.distance_squared(eye) < 3. * RESURVEY_DISTANCE.powi(2)
-                        && revision == world.revision()
+                    if revision == world.revision()
+                        && (sources.iter().any(|s| s.pinned)
+                            || origin.distance_squared(eye) < 3. * RESURVEY_DISTANCE.powi(2))
                     {
-                        self.survey = Some(origin);
                         let mut previous = std::mem::take(&mut self.sources);
-                        self.sources = sources;
+                        // A motion-only survey reuses persistent solvers in
+                        // place. An edit rebuilds beds and transfers their water.
+                        let retained = if self.survey.is_some() {
+                            self.pinned
+                        } else {
+                            0
+                        };
+                        self.sources = previous.drain(..retained).collect();
+                        let mut sources = sources;
+                        sources.retain(|s| !self.sources.iter().any(|old| old.key == s.key));
+                        self.sources
+                            .extend(sources.into_iter().take(MAX_SOURCES - retained));
+                        self.pinned = self.sources.iter().take_while(|s| s.pinned).count();
+                        self.survey = Some(origin);
                         for source in &mut self.sources {
                             if let Some(old) = previous.iter().position(|old| old.key == source.key)
                             {
@@ -337,10 +385,12 @@ impl WaterVoxels {
         // native shoreline sampling stay off the frame thread.
         let (tx, rx) = mpsc::sync_channel(1);
         let source = world.clone();
+        let refresh = self.survey.is_none();
         if std::thread::Builder::new()
             .name("waterfall sources".into())
             .spawn(move || {
-                let sources = discover(&source, eye);
+                let anchors = if refresh { water_anchors() } else { Vec::new() };
+                let sources = discover_anchored(&source, eye, &anchors);
                 let _ = tx.send((eye, source.revision(), sources));
             })
             .is_ok()
@@ -350,6 +400,7 @@ impl WaterVoxels {
     }
 
     fn step(&mut self, world: &World, eye: DVec3, surface: Option<&Surface>) {
+        self.ticks = self.ticks.saturating_add(1);
         let physical = world
             .fbm_terrain()
             .is_some_and(|terrain| terrain.physical_waterfalls());
@@ -369,14 +420,18 @@ impl WaterVoxels {
         } else {
             1.
         };
+        let mut remaining = self.sources.iter().filter(|s| s.spillway.is_some()).count();
         for source in &mut self.sources {
             if let Some(spillway) = &mut source.spillway {
                 self.drops.clear();
                 spillway.step(
                     STEP as f32,
-                    MAX_AIRBORNE.saturating_sub(self.airborne.len()),
+                    MAX_AIRBORNE
+                        .saturating_sub(self.airborne.len())
+                        .div_ceil(remaining),
                     &mut self.drops,
                 );
+                remaining -= 1;
                 for drop in &self.drops {
                     for offset in 0..drop.units {
                         let cell = Cell {
@@ -444,7 +499,8 @@ impl WaterVoxels {
             let from_cell = Cell::from_meters(position.to_array());
             let increment = p.velocity * STEP + acceleration * (0.5 * STEP * STEP);
             // Once outside the active reach, transfer to its downstream boundary.
-            let outside = position.distance_squared(eye) > (ACTIVE_RANGE + 24.).powi(2)
+            let outside = (owner.is_none()
+                && position.distance_squared(eye) > (ACTIVE_RANGE + 24.).powi(2))
                 || p.age > PARCEL_LIFETIME;
             let hit = if outside {
                 None
@@ -586,6 +642,54 @@ fn sample(
     cache.material(world, cell)
 }
 
+// Each fixed world position identifies the nearest physical reach. Pinned
+// columns and airborne units use the ordinary native rendering path.
+fn water_anchors() -> Vec<DVec3> {
+    std::env::var("FRONTIER_WATER_ANCHORS")
+        .unwrap_or_default()
+        .split(';')
+        .filter_map(|triple| {
+            let values = triple
+                .split(',')
+                .map(|x| x.trim().parse::<f64>())
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            let p = DVec3::from_array(values.try_into().ok()?);
+            (p.is_finite() && p.abs().max_element() < 1e10).then_some(p)
+        })
+        .take(MAX_SOURCES)
+        .collect()
+}
+
+fn anchored_sources(world: &World, anchors: &[DVec3]) -> Vec<Source> {
+    let mut sources = Vec::new();
+    let mut keys = HashSet::new();
+    for &anchor in anchors {
+        if let Some(mut s) = discover(world, anchor)
+            .into_iter()
+            .find(|s| s.spillway.is_some())
+        {
+            if keys.insert(s.key) {
+                s.pinned = true;
+                sources.push(s);
+            }
+        }
+    }
+    sources
+}
+
+fn discover_anchored(world: &World, eye: DVec3, anchors: &[DVec3]) -> Vec<Source> {
+    let mut sources = anchored_sources(world, anchors);
+    let mut keys: HashSet<_> = sources.iter().map(|s| s.key).collect();
+    if sources.len() < MAX_SOURCES {
+        let local = discover(world, eye)
+            .into_iter()
+            .filter(|s| keys.insert(s.key));
+        sources.extend(local.take(MAX_SOURCES - sources.len()));
+    }
+    sources
+}
+
 fn discover(world: &World, eye: DVec3) -> Vec<Source> {
     let Some(terrain) = world.fbm_terrain().filter(|t| t.native_lattice_enabled()) else {
         return Vec::new();
@@ -635,6 +739,7 @@ impl Source {
                 if let Some(spillway) = Spillway::new(world, reach) {
                     return Some(Self {
                         key: Cell::from_meters(reach.upstream),
+                        pinned: false,
                         jets: Vec::new(),
                         phase: 0.,
                         emitted: 0,
@@ -684,6 +789,7 @@ impl Source {
         (!jets.is_empty()).then_some(Self {
             key: Cell::from_meters(reach.upstream),
             rate: (jets.len() as f64 * 4.4).clamp(20., 270.),
+            pinned: false,
             jets,
             phase: 0.,
             emitted: 0,
@@ -740,6 +846,7 @@ impl Source {
         (!jets.is_empty()).then_some(Self {
             key: Cell::from_meters(reach.upstream),
             rate: (jets.len() as f64 * 23.).clamp(30., 1900.),
+            pinned: false,
             jets,
             phase: 0.,
             emitted: 0,
@@ -782,6 +889,7 @@ mod tests {
         }
         let launcher = Source {
             key: source,
+            pinned: false,
             jets: vec![Jet {
                 origin,
                 velocity: DVec3::new(0.20, 1.10, 0.),
@@ -850,6 +958,157 @@ mod tests {
             assert!(supplied >= 100 && peak >= 20 && returned > 0);
             assert_eq!(supplied, airborne + returned);
         }
+    }
+
+    #[test]
+    #[ignore = "five full spillway domains, fixed-step capacity measurement"]
+    fn five_pinned_spillways_share_the_native_parcel_pool() {
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+        let terrain = FbmTerrain::new(
+            19,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail()
+        .with_physical_waterfalls();
+        let world = World::from_fbm_terrain(terrain);
+        let anchors = [
+            [1845.53, 158.65, 3651.22],
+            [2123.17, 47.68, 5912.43],
+            [4766.64, 106.01, 3698.53],
+            [6446.75, 113.07, 671.77],
+            [6555.26, 64.95, 5051.53],
+            [6179.24, 47.79, 6970.05],
+            [-4379.48, 184.21, -5282.89],
+        ]
+        .map(DVec3::from_array);
+        let mut sources = anchored_sources(&world, &anchors);
+        sources.truncate(MAX_SOURCES);
+        assert_eq!(sources.len(), 5);
+        let mut water = WaterVoxels {
+            sources,
+            pinned: 5,
+            fixed: true,
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let mut peak = 0;
+        for _ in 0..360 {
+            water.step(&world, DVec3::new(3900., 2500., 3700.), None);
+            let [incoming, upper, film, pool, out, _, back, imports] = water.spillway_counts();
+            assert_eq!(
+                incoming + back + imports,
+                upper + film + pool + out + water.airborne.len() as u64
+            );
+            peak = peak.max(water.airborne.len());
+            assert!(peak <= MAX_AIRBORNE);
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000. / 360.;
+        let mut words = Vec::new();
+        for s in &water.sources {
+            let spill = s.spillway.as_ref().unwrap();
+            eprintln!(
+                "reach {:?}, {:?}, {} released",
+                s.key,
+                spill.balance(),
+                spill.released
+            );
+            assert!(spill.film > 0 || spill.released > 0);
+            spill.publish_columns(&mut words).unwrap();
+        }
+        eprintln!(
+            "5 reaches {ms:.3} ms/tick, {peak} peak parcels, {} column bytes",
+            words.len() * 4
+        );
+    }
+
+    #[test]
+    fn anchored_water_matches_near_and_six_kilometre_observers() {
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+        let terrain = FbmTerrain::new(
+            19,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail()
+        .with_physical_waterfalls();
+        let world = World::from_fbm_terrain(terrain);
+        let lip = DVec3::new(1850.48, 151.05, 3660.75);
+        let far = lip + DVec3::Y * 6000.;
+        let make = |eye| {
+            let sources = discover_anchored(&world, eye, &[lip]);
+            assert_eq!(sources.len(), 1);
+            assert!(sources[0].pinned);
+            WaterVoxels {
+                sources,
+                pinned: 1,
+                ..Default::default()
+            }
+        };
+        let mut fixed = make(lip);
+        let mut moving = make(far);
+        let mut peak = 0;
+        let start = std::time::Instant::now();
+        for tick in 0..360 {
+            if tick == 240 {
+                let bytes = moving.encode(world.seed()).unwrap();
+                let mut loaded = make(far);
+                assert!(loaded
+                    .resume(&bytes[..bytes.len() - 1], world.seed())
+                    .is_err());
+                loaded.resume(&bytes, world.seed()).unwrap();
+                assert_eq!(loaded.encode(world.seed()).unwrap(), bytes);
+                eprintln!("fall checkpoint {} bytes", bytes.len());
+                moving = loaded;
+            }
+            fixed.step(&world, lip, None);
+            moving.step(
+                &world,
+                if (120..240).contains(&tick) { lip } else { far },
+                None,
+            );
+            assert_eq!(fixed.spillway_counts(), moving.spillway_counts());
+            assert_eq!(fixed.counts(), moving.counts());
+            peak = peak.max(moving.airborne.len());
+            assert!(fixed
+                .airborne
+                .iter()
+                .zip(&moving.airborne)
+                .all(|(a, b)| a.position == b.position && a.velocity == b.velocity));
+            let [supplied, upper, film, pool, out, _, back, imported] = fixed.spillway_counts();
+            assert_eq!(
+                supplied + back + imported,
+                upper + film + pool + out + fixed.airborne.len() as u64
+            );
+        }
+        assert!(peak > 0);
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        fixed.sources[0]
+            .spillway
+            .as_ref()
+            .unwrap()
+            .publish_columns(&mut a)
+            .unwrap();
+        moving.sources[0]
+            .spillway
+            .as_ref()
+            .unwrap()
+            .publish_columns(&mut b)
+            .unwrap();
+        assert!(!a.is_empty() && a == b);
+        eprintln!(
+            "{} peak parcels, {} column bytes, {:.3} ms/tick including comparisons",
+            peak,
+            a.len() * 4,
+            start.elapsed().as_secs_f64() * 1000. / 720.
+        );
     }
 
     #[test]

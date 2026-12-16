@@ -236,6 +236,7 @@ impl DiscreteWater {
         if cell.outlet {
             self.outlets.insert(i);
         }
+        self.wet.set(i, cell.water);
         self.flags[i] = if cell.solid { 2 } else { u8::from(cell.water) };
         if cell.water {
             self.mass += 1;
