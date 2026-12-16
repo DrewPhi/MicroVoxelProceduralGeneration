@@ -7,6 +7,7 @@ use glam::{DVec3, IVec3, Quat, Vec3};
 use std::collections::HashMap;
 
 const MAGIC: &[u8; 8] = b"FVFALL01";
+const RUNS: &[u8; 8] = b"FVFALL04";
 const RIGID: &[u8; 8] = b"FVFALL03";
 const WITH_CRACKS: &[u8; 8] = b"FVFALL02";
 
@@ -40,7 +41,8 @@ pub(crate) fn write(
     if bodies.is_empty() && cuts.len() == 0 {
         return;
     }
-    out.extend(RIGID);
+    let with_runs = bodies.iter().any(|b| b.stone.is_some());
+    out.extend(if with_runs { RUNS } else { RIGID });
     out.extend((cuts.len() as u64).to_le_bytes());
     for c in cuts {
         cell(out, c);
@@ -69,16 +71,28 @@ pub(crate) fn write(
             vec3(out, p);
             out.push(inside as u8);
         }
-        out.extend((b.grids.grid.len() as u64).to_le_bytes());
-        for g in &b.grids.grid {
-            let (lo, [sx, sy, sz, offset]) = g.block();
-            for n in lo.to_array() {
-                out.extend(n.to_le_bytes());
+        if with_runs {
+            out.push(b.stone.is_some() as u8);
+        }
+        if let Some(spans) = &b.stone {
+            out.extend((spans.len() as u64).to_le_bytes());
+            for s in spans.iter() {
+                for v in [s.x, s.z, s.low, s.high] {
+                    out.extend(v.to_le_bytes());
+                }
             }
-            out.extend([sx as u8, sy as u8, sz as u8]);
-            let cells = &b.grids.cells[offset as usize..(offset + sx * sy * sz) as usize];
-            for &word in cells {
-                out.extend(word.to_le_bytes());
+        } else {
+            out.extend((b.grids.grid.len() as u64).to_le_bytes());
+            for g in &b.grids.grid {
+                let (lo, [sx, sy, sz, offset]) = g.block();
+                for n in lo.to_array() {
+                    out.extend(n.to_le_bytes());
+                }
+                out.extend([sx as u8, sy as u8, sz as u8]);
+                let cells = &b.grids.cells[offset as usize..(offset + sx * sy * sz) as usize];
+                for &word in cells {
+                    out.extend(word.to_le_bytes());
+                }
             }
         }
         {
@@ -235,50 +249,91 @@ impl<'a> Reader<'a> {
         let mut mass = 0.;
         let mut native_count = 0;
         let mut bricks = HashMap::new();
-        for _ in 0..self.count(19)? {
-            let lo = IVec3::new(
-                i32::from_le_bytes(self.bytes()?),
-                i32::from_le_bytes(self.bytes()?),
-                i32::from_le_bytes(self.bytes()?),
-            );
-            let [sx, sy, sz] = self.bytes::<3>()?.map(i32::from);
-            let dims = IVec3::new(sx, sy, sz);
-            if dims.min_element() < 1
-                || dims.max_element() > 16
-                || ((lo & IVec3::splat(15)) + dims).max_element() > 16
-                || bricks.insert(lo >> 4, grids.grid.len()).is_some()
-            {
-                return Err("invalid falling-body voxel block");
+        let mut stone = None;
+        if version >= 4 && self.boolean()? {
+            use super::rock_runs as runs;
+            let n = self.count(16)?;
+            if n == 0 || n > runs::MAX_SPANS {
+                return Err("invalid stone run count");
             }
-            let mut voxels = Vec::new();
-            for z in 0..sz {
-                for y in 0..sy {
-                    for x in 0..sx {
-                        let word = u32::from_le_bytes(self.bytes()?);
-                        if word == 0 {
-                            continue;
+            let mut spans = Vec::<runs::Span>::new();
+            for _ in 0..n {
+                let mut values = [0; 4];
+                for v in &mut values {
+                    *v = i32::from_le_bytes(self.bytes()?);
+                }
+                let [x, z, low, high] = values;
+                let s = runs::Span { x, z, low, high };
+                if low > high
+                    || [x, z, low, high]
+                        .iter()
+                        .any(|c| c.unsigned_abs() > runs::MAX_COORD)
+                    || spans.last().is_some_and(|prev| {
+                        *prev >= s || (prev.x == x && prev.z == z && prev.high >= low)
+                    })
+                {
+                    return Err("invalid stone span");
+                }
+                native_count += s.len();
+                if native_count > runs::MAX_CELLS {
+                    return Err("stone body too large");
+                }
+                spans.push(s);
+            }
+            if native_count < runs::MIN_CELLS || n > native_count / 4 {
+                return Err("invalid compact stone body");
+            }
+            let rebuilt = runs::rebuild(&spans, direction);
+            stone = rebuilt.stone;
+            grids = std::sync::Arc::into_inner(rebuilt.grids).unwrap();
+            bricks = std::sync::Arc::into_inner(rebuilt.bricks).unwrap();
+            mass = super::density(Material::Stone) * native_count as f64;
+        } else {
+            for _ in 0..self.count(19)? {
+                let lo = IVec3::new(
+                    i32::from_le_bytes(self.bytes()?),
+                    i32::from_le_bytes(self.bytes()?),
+                    i32::from_le_bytes(self.bytes()?),
+                );
+                let [sx, sy, sz] = self.bytes::<3>()?.map(i32::from);
+                let dims = IVec3::new(sx, sy, sz);
+                if dims.min_element() < 1
+                    || dims.max_element() > 16
+                    || ((lo & IVec3::splat(15)) + dims).max_element() > 16
+                    || bricks.insert(lo >> 4, grids.grid.len()).is_some()
+                {
+                    return Err("invalid falling-body voxel block");
+                }
+                let mut voxels = Vec::new();
+                for z in 0..sz {
+                    for y in 0..sy {
+                        for x in 0..sx {
+                            let word = u32::from_le_bytes(self.bytes()?);
+                            if word == 0 {
+                                continue;
+                            }
+                            let id = (word >> 24) as usize;
+                            if id == 0 || id >= Material::ALL.len() {
+                                return Err("invalid falling-body material");
+                            }
+                            native_count += 1;
+                            mass += super::density(Material::ALL[id]);
+                            voxels.push((lo + IVec3::new(x, y, z), word));
                         }
-                        let id = (word >> 24) as usize;
-                        if id == 0 || id >= Material::ALL.len() {
-                            return Err("invalid falling-body material");
-                        }
-                        native_count += 1;
-                        mass += super::density(Material::ALL[id]);
-                        voxels.push((lo + IVec3::new(x, y, z), word));
                     }
                 }
+                if voxels.is_empty() {
+                    return Err("empty falling-body brick");
+                }
+                grids.push_packed(
+                    Pose {
+                        position: Vec3::ZERO,
+                        rotation: Quat::IDENTITY,
+                    },
+                    voxel_size() as f32,
+                    voxels.iter().copied(),
+                );
             }
-            if voxels.is_empty() {
-                return Err("empty falling-body brick");
-            }
-            grids.push_packed(
-                Pose {
-                    position: Vec3::ZERO,
-                    rotation: Quat::IDENTITY,
-                },
-                voxel_size() as f32,
-                voxels.iter().copied(),
-            );
         }
         if probes.is_empty() || grids.grid.is_empty() {
             return Err("empty falling body");
@@ -327,6 +382,7 @@ impl<'a> Reader<'a> {
         }
         let local_box = super::local_box(&grids, center_local);
         Ok(FallingBody {
+            stone,
             pair_probes,
             local_box,
             id: super::next_body_id(),
@@ -366,6 +422,8 @@ pub(crate) fn read(bytes: &[u8]) -> Result<(Saved, &[u8])> {
         (payload, 2)
     } else if let Some(payload) = bytes.strip_prefix(RIGID) {
         (payload, 3)
+    } else if let Some(payload) = bytes.strip_prefix(RUNS) {
+        (payload, 4)
     } else {
         return Ok((Saved::default(), bytes));
     };

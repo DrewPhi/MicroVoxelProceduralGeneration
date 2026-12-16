@@ -72,7 +72,7 @@ impl Grids {
     /// computes the exact integer cell. Used for immutable body uploads only.
     pub(crate) fn body_upload(&self) -> Option<Self> {
         if self.grid.len() >= 8
-            && self.cells.len() >= 16384
+            && self.cells.len() >= 4096
             && crate::woodland_volume::render_option("FRONTIER_SOLID_INTERVALS", false)
         {
             let mut first = self.grid[0];
@@ -80,8 +80,10 @@ impl Grids {
             if word != 0 && self.cells.iter().all(|&w| w == word) {
                 let mut lo = IVec3::splat(i32::MAX);
                 let mut hi = IVec3::splat(i32::MIN);
+                let mut represented = 0usize;
                 for grid in &self.grid {
                     let (p, [sx, sy, sz, _]) = grid.block();
+                    represented = represented.checked_add((sx * sy * sz) as usize)?;
                     lo = lo.min(p);
                     hi = hi.max(p + IVec3::new(sx as i32, sy as i32, sz as i32));
                 }
@@ -91,7 +93,7 @@ impl Grids {
                     .try_fold(1usize, |v, n| v.checked_mul(n as usize));
                 // Body grids own distinct bricks and have one slot per
                 // address, including empty holes. Volume alone is insufficient.
-                if volume == Some(self.cells.len()) && dims.iter().all(|&n| n <= 65536) {
+                if volume == Some(represented) && represented >= 16384 && dims.iter().all(|&n| n <= 65536) {
                     first.min = lo.extend(1).to_array();
                     first.size_offset = [dims[0] as u32, dims[1] as u32, dims[2] as u32, 0];
                     return Some(Self {
@@ -165,6 +167,19 @@ impl Grids {
             let p = (cell - lo).as_uvec3();
             self.cells[(offset + p.x + sx * (p.y + sy * p.z)) as usize] = value;
         }
+    }
+
+    // The first 4096 words are an immutable, uniform brick. Any
+    // rectangular sub-brick can read a prefix from the same storage.
+    pub(crate) fn share_first_block(&mut self, edge:f32, lo:IVec3, hi:IVec3) {
+        let size = (hi-lo+IVec3::ONE).as_uvec3();
+        debug_assert!(size.max_element() <= 16 && self.cells.len() >= 4096);
+        self.grid.push(Grid {
+            origin: Vec3::ZERO.extend(edge).to_array(),
+            inverse_rotation: glam::Quat::IDENTITY.to_array(),
+            min: lo.extend(0).to_array(),
+            size_offset: size.extend(0).to_array(),
+        });
     }
 
     pub(crate) fn reserve_block(&mut self, pose: Pose, edge: f32, lo: IVec3, hi: IVec3) {

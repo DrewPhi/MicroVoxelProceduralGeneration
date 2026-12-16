@@ -270,6 +270,7 @@ impl FallingBody {
 }
 
 struct Source {
+    stone: Option<Arc<[rock_runs::Span]>>,
     grids: Arc<Grids>,
     bricks: Arc<HashMap<IVec3, usize>>,
     cracks: Arc<HashSet<[IVec3; 2]>>,
@@ -279,6 +280,7 @@ struct Source {
 impl Source {
     fn read(body: &FallingBody) -> Self {
         Self {
+            stone: body.stone.clone(),
             grids: body.grids.clone(),
             bricks: body.bricks.clone(),
             cracks: body.cracks.clone(),
@@ -297,6 +299,9 @@ impl Source {
         })
     }
     fn split(&self) -> Vec<FallingBody> {
+        if let Some(spans) = &self.stone {
+            return rock_runs::split(spans, &self.cracks, self.direction);
+        }
         let mut occupied = Vec::new();
         for g in &self.grids.grid {
             let (lo, [sx, sy, sz, offset]) = g.block();

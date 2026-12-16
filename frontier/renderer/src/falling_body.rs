@@ -35,6 +35,8 @@ pub(crate) mod impact;
 mod geometry;
 #[path = "rigid_rotation.rs"]
 mod rigid_rotation;
+#[path = "rock_runs.rs"]
+mod rock_runs;
 pub(crate) use rigid_rotation::arc_segments;
 use rigid_rotation::Inertia;
 
@@ -55,6 +57,7 @@ struct Immersion {
 }
 
 pub(crate) struct FallingBody {
+    stone: Option<Arc<[rock_runs::Span]>>,
     immersion: Immersion,
     pub(crate) id: u64,
     pub(crate) grids: Arc<Grids>,
@@ -334,6 +337,33 @@ impl FallingBody {
             (count >= 16384 && volume == Some(count) && runs.iter().all(|r| r.2 == material))
                 .then_some(material)
         });
+        let stone: Option<Arc<[rock_runs::Span]>> = runs
+            .filter(|r| {
+                (rock_runs::MIN_CELLS..=rock_runs::MAX_CELLS).contains(&count)
+                    && min.abs().max(max.abs()).max_element() as u32 <= rock_runs::MAX_COORD
+                    && r.len() <= (count / 4).min(rock_runs::MAX_SPANS)
+                    && r.iter().all(|r| r.2 == Material::Stone)
+            })
+            .map(|r| {
+                let mut spans: Vec<_> = r
+                    .iter()
+                    .map(|&(base, top, _)| {
+                        let p = local(base);
+                        rock_runs::Span {
+                            x: p.x,
+                            z: p.z,
+                            low: p.y,
+                            high: (top - pivot.y) as i32,
+                        }
+                    })
+                    .collect();
+                spans.sort_unstable();
+                spans.into()
+            });
+        static COLORS: std::sync::OnceLock<[u32; Material::ALL.len()]> = std::sync::OnceLock::new();
+        let native_colors =
+            COLORS.get_or_init(|| Material::ALL.map(|m| linear_rgb(m.color()).packed() & 0xffffff));
+        let stone_word = native_colors[Material::Stone as usize] | ((Material::Stone as u32) << 24);
         let mut layout = geometry::PackedBuilder::new(min, max, count);
         if filled.is_some() {
             for x in (min.x >> 4)..=(max.x >> 4) {
@@ -351,11 +381,8 @@ impl FallingBody {
                 let mut p = local(base);
                 let last = local(Cell { y: top, ..base }).y;
                 loop {
-                    layout.include(p);
                     let end = (p.y | 15).min(last);
-                    if p.y != end {
-                        layout.include(p.with_y(end));
-                    }
+                    layout.include_vertical(p, end);
                     if end == last {
                         break;
                     }
@@ -367,16 +394,17 @@ impl FallingBody {
                 layout.include(local(v.cell));
             }
         }
-        let (mut grids, addresses) = layout.allocate(edge);
+        let (mut grids, addresses) = if stone.is_some() {
+            layout.allocate_blocks(edge, Some((stone_word, filled.is_some())))
+        } else {
+            layout.allocate(edge)
+        };
         // The sampling bins span at most fourteen per axis for any body radius.
         let band = (radius / 7.).max(edge * 4.);
         let bin = |p: Vec3| (p / band).floor().as_ivec3();
         let bin_min = bin(min.as_vec3() * edge);
         let dims = bin(max.as_vec3() * edge) - bin_min + IVec3::ONE;
         let mut boundary = vec![[None::<(f32, Vec3)>; 8]; (dims.x * dims.y * dims.z) as usize];
-        static COLORS: std::sync::OnceLock<[u32; Material::ALL.len()]> = std::sync::OnceLock::new();
-        let native_colors =
-            COLORS.get_or_init(|| Material::ALL.map(|m| linear_rgb(m.color()).packed() & 0xffffff));
         let signs: [Vec3; 8] = std::array::from_fn(|i| {
             Vec3::new((i & 1) as f32, ((i >> 1) & 1) as f32, ((i >> 2) & 1) as f32) * 2. - Vec3::ONE
         });
@@ -423,6 +451,53 @@ impl FallingBody {
                     }
                 }
             }
+        } else if let Some(spans) = &stone {
+            // Non-rectangular stone. Fill only the bricks containing holes.
+            // For probes the extreme on a vertical run in a sampling bin
+            // is always one of its two endpoints.
+            let mut ends = vec![0; (max.y - min.y + 1) as usize];
+            let mut last = max.y;
+            for y in (min.y..=max.y).rev() {
+                if (y as f32 * edge / band).floor() != (last as f32 * edge / band).floor() {
+                    last = y;
+                }
+                ends[(y - min.y) as usize] = last;
+            }
+            for s in spans.iter() {
+                let mut y = s.low;
+                while y <= s.high {
+                    let top = (y | 15).min(s.high);
+                    let p = IVec3::new(s.x, y, s.z);
+                    let index = layout.address(&grids, p);
+                    if index >= 4096 {
+                        let (_, [sx, _, _, _]) = grids.grid[addresses[&(p >> 4)]].block();
+                        for h in 0..=(top - y) as usize {
+                            grids.cells[index + h * sx as usize] = stone_word;
+                        }
+                    }
+                    y = top + 1;
+                }
+                let mut y = s.low;
+                while y <= s.high {
+                    let top = s.high.min(ends[(y - min.y) as usize]);
+                    let lo = IVec3::new(s.x, y, s.z).as_vec3() * edge;
+                    let b = bin(lo) - bin_min;
+                    let extents = &mut boundary[(b.x + dims.x * (b.y + dims.y * b.z)) as usize];
+                    let hi = lo.with_y(top as f32 * edge);
+                    for p in [lo, hi] {
+                        center_radius_sq =
+                            center_radius_sq.max((p - center_local).length_squared());
+                    }
+                    for (slot, sign) in extents.iter_mut().zip(signs) {
+                        let p = if sign.y > 0. { hi } else { lo };
+                        let score = p.dot(sign);
+                        if slot.is_none_or(|(best, _)| score > best) {
+                            *slot = Some((score, p));
+                        }
+                    }
+                    y = top + 1;
+                }
+            }
         } else {
             for v in voxels.clone() {
                 let cell = local(v.cell);
@@ -465,6 +540,7 @@ impl FallingBody {
         let mass = (mass * f64::from(edge).powi(3)) as f32;
         let local_box = local_box(&grids, center_local);
         Self {
+            stone,
             id: next_body_id(),
             local_box,
             mass,

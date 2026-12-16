@@ -530,10 +530,10 @@ fn native_stone_slabs_after_release() {
             None,
         );
         let ms = start.elapsed().as_secs_f64() * 1000.;
-        let packed = body
-            .upload
-            .as_ref()
-            .expect("a solid slab should share its brick words");
+        let packed = body.upload.as_ref().unwrap_or(&body.grids);
+        if count >= rock_runs::MIN_CELLS {
+            assert_eq!(body.grids.cells.len(), 4096);
+        }
         if packed.grid.len() == 1 {
             assert_eq!(packed.cells.len(), 1);
             let (lo, [x, y, z, offset]) = packed.grid[0].block();

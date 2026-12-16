@@ -7,6 +7,7 @@ struct BrickBounds {
     min: IVec3,
     max: IVec3,
     grid: usize,
+    occupied: usize,
 }
 
 enum Locations {
@@ -51,7 +52,7 @@ impl PackedBuilder {
         }
     }
 
-    pub(super) fn include(&mut self, cell: IVec3) {
+    pub(super) fn include(&mut self, cell: IVec3) -> usize {
         let key = cell >> 4;
         let slot = match &mut self.locations {
             Locations::Dense {
@@ -72,23 +73,49 @@ impl PackedBuilder {
                 min: cell,
                 max: cell,
                 grid: 0,
+                occupied: 0,
             });
         } else {
             let b = &mut self.bounds[*slot];
             b.min = b.min.min(cell);
             b.max = b.max.max(cell);
         }
+        *slot
+    }
+
+    pub(super) fn include_vertical(&mut self, low: IVec3, top: i32) {
+        let i = self.include(low);
+        if top != low.y {
+            self.include(low.with_y(top));
+        }
+        self.bounds[i].occupied += (top - low.y + 1) as usize;
     }
 
     pub(super) fn allocate(&mut self, edge: f32) -> (Grids, HashMap<IVec3, usize>) {
+        self.allocate_blocks(edge, None)
+    }
+
+    pub(super) fn allocate_blocks(
+        &mut self,
+        edge: f32,
+        uniform: Option<(u32, bool)>,
+    ) -> (Grids, HashMap<IVec3, usize>) {
         let mut order: Vec<_> = (0..self.bounds.len()).collect();
         order.sort_unstable_by_key(|&i| self.bounds[i].key.to_array());
         let mut grids = Grids::default();
         let mut addresses = HashMap::with_capacity(order.len());
+        if let Some((word, _)) = uniform {
+            grids.cells.resize(4096, word);
+        }
         for i in order {
             let b = &mut self.bounds[i];
             b.grid = grids.grid.len();
             addresses.insert(b.key, b.grid);
+            let volume = (b.max - b.min + IVec3::ONE).element_product() as usize;
+            if uniform.is_some_and(|(_, full)| full || b.occupied == volume) {
+                grids.share_first_block(edge, b.min, b.max);
+                continue;
+            }
             grids.reserve_block(
                 pickaxe::Pose {
                     position: Vec3::ZERO,
