@@ -16,6 +16,14 @@ Use `--seed INTEGER` to revisit a world, `--rolling-terrain` for the sampled
 heightfield renderer, or `--packed-terrain` for the mesh renderer.
 See the [controls and launch options](frontier/VISUAL_PREVIEW.md).
 
+## Try 6.3
+
+After building Frontier, run `./tools/ledge_63.sh` from `frontier/` to try a
+fresh quarry demonstration. Click to capture the mouse and press **Z** while
+aimed at the support. Run `./tools/play_63.sh` for a persistent seed 19 river
+world. The [6.3 review](frontier/REVIEW_6_3.md) covers controls, save files,
+measurements and known limitations.
+
 ## Legacy engine
 
 ![A voxel mountain valley, grasslands and lake, captured at 1440p in the native mesh renderer](assets/cover.png)

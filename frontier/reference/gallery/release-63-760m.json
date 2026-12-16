@@ -1,0 +1,646 @@
+{
+  "binary": "8a47d0e5bf49c113fb89e55327d2a2db7af55f6e0625925de1f7904d7d9439d4",
+  "baseline_binary": "d1d73d9a157c1e6153c66ce243babb55658bc9069a44ddcb39c94d263d5df95e",
+  "locked": {
+    "walk-720": {
+      ".hits.bin": "0ba058e9eae6978affb6e94c12ed1be8196dbca40267c2906adc575a17057ad1",
+      ".linear_rgb.f32": "820f28ba9dc52d88f78b92631fa66d8a765e394710f7733bf573473b8b63fe2d",
+      "rgba": "7bc382da7f2ed1620ae6a17be1620f196179e0adce156ee17a0169e913457a6c"
+    },
+    "woods-720": {
+      ".hits.bin": "2df93d18303c0b85933ac26c09f27d9e01e01679a2dfd2f421ce77924ff2c73f",
+      ".linear_rgb.f32": "035494fbdf91df0e5b3ccbbd59ba24b94da74e5f15f89410dfd2dcd9a6071666",
+      "rgba": "669a420f12e7e18204e61d5c92ab8d5ff32815a0fbeddb4113e124aef76db818"
+    },
+    "coast-720": {
+      ".hits.bin": "6ac1c824ea17463a6a9b4a1c7f97c9c3d43fa1437c7daa84e9c233861d49f23a",
+      ".linear_rgb.f32": "a3ffc5b654470ec0258399d4ea57ac49f926914dcf4709553a2506d64964f3b8",
+      "rgba": "a49c7e9e8a1b044e7afb863bf09b2396c971cf442c103e588e04b061c5e7b237"
+    },
+    "snow-720": {
+      ".hits.bin": "280dd038f5c0b0a62ec538317afc3869bedee70905a2da0d2e028dcd60d27752",
+      ".linear_rgb.f32": "1a28af21c082a243a2fdb240061636d6702463a647f22e0dd3bcada0d6026ff0",
+      "rgba": "e14648bffeedc0d0adc947372b237c4d333dabf494278f67081b2f65996523eb"
+    },
+    "falls-720": {
+      ".hits.bin": "503173c97dfc323c2502b997b70e35e25dfef910e11dc5b90f934ece92c52add",
+      ".linear_rgb.f32": "ad74266ceb1e5ab8bcdf8f3434c49ad3ed79a356c5ccd2b4b56b9fdac0776086",
+      "rgba": "1bde03bd1982a3fdc2770e6d991d1bcdf6674007b519e71fe02d5ea2fb1230ba"
+    },
+    "spawn-720": {
+      ".hits.bin": "b5bb8e733520f0da4e77c01155558eb16e0e9b45b9a2e7acb27b4fcb3e07a420",
+      ".linear_rgb.f32": "0fb1c2502255d73c15080b15b197dac1c4fb6c68b466cb38839dca0634161389",
+      "rgba": "9a69208219ab44079000aa01834c1864b9eff599e430700acb8b2b1802608b5d"
+    },
+    "walk-1080": {
+      ".hits.bin": "2b8f77a11737a2f440f304425666599a9d63d0352dff563c7d86c13609e3436b",
+      ".linear_rgb.f32": "f22b8b470d76d5921847fd96f3b5cffd739d52237c0459c1928a16ab9bd2999e",
+      "rgba": "c581bf9122f2a3ab5cb2ad7826d090cff1699888bbcb5caa73db7172c25ddf30"
+    },
+    "woods-1080": {
+      ".hits.bin": "a51ca92319bf36513b682a75f00eb5d906c904d66b2fee51571e90b5e1804ea3",
+      ".linear_rgb.f32": "4ed2c09224e177d140e246918475da81fe26a365818aa4db813861bcc7339b0c",
+      "rgba": "ffb650b63cfc51e3d6a58d7a9f29055eb3ba580e9ff7a8b19590bc52341b5ae2"
+    },
+    "coast-1080": {
+      ".hits.bin": "4dca4e9e35dd02b90bdfb9070dcd686c4baf72a16186f797aaf108ef1c3a495a",
+      ".linear_rgb.f32": "7d0c444018218bc7ef0712c3c2e51e262d752456bcbe9622f423068c894c73b5",
+      "rgba": "4ddeb78cdaae5975189a922c55b732df05eb051ab3d444774f986b1b04a2ca75"
+    },
+    "snow-1080": {
+      ".hits.bin": "ba9e0803f58f626f890bd6663df12e43933fd75bf283787a0959896f37e25767",
+      ".linear_rgb.f32": "f62b398a16ff7006cf629b393420b640274ae2a41cc8d16e96db676f7a92896e",
+      "rgba": "04cce3e24e554c0f5cb5eefae5018d9c8ea4a9edd98cff0f1810d56600d5dc79"
+    },
+    "falls-1080": {
+      ".hits.bin": "8869024bbcf2a88bee0170760bcd5ac2c0cab6a4f4016de3cbd74706c211f89d",
+      ".linear_rgb.f32": "b7343ba051c4bd4e1183242c8fd20b4316e0ffc499794e165a322c3c1a6d6a3d",
+      "rgba": "69c78dc351490ffa3a6e14d35d515f701a5d83b5dc04301eb53ab6e9088777dd"
+    },
+    "spawn-1080": {
+      ".hits.bin": "1513868a1ba2f07e9ac79a7c562e42d2bd3acd74bcd5e633d3893cde47786dc3",
+      ".linear_rgb.f32": "e74f42ffaade1b7c8ca2d2a2a540bff9ad624c3e586ed807f6778244fa46e99f",
+      "rgba": "ac84bc92f53c206efa070bf7a079448f9852b71c86c028baaa9d9b6deacc9160"
+    }
+  },
+  "walking": {
+    "720": {
+      "route": [
+        "53d8adc3312ee2812d2b7f33fd30333434174d9d523ae13b4d2e5540470ee4e2",
+        "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }"
+      ],
+      "runs": {
+        "baseline": [
+          {
+            "p50_ms": 29.894007000000002,
+            "p95_ms": 31.688146,
+            "p99_ms": 33.441217,
+            "gpu_full_render": 29.118525559158325,
+            "native_placement_depth_gpu": 0.22847410362625123,
+            "native_trace_gpu": 13.453481781990051,
+            "peak_rss": 462352384,
+            "worst_ms": 33.545984000000004
+          },
+          {
+            "p50_ms": 29.906752,
+            "p95_ms": 32.159246,
+            "p99_ms": 33.292947000000005,
+            "gpu_full_render": 29.265925621101378,
+            "native_placement_depth_gpu": 0.23440537311172485,
+            "native_trace_gpu": 13.424867414337157,
+            "peak_rss": 462159872,
+            "worst_ms": 33.589847999999996
+          },
+          {
+            "p50_ms": 30.1174,
+            "p95_ms": 31.394159999999996,
+            "p99_ms": 33.445144000000006,
+            "gpu_full_render": 29.42494776514435,
+            "native_placement_depth_gpu": 0.21777377286529542,
+            "native_trace_gpu": 13.5599240235672,
+            "peak_rss": 459382784,
+            "worst_ms": 33.70793
+          }
+        ],
+        "candidate": [
+          {
+            "p50_ms": 29.578513,
+            "p95_ms": 30.46709,
+            "p99_ms": 33.195002,
+            "gpu_full_render": 28.947240114692686,
+            "native_placement_depth_gpu": 0.21685202152633667,
+            "native_trace_gpu": 13.283158165008546,
+            "peak_rss": 460713984,
+            "worst_ms": 33.531515999999996
+          },
+          {
+            "p50_ms": 29.759785,
+            "p95_ms": 31.108572000000002,
+            "p99_ms": 33.198248,
+            "gpu_full_render": 29.04450491902542,
+            "native_placement_depth_gpu": 0.21765354442977905,
+            "native_trace_gpu": 13.343072002040863,
+            "peak_rss": 462409728,
+            "worst_ms": 33.373459000000004
+          },
+          {
+            "p50_ms": 30.325102,
+            "p95_ms": 31.687714999999997,
+            "p99_ms": 33.918617,
+            "gpu_full_render": 29.633984938362122,
+            "native_placement_depth_gpu": 0.2173329352684021,
+            "native_trace_gpu": 13.597315067012786,
+            "peak_rss": 461377536,
+            "worst_ms": 35.198254
+          }
+        ]
+      },
+      "median": {
+        "candidate": {
+          "p50_ms": 29.759785,
+          "p95_ms": 31.108572000000002,
+          "p99_ms": 33.198248,
+          "gpu_full_render": 29.04450491902542,
+          "native_placement_depth_gpu": 0.2173329352684021,
+          "native_trace_gpu": 13.343072002040863,
+          "peak_rss": 461377536,
+          "worst_ms": 33.531515999999996
+        },
+        "baseline": {
+          "p50_ms": 29.906752,
+          "p95_ms": 31.688146,
+          "p99_ms": 33.441217,
+          "gpu_full_render": 29.265925621101378,
+          "native_placement_depth_gpu": 0.22847410362625123,
+          "native_trace_gpu": 13.453481781990051,
+          "peak_rss": 462159872,
+          "worst_ms": 33.589847999999996
+        }
+      }
+    },
+    "1080": {
+      "route": [
+        "53d8adc3312ee2812d2b7f33fd30333434174d9d523ae13b4d2e5540470ee4e2",
+        "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }"
+      ],
+      "runs": {
+        "baseline": [
+          {
+            "p50_ms": 55.988960999999996,
+            "p95_ms": 60.083443,
+            "p99_ms": 61.493846,
+            "gpu_full_render": 54.92115086677551,
+            "native_placement_depth_gpu": 0.48508166116333007,
+            "native_trace_gpu": 26.520629524520874,
+            "peak_rss": 459005952,
+            "worst_ms": 62.405117000000004
+          },
+          {
+            "p50_ms": 56.943493,
+            "p95_ms": 59.746415999999996,
+            "p99_ms": 62.199114,
+            "gpu_full_render": 55.84338311947632,
+            "native_placement_depth_gpu": 0.46412183723831174,
+            "native_trace_gpu": 26.908286076770782,
+            "peak_rss": 462233600,
+            "worst_ms": 62.53398
+          },
+          {
+            "p50_ms": 56.374309,
+            "p95_ms": 60.498026,
+            "p99_ms": 84.58541699999999,
+            "gpu_full_render": 55.290693001407625,
+            "native_placement_depth_gpu": 0.4643222179641724,
+            "native_trace_gpu": 26.698487456794737,
+            "peak_rss": 461901824,
+            "worst_ms": 95.944529
+          }
+        ],
+        "candidate": [
+          {
+            "p50_ms": 56.441294000000006,
+            "p95_ms": 59.102139,
+            "p99_ms": 59.663810999999995,
+            "gpu_full_render": 55.48293826979828,
+            "native_placement_depth_gpu": 0.4640016088027954,
+            "native_trace_gpu": 26.650556387168884,
+            "peak_rss": 462639104,
+            "worst_ms": 60.80223
+          },
+          {
+            "p50_ms": 56.923666,
+            "p95_ms": 58.921338,
+            "p99_ms": 60.502041999999996,
+            "gpu_full_render": 55.82298436158371,
+            "native_placement_depth_gpu": 0.46348061891555786,
+            "native_trace_gpu": 26.81875596845627,
+            "peak_rss": 462311424,
+            "worst_ms": 62.307182000000005
+          },
+          {
+            "p50_ms": 58.43542,
+            "p95_ms": 63.768723,
+            "p99_ms": 65.340631,
+            "gpu_full_render": 57.357179351062776,
+            "native_placement_depth_gpu": 0.46592526377105714,
+            "native_trace_gpu": 27.980403112415313,
+            "peak_rss": 463167488,
+            "worst_ms": 69.632537
+          }
+        ]
+      },
+      "median": {
+        "candidate": {
+          "p50_ms": 56.923666,
+          "p95_ms": 59.102139,
+          "p99_ms": 60.502041999999996,
+          "gpu_full_render": 55.82298436158371,
+          "native_placement_depth_gpu": 0.4640016088027954,
+          "native_trace_gpu": 26.81875596845627,
+          "peak_rss": 462639104,
+          "worst_ms": 62.307182000000005
+        },
+        "baseline": {
+          "p50_ms": 56.374309,
+          "p95_ms": 60.083443,
+          "p99_ms": 62.199114,
+          "gpu_full_render": 55.290693001407625,
+          "native_placement_depth_gpu": 0.4643222179641724,
+          "native_trace_gpu": 26.698487456794737,
+          "peak_rss": 461901824,
+          "worst_ms": 62.53398
+        }
+      }
+    }
+  },
+  "collapse": {
+    "binary": "8a47d0e5bf49c113fb89e55327d2a2db7af55f6e0625925de1f7904d7d9439d4",
+    "scene": "cliff",
+    "fps": 30,
+    "switches": [
+      "FRONTIER_PHYSICS_TIMING",
+      "FRONTIER_JOINT_RECOIL",
+      "FRONTIER_IMPACT_JOINTS",
+      "FRONTIER_CUT_LIGHT"
+    ],
+    "frame_count": 150,
+    "intervals": {
+      "sample_count": 149,
+      "accepted_frames": 149,
+      "missed_budget_frames": 60,
+      "rejected_inputs": 0,
+      "p50_ms": 13.118084,
+      "p95_ms": 87.754341,
+      "p99_ms": 174.156217
+    },
+    "mining": {
+      "impacts": 0,
+      "detached_voxels": 0,
+      "loose_pieces": 0,
+      "active_loose_pieces": 0,
+      "terrain_cracks": 0,
+      "rigid_bodies": 294,
+      "sleeping_bodies": 20,
+      "body_words": 15851984,
+      "body_upload_words": 1833440
+    },
+    "camera": [
+      "--preset",
+      "eroded",
+      "--module-flora",
+      "--seed",
+      "19",
+      "--eye",
+      "1936,1220,-147",
+      "--target",
+      "1875,1185,-250",
+      "--fov-y",
+      "60",
+      "--width",
+      "1280",
+      "--height",
+      "720",
+      "--capture-far",
+      "6000",
+      "--msaa",
+      "1",
+      "--naadf",
+      "off",
+      "--weather",
+      "off",
+      "--render-scale",
+      "1",
+      "--native-shading-filter",
+      "off",
+      "--walk",
+      "off",
+      "--benchmark-input-lock",
+      "--uncapped",
+      "--warmup",
+      "0",
+      "--route",
+      "static",
+      "--route-clock",
+      "frame",
+      "--route-step",
+      "0.03333333333333333",
+      "--frames",
+      "150"
+    ],
+    "water": {
+      "supplied_voxels": 0,
+      "airborne_voxels": 0,
+      "returned_voxels": 0
+    },
+    "fixture": "d76e5e93a12ac5484ea7a5c42ba9026c6698d5e7535e366e8f6d4666923e8103",
+    "save": "f42ca29457a4e2e592f5466ec3c80b0b32979083a79f260d296f80aa5385f18c",
+    "worst_ms": 264.819814,
+    "total_interval_ms": 4412.519605,
+    "gpu": {
+      "supported": true,
+      "samples": 129,
+      "p50_ms": 14.148722748435974,
+      "p95_ms": 50.261978381355284,
+      "p99_ms": 53.54810205703354,
+      "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+    },
+    "peak_rss_bytes": 617005056,
+    "checkpoint_bytes": 8457201
+  },
+  "restart": {
+    "reference_binary": "8a47d0e5bf49c113fb89e55327d2a2db7af55f6e0625925de1f7904d7d9439d4",
+    "binary": "8a47d0e5bf49c113fb89e55327d2a2db7af55f6e0625925de1f7904d7d9439d4",
+    "fixture": "d76e5e93a12ac5484ea7a5c42ba9026c6698d5e7535e366e8f6d4666923e8103",
+    "checkpoint": "bd0b2a92d70055ed37782b7db91cee76a5706d4c2c232b8b90c67ab4e6e6534e",
+    "final": "f42ca29457a4e2e592f5466ec3c80b0b32979083a79f260d296f80aa5385f18c",
+    "reference_save": "f42ca29457a4e2e592f5466ec3c80b0b32979083a79f260d296f80aa5385f18c",
+    "before": {
+      "impacts": 0,
+      "detached_voxels": 0,
+      "loose_pieces": 0,
+      "active_loose_pieces": 0,
+      "terrain_cracks": 0,
+      "rigid_bodies": 23,
+      "sleeping_bodies": 7,
+      "body_words": 1810274,
+      "body_upload_words": 231042
+    },
+    "after": {
+      "impacts": 0,
+      "detached_voxels": 0,
+      "loose_pieces": 0,
+      "active_loose_pieces": 0,
+      "terrain_cracks": 0,
+      "rigid_bodies": 294,
+      "sleeping_bodies": 20,
+      "body_words": 15851984,
+      "body_upload_words": 1833440
+    },
+    "continuous": {
+      "impacts": 0,
+      "detached_voxels": 0,
+      "loose_pieces": 0,
+      "active_loose_pieces": 0,
+      "terrain_cracks": 0,
+      "rigid_bodies": 294,
+      "sleeping_bodies": 20,
+      "body_words": 15851984,
+      "body_upload_words": 1833440
+    },
+    "compared": 150,
+    "changed_frames": []
+  },
+  "river": {
+    "launch": {
+      "tick": 585,
+      "bytes": 5161700,
+      "sha256": "d59fea0d077a400ff9a7be7d56607fbb7828e1007aeb6f7241d692aa816dff92",
+      "airborne": {
+        "supplied_voxels": 10098,
+        "airborne_voxels": 2983,
+        "returned_voxels": 7115
+      },
+      "spillway": {
+        "inflow": 240411,
+        "upstream_storage": 57,
+        "film_voxels": 474893,
+        "pool_storage": 0,
+        "exported": 6691,
+        "pool_received": 6691,
+        "initial_backwater": 241978,
+        "pool_imported": 2235
+      },
+      "png": "465c6e2c0d3d8203d6c0e4208db1717c92f53339fae999e706196ccecba2bf5e",
+      "linear_rgb": "9cf25ae484465d748b8f1aaed9d6249381098ce47a383b8102b167fea890a613"
+    },
+    "resume": {
+      "tick": 832,
+      "bytes": 5674406,
+      "sha256": "c2dac18516f44570296d460ca03237537ba36e55ec729e8d2d8972d0639e1338",
+      "airborne": {
+        "supplied_voxels": 18787,
+        "airborne_voxels": 2965,
+        "returned_voxels": 15822
+      },
+      "spillway": {
+        "inflow": 307237,
+        "upstream_storage": 76,
+        "film_voxels": 541724,
+        "pool_storage": 0,
+        "exported": 7710,
+        "pool_received": 7710,
+        "initial_backwater": 241978,
+        "pool_imported": 3260
+      },
+      "png": "e2a22970ccb29d4fc580edc9c9caa57f29a52e47ca9ae8d04547b5651d9c5c2f",
+      "linear_rgb": "64e55a64e6522c6b576763bca77f8c530c8dcde0251cf701c588843e1731ffb4"
+    },
+    "continuous": {
+      "tick": 832,
+      "bytes": 5674406,
+      "sha256": "c2dac18516f44570296d460ca03237537ba36e55ec729e8d2d8972d0639e1338",
+      "airborne": {
+        "supplied_voxels": 18787,
+        "airborne_voxels": 2965,
+        "returned_voxels": 15822
+      },
+      "spillway": {
+        "inflow": 307237,
+        "upstream_storage": 76,
+        "film_voxels": 541724,
+        "pool_storage": 0,
+        "exported": 7710,
+        "pool_received": 7710,
+        "initial_backwater": 241978,
+        "pool_imported": 3260
+      },
+      "png": "e2a22970ccb29d4fc580edc9c9caa57f29a52e47ca9ae8d04547b5651d9c5c2f",
+      "linear_rgb": "64e55a64e6522c6b576763bca77f8c530c8dcde0251cf701c588843e1731ffb4"
+    }
+  },
+  "continuation": {
+    "binary": "8a47d0e5bf49c113fb89e55327d2a2db7af55f6e0625925de1f7904d7d9439d4",
+    "scene": "cliff",
+    "fps": 30,
+    "switches": [
+      "FRONTIER_PHYSICS_TIMING",
+      "FRONTIER_JOINT_RECOIL",
+      "FRONTIER_IMPACT_JOINTS",
+      "FRONTIER_CUT_LIGHT"
+    ],
+    "frame_count": 120,
+    "intervals": {
+      "sample_count": 119,
+      "accepted_frames": 119,
+      "missed_budget_frames": 119,
+      "rejected_inputs": 0,
+      "p50_ms": 146.108166,
+      "p95_ms": 323.389074,
+      "p99_ms": 349.37529
+    },
+    "mining": {
+      "impacts": 0,
+      "detached_voxels": 0,
+      "loose_pieces": 0,
+      "active_loose_pieces": 0,
+      "terrain_cracks": 0,
+      "rigid_bodies": 3386,
+      "sleeping_bodies": 438,
+      "body_words": 85440316,
+      "body_upload_words": 8277016
+    },
+    "camera": [
+      "--preset",
+      "eroded",
+      "--module-flora",
+      "--seed",
+      "19",
+      "--eye",
+      "1936,1220,-147",
+      "--target",
+      "1875,1185,-250",
+      "--fov-y",
+      "60",
+      "--width",
+      "1280",
+      "--height",
+      "720",
+      "--capture-far",
+      "6000",
+      "--msaa",
+      "1",
+      "--naadf",
+      "off",
+      "--weather",
+      "off",
+      "--render-scale",
+      "1",
+      "--native-shading-filter",
+      "off",
+      "--walk",
+      "off",
+      "--benchmark-input-lock",
+      "--uncapped",
+      "--warmup",
+      "0",
+      "--route",
+      "static",
+      "--route-clock",
+      "frame",
+      "--route-step",
+      "0.03333333333333333",
+      "--frames",
+      "120"
+    ],
+    "water": {
+      "supplied_voxels": 0,
+      "airborne_voxels": 0,
+      "returned_voxels": 0
+    },
+    "fixture": "f42ca29457a4e2e592f5466ec3c80b0b32979083a79f260d296f80aa5385f18c",
+    "save": "4425d6c263dd0fec8607e485a3dd8923087352177372f729bb7360583a99b7fc",
+    "worst_ms": 355.28950100000003,
+    "total_interval_ms": 19630.513175,
+    "gpu": {
+      "supported": true,
+      "samples": 119,
+      "p50_ms": 63.481054790233614,
+      "p95_ms": 71.70524084558487,
+      "p99_ms": 72.9645134791832,
+      "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+    },
+    "peak_rss_bytes": 1071259648,
+    "checkpoint_bytes": 10125282
+  },
+  "ledge": {
+    "binary": "8a47d0e5bf49c113fb89e55327d2a2db7af55f6e0625925de1f7904d7d9439d4",
+    "scene": "river",
+    "fps": 60,
+    "switches": [
+      "FRONTIER_CUT_LIGHT"
+    ],
+    "frame_count": 180,
+    "intervals": {
+      "sample_count": 179,
+      "accepted_frames": 179,
+      "missed_budget_frames": 50,
+      "rejected_inputs": 0,
+      "p50_ms": 13.368127000000001,
+      "p95_ms": 29.500553999999998,
+      "p99_ms": 635.342584
+    },
+    "mining": {
+      "impacts": 1,
+      "detached_voxels": 97,
+      "loose_pieces": 0,
+      "active_loose_pieces": 0,
+      "terrain_cracks": 0,
+      "rigid_bodies": 2,
+      "sleeping_bodies": 2,
+      "body_words": 191991,
+      "body_upload_words": 191991
+    },
+    "camera": [
+      "--preset",
+      "eroded",
+      "--module-flora",
+      "--seed",
+      "19",
+      "--eye",
+      "1858,166,3626",
+      "--target",
+      "1844.40625,165.1,3639.84375",
+      "--fov-y",
+      "60",
+      "--width",
+      "1280",
+      "--height",
+      "720",
+      "--capture-far",
+      "6000",
+      "--msaa",
+      "1",
+      "--naadf",
+      "off",
+      "--weather",
+      "off",
+      "--render-scale",
+      "1",
+      "--native-shading-filter",
+      "off",
+      "--walk",
+      "off",
+      "--benchmark-input-lock",
+      "--uncapped",
+      "--warmup",
+      "0",
+      "--route",
+      "static",
+      "--route-clock",
+      "frame",
+      "--route-step",
+      "0.016666666666666666",
+      "--frames",
+      "180"
+    ],
+    "water": {
+      "supplied_voxels": 14901,
+      "airborne_voxels": 2956,
+      "returned_voxels": 11945
+    },
+    "fixture": "a0d9f2a269799d0d4174ca657bf97ae694f8db54ab9d8a47a7c8b5472f56205d",
+    "save": "b76035f7df78974649a3557da877d7b3bb3f288f3539134e4c9a8312717930dd",
+    "worst_ms": 685.734775,
+    "total_interval_ms": 4326.378229,
+    "gpu": {
+      "supported": true,
+      "samples": 171,
+      "p50_ms": 11.025668907463073,
+      "p95_ms": 18.798317035160064,
+      "p99_ms": 83.60861740846252,
+      "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+    },
+    "peak_rss_bytes": 595173376,
+    "checkpoint_bytes": 12440421
+  }
+}

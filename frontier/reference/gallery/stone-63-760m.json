@@ -1,0 +1,123 @@
+{
+  "binary": "4f6ee3b2fe88a3b279cd1dcb5695c42e093ebbe41ab0d3b2c3df009e5471a4e1",
+  "frames": {
+    "slab-5.png": {
+      "changed": 1568,
+      "hashes": [
+        "23191b105954d1416bfbeedd8735219c545646a8683aaf0381c13b5fbf8798b2",
+        "d8a085cb50ee261d51927660f5c99465dc83ce669cfe89cf2e295362ab8526f2"
+      ],
+      "cpu_visible": 93640,
+      "face_check": {
+        "bricks": {
+          "unexpected_face_color": 1568,
+          "differing_outside": 0
+        },
+        "interval": {
+          "unexpected_face_color": 1,
+          "differing_outside": 1
+        }
+      }
+    },
+    "slab-65.png": {
+      "changed": 1821,
+      "hashes": [
+        "e19171458794997b2e99103611297f8a6f47ffb5092701b3344666db42235125",
+        "2246aa644d1189f7f88e1487af5b3615154923d97a58d70ef3ac58ef6ec444b7"
+      ],
+      "cpu_visible": 87758,
+      "face_check": {
+        "bricks": {
+          "unexpected_face_color": 1819,
+          "differing_outside": 0
+        },
+        "interval": {
+          "unexpected_face_color": 2,
+          "differing_outside": 0
+        }
+      }
+    }
+  },
+  "runs": {
+    "bricks": {
+      "sizes": {
+        "512000": {
+          "kg": 331250,
+          "prepare_ms": 3.42,
+          "cpu_words": 512000,
+          "upload_bytes": 24384,
+          "step_ms": [
+            0.2112,
+            0.3302
+          ]
+        },
+        "64000000": {
+          "kg": 41406250,
+          "prepare_ms": 41.09,
+          "cpu_words": 4096,
+          "upload_bytes": 1016384,
+          "step_ms": [
+            0.268,
+            0.3718
+          ]
+        },
+        "409600000": {
+          "kg": 265000000,
+          "prepare_ms": 197.27,
+          "cpu_words": 4096,
+          "upload_bytes": 6416384,
+          "step_ms": [
+            0.1172,
+            0.1394
+          ]
+        }
+      },
+      "synchronized_frame_ms": [
+        8.607,
+        16.409,
+        21.092
+      ],
+      "peak_rss_kib": 453012
+    },
+    "interval": {
+      "sizes": {
+        "512000": {
+          "kg": 331250,
+          "prepare_ms": 3.64,
+          "cpu_words": 512000,
+          "upload_bytes": 68,
+          "step_ms": [
+            0.2504,
+            0.3904
+          ]
+        },
+        "64000000": {
+          "kg": 41406250,
+          "prepare_ms": 46.63,
+          "cpu_words": 4096,
+          "upload_bytes": 68,
+          "step_ms": [
+            0.2891,
+            0.4225
+          ]
+        },
+        "409600000": {
+          "kg": 265000000,
+          "prepare_ms": 220.39,
+          "cpu_words": 4096,
+          "upload_bytes": 68,
+          "step_ms": [
+            0.1174,
+            0.1398
+          ]
+        }
+      },
+      "synchronized_frame_ms": [
+        4.028,
+        6.212,
+        6.286
+      ],
+      "peak_rss_kib": 453940
+    }
+  }
+}
