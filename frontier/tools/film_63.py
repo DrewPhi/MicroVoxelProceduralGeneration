@@ -19,7 +19,13 @@ def main():
     parser.add_argument("--eye")
     parser.add_argument("--target")
     parser.add_argument("--frames", type=int)
-    parser.add_argument("--keep-frames", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--keep-frames", action="store_true")
+    mode.add_argument("--timing", action="store_true", help="disable recording for frame timing")
+    parser.add_argument("--joint", action="store_true", help="enable large impact fracture")
+    parser.add_argument("--clouds", action="store_true", help="double cloud integration samples")
+    parser.add_argument("--cut-light", action="store_true")
+    parser.add_argument("--interval", action="store_true")
     args = parser.parse_args()
     out = args.output.resolve()
     river = args.scene == "river"
@@ -47,6 +53,11 @@ def main():
               "--report", str(out / "run.json")]
     env = {k: v for k, v in os.environ.items() if not k.startswith("FRONTIER_")}
     env["FRONTIER_FIXED_REPLAY"] = "1"
+    switches = [key for key,on in [
+        ("FRONTIER_CLOUD_INTEGRATION",args.clouds), ("FRONTIER_IMPACT_JOINTS",args.joint),
+        ("FRONTIER_CUT_LIGHT",args.cut_light), ("FRONTIER_SOLID_INTERVALS",args.interval)
+    ] if on]
+    env.update({key: "1" for key in switches})
     if wet or rock:
         shutil.copyfile(args.fixture, out / "session.bin")
         env["FRONTIER_WORLD_SAVE"] = str(out / "session.bin")
@@ -55,18 +66,28 @@ def main():
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         frames = out / "frames" if args.keep_frames else Path(tmp)
         frames.mkdir(exist_ok=True)
-        env["FRONTIER_RECORD_FRAMES"] = str(frames)
+        if not args.timing:
+            env["FRONTIER_RECORD_FRAMES"] = str(frames)
         with (out / "run.log").open("w") as log:
             subprocess.run([args.binary.resolve(), *flags], cwd=ROOT, env=env, check=True,
                            stdout=log, stderr=log)
         report = json.loads((out / "run.json").read_text())
         require(report["fixed_replay"] and not report["benchmark_failed"]
                 and not report["benchmark_interrupted"], "incomplete replay")
+        if args.timing:
+            data = dict(binary=digest(args.binary), scene=args.scene, fps=fps, switches=switches,
+                        frame_count=count, intervals=report["frames"], mining=report.get("mining"),
+                        camera=flags[:flags.index("--report")], water=report.get("airborne_water"))
+            if wet or rock:
+                data.update(fixture=digest(args.fixture), save=digest(out / "session.bin"))
+            (out / "timing.json").write_text(json.dumps(data, indent=2) + "\n")
+            print(args.scene, report["frames"], data.get("mining"))
+            return
         pngs = sorted(frames.glob("*.png"))
         require([p.name for p in pngs] == [f"{n:06}.png" for n in range(count)],
                 f"expected {count} frames, received {len(pngs)}")
         hashes = [digest(p) for p in pngs]
-        summary = dict(binary=digest(args.binary), scene=args.scene, fps=fps,
+        summary = dict(binary=digest(args.binary), scene=args.scene, fps=fps, switches=switches,
                        camera=flags[:flags.index("--report")], frames=hashes,
                        unique=len(set(hashes)), mining=report.get("mining"),
                        water=report.get("airborne_water"))

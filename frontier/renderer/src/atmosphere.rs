@@ -346,11 +346,18 @@ fn sky_shader_source(samples: u32) -> String {
             "textureLoad(scene_depth,pixel,0)",
         )
     };
-    cloud_thermal_shader(
-        SKY_SHADER
-            .replace("// STORM_DEPTH_BINDING", binding)
-            .replace("STORM_DEPTH_LOAD", load),
-    )
+    let source = SKY_SHADER
+        .replace("// STORM_DEPTH_BINDING", binding)
+        .replace("STORM_DEPTH_LOAD", load);
+    // Fixed extra quadrature points on every static cloud ray. No change
+    // to surface sampling or the simulation-driven weather integrator.
+    let source = if crate::woodland_volume::render_option("FRONTIER_CLOUD_INTEGRATION", false) {
+        source.replace("DEFAULT_STEPS:u32=28u", "DEFAULT_STEPS:u32=56u")
+            .replace("LANDSCAPE_STEPS:u32=24u", "LANDSCAPE_STEPS:u32=48u")
+    } else {
+        source
+    };
+    cloud_thermal_shader(source)
 }
 
 fn air_shader_source(samples: u32) -> String {
