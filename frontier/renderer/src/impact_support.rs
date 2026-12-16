@@ -172,6 +172,10 @@ impl ImpactSupport {
                 .handle
                 .join()
                 .map_err(|_| "checkpoint support worker interrupted")?;
+            #[cfg(test)]
+            for (total, ms) in self.times_ms.iter_mut().zip(result.times_ms) {
+                *total += ms;
+            }
             if result.bodies.is_empty() {
                 continue;
             }
@@ -186,7 +190,6 @@ impl ImpactSupport {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn active(&self) -> bool {
         self.worker.is_some() || !self.pending.is_empty()
     }

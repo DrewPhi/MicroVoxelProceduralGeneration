@@ -528,6 +528,10 @@ impl Mining {
         );
     }
 
+    pub(crate) fn pending(&self) -> bool {
+        self.support.active() || self.body_fractures.active()
+    }
+
     pub(crate) fn finish_pending(&mut self, world: &mut World) -> crate::Result<()> {
         self.support.finish(world, &mut self.detached)?;
         self.body_fractures.finish(&mut self.detached);

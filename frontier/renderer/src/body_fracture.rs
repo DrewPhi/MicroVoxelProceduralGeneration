@@ -429,6 +429,10 @@ pub(crate) struct Fractures {
 }
 
 impl Fractures {
+    pub(crate) fn active(&self) -> bool {
+        self.worker.is_some() || !self.pending.is_empty()
+    }
+
     pub(crate) fn enqueue(&mut self, id: u64) {
         if !self.pending.contains(&id) {
             self.pending.push_back(id);

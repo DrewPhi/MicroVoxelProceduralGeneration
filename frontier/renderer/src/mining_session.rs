@@ -431,6 +431,16 @@ mod tests {
 
     #[test]
     fn falling_rock_blocks_a_real_inlet_and_resumes_at_distance() {
+        river_block(2, 4);
+    }
+
+    #[test]
+    #[ignore = "five metre rubble impact, river diversion and native reload"]
+    fn five_metre_river_impact() {
+        river_block(40, 12);
+    }
+
+    fn river_block(radius: i64, height: i64) {
         let terrain = FbmTerrain::new(
             19,
             FbmParams {
@@ -453,23 +463,26 @@ mod tests {
             .min_by_key(|(cell, head, _)| head - cell.y)
             .unwrap();
         let c = Cell {
-            x: lip_cell.x + 2 * dx,
-            z: lip_cell.z + 2 * dz,
+            x: lip_cell.x + radius * dx,
+            z: lip_cell.z + radius * dz,
             ..lip_cell
         };
         eprintln!("{} open faces, chosen {:?}, head {}", faces.len(), c, head);
         // Form a flat native plinth one cell below the pressure head. A
         // two-cell prop holds a rectangular test block just above the lip.
         let mut build = Vec::new();
-        for x in c.x - 3..=c.x + 3 {
-            for z in c.z - 3..=c.z + 3 {
-                if x.abs_diff(c.x) == 3 || z.abs_diff(c.z) == 3 {
-                    build.extend((head..head + 6).map(|y| (Cell { x, y, z }, Material::Air)));
+        let border = radius + 1;
+        for x in c.x - border..=c.x + border {
+            for z in c.z - border..=c.z + border {
+                if x.abs_diff(c.x) == border as u64 || z.abs_diff(c.z) == border as u64 {
+                    build.extend(
+                        (head..head + height + 2).map(|y| (Cell { x, y, z }, Material::Air)),
+                    );
                     continue;
                 }
                 let bed = world.column(x, z).ground_height_cells();
-                for y in bed.min(head - 2)..head + 9 {
-                    let m = if y < head - 1 || (head + 1..head + 5).contains(&y) {
+                for y in bed.min(head - 2)..head + height + 5 {
+                    let m = if y < head - 1 || (head + 1..head + height + 1).contains(&y) {
                         Material::Stone
                     } else {
                         Material::Air
@@ -489,6 +502,11 @@ mod tests {
         m.finish_pending(&mut world).unwrap();
         assert_eq!(m.detached.len(), 1);
         let initial = m.detached[0].world_pose().0.y;
+        eprintln!(
+            "{} native cells released, support/preparation {:?} ms",
+            m.detached[0].grids.cells.len(),
+            m.support.times_ms
+        );
         if let Some(path) = std::env::var_os("FRONTIER_EXPORT_RIVER_FIXTURE") {
             let bytes = encode(&world, &m, &mut w).unwrap();
             std::fs::File::create_new(path)
@@ -504,9 +522,12 @@ mod tests {
         let mut frames = 0;
         for i in 1..=360 {
             m.advance(&mut world, Camera::fixture(), false, 1. / 60.);
+            if m.pending() {
+                m.finish_pending(&mut world).unwrap();
+            }
             flow(&world, &m, &mut w, far, 1. / 60.);
             frames = i;
-            if m.detached.iter().all(|b| b.sleeping()) {
+            if m.detached.iter().all(|b| b.sleeping()) && !m.pending() {
                 break;
             }
         }
@@ -545,13 +566,14 @@ mod tests {
             encode(&world, &m, &mut w).unwrap() == encode(&restored, &n, &mut v).unwrap(),
             "restarted checkpoint diverged after 90 ticks"
         );
-        let eye = center(contact) + DVec3::Y;
+        let eye = center(contact) + DVec3::Y * (1. + (height - 4) as f64 * voxel_size());
         let b = n
             .detached
             .iter()
             .find(|b| b.ray(eye, -Vec3::Y, 1.5).is_some())
             .unwrap();
         let hit = b.ray(eye, -Vec3::Y, 1.5).unwrap();
+        let before_strike = n.detached.len();
         n.strike_body(
             b.id,
             hit.cell,
@@ -568,7 +590,7 @@ mod tests {
             n.detached.len(),
             v.voxels.upstream_faces().len()
         );
-        assert!(n.detached.len() > 1);
+        assert!(n.detached.len() > before_strike);
         assert!(v.voxels.upstream_faces().len() > closed.len());
     }
 }

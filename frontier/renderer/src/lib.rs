@@ -3318,6 +3318,16 @@ impl Viewer {
             let impacts = self.destruction.falling_fragments()
                 .chain(self.mining.iter().flat_map(|m|m.water_impacts(dt)));
             water.impacts(&self.world, self.camera.position, impacts);
+        }
+        // Consume water sweeps with the original body indices before replacing
+        // a parent with its children. Only deterministic replays join workers
+        // at frame boundaries. Interactive play polls them asynchronously.
+        if self.fixed_replay {
+            if let Some(mining) = self.mining.as_mut().filter(|m| m.pending()) {
+                mining.finish_pending(&mut self.world)?;
+            }
+        }
+        if let Some(water) = &mut self.play_water {
             water.flow(&mut self.world, self.camera.position, dt);
             water.waves.apply_edits(&self.world);
             water.waves.advance(dt);

@@ -1,5 +1,6 @@
 """Run the two native slab paths in separate processes and retain the exact images."""
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -51,7 +52,35 @@ def main():
             r, g, blue = delta.split()
             changes = ImageChops.lighter(ImageChops.lighter(r, g), blue).histogram()
             records["frames"][key] = dict(changed=sum(changes[1:]), hashes=list(map(digest, paths)))
-            print(key, sum(changes[1:]), "pixels differ", flush=True)
+            # The fixture has one constant material and no post processing.
+            # Infer the unoccluded flat color of each CPU face from the
+            # dominant RGB across both images. The mask is independent of
+            # both GPU packing paths. Retain edge discrepancies separately.
+            faces = paths[0].with_suffix(".faces").read_bytes()
+            require(faces == paths[1].with_suffix(".faces").read_bytes()
+                    and len(faces) == 1280 * 720, "mismatched reference poses")
+            raster = [im.convert("RGB").tobytes() for im in (a, b)]
+            palette = {face: Counter() for face in set(faces) if face}
+            for i, face in enumerate(faces):
+                if face:
+                    for pixels in raster:
+                        palette[face][pixels[3*i:3*i+3]] += 1
+            colors = {face: counts.most_common(1)[0][0] for face, counts in palette.items()}
+            require(len(set(colors.values())) >= 2, "slab faces do not have distinct illumination")
+            mismatches = {}
+            for name, pixels in zip(("bricks", "interval"), raster):
+                inside = outside = 0
+                for i, face in enumerate(faces):
+                    rgb = pixels[3*i:3*i+3]
+                    if face:
+                        inside += rgb != colors[face]
+                    else:
+                        other = raster[0 if name == "interval" else 1]
+                        outside += rgb in colors.values() and rgb != other[3*i:3*i+3]
+                mismatches[name] = dict(unexpected_face_color=inside, differing_outside=outside)
+            records["frames"][key].update(cpu_visible=len(faces)-faces.count(0),
+                                           face_check=mismatches)
+            print(key, sum(changes[1:]), "pixels differ", mismatches, flush=True)
     (out / "comparison.json").write_text(json.dumps(records, indent=2) + "\n")
 
 

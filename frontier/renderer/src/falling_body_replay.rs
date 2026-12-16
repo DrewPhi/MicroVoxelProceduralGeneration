@@ -613,6 +613,40 @@ fn native_stone_slabs_after_release() {
                 frames.push(now.elapsed().as_secs_f64() * 1000.);
             }
             if i == 5 || i == 65 {
+                // CPU reference rays begin from the same camera and pose,
+                // independently of either GPU packing representation.
+                let b = &mining.detached[0];
+                let inverse = b.rotation.as_dquat().normalize().conjugate();
+                let origin = inverse * (camera.position - b.center);
+                let f = camera.direction().as_dvec3();
+                let right = f.cross(camera.view_up().as_dvec3()).normalize();
+                let up = right.cross(f).normalize();
+                let scale = (f64::from(camera.fov_y).to_radians() * 0.5).tan();
+                let half = DVec3::new(sx as f64, sy as f64, sz as f64) * (0.5 * voxel_size());
+                let mut faces = Vec::with_capacity((w * h) as usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        let ndc_x = (2. * f64::from(x) + 1. - f64::from(w)) / f64::from(h);
+                        let ndc_y = (f64::from(h) - 2. * f64::from(y) - 1.) / f64::from(h);
+                        let d = inverse * (f + scale * (right * ndc_x + up * ndc_y));
+                        let a = (-half - origin) / d;
+                        let z = (half - origin) / d;
+                        let near = a.min(z);
+                        if near.max_element() > a.max(z).min_element() || near.max_element() < 0. {
+                            faces.push(0u8);
+                        } else {
+                            let axis = if near.x >= near.y.max(near.z) {
+                                0
+                            } else if near.y >= near.z {
+                                1
+                            } else {
+                                2
+                            };
+                            faces.push(1 + axis as u8 * 2 + u8::from(d[axis] < 0.));
+                        }
+                    }
+                }
+                std::fs::write(dir.join(format!("slab-{i}.faces")), faces).unwrap();
                 gpu.capture_frame(
                     &world,
                     &camera,
