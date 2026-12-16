@@ -58,6 +58,8 @@ fn giant_arch_mass_properties_and_native_contacts() {
     )
     .unwrap()
     .with_native_detail();
+    let export = std::env::var_os("FRONTIER_EXPORT_ARCH_FIXTURE");
+    let terrain = if export.is_some() {terrain.with_physical_waterfalls()} else {terrain};
     let site = Cell::from_meters([-5997.84375, 680.9875, 31288.28125]);
     let rock = terrain
         .natural_rocks_in_columns([site.x, site.z], [site.x + 1, site.z + 1])
@@ -137,6 +139,16 @@ fn giant_arch_mass_properties_and_native_contacts() {
     let origin = b.center;
     b.center.y += 2.;
     b.angular = Vec3::new(0.24, -0.17, 0.13);
+    if let Some(path)=export {
+        let path=std::path::Path::new(&path);
+        assert!(!path.exists());
+        eprintln!("arch release origin {:?}, radius {} m",origin,b.radius);
+        let mut mining=crate::mining::Mining::new(true);
+        mining.detached.push(b);
+        let mut water=crate::play_water::Interactions::default();
+        crate::mining::session::save(path,&mut world,&mut mining,&mut water).unwrap();
+        b=mining.detached.pop().unwrap();
+    }
     let mut time = Vec::new();
     for _ in 0..1800 {
         let t = Instant::now();

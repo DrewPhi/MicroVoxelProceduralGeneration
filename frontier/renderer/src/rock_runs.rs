@@ -322,3 +322,109 @@ mod tests {
         eprintln!("409600000 cells, {mass} kg, 256000 joint cuts {built:?}, split {split:?}, {} bytes, write {write:?}, read {read:?}",bytes.len());
     }
 }
+
+#[test]
+#[ignore = "409.6 million cells, first contact on a generated mountain"]
+fn hundred_metre_slab_impacts_native_mountain() {
+    use crate::mining::{session, Mining};
+    use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+    use std::time::Instant;
+    let terrain = FbmTerrain::new(
+        19,
+        FbmParams {
+            recipe: FbmRecipe::Eroded,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_native_detail()
+    .with_physical_waterfalls();
+    let mut world = World::from_fbm_terrain(terrain)
+        .with_vegetation()
+        .with_module_flora(true);
+    let spans: Vec<_> = (-800..800)
+        .flat_map(|x| {
+            (-160..160).map(move |z| Span {
+                x,
+                z,
+                low: 0,
+                high: 799,
+            })
+        })
+        .collect();
+    let mut body = rebuild(&spans, Vec3::X);
+    let mass = body.mass;
+    let mut peak = i64::MIN;
+    for x in (29200..30800).step_by(8) {
+        for z in (-4160..-3840).step_by(8) {
+            peak = peak.max(world.column(x, z).ground_height_cells());
+        }
+    }
+    let origin = Cell {
+        x: 30000,
+        y: peak + 128,
+        z: -4000,
+    };
+    body.center = DVec3::from_array(origin.center_m()) + body.center_local.as_dvec3();
+    eprintln!(
+        "pre-released 100 m slab at {:?}, mass {}",
+        body.center, mass
+    );
+    let start_y = body.center.y;
+    let mut m = Mining::new(true);
+    m.detached.push(body);
+    if let Some(path) = std::env::var_os("FRONTIER_EXPORT_CLIFF_FIXTURE") {
+        let mut w = crate::play_water::Interactions::default();
+        let path = std::path::Path::new(&path);
+        assert!(!path.exists());
+        session::save(path, &mut world, &mut m, &mut w).unwrap();
+    }
+    let mut step = Vec::new();
+    let mut waited = std::time::Duration::ZERO;
+    for i in 1..=240 {
+        let t = Instant::now();
+        m.advance(&mut world, Camera::fixture(), false, 1. / 60.);
+        step.push(t.elapsed());
+        if m.pending() {
+            let t = Instant::now();
+            m.finish_pending(&mut world).unwrap();
+            waited += t.elapsed();
+        }
+        if m.detached.len() > 1 {
+            eprintln!("first split on frame {i}");
+            break;
+        }
+    }
+    step.sort_unstable();
+    let cells: usize = m
+        .detached
+        .iter()
+        .map(|b| {
+            b.stone.as_ref().map_or_else(
+                || b.grids.cells.iter().filter(|&&w| w != 0).count(),
+                |s| s.iter().map(|s| s.len()).sum(),
+            )
+        })
+        .sum();
+    let cracks: usize = m.detached.iter().map(|b| b.cracks.len()).sum();
+    let final_mass: f64 = m.detached.iter().map(|b| f64::from(b.mass)).sum();
+    let edits = world.terrain_edits().len();
+    eprintln!("{} cells, {} bodies, {cracks} cracks, {edits} ground edits, fall {:.3} m, mass {final_mass}, update median {:?} p95 {:?} max {:?}, workers {:?}", cells,m.detached.len(), start_y-m.detached[0].center.y,step[step.len()/2],step[step.len()*95/100],step.last().unwrap(),waited);
+    assert!(m.detached.len() > 1 && edits > 0);
+    assert!(m
+        .detached
+        .iter()
+        .all(|b| b.center.is_finite() && b.velocity.is_finite()));
+    assert_eq!(cells, 409600000);
+    assert!((final_mass / f64::from(mass) - 1.).abs() < 1e-6);
+    let mut bytes = Vec::new();
+    checkpoint::write(&mut bytes, &m.detached, std::iter::empty());
+    let (saved, tail) = checkpoint::read(&bytes).unwrap();
+    let mut check = Vec::new();
+    checkpoint::write(&mut check, &saved.bodies, std::iter::empty());
+    assert!(tail.is_empty() && bytes == check);
+    eprintln!(
+        "impact geometry and fracture checkpoint {} bytes",
+        bytes.len()
+    );
+}
