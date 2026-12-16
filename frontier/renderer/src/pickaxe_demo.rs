@@ -42,6 +42,11 @@ pub(crate) struct Grid {
 }
 
 impl Grid {
+    pub(crate) fn at_y(mut self, y: i32) -> Self {
+        self.min[1] = y;
+        self
+    }
+
     pub(crate) fn block(&self) -> (IVec3, [u32; 4]) {
         (IVec3::new(self.min[0],self.min[1],self.min[2]),self.size_offset)
     }

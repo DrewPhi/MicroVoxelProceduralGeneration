@@ -5,7 +5,10 @@ use super::*;
 pub(super) const MAX_CELLS: usize = 1_000_000_000;
 pub(super) const MAX_SPANS: usize = 4_194_304;
 pub(super) const MAX_COORD: u32 = 32768;
-pub(super) const MIN_CELLS: usize = 1_000_000;
+// Keep compact children compact when a joint crosses the original packing
+// threshold. A storage choice must not enable additional impact joints.
+pub(super) const MIN_CELLS: usize = 16_384;
+pub(super) const JOINT_CELLS: usize = 1_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Span {
@@ -93,7 +96,10 @@ impl Joint {
         force: Vec3,
         remaining: f32,
     ) -> Option<Self> {
-        body.stone.as_ref()?;
+        let spans = body.stone.as_ref()?;
+        if spans.iter().map(|s| s.len()).sum::<usize>() < JOINT_CELLS {
+            return None;
+        }
         if !force.is_finite() || !remaining.is_finite() || remaining <= 0. {
             return None;
         }
@@ -252,6 +258,34 @@ pub(super) fn split(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn irregular_children_keep_runs_and_match_dense_moments() {
+        let mut spans = Vec::new();
+        for x in -12..12 {
+            for z in -8..8 {
+                spans.push(Span {x, z, low: -30, high: 20 + (x+z).rem_euclid(9)});
+            }
+        }
+        let body = rebuild(&spans, Vec3::X);
+        let count = spans.iter().map(|s| s.len()).sum::<usize>();
+        assert!(body.stone.is_some() && count < JOINT_CELLS);
+        let (dense, water) = Inertia::from_grids(&body.grids, body.center_local, count);
+        assert!(body.inertia.world(Quat::IDENTITY).abs_diff_eq(dense.world(Quat::IDENTITY), 1e-10));
+        assert_eq!(body.immersion.volume, water.volume);
+        assert_eq!(body.immersion.samples.len(), water.samples.len());
+        for &sample in &body.immersion.samples {
+            let p = ((body.center_local + sample) / voxel_size() as f32).round().as_ivec3();
+            assert_eq!(body.local_material(Cell {x:p.x.into(), y:p.y.into(), z:p.z.into()}), Some(Material::Stone));
+        }
+        let mut bytes = Vec::new();
+        checkpoint::write(&mut bytes, std::slice::from_ref(&body), std::iter::empty());
+        let (saved, tail) = checkpoint::read(&bytes).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(saved.bodies[0].immersion.samples, body.immersion.samples);
+        assert_eq!(saved.bodies[0].stone, body.stone);
+        assert_eq!(saved.bodies[0].inertia.world(Quat::IDENTITY), body.inertia.world(Quat::IDENTITY));
+    }
 
     #[test]
     fn surviving_one_face_preserves_connectivity_and_an_internal_crack() {

@@ -15,6 +15,48 @@ fn parallel_axis(r: DVec3) -> DMat3 {
 }
 
 impl Inertia {
+    /// Each disjoint uniform column is a cuboid. Accumulate its intrinsic
+    /// tensor and parallel-axis shift once, even on a stepped fracture face.
+    /// Stratify buoyancy samples in canonical span order on build and restore.
+    pub(super) fn from_stone(
+        spans: &[rock_runs::Span],
+        center: Vec3,
+        count: usize,
+    ) -> (Self, Immersion) {
+        let edge = voxel_size();
+        let square = edge * edge;
+        let mut tensor = DMat3::ZERO;
+        let n = count.min(96);
+        let mut samples = Vec::with_capacity(n);
+        let mut start = 0;
+        for &s in spans {
+            let len = s.len();
+            let height = len as f64;
+            let xz = square * (1. + height * height) / 12.;
+            let intrinsic = DMat3::from_diagonal(DVec3::new(xz, square / 6., xz));
+            let bottom = DVec3::new(s.x as f64, s.low as f64, s.z as f64) * edge
+                - center.as_dvec3();
+            let arm = bottom + DVec3::Y * (0.5 * (height - 1.) * edge);
+            tensor += (intrinsic + parallel_axis(arm)) * height;
+            while samples.len() < n {
+                let index = (2 * samples.len() + 1) * count / (2 * n);
+                if index >= start + len {
+                    break;
+                }
+                samples.push((bottom + DVec3::Y * ((index - start) as f64 * edge)).as_vec3());
+            }
+            start += len;
+        }
+        debug_assert_eq!(start, count);
+        tensor *= 1. / count as f64;
+        (Self { tensor, inverse: tensor.inverse() }, Immersion {
+            cache: vec![(Cell::default(), false); n],
+            revision: None,
+            samples,
+            volume: (edge.powi(3) * count as f64) as f32,
+        })
+    }
+
     pub(super) fn from_grids(grids: &Grids, center_local: Vec3, count: usize) -> (Self, Immersion) {
         // Stratify by occupied volume, in checkpoint-stable grid order.
         // Every occupied voxel contributes for bodies up to 96 cells.

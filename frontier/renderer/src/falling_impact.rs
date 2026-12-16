@@ -93,11 +93,21 @@ pub(crate) fn apply(
                 return;
             };
             let body = &mut bodies[index];
-            if !body
-                .local_material(site.cell)
-                .is_some_and(|m| m.is_blocking())
-            {
+            let Some(material) = body.local_material(site.cell) else {
                 return;
+            };
+            // A single cell has no internal bonds. A blunt collision must
+            // also supply the work to crush the contact voxel before a chip
+            // can spall off intact stone. Focused mining uses its own path.
+            if body.grids.cells.len() == 1 {
+                return;
+            }
+            if material == frontier_world::Material::Stone {
+                let crush = destruction::toughness(material) * voxel_size().powi(3) as f32;
+                if *work < crush {
+                    return;
+                }
+                *work -= crush;
             }
             let load = site.inverse * impulse / impact.duration;
             let cost = voxel_size() as f32;

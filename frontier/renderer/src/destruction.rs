@@ -274,7 +274,7 @@ pub fn collide(
     }
 }
 
-fn toughness(material: Material) -> f32 {
+pub(crate) fn toughness(material: Material) -> f32 {
     match material {
         Material::Snow => 38_000.,
         Material::Ice => 180_000.,

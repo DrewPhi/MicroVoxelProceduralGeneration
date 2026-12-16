@@ -37,6 +37,8 @@ mod geometry;
 mod rigid_rotation;
 #[path = "rock_runs.rs"]
 mod rock_runs;
+#[path = "stone_bricks.rs"]
+mod stone_bricks;
 pub(crate) use rigid_rotation::arc_segments;
 use rigid_rotation::Inertia;
 
@@ -375,6 +377,8 @@ impl FallingBody {
                     }
                 }
             }
+        } else if stone.is_some() {
+            // The repeated-section builder computes its own exact bounds.
         } else if let Some(runs) = runs {
             // Each occupied brick needs only the extrema of its intersection.
             for &(base, top, _) in runs {
@@ -394,7 +398,9 @@ impl FallingBody {
                 layout.include(local(v.cell));
             }
         }
-        let (mut grids, addresses) = if stone.is_some() {
+        let (mut grids, addresses) = if let Some(spans) = stone.as_ref().filter(|_| filled.is_none()) {
+            stone_bricks::pack(spans, stone_word, edge)
+        } else if stone.is_some() {
             layout.allocate_blocks(edge, Some((stone_word, filled.is_some())))
         } else {
             layout.allocate(edge)
@@ -452,7 +458,7 @@ impl FallingBody {
                 }
             }
         } else if let Some(spans) = &stone {
-            // Non-rectangular stone. Fill only the bricks containing holes.
+            // Non-rectangular stone has already been packed by vertical section.
             // For probes the extreme on a vertical run in a sampling bin
             // is always one of its two endpoints.
             let mut ends = vec![0; (max.y - min.y + 1) as usize];
@@ -463,20 +469,15 @@ impl FallingBody {
                 }
                 ends[(y - min.y) as usize] = last;
             }
-            for s in spans.iter() {
-                let mut y = s.low;
-                while y <= s.high {
-                    let top = (y | 15).min(s.high);
-                    let p = IVec3::new(s.x, y, s.z);
-                    let index = layout.address(&grids, p);
-                    if index >= 4096 {
-                        let (_, [sx, _, _, _]) = grids.grid[addresses[&(p >> 4)]].block();
-                        for h in 0..=(top - y) as usize {
-                            grids.cells[index + h * sx as usize] = stone_word;
-                        }
-                    }
-                    y = top + 1;
-                }
+            // Identical vertical intervals in one (x,z) sampling bin
+            // have their eight extrema on its first or last occupied z.
+            let same_band = |a: &rock_runs::Span, b: &rock_runs::Span| {
+                a.x == b.x && a.low == b.low && a.high == b.high
+                    && (a.z as f32 * edge / band).floor() == (b.z as f32 * edge / band).floor()
+            };
+            for s in spans.chunk_by(same_band).flat_map(|row| {
+                std::iter::once(&row[0]).chain((row.len() > 1).then(|| row.last().unwrap()))
+            }) {
                 let mut y = s.low;
                 while y <= s.high {
                     let top = s.high.min(ends[(y - min.y) as usize]);
@@ -536,7 +537,11 @@ impl FallingBody {
         corners.sort_unstable_by_key(|p| p.to_array().map(f32::to_bits));
         corners.dedup();
         let pair_probes = small_body_corners(&grids, center_local, count);
-        let (inertia, immersion) = Inertia::from_grids(&grids, center_local, count);
+        let (inertia, immersion) = if let Some(spans) = &stone {
+            Inertia::from_stone(spans, center_local, count)
+        } else {
+            Inertia::from_grids(&grids, center_local, count)
+        };
         let mass = (mass * f64::from(edge).powi(3)) as f32;
         let local_box = local_box(&grids, center_local);
         Self {
@@ -640,6 +645,14 @@ impl FallingBody {
     fn tilt(&self) -> f32 {
         (self.rotation * Vec3::Y).y.clamp(-1., 1.).acos()
     }
+    #[cfg(test)]
+    pub(crate) fn native_cells(&self) -> usize {
+        self.stone.as_ref().map_or_else(
+            || self.grids.cells.iter().filter(|&&word| word != 0).count(),
+            |spans| spans.iter().map(|s| s.len()).sum(),
+        )
+    }
+
     pub(crate) fn sleeping(&self) -> bool {
         self.resting
     }
