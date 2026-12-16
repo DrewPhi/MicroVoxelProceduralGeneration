@@ -45,7 +45,9 @@ fn intersect_grid(grid: Grid, origin: vec3<f32>, ray: vec3<f32>, limit: f32) -> 
     let limit_steps = grid.size_offset.x + grid.size_offset.y + grid.size_offset.z;
     for (var i = 0u; i < limit_steps; i++) {
         let address = grid.size_offset.w + u32(cell.x) + stride_y * u32(cell.y) + stride_z * u32(cell.z);
-        let color = cells[address];
+        // An interval certificate changes only the payload address. Cell
+        // coordinates, hit normal and entry distance still use native units.
+        let color = cells[select(address,grid.size_offset.w,grid.minimum.w==1)];
         if color != 0u {
             var normal = vec3(0.0);
             normal[axis] = -f32(sign_step[axis]);

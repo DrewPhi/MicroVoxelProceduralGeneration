@@ -67,31 +67,74 @@ pub(crate) struct Grids {
 }
 
 impl Grids {
+    /// Encode a completely filled rectangular set of disjoint native bricks
+    /// as one ray interval and a shared packed value. The shader still
+    /// computes the exact integer cell. Used for immutable body uploads only.
+    pub(crate) fn body_upload(&self) -> Option<Self> {
+        if self.grid.len() >= 8
+            && self.cells.len() >= 16384
+            && crate::woodland_volume::render_option("FRONTIER_SOLID_INTERVALS", false)
+        {
+            let mut first = self.grid[0];
+            let word = self.cells[0];
+            if word != 0 && self.cells.iter().all(|&w| w == word) {
+                let mut lo = IVec3::splat(i32::MAX);
+                let mut hi = IVec3::splat(i32::MIN);
+                for grid in &self.grid {
+                    let (p, [sx, sy, sz, _]) = grid.block();
+                    lo = lo.min(p);
+                    hi = hi.max(p + IVec3::new(sx as i32, sy as i32, sz as i32));
+                }
+                let dims = (hi.as_i64vec3() - lo.as_i64vec3()).to_array();
+                let volume = dims
+                    .into_iter()
+                    .try_fold(1usize, |v, n| v.checked_mul(n as usize));
+                // Body grids own distinct bricks and have one slot per
+                // address, including empty holes. Volume alone is insufficient.
+                if volume == Some(self.cells.len()) && dims.iter().all(|&n| n <= 65536) {
+                    first.min = lo.extend(1).to_array();
+                    first.size_offset = [dims[0] as u32, dims[1] as u32, dims[2] as u32, 0];
+                    return Some(Self {
+                        grid: vec![first],
+                        cells: vec![word],
+                    });
+                }
+            }
+        }
+        self.shared_blocks()
+    }
+
     /// Bricks retain their original transform, bounds, dimensions and order.
     /// Identical immutable payloads can share a GPU address, even if the
     /// bricks have different shapes. Slice equality checks every packed bit.
     pub(crate) fn shared_blocks(&self) -> Option<Self> {
-        if self.grid.len() < 2 || self.cells.len() < 16384 { return None; }
-        let mut unique = std::collections::HashMap::<&[u32],u32>::new();
+        if self.grid.len() < 2 || self.cells.len() < 16384 {
+            return None;
+        }
+        let mut unique = std::collections::HashMap::<&[u32], u32>::new();
         let mut packed = Self::default();
-        let mut sources=Vec::new();
-        let mut count=0usize;
+        let mut sources = Vec::new();
+        let mut count = 0usize;
         for &original in &self.grid {
             let mut g = original;
-            let [x,y,z,address] = g.size_offset;
-            let words = &self.cells[address as usize..(address+x*y*z) as usize];
+            let [x, y, z, address] = g.size_offset;
+            let words = &self.cells[address as usize..(address + x * y * z) as usize];
             g.size_offset[3] = *unique.entry(words).or_insert_with(|| {
-                let offset=count as u32;
+                let offset = count as u32;
                 sources.push(words);
-                count+=words.len();
+                count += words.len();
                 offset
             });
             packed.grid.push(g);
         }
         // Do not retain a second large copy for a low-redundancy body.
-        if count > self.cells.len()/2 { return None; }
+        if count > self.cells.len() / 2 {
+            return None;
+        }
         packed.cells.reserve_exact(count);
-        for words in sources { packed.cells.extend_from_slice(words); }
+        for words in sources {
+            packed.cells.extend_from_slice(words);
+        }
         Some(packed)
     }
 

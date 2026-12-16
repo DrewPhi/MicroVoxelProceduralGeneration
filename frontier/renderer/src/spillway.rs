@@ -322,8 +322,10 @@ impl Spillway {
     // A neighbor always lies exactly one row or column away. Store the
     // connectivity mask only, including holes inside this rectangular bed.
     #[inline(always)]
-    fn neighbor(&self, i:usize, dir:usize) -> usize {
-        if self.neighbors[i] & (1 << dir) == 0 { return OUTSIDE; }
+    fn neighbor(&self, i: usize, dir: usize) -> usize {
+        if self.neighbors[i] & (1 << dir) == 0 {
+            return OUTSIDE;
+        }
         match dir {
             0 => i + 1,
             1 => i - 1,
@@ -342,9 +344,18 @@ impl Spillway {
     }
 
     #[cfg(test)]
-    pub(crate) fn upstream_faces(&self) -> Vec<(Cell,i64,[i64;2])> {
-        self.inlets.iter().filter(|f|!f.from_pool).map(|f|
-            (self.cell(f.index,self.cols[f.index].bottom),i64::from(f.head),DIRS[f.dir])).collect()
+    pub(crate) fn upstream_faces(&self) -> Vec<(Cell, i64, [i64; 2])> {
+        self.inlets
+            .iter()
+            .filter(|f| !f.from_pool)
+            .map(|f| {
+                (
+                    self.cell(f.index, self.cols[f.index].bottom),
+                    i64::from(f.head),
+                    DIRS[f.dir],
+                )
+            })
+            .collect()
     }
 
     fn change(&mut self, index: usize, amount: i16) {
@@ -418,23 +429,29 @@ impl Spillway {
             // the entire river. Preserve both speed and fractional transport
             // when the two end columns and their connectivity still agree.
             for i in 0..self.cols.len() {
-                if self.cols[i] != old.cols[i] { continue; }
+                if self.cols[i] != old.cols[i] {
+                    continue;
+                }
                 for axis in 0..2 {
-                    let dir=2*axis;
-                    let j=if axis==0 { i+1 } else { i+self.size[0] };
-                    if j<self.cols.len() && self.cols[j]==old.cols[j]
-                        && self.neighbor(i,dir)==old.neighbor(i,dir)
-                        && self.neighbor(j,dir+1)==old.neighbor(j,dir+1)
+                    let dir = 2 * axis;
+                    let j = if axis == 0 { i + 1 } else { i + self.size[0] };
+                    if j < self.cols.len()
+                        && self.cols[j] == old.cols[j]
+                        && self.neighbor(i, dir) == old.neighbor(i, dir)
+                        && self.neighbor(j, dir + 1) == old.neighbor(j, dir + 1)
                     {
-                        self.faces[i][axis]=old.faces[i][axis];
+                        self.faces[i][axis] = old.faces[i][axis];
                     }
                 }
             }
-            let credits:BTreeMap<_,_>=old.inlets.iter().map(|f|
-                ((f.index,f.dir,f.head,f.sill,f.from_pool),f.credit)).collect();
+            let credits: BTreeMap<_, _> = old
+                .inlets
+                .iter()
+                .map(|f| ((f.index, f.dir, f.head, f.sill, f.from_pool), f.credit))
+                .collect();
             for f in &mut self.inlets {
-                if let Some(&credit)=credits.get(&(f.index,f.dir,f.head,f.sill,f.from_pool)){
-                    f.credit=credit;
+                if let Some(&credit) = credits.get(&(f.index, f.dir, f.head, f.sill, f.from_pool)) {
+                    f.credit = credit;
                 }
             }
         }

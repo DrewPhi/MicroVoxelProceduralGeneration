@@ -544,13 +544,23 @@ impl Mining {
             cpu_words += b.grids.cells.len();
             gpu_words += b.upload.as_deref().unwrap_or(&b.grids).cells.len();
         }
-        format!(concat!(
-            "{{\"impacts\":{},\"detached_voxels\":{},\"loose_pieces\":{},",
-            "\"active_loose_pieces\":{},\"terrain_cracks\":{},",
-            "\"rigid_bodies\":{},\"sleeping_bodies\":{},",
-            "\"body_words\":{},\"body_upload_words\":{}}}"
-        ), self.impacts, self.mined, self.fractures.len(), self.debris.active.len(),
-            self.broken_faces.len(), self.detached.len(), sleeping, cpu_words, gpu_words)
+        format!(
+            concat!(
+                "{{\"impacts\":{},\"detached_voxels\":{},\"loose_pieces\":{},",
+                "\"active_loose_pieces\":{},\"terrain_cracks\":{},",
+                "\"rigid_bodies\":{},\"sleeping_bodies\":{},",
+                "\"body_words\":{},\"body_upload_words\":{}}}"
+            ),
+            self.impacts,
+            self.mined,
+            self.fractures.len(),
+            self.debris.active.len(),
+            self.broken_faces.len(),
+            self.detached.len(),
+            sleeping,
+            cpu_words,
+            gpu_words
+        )
     }
 
     pub(crate) fn has_detached(&self) -> bool {
@@ -1184,11 +1194,23 @@ mod tests {
 
     fn measure_mining(swings: i64) {
         use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
-        let terrain = FbmTerrain::new(19, FbmParams {
-            recipe: FbmRecipe::Eroded, ..Default::default()
-        }).unwrap().with_native_detail();
-        let mut world = World::from_fbm_terrain(terrain).with_vegetation().with_module_flora(true);
-        let root = Cell { x: 30000, z: -4000, y: world.column(30000, -4000).ground_height_cells() - 1 };
+        let terrain = FbmTerrain::new(
+            19,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail();
+        let mut world = World::from_fbm_terrain(terrain)
+            .with_vegetation()
+            .with_module_flora(true);
+        let root = Cell {
+            x: 30000,
+            z: -4000,
+            y: world.column(30000, -4000).ground_height_cells() - 1,
+        };
         assert!(root.center_m()[1] > 1000.);
         assert_eq!(world.material(root), Material::Stone);
         assert_eq!(world.terrain_edits().len(), 0);
@@ -1204,16 +1226,34 @@ mod tests {
         let start_time = Instant::now();
         for swing in 0..swings {
             // The tool itself wears out. Replace it without resetting the site.
-            if swing > 0 && swing % 96 == 0 { mining.pick = Some(Pick::reinforced()); }
+            if swing > 0 && swing % 96 == 0 {
+                mining.pick = Some(Pick::reinforced());
+            }
             if swing % 300 == 0 && swings > 96 {
-                eprintln!("swing {swing}, elapsed {:?}, {} pieces, {} awake, {} edits, {} bodies, {:?}", start_time.elapsed(), mining.fractures.len(), mining.debris.active.len(), world.terrain_edits().len(), mining.detached.len(), std::fs::read_to_string("/proc/self/status").unwrap_or_default().lines().find(|l| l.starts_with("VmHWM")));
+                eprintln!(
+                    "swing {swing}, elapsed {:?}, {} pieces, {} awake, {} edits, {} bodies, {:?}",
+                    start_time.elapsed(),
+                    mining.fractures.len(),
+                    mining.debris.active.len(),
+                    world.terrain_edits().len(),
+                    mining.detached.len(),
+                    std::fs::read_to_string("/proc/self/status")
+                        .unwrap_or_default()
+                        .lines()
+                        .find(|l| l.starts_with("VmHWM"))
+                );
             }
             let x = root.x + 2 * (swing % width);
             let z = root.z + 2 * ((swing / width) % depth);
-            let target = Cell { x, z, y: world.column(x,z).ground_height_cells() - 1 };
+            let target = Cell {
+                x,
+                z,
+                y: world.column(x, z).ground_height_cells() - 1,
+            };
             let camera = Camera {
                 position: center(target) + eye_offset,
-                yaw: look.x.atan2(look.z) as f32, pitch: look.y.asin() as f32,
+                yaw: look.x.atan2(look.z) as f32,
+                pitch: look.y.asin() as f32,
                 ..Camera::fixture()
             };
             let now = Instant::now();
@@ -1225,24 +1265,51 @@ mod tests {
                 mining.advance(&mut world, camera, true, 1. / 60.);
                 let ms = start.elapsed().as_secs_f64() * 1000.;
                 frames.push(ms);
-                if mining.mined != mined { striking.push(ms); }
+                if mining.mined != mined {
+                    striking.push(ms);
+                }
                 max_awake = max_awake.max(mining.debris.active.len());
             }
         }
         mining.finish_pending(&mut world).unwrap();
         assert!(mining.mined > 100 && striking.len() > 15);
-        if swings == 96 { assert!(mining.detached.is_empty()); } else {
+        if swings == 96 {
+            assert!(mining.detached.is_empty());
+        } else {
             assert!(striking.len() > 3000, "insufficient sustained excavation");
             let mut water = crate::play_water::Interactions::default();
             let save = session::encode(&world, &mining, &mut water).unwrap();
-            let (reloaded, restored, mut water) = session::load(world.clone(), true, vec![], Some(&save)).unwrap();
-            assert_eq!(session::encode(&reloaded, &restored, &mut water).unwrap(), save);
-            eprintln!("{} bytes including {} persistent cracks", save.len(), mining.broken_faces.len());
+            let (reloaded, restored, mut water) =
+                session::load(world.clone(), true, vec![], Some(&save)).unwrap();
+            assert_eq!(
+                session::encode(&reloaded, &restored, &mut water).unwrap(),
+                save
+            );
+            eprintln!(
+                "{} bytes including {} persistent cracks",
+                save.len(),
+                mining.broken_faces.len()
+            );
         }
-        eprintln!("{} frames in {:?}, {} awake, {} edits, {:?}", frames.len(), start_time.elapsed(), mining.debris.active.len(), world.terrain_edits().len(), std::fs::read_to_string("/proc/self/status").unwrap_or_default().lines().find(|l| l.starts_with("VmHWM")));
+        eprintln!(
+            "{} frames in {:?}, {} awake, {} edits, {:?}",
+            frames.len(),
+            start_time.elapsed(),
+            mining.debris.active.len(),
+            world.terrain_edits().len(),
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap_or_default()
+                .lines()
+                .find(|l| l.starts_with("VmHWM"))
+        );
         let quantiles = |samples: &mut Vec<f64>| {
             samples.sort_by(f64::total_cmp);
-            [samples[samples.len()/2], samples[(samples.len()-1)*95/100], samples[(samples.len()-1)*99/100], *samples.last().unwrap()]
+            [
+                samples[samples.len() / 2],
+                samples[(samples.len() - 1) * 95 / 100],
+                samples[(samples.len() - 1) * 99 / 100],
+                *samples.last().unwrap(),
+            ]
         };
         eprintln!("{swings} swings into untouched stone at {:?}: {} voxels, {} strikes changed cells, {} loose pieces ({} peak awake), {} structural bodies; frame median/p95/p99/max ms {:?}, excavating frames {:?}, worker support/preparation total ms {:?}",
             root.center_m(), mining.mined, striking.len(), mining.fractures.len(), max_awake,

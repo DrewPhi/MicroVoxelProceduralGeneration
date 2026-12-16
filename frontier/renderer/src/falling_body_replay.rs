@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn capture_gpu(world: &World, camera: Camera) -> Gpu {
+fn capture_gpu(world: &World, camera: Camera, size: [u32; 2]) -> Gpu {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         ..Default::default()
@@ -44,8 +44,7 @@ fn capture_gpu(world: &World, camera: Camera) -> Gpu {
         },
     );
     gpu.medium_ground_height = world.height_m(camera.position.x, camera.position.z) as f32;
-    gpu.init_rolling_primed(world, camera, None, [640, 360])
-        .unwrap();
+    gpu.init_rolling_primed(world, camera, None, size).unwrap();
     gpu
 }
 
@@ -323,7 +322,7 @@ fn native_tree_last_hand_strike_falls_and_rests() {
     let output = std::env::var_os("FRONTIER_FALL_CAPTURE_DIR").map(std::path::PathBuf::from);
     let mut gpu = output.as_ref().map(|d| {
         std::fs::create_dir_all(d).unwrap();
-        let mut gpu = capture_gpu(&standing, observer);
+        let mut gpu = capture_gpu(&standing, observer, [640, 360]);
         capture(&mut gpu, d, "standing", &standing, observer, None);
         capture(&mut gpu, d, "release", &world, observer, Some(&mining));
         verify_release(&mut gpu, d, &standing, &world, &mining, camera, last);
@@ -535,8 +534,16 @@ fn native_stone_slabs_after_release() {
             .upload
             .as_ref()
             .expect("a solid slab should share its brick words");
-        assert_eq!(packed.cells.len(), 4096);
-        assert_eq!(packed.grid.len() * 4096, count);
+        if packed.grid.len() == 1 {
+            assert_eq!(packed.cells.len(), 1);
+            let (lo, [x, y, z, offset]) = packed.grid[0].block();
+            assert_eq!(lo, IVec3::ZERO);
+            assert_eq!([x as i64, y as i64, z as i64], dims);
+            assert_eq!(offset, 0);
+        } else {
+            assert_eq!(packed.cells.len(), 4096);
+            assert_eq!(packed.grid.len() * 4096, count);
+        }
         let bytes =
             packed.cells.len() * 4 + packed.grid.len() * size_of::<crate::pickaxe_demo::Grid>();
         let mass = count as f64 * 2650. * voxel_size().powi(3);
@@ -570,7 +577,7 @@ fn native_stone_slabs_after_release() {
         );
         camera.fov_y = 60.;
         camera.far = 6000.;
-        let mut gpu = capture_gpu(&world, camera);
+        let mut gpu = capture_gpu(&world, camera, [1280, 720]);
         let mut mining = Mining::default();
         mining.detached.push(body);
         gpu.update_rolling(&world, camera).unwrap();

@@ -328,8 +328,10 @@ impl FallingBody {
         let filled = runs.and_then(|runs| {
             let material = runs.first()?.2;
             let volume = (max.as_i64vec3() - min.as_i64vec3() + glam::I64Vec3::ONE)
-                .to_array().into_iter().try_fold(1usize, |v,n| v.checked_mul(n as usize));
-            (count >= 16384 && volume == Some(count) && runs.iter().all(|r|r.2==material))
+                .to_array()
+                .into_iter()
+                .try_fold(1usize, |v, n| v.checked_mul(n as usize));
+            (count >= 16384 && volume == Some(count) && runs.iter().all(|r| r.2 == material))
                 .then_some(material)
         });
         let mut layout = geometry::PackedBuilder::new(min, max, count);
@@ -337,9 +339,9 @@ impl FallingBody {
             for x in (min.x >> 4)..=(max.x >> 4) {
                 for y in (min.y >> 4)..=(max.y >> 4) {
                     for z in (min.z >> 4)..=(max.z >> 4) {
-                        let p = IVec3::new(x,y,z)*16;
+                        let p = IVec3::new(x, y, z) * 16;
                         layout.include(p.max(min));
-                        layout.include((p+IVec3::splat(15)).min(max));
+                        layout.include((p + IVec3::splat(15)).min(max));
                     }
                 }
             }
@@ -393,29 +395,30 @@ impl FallingBody {
         });
         let mut center_radius_sq = 0f32;
         if let Some(m) = filled {
-            let word = (native_colors[m as usize] & 0xffffff) | ((m as u32)<<24);
+            let word = (native_colors[m as usize] & 0xffffff) | ((m as u32) << 24);
             grids.cells.fill(word);
             // In a filled bin each directional extremum must be a corner.
             // Use exactly the same f32 bin boundaries as the general path.
-            let ranges: [Vec<[f32;2]>;3] = std::array::from_fn(|a| {
-                let mut r = vec![[f32::INFINITY,f32::NEG_INFINITY];dims[a] as usize];
+            let ranges: [Vec<[f32; 2]>; 3] = std::array::from_fn(|a| {
+                let mut r = vec![[f32::INFINITY, f32::NEG_INFINITY]; dims[a] as usize];
                 for i in min[a]..=max[a] {
-                    let p = i as f32*edge;
-                    let j = ((p/band).floor() as i32 - bin_min[a]) as usize;
+                    let p = i as f32 * edge;
+                    let j = ((p / band).floor() as i32 - bin_min[a]) as usize;
                     r[j][0] = r[j][0].min(p);
                     r[j][1] = r[j][1].max(p);
                 }
                 r
             });
-            let mut bins=boundary.iter_mut();
+            let mut bins = boundary.iter_mut();
             for z in &ranges[2] {
                 for y in &ranges[1] {
                     for x in &ranges[0] {
-                        let extents=bins.next().unwrap();
+                        let extents = bins.next().unwrap();
                         for i in 0..8 {
-                            let p=Vec3::new(x[i&1],y[(i>>1)&1],z[i>>2]);
-                            center_radius_sq=center_radius_sq.max((p-center_local).length_squared());
-                            extents[i]=Some((p.dot(signs[i]),p));
+                            let p = Vec3::new(x[i & 1], y[(i >> 1) & 1], z[i >> 2]);
+                            center_radius_sq =
+                                center_radius_sq.max((p - center_local).length_squared());
+                            extents[i] = Some((p.dot(signs[i]), p));
                         }
                     }
                 }
@@ -465,7 +468,7 @@ impl FallingBody {
             id: next_body_id(),
             local_box,
             mass,
-            upload: grids.shared_blocks().map(Arc::new),
+            upload: grids.body_upload().map(Arc::new),
             grids: Arc::new(grids),
             cracks: Arc::default(),
             center_local,
@@ -901,8 +904,14 @@ impl FallingBody {
 
     /// Visit the same occupied native cells that block walking, including
     /// partial overlaps after a rotation. A brick bound is only a broad phase.
-    pub(crate) fn settled_cells(&self, mut column: impl FnMut(i64, i64) -> bool, mut emit: impl FnMut(Cell, Material)) {
-        if !self.resting { return; }
+    pub(crate) fn settled_cells(
+        &self,
+        mut column: impl FnMut(i64, i64) -> bool,
+        mut emit: impl FnMut(Cell, Material),
+    ) {
+        if !self.resting {
+            return;
+        }
         let collider = self.collider();
         let (origin, rotation) = self.model_pose();
         let edge = voxel_size();
@@ -911,11 +920,12 @@ impl FallingBody {
             let mut min = DVec3::splat(f64::INFINITY);
             let mut max = DVec3::splat(f64::NEG_INFINITY);
             for corner in 0..8 {
-                let p = lo.as_vec3() - Vec3::splat(0.5) + Vec3::new(
-                    if corner & 1 != 0 {sx as f32} else {0.},
-                    if corner & 2 != 0 {sy as f32} else {0.},
-                    if corner & 4 != 0 {sz as f32} else {0.},
-                );
+                let p = lo.as_vec3() - Vec3::splat(0.5)
+                    + Vec3::new(
+                        if corner & 1 != 0 { sx as f32 } else { 0. },
+                        if corner & 2 != 0 { sy as f32 } else { 0. },
+                        if corner & 4 != 0 { sz as f32 } else { 0. },
+                    );
                 let point = origin + (rotation * p).as_dvec3() * edge;
                 min = min.min(point);
                 max = max.max(point);
@@ -924,10 +934,14 @@ impl FallingBody {
             let b = Cell::from_meters((max + edge * 0.001).to_array());
             for x in a.x..=b.x {
                 for z in a.z..=b.z {
-                    if !column(x,z) { continue; }
+                    if !column(x, z) {
+                        continue;
+                    }
                     for y in a.y..=b.y {
                         let c = Cell { x, y, z };
-                        if let Some(m) = collider.material(c) { emit(c, m); }
+                        if let Some(m) = collider.material(c) {
+                            emit(c, m);
+                        }
                     }
                 }
             }

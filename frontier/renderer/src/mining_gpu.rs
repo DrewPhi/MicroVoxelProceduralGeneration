@@ -195,7 +195,7 @@ impl Display {
                 contents: bytemuck::cast_slice(&upload.cells),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-            let count = body.grids.grid.len();
+            let count = upload.grid.len();
             let grid = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Immutable detached body native block bounds"),
                 contents: bytemuck::cast_slice(&upload.grid),

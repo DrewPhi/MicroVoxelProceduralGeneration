@@ -331,7 +331,7 @@ impl<'a> Reader<'a> {
             local_box,
             id: super::next_body_id(),
             mass: (mass * voxel_size().powi(3)) as f32,
-            upload: grids.shared_blocks().map(std::sync::Arc::new),
+            upload: grids.body_upload().map(std::sync::Arc::new),
             grids: std::sync::Arc::new(grids),
             cracks: std::sync::Arc::new(cracks),
             center_local,
