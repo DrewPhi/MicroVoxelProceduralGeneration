@@ -12,6 +12,40 @@ fn stats(mut times: Vec<f64>) -> [f64; 3] {
 }
 
 #[test]
+fn upload_shares_only_byte_identical_native_blocks() {
+    let mut source = Grids::default();
+    for i in 0..8 {
+        let base = IVec3::new(i * 16, 0, 0);
+        source.reserve_block(
+            pickaxe::Pose {
+                position: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+            },
+            0.0625,
+            base,
+            base + IVec3::splat(15),
+        );
+    }
+    source.cells.fill(0x03637781);
+    source.cells[4097] = 0;
+    source.cells[3 * 4096 + 1] = 0x03637782;
+    let packed = source.shared_blocks().unwrap();
+    assert_eq!(packed.cells.len(), 3 * 4096);
+    for x in 0..128 {
+        for y in 0..16 {
+            for z in 0..16 {
+                let p = IVec3::new(x, y, z);
+                let i = x as usize / 16;
+                assert_eq!(
+                    source.grid[i].sample(p, &source.cells),
+                    packed.grid[i].sample(p, &packed.cells)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "large native arch, packing, fall and real terrain contacts"]
 fn giant_arch_mass_properties_and_native_contacts() {
     use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
@@ -81,6 +115,24 @@ fn giant_arch_mass_properties_and_native_contacts() {
     let t = Instant::now();
     let mut b = FallingBody::from_runs(groups.pop().unwrap(), Vec3::ZERO);
     let prepare = t.elapsed().as_secs_f64() * 1000.;
+    let packed = b.upload.as_deref().unwrap_or(&b.grids);
+    assert_eq!(packed.grid.len(), b.grids.grid.len());
+    for (a, z) in b.grids.grid.iter().zip(&packed.grid) {
+        let (lo, [sx, sy, sz, i]) = a.block();
+        let (other, [x, y, z, j]) = z.block();
+        assert_eq!((lo, sx, sy, sz), (other, x, y, z));
+        let n = (sx * sy * sz) as usize;
+        assert_eq!(
+            &b.grids.cells[i as usize..][..n],
+            &packed.cells[j as usize..][..n]
+        );
+    }
+    eprintln!(
+        "Exact GPU brick words {} -> {}. Total upload {} bytes",
+        b.grids.cells.len(),
+        packed.cells.len(),
+        packed.cells.len() * 4 + packed.grid.len() * size_of::<crate::pickaxe_demo::Grid>()
+    );
     // Give the exposed stone room to rotate and return to its excavated native seat.
     let origin = b.center;
     b.center.y += 2.;

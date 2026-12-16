@@ -348,12 +348,35 @@ fn wave_index(x: i64, z: i64) -> Option<usize> {
     (limit.contains(&x) && limit.contains(&z)).then(|| z as usize * WAVE_SIDE + x as usize)
 }
 
+struct LocalFlow {
+    fluid: FluidWorld,
+    activation: BTreeSet<FluidRegion>,
+}
+
+impl Default for LocalFlow {
+    fn default() -> Self {
+        Self {
+            fluid: FluidWorld::new(FluidConfig {
+                max_loaded_cells: FLOW_TILES * TILE.pow(3) as usize,
+                ..FluidConfig::default()
+            }),
+            activation: BTreeSet::new(),
+        }
+    }
+}
+
+#[path="local_flow_save.rs"]
+mod local_flow_save;
+
 struct FlowRequest {
+    state: Box<LocalFlow>,
+    deferred: Vec<Cell>,
     world: World,
     previous: World,
     eye: DVec3,
 }
 struct FlowResult {
+    state: Box<LocalFlow>,
     changed: Vec<(Cell, bool)>,
     awake: bool,
     transfers: usize,
@@ -364,11 +387,14 @@ pub(crate) struct Interactions {
     pub waves: Waves,
     pub motion: crate::voxel_waves::Surface,
     pub voxels: crate::water_voxels::WaterVoxels,
+    pub rubble: crate::mining::session::RubbleBed,
     impact:impact::Detector,
     wet: f64,
     foot_clock: f32,
     left_step: bool,
     observed: Option<World>,
+    local: Option<Box<LocalFlow>>,
+    deferred: Vec<Cell>,
     worker: Option<(SyncSender<FlowRequest>, Receiver<FlowResult>)>,
     busy: bool,
     awake: bool,
@@ -426,6 +452,7 @@ impl Interactions {
             return;
         }
         if let Some(value) = self.worker.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
+            self.local = Some(value.state);
             world.set_fluid_occupancy(value.changed);
             self.busy = false;
             self.awake = value.awake;
@@ -433,7 +460,7 @@ impl Interactions {
         }
         // Crash excavations can be thousands of cells. Both the exact edit
         // diff and neighboring wet/solid queries belong on the fluid worker.
-        if !self.awake && world.shares_terrain_edits(previous) {
+        if !self.awake && self.deferred.is_empty() && world.shares_terrain_edits(previous) {
             return;
         }
         self.clock = (self.clock + dt).min(FLOW_TICK);
@@ -442,9 +469,21 @@ impl Interactions {
         }
         self.clock = 0.;
         let (tx, _) = self.worker.get_or_insert_with(flow_worker);
-        if tx.try_send(FlowRequest { previous: previous.clone(), world: world.clone(), eye }).is_ok() {
-            *previous = world.clone();
-            self.busy = true;
+        let job = FlowRequest {
+            previous: previous.clone(), world: world.clone(), eye,
+            state: self.local.take().unwrap_or_default(),
+            deferred: std::mem::take(&mut self.deferred),
+        };
+        match tx.try_send(job) {
+            Ok(()) => {
+                *previous = world.clone();
+                self.busy = true;
+            }
+            Err(mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job)) => {
+                self.local = Some(job.state);
+                self.deferred = job.deferred;
+                self.worker = None;
+            }
         }
     }
 }
@@ -466,19 +505,18 @@ fn flow_worker() -> (SyncSender<FlowRequest>, Receiver<FlowResult>) {
     let (request, rx) = mpsc::sync_channel::<FlowRequest>(1);
     let (result, complete) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let mut fluid = FluidWorld::new(FluidConfig {
-            max_loaded_cells: FLOW_TILES * TILE.pow(3) as usize,
-            ..FluidConfig::default()
-        });
-        let mut activation = BTreeSet::new();
-        while let Ok(FlowRequest { world, previous, eye }) = rx.recv() {
+        while let Ok(FlowRequest { world, previous, eye, mut state, mut deferred }) = rx.recv() {
+            let LocalFlow { fluid, activation } = &mut *state;
             let loaded: Vec<_> = fluid.loaded_regions().collect();
             for region in loaded {
                 if DVec3::from_array(region.min.center_m()).distance_squared(eye) > 144. {
                     fluid.unload_region(region);
                 }
             }
-            for c in world.changed_terrain_overrides(&previous) {
+            deferred.extend(world.changed_terrain_overrides(&previous));
+            deferred.sort_unstable();
+            deferred.dedup();
+            for c in deferred {
                 if DVec3::from_array(c.center_m()).distance_squared(eye) >= 144. { continue; }
                 let neighbors = NEIGHBORS.map(|d| offset(c, d));
                 let touching = fluid.is_loaded(c)
@@ -537,6 +575,7 @@ fn flow_worker() -> (SyncSender<FlowRequest>, Receiver<FlowResult>) {
                 changed,
                 awake: fluid.diagnostics().awake_cells > 0 || !activation.is_empty(),
                 transfers: step.transfers,
+                state,
             };
             if result.send(answer).is_err() {
                 break;

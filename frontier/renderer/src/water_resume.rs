@@ -11,22 +11,7 @@ const VERSION: &[u8; 8] = b"FVSPL001";
 
 impl WaterVoxels {
     pub(crate) fn start_session(&mut self, world: &World, path: &Path) -> crate::Result<()> {
-        let anchors = water_anchors();
-        let requested = std::env::var("FRONTIER_WATER_ANCHORS").unwrap_or_default();
-        if requested.split(';').count() != anchors.len() {
-            return Err("Expected one to five world-space waterfall anchors".into());
-        }
-        let sources = anchored_sources(world, &anchors);
-        if sources.is_empty() || sources.len() != anchors.len() {
-            return Err("Water save needs distinct physical FRONTIER_WATER_ANCHORS".into());
-        }
-        let mut staged = Self {
-            pinned: sources.len(),
-            sources,
-            world: Some(world.clone()),
-            fixed: true,
-            ..Self::default()
-        };
+        let mut staged = Self::fixed_reaches(world, Self::requested_anchors()?)?;
         if path.try_exists()? {
             check(path.metadata()?.len() < 128 * 1024 * 1024)?;
             staged.resume(&std::fs::read(path)?, world.seed())?;
@@ -35,7 +20,31 @@ impl WaterVoxels {
         Ok(())
     }
 
-    pub(crate) fn save_session(&self, world: &World, path: &Path) -> crate::Result<()> {
+    pub(crate) fn requested_anchors() -> crate::Result<Vec<DVec3>> {
+        let anchors = water_anchors();
+        let requested = std::env::var("FRONTIER_WATER_ANCHORS").unwrap_or_default();
+        if requested.split(';').count() != anchors.len() {
+            return Err("Expected one to five world-space waterfall anchors".into());
+        }
+        Ok(anchors)
+    }
+
+    pub(crate) fn fixed_reaches(world: &World, anchors: Vec<DVec3>) -> crate::Result<Self> {
+        let sources = anchored_sources(world, &anchors);
+        if sources.is_empty() || sources.len() != anchors.len() {
+            return Err("Water save needs distinct physical FRONTIER_WATER_ANCHORS".into());
+        }
+        Ok(Self {
+            pinned: sources.len(),
+            sources,
+            anchors,
+            world: Some(world.clone()),
+            fixed: true,
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn checkpoint(&self, world: &World) -> crate::Result<Vec<u8>> {
         check(
             self.fixed
                 && self.pending.is_none()
@@ -43,7 +52,11 @@ impl WaterVoxels {
                     w.shares_terrain_source_lineage(world) && w.shares_terrain_edits(world)
                 }),
         )?;
-        let bytes = self.encode(world.seed())?;
+        Ok(self.encode(world.seed())?)
+    }
+
+    pub(crate) fn save_session(&self, world: &World, path: &Path) -> crate::Result<()> {
+        let bytes = self.checkpoint(world)?;
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(format!(".{}.tmp", std::process::id()));
         let mut file = std::fs::File::create_new(&tmp)?;
@@ -96,7 +109,7 @@ impl WaterVoxels {
     }
 
     // Decode only into a freshly surveyed, unpublished solver.
-    pub(super) fn resume(&mut self, bytes: &[u8], seed: u64) -> io::Result<()> {
+    pub(crate) fn resume(&mut self, bytes: &[u8], seed: u64) -> io::Result<()> {
         check(bytes.len() >= 16 && bytes.starts_with(VERSION))?;
         let (data, mut digest) = bytes.split_at(bytes.len() - 8);
         check(fingerprint(data) == word(&mut digest)?)?;

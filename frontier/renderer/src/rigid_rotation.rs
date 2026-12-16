@@ -27,6 +27,30 @@ impl Inertia {
         let cube = DMat3::from_diagonal(DVec3::splat(edge * edge / 6.));
         for grid in &grids.grid {
             let (lo, [sx, sy, sz, offset]) = grid.block();
+            // Sum an exactly uniform brick as a rectangular solid. Its
+            // principal moments include each voxel's own cube inertia.
+            // Immersion still uses the same native indices in the same order.
+            let len = (sx*sy*sz) as usize;
+            let words = &grids.cells[offset as usize..][..len];
+            if len >= 64 && words.iter().all(|&w|w==words[0]) {
+                if words[0]==0 {continue;}
+                let dims = DVec3::new(sx as f64,sy as f64,sz as f64);
+                let center = (lo.as_dvec3() + (dims-1.)*0.5)*edge-center_local.as_dvec3();
+                let square = dims*dims*edge*edge;
+                let intrinsic = DMat3::from_diagonal((DVec3::splat(square.element_sum())-square)/12.);
+                let weight = density(Material::ALL[(words[0]>>24) as usize])*len as f64;
+                tensor += (intrinsic + parallel_axis(center))*weight;
+                mass += weight;
+                while samples.len()<n {
+                    let i=(2*samples.len()+1)*count/(2*n);
+                    if i>=occupied+len {break;}
+                    let p=(i-occupied) as u32;
+                    let c=lo+IVec3::new((p%sx) as i32,((p/sx)%sy) as i32,(p/(sx*sy)) as i32);
+                    samples.push((c.as_dvec3()*edge-center_local.as_dvec3()).as_vec3());
+                }
+                occupied+=len;
+                continue;
+            }
             for z in 0..sz {
                 for y in 0..sy {
                     for x in 0..sx {

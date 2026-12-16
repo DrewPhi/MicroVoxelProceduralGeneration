@@ -67,6 +67,34 @@ pub(crate) struct Grids {
 }
 
 impl Grids {
+    /// Bricks retain their original transform, bounds, dimensions and order.
+    /// Identical immutable payloads can share a GPU address, even if the
+    /// bricks have different shapes. Slice equality checks every packed bit.
+    pub(crate) fn shared_blocks(&self) -> Option<Self> {
+        if self.grid.len() < 2 || self.cells.len() < 16384 { return None; }
+        let mut unique = std::collections::HashMap::<&[u32],u32>::new();
+        let mut packed = Self::default();
+        let mut sources=Vec::new();
+        let mut count=0usize;
+        for &original in &self.grid {
+            let mut g = original;
+            let [x,y,z,address] = g.size_offset;
+            let words = &self.cells[address as usize..(address+x*y*z) as usize];
+            g.size_offset[3] = *unique.entry(words).or_insert_with(|| {
+                let offset=count as u32;
+                sources.push(words);
+                count+=words.len();
+                offset
+            });
+            packed.grid.push(g);
+        }
+        // Do not retain a second large copy for a low-redundancy body.
+        if count > self.cells.len()/2 { return None; }
+        packed.cells.reserve_exact(count);
+        for words in sources { packed.cells.extend_from_slice(words); }
+        Some(packed)
+    }
+
     pub(crate) fn push(
         &mut self,
         pose: Pose,

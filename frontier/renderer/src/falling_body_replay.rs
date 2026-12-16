@@ -59,7 +59,7 @@ fn capture(
 ) {
     gpu.update_rolling(world, camera).unwrap();
     let upload = Instant::now();
-    gpu.update_mining(mining, camera, false, Instant::now());
+    gpu.update_mining(mining, camera, 640. / 360., false, Instant::now());
     gpu.queue.submit([]);
     gpu.device.poll(wgpu::Maintain::Wait);
     if name == "release" {
@@ -115,7 +115,7 @@ fn verify_release(
     close.far = 64.;
     let sample = |gpu: &mut Gpu, world: &World, parts: Option<&Mining>, name: &str| {
         gpu.update_rolling(world, close).unwrap();
-        gpu.update_mining(parts, close, false, Instant::now());
+        gpu.update_mining(parts, close, 1., false, Instant::now());
         let path = dir.join(format!("near-{name}.png"));
         gpu.capture_frame(world, &close, &path, 96, 96, true)
             .unwrap();
@@ -420,11 +420,18 @@ fn native_tree_last_hand_strike_falls_and_rests() {
 #[ignore = "requires a native mature tree and the full in-game body solver"]
 fn detached_alder_dropped_from_a_ledge_fractures_on_real_terrain() {
     let seed = 6401777571733596131;
-    let terrain = FbmTerrain::new(seed, FbmParams {
-        recipe: FbmRecipe::Eroded,
-        ..Default::default()
-    }).unwrap().with_native_detail();
-    let standing = World::from_fbm_terrain(terrain.clone()).with_vegetation().with_module_flora(true);
+    let terrain = FbmTerrain::new(
+        seed,
+        FbmParams {
+            recipe: FbmRecipe::Eroded,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_native_detail();
+    let standing = World::from_fbm_terrain(terrain.clone())
+        .with_vegetation()
+        .with_module_flora(true);
     let (mut world, _, last, camera) = find_seeded_stance(&standing, &terrain).unwrap();
     world.set(last, Material::Air);
     let pieces = world.detach_unsupported_voxels(&[last]);
@@ -434,14 +441,19 @@ fn detached_alder_dropped_from_a_ledge_fractures_on_real_terrain() {
     // Test the hard-impact case of the same native tree falling from an
     // undercut cliff. Gravity supplies all impact speed after release.
     mining.detached[0].center.y += 9.;
-    let wood = |m: &Mining| m.detached.iter().flat_map(|b| b.grids.cells.iter())
-        .filter(|&&v| v >> 24 == Material::Wood as u32).count();
+    let wood = |m: &Mining| {
+        m.detached
+            .iter()
+            .flat_map(|b| b.grids.cells.iter())
+            .filter(|&&v| v >> 24 == Material::Wood as u32)
+            .count()
+    };
     let start = wood(&mining);
     let mut times = Vec::new();
     for _ in 0..1400 {
         let frame = Instant::now();
         mining.advance(&mut world, camera, false, STEP);
-        times.push(frame.elapsed().as_secs_f64()*1000.);
+        times.push(frame.elapsed().as_secs_f64() * 1000.);
         if mining.detached.len() >= 2 {
             break;
         }
@@ -452,5 +464,163 @@ fn detached_alder_dropped_from_a_ledge_fractures_on_real_terrain() {
     eprintln!("alder: {} kg of original wood and foliage in {} fragments; {} fixed substeps, CPU p95 {:.3} ms",
         mining.detached.iter().map(|b| b.mass).sum::<f32>(), mining.detached.len(),
         times.len(), times[times.len()*95/100]);
-    assert!(mining.detached.len() > 1, "unassisted collision should release native fragments");
+    assert!(
+        mining.detached.len() > 1,
+        "unassisted collision should release native fragments"
+    );
+}
+
+/// Stress the production packer, inertia, rigid integrator and GPU draw
+/// independently of world extraction. This starts after detachment. No large
+/// edit map is synthesized and no fracture worker consumes impact events.
+#[test]
+#[ignore = "up to 1.7 GB of CPU words, optional Vulkan 720p replay"]
+fn native_stone_slabs_after_release() {
+    let terrain = FbmTerrain::new(
+        19,
+        FbmParams {
+            recipe: FbmRecipe::Eroded,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_native_detail();
+    let world = World::from_fbm_terrain(terrain)
+        .with_vegetation()
+        .with_module_flora(true);
+    let dir = std::env::var_os("FRONTIER_SLAB_CAPTURE_DIR").map(std::path::PathBuf::from);
+    let root = Cell {
+        x: 30000,
+        y: world.column(30000, -4000).ground_height_cells() + 1600,
+        z: -4000,
+    };
+    for dims in [[80i64, 80, 80], [400, 400, 400], [1600, 800, 320]] {
+        let start = Instant::now();
+        let [sx, sy, sz] = dims;
+        let count = (sx * sy * sz) as usize;
+        let runs: Vec<_> = (0..sx)
+            .flat_map(|x| {
+                (0..sz).map(move |z| {
+                    (
+                        Cell {
+                            x: root.x + x,
+                            y: root.y,
+                            z: root.z + z,
+                        },
+                        root.y + sy - 1,
+                        Material::Stone,
+                    )
+                })
+            })
+            .collect();
+        let voxels = runs.iter().flat_map(|&(p, top, material)| {
+            (p.y..=top).map(move |y| PlantVoxel {
+                cell: Cell { y, ..p },
+                material,
+                color: material.color(),
+            })
+        });
+        let mut body = FallingBody::pack(
+            root,
+            None,
+            count,
+            voxels,
+            Some(&runs),
+            Vec3::ZERO,
+            world.seed(),
+            None,
+        );
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        let packed = body
+            .upload
+            .as_ref()
+            .expect("a solid slab should share its brick words");
+        assert_eq!(packed.cells.len(), 4096);
+        assert_eq!(packed.grid.len() * 4096, count);
+        let bytes =
+            packed.cells.len() * 4 + packed.grid.len() * size_of::<crate::pickaxe_demo::Grid>();
+        let mass = count as f64 * 2650. * voxel_size().powi(3);
+        assert!((f64::from(body.mass) / mass - 1.).abs() < 1e-6);
+        let expected = DVec3::from_array(root.center_m())
+            + DVec3::new((sx - 1) as f64, (sy - 1) as f64, (sz - 1) as f64) * (0.5 * voxel_size());
+        assert!(body.center.distance(expected) < 1e-5);
+        let initial = body.center;
+        body.angular = Vec3::new(0.11, -0.19, 0.14);
+        let mut steps = Vec::new();
+        for _ in 0..120 {
+            let now = Instant::now();
+            body.advance(&world, 1. / 120.);
+            steps.push(now.elapsed().as_secs_f64() * 1000.);
+        }
+        assert!((initial.y - body.center.y - 4.9).abs() < 0.15);
+        assert!(body.rotation.is_normalized());
+        steps.sort_by(f64::total_cmp);
+        eprintln!("{dims:?} cells={count} kg={mass} pack_ms={ms:.2} cpu_words={} upload_bytes={bytes} fixed_step_p50_p95_ms={:.4}/{:.4}",body.grids.cells.len(),steps[60],steps[114]);
+        if sx < 1600 {
+            continue;
+        }
+        let Some(dir) = dir.as_ref() else {
+            continue;
+        };
+        std::fs::create_dir_all(dir).unwrap();
+        let mut camera = Camera::fixture();
+        camera.set_explicit_pose(
+            Some((initial + DVec3::new(-71., 31., -123.)).to_array()),
+            Some((initial - DVec3::Y * 13.).to_array()),
+        );
+        camera.fov_y = 60.;
+        camera.far = 6000.;
+        let mut gpu = capture_gpu(&world, camera);
+        let mut mining = Mining::default();
+        mining.detached.push(body);
+        gpu.update_rolling(&world, camera).unwrap();
+        let [w, h] = [1280, 720];
+        let color = gpu.texture(w, h, false).create_view(&Default::default());
+        let depth = gpu.texture(w, h, true).create_view(&Default::default());
+        let mut frames = Vec::new();
+        for i in 0..66 {
+            let now = Instant::now();
+            mining.detached[0].advance(&world, 1. / 60.);
+            gpu.update_mining(
+                Some(&mining),
+                camera,
+                w as f32 / h as f32,
+                false,
+                Instant::now(),
+            );
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            gpu.draw(
+                &mut encoder,
+                &color,
+                None,
+                &depth,
+                &camera,
+                w,
+                h,
+                None,
+                None,
+            );
+            gpu.queue.submit([encoder.finish()]);
+            gpu.device.poll(wgpu::Maintain::Wait);
+            if i >= 6 {
+                frames.push(now.elapsed().as_secs_f64() * 1000.);
+            }
+            if i == 5 || i == 65 {
+                gpu.capture_frame(
+                    &world,
+                    &camera,
+                    &dir.join(format!("slab-{i}.png")),
+                    w,
+                    h,
+                    false,
+                )
+                .unwrap();
+            }
+        }
+        frames.sort_by(f64::total_cmp);
+        eprintln!(
+            "720p native 6km 60 synchronized frames, median/p95/max ms {:.3}/{:.3}/{:.3}",
+            frames[30], frames[57], frames[59]
+        );
+    }
 }

@@ -84,7 +84,7 @@ pub(super) struct Spillway {
     origin: [i64; 2],
     size: [usize; 2],
     cols: Vec<Column>,
-    neighbors: Vec<[usize; 4]>,
+    neighbors: Vec<u8>,
     faces: Vec<[Face; 2]>,
     depth: Vec<u16>,
     available: Vec<u16>,
@@ -190,7 +190,7 @@ impl Spillway {
                 };
             }
         }
-        let mut neighbors = vec![[OUTSIDE; 4]; count];
+        let mut neighbors = vec![0u8; count];
         let mut inlets = Vec::new();
         for (i, c) in cols.iter().enumerate().filter(|(_, c)| c.room != 0) {
             let coord = [(i % size[0]) as i64, (i / size[0]) as i64];
@@ -213,7 +213,7 @@ impl Spillway {
                         from_pool: false,
                     });
                 } else if other.room != 0 || (other.reservoir && !other.upstream) {
-                    neighbors[i][dir] = j;
+                    neighbors[i] |= 1 << dir;
                     if other.reservoir && other.head > c.bottom && !other.upstream {
                         let sill = c.bottom.max(other.bottom);
                         // Where water and bed are connected, the pool can
@@ -319,6 +319,19 @@ impl Spillway {
         }
     }
 
+    // A neighbor always lies exactly one row or column away. Store the
+    // connectivity mask only, including holes inside this rectangular bed.
+    #[inline(always)]
+    fn neighbor(&self, i:usize, dir:usize) -> usize {
+        if self.neighbors[i] & (1 << dir) == 0 { return OUTSIDE; }
+        match dir {
+            0 => i + 1,
+            1 => i - 1,
+            2 => i + self.size[0],
+            _ => i - self.size[0],
+        }
+    }
+
     pub fn index(&self, cell: Cell) -> Option<usize> {
         let x = cell.x - self.origin[0];
         let z = cell.z - self.origin[1];
@@ -326,6 +339,12 @@ impl Spillway {
             return None;
         }
         Some(x as usize + z as usize * self.size[0])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn upstream_faces(&self) -> Vec<(Cell,i64,[i64;2])> {
+        self.inlets.iter().filter(|f|!f.from_pool).map(|f|
+            (self.cell(f.index,self.cols[f.index].bottom),i64::from(f.head),DIRS[f.dir])).collect()
     }
 
     fn change(&mut self, index: usize, amount: i16) {
@@ -391,11 +410,35 @@ impl Spillway {
         self.outflow = old.outflow;
         self.released = old.released;
         self.received = old.received;
-        self.landings = old.landings;
         if self.cols == old.cols {
             self.faces = old.faces;
             self.inlets = old.inlets;
+        } else {
+            // A dam invalidates the touching faces, not momentum throughout
+            // the entire river. Preserve both speed and fractional transport
+            // when the two end columns and their connectivity still agree.
+            for i in 0..self.cols.len() {
+                if self.cols[i] != old.cols[i] { continue; }
+                for axis in 0..2 {
+                    let dir=2*axis;
+                    let j=if axis==0 { i+1 } else { i+self.size[0] };
+                    if j<self.cols.len() && self.cols[j]==old.cols[j]
+                        && self.neighbor(i,dir)==old.neighbor(i,dir)
+                        && self.neighbor(j,dir+1)==old.neighbor(j,dir+1)
+                    {
+                        self.faces[i][axis]=old.faces[i][axis];
+                    }
+                }
+            }
+            let credits:BTreeMap<_,_>=old.inlets.iter().map(|f|
+                ((f.index,f.dir,f.head,f.sill,f.from_pool),f.credit)).collect();
+            for f in &mut self.inlets {
+                if let Some(&credit)=credits.get(&(f.index,f.dir,f.head,f.sill,f.from_pool)){
+                    f.credit=credit;
+                }
+            }
         }
+        self.landings = old.landings;
         self.depth.fill(0);
         self.active.clear();
         self.film = 0;
@@ -507,7 +550,7 @@ impl Spillway {
         for n in 0..self.active.len() {
             let i = self.active[n];
             for dir in 0..4 {
-                let j = self.neighbors[i][dir];
+                let j = self.neighbor(i,dir);
                 if j == OUTSIDE || (dir & 1 != 0 && self.depth[j] != 0) {
                     continue;
                 }
@@ -731,7 +774,7 @@ impl Spillway {
                 });
             }
             for (dir, face) in [(0, 1), (1, 4), (2, 3), (3, 6)] {
-                let j = self.neighbors[i][dir];
+                let j = self.neighbor(i,dir);
                 let visible_bottom = if j == OUTSIDE {
                     column.bottom
                 } else {
@@ -764,7 +807,7 @@ impl Spillway {
         self.active
             .iter()
             .filter_map(|&i| {
-                let neighbors = self.neighbors[i];
+                let neighbors = [0,1,2,3].map(|d|self.neighbor(i,d));
                 if neighbors.contains(&OUTSIDE) {
                     return None;
                 }
@@ -800,7 +843,7 @@ impl Spillway {
         }
         let mut outlet = Vec::new();
         for &i in self.active.iter().filter(|&&i| in_channel(i)) {
-            for j in self.neighbors[i].into_iter().filter(|&j| j != OUTSIDE) {
+            for j in (0..4).map(|d|self.neighbor(i,d)).filter(|&j| j != OUTSIDE) {
                 let c = self.cols[j];
                 if c.reservoir && !c.upstream {
                     outlet.push(c.head.abs_diff(surface(i)));

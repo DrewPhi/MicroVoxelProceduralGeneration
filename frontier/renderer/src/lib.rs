@@ -903,7 +903,7 @@ impl Gpu {
         }
     }
 
-    fn update_mining(&mut self, mining: Option<&mining::Mining>, camera: Camera, active: bool, now: Instant) {
+    fn update_mining(&mut self, mining: Option<&mining::Mining>, camera: Camera, aspect: f32, active: bool, now: Instant) {
         let Some(mining) = mining.filter(|mining| mining.has_models(active)) else {
             // The compositor restores the cached standing-only depth after
             // the last detached caster disappears from the scene.
@@ -915,7 +915,7 @@ impl Gpu {
             self.mining_display = Some(mining_gpu::Display::new(&self.device, self.scene_format, self.sample_count, receiver));
         }
         let receiver = self.rolling.as_ref().map(|rolling| &rolling.woodland_shadow().receiver);
-        self.mining_display.as_mut().unwrap().update(&self.device, &self.queue, mining, camera, active, now, receiver);
+        self.mining_display.as_mut().unwrap().update(&self.device, &self.queue, mining, camera, aspect, active, now, receiver);
     }
 
     fn draw(
@@ -3331,7 +3331,8 @@ impl Viewer {
             }
             let native = self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref())
                 .is_some_and(|rolling| rolling.lattice.is_some());
-            water.voxels.advance_with_columns(&self.world, self.camera.position, dt, &water.motion, native);
+            let bed = water.rubble.update(&self.world, self.mining.as_ref(), &water.voxels);
+            water.voxels.advance_with_columns(bed, self.camera.position, dt, &water.motion, native);
             water.voxels.apply_landings(&self.world, &mut water.motion, self.camera.position, dt);
         }
         let terrain_started = Instant::now();
@@ -3365,7 +3366,7 @@ impl Viewer {
                 gpu.update_airborne_water(&[], display_camera);
             }
 
-            gpu.update_mining(self.mining.as_ref(), display_camera, mining_active, now);
+            gpu.update_mining(self.mining.as_ref(), display_camera, self.width as f32 / self.height as f32, mining_active, now);
             gpu.weather_fraction = weather_fraction;
             gpu.weather_frame = weather_frame;
             if let (Some(model), Some(weather)) = (&mut gpu.airframe, &self.world_weather) {
@@ -5147,7 +5148,7 @@ pub fn run() -> Result<()> {
         gpu.settle_naadf(&world, camera)?;
         if red_pickaxe && aircraft.is_none() {
             let mining = mining::Mining::new(true);
-            gpu.update_mining(Some(&mining), display, true, Instant::now());
+            gpu.update_mining(Some(&mining), display, width as f32 / height as f32, true, Instant::now());
         }
         gpu.capture(&world, &display, &path, width, height)?;
         let metadata_path = path.with_extension("capture.json");
@@ -5399,10 +5400,24 @@ pub fn run() -> Result<()> {
         pending_edit: None,
     };
     let water_path = std::env::var_os("FRONTIER_WATER_SAVE").map(std::path::PathBuf::from);
+    let play_path = std::env::var_os("FRONTIER_WORLD_SAVE").map(std::path::PathBuf::from);
+    if let Some(path) = &play_path {
+        if water_path.is_some() || viewer.live_water.is_some() || viewer.play_water.is_none() || (viewer.mining.is_none() && !viewer.fixed_replay) {
+            return Err("FRONTIER_WORLD_SAVE needs native play without separate water saves or the discrete driver".into());
+        }
+        let (world, mining, water) = mining::session::start(path, &viewer.world, red_pickaxe)?;
+        viewer.world = world;
+        viewer.mining = Some(mining);
+        viewer.play_water = Some(water);
+    }
     if let (Some(path), Some(water)) = (&water_path, &mut viewer.play_water) {
         water.voxels.start_session(&viewer.world, path)?;
     }
     EventLoop::new()?.run_app(&mut viewer)?;
+    if let Some(path) = play_path.filter(|_| viewer.error.is_none()) {
+        mining::session::save(&path, &mut viewer.world, viewer.mining.as_mut().ok_or("No mining session")?,
+            viewer.play_water.as_mut().ok_or("No water session")?)?;
+    }
     if let (Some(path), Some(water)) = (&water_path, &viewer.play_water) {
         if viewer.error.is_none() { water.voxels.save_session(&viewer.world, path)?; }
     }
@@ -5803,7 +5818,7 @@ pub fn run() -> Result<()> {
         ));
         if let Some(mining) = &viewer.mining {
             json.pop();
-            json.push_str(&format!(",\"mining\":{{\"impacts\":{},\"detached_voxels\":{}}}}}", mining.impacts, mining.mined));
+            json.push_str(&format!(",\"mining\":{}}}", mining.report()));
         }
         if viewer.visual_settings.native_lattice {
             let heads: Vec<_> = viewer.visual_settings.torches.iter().flatten()

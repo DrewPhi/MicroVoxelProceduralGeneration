@@ -167,6 +167,15 @@ impl ChangeJournal {
     }
 }
 
+/// Lightweight cursor for consumers that can conservatively refresh on a
+/// journal miss. Keeping this cursor does not force copy-on-write on edits.
+#[derive(Clone, Debug)]
+pub struct EditCursor {
+    journal: std::sync::Weak<Mutex<ChangeJournal>>,
+    masks: std::sync::Weak<tree_felling::TreeMasks>,
+    token: u64,
+}
+
 /// Clones share an immutable edit map; the next mutation uses copy-on-write.
 /// Revision changes only for effective material changes and is unique among
 /// divergent clones of this source lineage. Independently constructed worlds
@@ -493,6 +502,24 @@ impl World {
         self.override_differences(other, true)
     }
 
+    pub fn edit_cursor(&self) -> EditCursor {
+        EditCursor {
+            journal: Arc::downgrade(&self.changes),
+            masks: Arc::downgrade(&self.tree_masks),
+            token: self.change_token,
+        }
+    }
+
+    /// May include reverted and fluid changes. None requires a full refresh.
+    pub fn edit_candidates(&self, cursor: &EditCursor) -> Option<Vec<Cell>> {
+        if !cursor.journal.ptr_eq(&Arc::downgrade(&self.changes))
+            || !cursor.masks.ptr_eq(&Arc::downgrade(&self.tree_masks))
+        {
+            return None;
+        }
+        self.changes.lock().unwrap().candidates(self.change_token, cursor.token)
+    }
+
     pub fn changed_terrain_overrides(&self, other: &Self) -> Vec<Cell> {
         if self.shares_terrain_edits(other) {
             return Vec::new();
@@ -537,6 +564,11 @@ impl World {
     /// Terrain edits only, for an atomic terrain/fluid save transaction.
     pub fn terrain_edits(&self) -> impl ExactSizeIterator<Item = (Cell, Material)> + '_ {
         self.edits.iter().map(|(&c, &m)| (c, m))
+    }
+
+    /// Stored wet and dry overrides, including drained generated water.
+    pub fn fluid_edits(&self) -> impl ExactSizeIterator<Item = (Cell, bool)> + '_ {
+        self.fluid.iter().map(|(&c, &wet)| (c, wet))
     }
 
     /// Globally sorted, nonempty leaves of at most 512 consecutive overrides.

@@ -169,6 +169,7 @@ impl Display {
         queue: &wgpu::Queue,
         mining: &Mining,
         camera: Camera,
+        aspect: f32,
         active: bool,
         now: Instant,
         receiver: Option<&AircraftShadow>,
@@ -187,15 +188,16 @@ impl Display {
             if self.bodies.get(index).is_some_and(|gpu| gpu.id == body.id) {
                 continue;
             }
+            let upload = body.upload.as_deref().unwrap_or(&body.grids);
             let cells = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Detached body native voxel blocks"),
-                contents: bytemuck::cast_slice(&body.grids.cells),
+                contents: bytemuck::cast_slice(&upload.cells),
                 usage: wgpu::BufferUsages::STORAGE,
             });
             let count = body.grids.grid.len();
             let grid = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Immutable detached body native block bounds"),
-                contents: bytemuck::cast_slice(&body.grids.grid),
+                contents: bytemuck::cast_slice(&upload.grid),
                 usage: wgpu::BufferUsages::STORAGE,
             });
             let pose = device.create_buffer(&wgpu::BufferDescriptor {
@@ -255,7 +257,7 @@ impl Display {
         }
         self.grids.grid.clear();
         self.grids.cells.clear();
-        mining.append_grids(camera, active, now, &mut self.grids);
+        mining.append_grids(camera, aspect, active, now, &mut self.grids);
         let mut resize = false;
         for (buffer, needed) in [
             (&mut self.grid, self.grids.grid.len() * size_of::<Grid>()),

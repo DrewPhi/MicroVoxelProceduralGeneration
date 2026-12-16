@@ -83,6 +83,7 @@ pub(crate) struct WaterVoxels {
     survey: Option<DVec3>,
     pinned: usize,
     fixed: bool,
+    anchors: Vec<DVec3>,
     ticks: u64,
     pending: Option<Receiver<(DVec3, u64, Vec<Source>)>>,
     world: Option<World>,
@@ -105,6 +106,15 @@ pub(crate) struct WaterVoxels {
 }
 
 impl WaterVoxels {
+    #[cfg(test)]
+    pub(crate) fn upstream_faces(&self) -> Vec<(Cell,i64,[i64;2])> {
+        self.sources[0].spillway.as_ref().unwrap().upstream_faces()
+    }
+
+    pub(crate) fn has_column(&self, x:i64, z:i64) -> bool {
+        self.sources.iter().any(|s| s.spillway.as_ref().is_some_and(|r| r.index(Cell{x,y:0,z}).is_some()))
+    }
+
     pub(crate) fn cells(&self) -> &[Cell] {
         &self.render_cells
     }
@@ -264,7 +274,7 @@ impl WaterVoxels {
                     // touching a single bed. Reconcile a changed reach before
                     // advancing its next tick or accepting a checkpoint.
                     let changed = world.changed_terrain_overrides(old);
-                    for (source, anchor) in self.sources.iter_mut().zip(water_anchors()) {
+                    for (source, anchor) in self.sources.iter_mut().zip(self.anchors.iter().copied()) {
                         let old = source.spillway.as_ref().unwrap();
                         if !changed.iter().any(|&c| old.index(c).is_some()) {
                             continue;

@@ -15,6 +15,11 @@ use std::{
     time::Instant,
 };
 
+#[path = "mining_debris.rs"]
+mod debris;
+#[path = "mining_session.rs"]
+pub(crate) mod session;
+
 const CHARGE_SECONDS: f32 = 0.70;
 const PICK_REACH: f64 = 2.5;
 const HAND_REACH: f64 = 1.85;
@@ -211,6 +216,7 @@ struct Stroke {
     follow: Option<f32>,
     // A stroke revisits the same small set of cells across fixed ticks.
     solid: HashMap<IVec3, bool>,
+    cursor: Option<frontier_world::EditCursor>,
     revision: u64,
 }
 
@@ -248,6 +254,7 @@ impl Stroke {
             elapsed: 0.,
             follow: None,
             solid: HashMap::new(),
+            cursor: None,
             revision,
         }
     }
@@ -271,8 +278,22 @@ impl Stroke {
     }
 
     fn collide(&mut self, tool: &Pick, world: &World, dt: f32) -> Option<Contact> {
-        if self.revision != world.revision() {
-            self.solid.clear();
+        if self.cursor.is_none() || self.revision != world.revision() {
+            if let Some(changed) = self.cursor.as_ref().and_then(|c| world.edit_candidates(c)) {
+                for p in changed {
+                    let anchor = self.anchor;
+                    if let (Ok(x), Ok(y), Ok(z)) = (
+                        i32::try_from(p.x.wrapping_sub(anchor.x)),
+                        i32::try_from(p.y.wrapping_sub(anchor.y)),
+                        i32::try_from(p.z.wrapping_sub(anchor.z)),
+                    ) {
+                        self.solid.remove(&IVec3::new(x,y,z));
+                    }
+                }
+            } else {
+                self.solid.clear();
+            }
+            self.cursor = Some(world.edit_cursor());
             self.revision = world.revision();
         }
         let edge = voxel_size() as f32;
@@ -472,7 +493,7 @@ pub struct Mining {
     body_fractures: crate::falling_body::fracture::Fractures,
     fracture_clearance: destruction::Clearance,
     fracture_cells: destruction::CollisionCells,
-    fracture_revision: Option<u64>,
+    debris: debris::Debris,
     broken_faces: HashMap<[Cell; 2], [Material; 2]>,
     physics_time: f32,
     pub mined: usize,
@@ -513,6 +534,23 @@ impl Mining {
         self.contacts.advance(&mut self.detached, world, 0.);
         self.aim_signature = None;
         Ok(())
+    }
+
+    pub(crate) fn report(&self) -> String {
+        let sleeping = self.detached.iter().filter(|b| b.sleeping()).count();
+        let mut cpu_words = 0;
+        let mut gpu_words = 0;
+        for b in &self.detached {
+            cpu_words += b.grids.cells.len();
+            gpu_words += b.upload.as_deref().unwrap_or(&b.grids).cells.len();
+        }
+        format!(concat!(
+            "{{\"impacts\":{},\"detached_voxels\":{},\"loose_pieces\":{},",
+            "\"active_loose_pieces\":{},\"terrain_cracks\":{},",
+            "\"rigid_bodies\":{},\"sleeping_bodies\":{},",
+            "\"body_words\":{},\"body_upload_words\":{}}}"
+        ), self.impacts, self.mined, self.fractures.len(), self.debris.active.len(),
+            self.broken_faces.len(), self.detached.len(), sleeping, cpu_words, gpu_words)
     }
 
     pub(crate) fn has_detached(&self) -> bool {
@@ -728,15 +766,7 @@ impl Mining {
             .collect();
         self.mined += removed.len();
         world.set_batch(removed.iter().map(|&c| (c, Material::Air)));
-        for piece in &mut self.fractures {
-            let radius = f64::from(piece.body.shape.size.length() + edge * 2.);
-            if removed
-                .iter()
-                .any(|&c| center(c).distance_squared(piece.body.pose.center) < radius * radius)
-            {
-                piece.quiet = 0.;
-            }
-        }
+        self.debris.wake_near(&mut self.fractures, &removed);
         // Only six adjacent face keys can reference a removed voxel.
         for &c in &removed {
             for direction in [IVec3::X, IVec3::Y, IVec3::Z] {
@@ -939,38 +969,15 @@ impl Mining {
             self.support.request(world, cuts, Vec3::ZERO);
             self.aim_signature = None;
         }
-        if !self.fractures.is_empty() && self.fracture_revision != Some(world.revision()) {
-            self.fracture_cells.invalidate();
-            self.fracture_revision = Some(world.revision());
-            for chip in &mut self.fractures {
-                if chip
-                    .support_cell
-                    .is_some_and(|c| !world.blocking_material(c).is_blocking())
-                {
-                    chip.quiet = 0.;
-                    chip.support_cell = None;
-                }
-            }
-        }
-        for body in &mut self.fractures {
-            body.previous = body.body.pose;
-            let count = (dt * 120.).ceil().max(1.) as u32;
-            for _ in 0..count {
-                body.tick(
-                    world,
-                    dt / count as f32,
-                    &mut self.fracture_clearance,
-                    &mut self.fracture_cells,
-                );
-            }
-        }
+        self.debris.advance(&mut self.fractures, world, dt, &mut self.fracture_clearance, &mut self.fracture_cells);
         if active {
             self.aim_at(world, camera);
         }
     }
 
     pub(crate) fn water_impacts(&self, dt: f32) -> impl Iterator<Item = crate::play_water::WaterSweep<'_>> {
-        self.contacts.water_impacts(&self.detached).chain(self.fractures.iter().filter_map(move |chip| {
+        self.contacts.water_impacts(&self.detached).chain(self.debris.stepped.iter().filter_map(move |&i| {
+            let chip = &self.fractures[i];
             let after = chip.body.pose;
             let before = chip.previous;
             (before.center != after.center || before.orientation != after.orientation).then_some(
@@ -1038,6 +1045,7 @@ impl Mining {
     pub fn append_grids(
         &self,
         camera: Camera,
+        aspect: f32,
         active: bool,
         now: Instant,
         grids: &mut crate::pickaxe_demo::Grids,
@@ -1070,12 +1078,13 @@ impl Mining {
             };
             grids.push(pose, EDGE, pick.lattice.voxels.iter().flatten().copied());
         }
+        let view = debris::Frustum::new(camera, aspect);
         for chunk in &self.fractures {
             let relative = chunk.body.pose.center - camera.position;
             let orientation = chunk.body.pose.orientation;
             let size = chunk.body.shape.size.length();
             if relative.length_squared() > f64::from((camera.far + size).powi(2))
-                || relative.dot(camera.direction().as_dvec3()) < -f64::from(size)
+                || !view.intersects(relative, size)
             {
                 continue;
             }
@@ -1164,6 +1173,16 @@ mod tests {
     #[test]
     #[ignore = "native mountain mining and loose-body frame timing"]
     fn repeated_swings_on_uncut_mountain_measure_frame_and_support_work() {
+        measure_mining(96);
+    }
+
+    #[test]
+    #[ignore = "432000 frames of mining in one continuous world"]
+    fn two_hours_of_mountain_mining() {
+        measure_mining(9000);
+    }
+
+    fn measure_mining(swings: i64) {
         use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
         let terrain = FbmTerrain::new(19, FbmParams {
             recipe: FbmRecipe::Eroded, ..Default::default()
@@ -1181,9 +1200,16 @@ mod tests {
         let mut max_awake = 0;
         let eye_offset = DVec3::new(-0.22, 1.15, -0.72);
         let look = -eye_offset.normalize();
-        for swing in 0..96 {
-            let x = root.x + 2 * (swing % 8);
-            let z = root.z + 2 * ((swing / 8) % 4);
+        let (width, depth) = if swings == 96 { (8, 4) } else { (90, 100) };
+        let start_time = Instant::now();
+        for swing in 0..swings {
+            // The tool itself wears out. Replace it without resetting the site.
+            if swing > 0 && swing % 96 == 0 { mining.pick = Some(Pick::reinforced()); }
+            if swing % 300 == 0 && swings > 96 {
+                eprintln!("swing {swing}, elapsed {:?}, {} pieces, {} awake, {} edits, {} bodies, {:?}", start_time.elapsed(), mining.fractures.len(), mining.debris.active.len(), world.terrain_edits().len(), mining.detached.len(), std::fs::read_to_string("/proc/self/status").unwrap_or_default().lines().find(|l| l.starts_with("VmHWM")));
+            }
+            let x = root.x + 2 * (swing % width);
+            let z = root.z + 2 * ((swing / width) % depth);
             let target = Cell { x, z, y: world.column(x,z).ground_height_cells() - 1 };
             let camera = Camera {
                 position: center(target) + eye_offset,
@@ -1200,17 +1226,25 @@ mod tests {
                 let ms = start.elapsed().as_secs_f64() * 1000.;
                 frames.push(ms);
                 if mining.mined != mined { striking.push(ms); }
-                max_awake = max_awake.max(mining.fractures.iter().filter(|p|p.quiet < 0.4).count());
+                max_awake = max_awake.max(mining.debris.active.len());
             }
         }
         mining.finish_pending(&mut world).unwrap();
         assert!(mining.mined > 100 && striking.len() > 15);
-        assert!(mining.detached.is_empty());
+        if swings == 96 { assert!(mining.detached.is_empty()); } else {
+            assert!(striking.len() > 3000, "insufficient sustained excavation");
+            let mut water = crate::play_water::Interactions::default();
+            let save = session::encode(&world, &mining, &mut water).unwrap();
+            let (reloaded, restored, mut water) = session::load(world.clone(), true, vec![], Some(&save)).unwrap();
+            assert_eq!(session::encode(&reloaded, &restored, &mut water).unwrap(), save);
+            eprintln!("{} bytes including {} persistent cracks", save.len(), mining.broken_faces.len());
+        }
+        eprintln!("{} frames in {:?}, {} awake, {} edits, {:?}", frames.len(), start_time.elapsed(), mining.debris.active.len(), world.terrain_edits().len(), std::fs::read_to_string("/proc/self/status").unwrap_or_default().lines().find(|l| l.starts_with("VmHWM")));
         let quantiles = |samples: &mut Vec<f64>| {
             samples.sort_by(f64::total_cmp);
-            [samples[samples.len()/2], samples[(samples.len()-1)*95/100], *samples.last().unwrap()]
+            [samples[samples.len()/2], samples[(samples.len()-1)*95/100], samples[(samples.len()-1)*99/100], *samples.last().unwrap()]
         };
-        eprintln!("96 swings into untouched stone at {:?}: {} voxels, {} strikes changed cells, {} loose pieces ({} peak awake), {} structural bodies; frame median/p95/max ms {:?}, excavating frames {:?}, worker support/preparation total ms {:?}",
+        eprintln!("{swings} swings into untouched stone at {:?}: {} voxels, {} strikes changed cells, {} loose pieces ({} peak awake), {} structural bodies; frame median/p95/p99/max ms {:?}, excavating frames {:?}, worker support/preparation total ms {:?}",
             root.center_m(), mining.mined, striking.len(), mining.fractures.len(), max_awake,
             mining.detached.len(), quantiles(&mut frames), quantiles(&mut striking), mining.support.times_ms);
     }

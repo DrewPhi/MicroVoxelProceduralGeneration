@@ -14,7 +14,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/frontier")
+    parser.add_argument("--world", action="store_true", help="exercise the combined native play save")
+    parser.add_argument("--fixture", type=Path, help="native play checkpoint at the start of the replay")
     args = parser.parse_args()
+    if args.fixture and not args.world:
+        parser.error("--fixture needs --world")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     flags = common("falls", 720)
@@ -30,7 +34,9 @@ def main():
         print(name, flush=True)
         path = out / f"{slot}.bin"
         report = out / f"{name}.json"
-        env["FRONTIER_WATER_SAVE"] = str(path)
+        if args.fixture and name != "resume":
+            path.write_bytes(args.fixture.read_bytes())
+        env["FRONTIER_WORLD_SAVE" if args.world else "FRONTIER_WATER_SAVE"] = str(path)
         cmd = [args.binary.resolve(), *flags, "--frames", str(count), "--report", report,
                "--capture-on-exit", out / f"{name}.png"]
         with (out / f"{name}.log").open("w") as log:
@@ -44,7 +50,12 @@ def main():
         require(incoming == held + spill["exported"] + air["airborne_voxels"], "water imbalance")
         require(air["airborne_voxels"] > 0, "no in-flight water to exercise")
         buf = path.read_bytes()
-        magic, seed, _, _, tick, sent, returned, sources = struct.unpack_from("<8s7Q", buf)
+        offset = 0
+        if args.world:
+            require(buf.startswith(b"FVPLAY01"), "wrong play checkpoint header")
+            offset = buf.rfind(b"FVSPL001")
+            require(offset > 0, "missing hydraulic state")
+        magic, seed, _, _, tick, sent, returned, sources = struct.unpack_from("<8s7Q", buf, offset)
         require(magic == b"FVSPL001" and seed == 19 and sources == 1, "wrong save header")
         require(sent - returned == air["airborne_voxels"], "airborne save count mismatch")
         if name == "launch":
