@@ -7,6 +7,7 @@ use glam::{DVec3, IVec3, Quat, Vec3};
 use std::collections::HashMap;
 
 const MAGIC: &[u8; 8] = b"FVFALL01";
+const ORDERED: &[u8; 8] = b"FVFALL05";
 const RUNS: &[u8; 8] = b"FVFALL04";
 const RIGID: &[u8; 8] = b"FVFALL03";
 const WITH_CRACKS: &[u8; 8] = b"FVFALL02";
@@ -41,13 +42,30 @@ pub(crate) fn write(
     if bodies.is_empty() && cuts.len() == 0 {
         return;
     }
-    let with_runs = bodies.iter().any(|b| b.stone.is_some());
-    out.extend(if with_runs { RUNS } else { RIGID });
+    // Replacing a parent in place and appending its siblings leaves the
+    // array out of birth order. Relative IDs break simultaneous sweep ties.
+    // Record the permutation only. Absolute counters belong to the process.
+    let reordered = bodies.windows(2).any(|w| w[0].id > w[1].id);
+    let with_runs = reordered || bodies.iter().any(|b| b.stone.is_some());
+    out.extend(if reordered {
+        ORDERED
+    } else if with_runs {
+        RUNS
+    } else {
+        RIGID
+    });
     out.extend((cuts.len() as u64).to_le_bytes());
     for c in cuts {
         cell(out, c);
     }
     out.extend((bodies.len() as u64).to_le_bytes());
+    if reordered {
+        let mut order: Vec<_> = (0..bodies.len()).collect();
+        order.sort_unstable_by_key(|&i| bodies[i].id);
+        for index in order {
+            out.extend((index as u64).to_le_bytes());
+        }
+    }
     for b in bodies {
         dvec(out, b.center);
         for v in [b.center_local, b.direction, b.velocity] {
@@ -424,6 +442,8 @@ pub(crate) fn read(bytes: &[u8]) -> Result<(Saved, &[u8])> {
         (payload, 3)
     } else if let Some(payload) = bytes.strip_prefix(RUNS) {
         (payload, 4)
+    } else if let Some(payload) = bytes.strip_prefix(ORDERED) {
+        (payload, 5)
     } else {
         return Ok((Saved::default(), bytes));
     };
@@ -432,8 +452,27 @@ pub(crate) fn read(bytes: &[u8]) -> Result<(Saved, &[u8])> {
     for _ in 0..r.count(24)? {
         saved.water_cuts.push(r.cell()?);
     }
-    for _ in 0..r.count(96)? {
+    let count = r.count(96)?;
+    let mut order = Vec::new();
+    if version >= 5 {
+        let mut seen = vec![false; count];
+        for _ in 0..count {
+            let i = usize::try_from(u64::from_le_bytes(r.bytes()?))
+                .map_err(|_| "invalid body order")?;
+            if i >= count || std::mem::replace(&mut seen[i], true) {
+                return Err("invalid body order");
+            }
+            order.push(i);
+        }
+    }
+    for _ in 0..count {
         saved.bodies.push(r.body(version)?);
+    }
+    if !order.is_empty() {
+        let ids: Vec<_> = saved.bodies.iter().map(|b| b.id).collect();
+        for (index, id) in order.into_iter().zip(ids) {
+            saved.bodies[index].id = id;
+        }
     }
     Ok((saved, r.0))
 }
@@ -530,6 +569,22 @@ mod tests {
             )
         };
         let mut bodies = vec![build(0), build(3)];
+        bodies.reverse();
+        let mut shuffled = Vec::new();
+        write(&mut shuffled, &bodies, std::iter::empty());
+        assert!(shuffled.starts_with(ORDERED));
+        let (again, tail) = read(&shuffled).unwrap();
+        assert!(tail.is_empty());
+        assert!(again.bodies[0].id > again.bodies[1].id);
+        assert_eq!(again.bodies[0].center, bodies[0].center);
+        let mut repeated = Vec::new();
+        write(&mut repeated, &again.bodies, std::iter::empty());
+        assert_eq!(repeated, shuffled);
+        shuffled[24..32].copy_from_slice(&0u64.to_le_bytes());
+        assert!(read(&shuffled).is_err());
+        shuffled[24..32].copy_from_slice(&2u64.to_le_bytes());
+        assert!(read(&shuffled).is_err());
+        bodies.reverse();
         for _ in 0..17 {
             bodies[0].advance(&world, STEP);
         }
