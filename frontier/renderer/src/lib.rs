@@ -17,6 +17,7 @@ pub mod brick_ray;
 mod build_memory;
 mod celestial;
 mod cloud_shape;
+mod frame_record;
 mod cold_source_cache;
 pub mod column_mesh;
 mod derived_disk_cache;
@@ -317,6 +318,7 @@ struct BrickCacheMetrics {
 }
 
 struct Gpu {
+    can_record_surface: bool,
     airframe: Option<aircraft_model::Model>,
     airframe_pose: Option<aircraft::Presentation>,
     fragments: Option<destruction_gpu::Display>,
@@ -589,6 +591,7 @@ impl Gpu {
         });
         let naadf_gpu_stages = naadf::gpu_stages::Profiler::new(&device, &queue);
         Ok(Self {
+            can_record_surface: surface.is_some_and(|s| s.get_capabilities(&adapter).usages.contains(wgpu::TextureUsages::COPY_SRC)),
             naadf_gpu_stages,
             naadf_pipelines: Default::default(),
             visual_settings: None,
@@ -2197,6 +2200,7 @@ struct Viewer {
     last_preparation_present: Option<Instant>,
     benchmark_input_lock: bool,
     fixed_replay: bool,
+    record_frames: Option<PathBuf>,
     benchmark_flight: bool,
     route_frame_origin: u64,
     renderer: String,
@@ -3782,6 +3786,9 @@ impl Viewer {
         if let (Some(probe), Some(slot)) = (&mut self.gpu_probe, timing) {
             probe.submitted(slot);
         }
+        if let Some(dir) = &self.record_frames {
+            frame_record::record(gpu, &frame.texture, dir, self.total_frames)?;
+        }
         frame.present();
         self.frame_trace.record(playability::Observation {
             seconds: self.visual_started.elapsed().as_secs_f64(),
@@ -3975,8 +3982,15 @@ impl ApplicationHandler for Viewer {
                 gpu.init_pages(&cover);
             }
             let size = window.inner_size();
+            let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+            if self.record_frames.is_some() {
+                if !self.fixed_replay || !gpu.can_record_surface {
+                    return Err("Recording requires a fixed replay and a copyable presentation surface".into());
+                }
+                usage |= wgpu::TextureUsages::COPY_SRC;
+            }
             let config = wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage,
                 format: gpu.format,
                 width: size.width.max(1),
                 height: size.height.max(1),
@@ -5308,6 +5322,7 @@ pub fn run() -> Result<()> {
         adaptive_wait_quality,
         last_preparation_present: None,
         benchmark_input_lock: benchmark_input_lock || adaptive_wait_quality,
+        record_frames: std::env::var_os("FRONTIER_RECORD_FRAMES").map(PathBuf::from),
         fixed_replay: benchmark_input_lock && !route_realtime
             && std::env::var("FRONTIER_FIXED_REPLAY").as_deref() == Ok("1"),
         benchmark_flight,
