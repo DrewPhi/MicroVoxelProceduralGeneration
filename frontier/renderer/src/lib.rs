@@ -2200,6 +2200,7 @@ struct Viewer {
     last_preparation_present: Option<Instant>,
     benchmark_input_lock: bool,
     fixed_replay: bool,
+    pick_replay: bool,
     record_frames: Option<PathBuf>,
     benchmark_flight: bool,
     route_frame_origin: u64,
@@ -2853,7 +2854,7 @@ impl Viewer {
         self.pointer = None;
         if !grabbed {
             self.player_edit.cancel();
-            if let Some(mining) = &mut self.mining {
+            if let Some(mining) = self.mining.as_mut().filter(|_| !self.pick_replay) {
                 mining.cancel();
             }
         }
@@ -3305,9 +3306,21 @@ impl Viewer {
                 controls: plane.radar,
             });
         }
-        let mining_active = self.can_mine();
+        let mining_active = self.can_mine() || self.pick_replay;
         if let Some(mining) = &mut self.mining {
-            mining.advance(&mut self.world, self.camera, mining_active, dt);
+            if self.pick_replay {
+                // Window focus changes must not release a fixed input.
+                mining.repeat(true);
+            }
+            // Buoyancy sees the most recently published native surface. Clear
+            // stale crests after terrain edits before sampling displaced water.
+            let surface = self.play_water.as_mut()
+                .filter(|_| play_water::physical_surface(&self.world))
+                .and_then(|water| {
+                    water.motion.observe(&self.world);
+                    water.motion.frame().map(|_| &water.motion)
+                });
+            mining.advance_with_surface(&mut self.world, self.camera, mining_active, dt, surface);
             if let Some(ui) = &mut self.settings_ui {
                 ui.set_mining_overlay(mining.overlay(
                     &self.world,
@@ -3340,7 +3353,10 @@ impl Viewer {
                 let wind=weather_frame.as_ref().map_or(Vec3::new(2.7,0.,1.2),
                     |frame|frame.interpolate_wind(eye,weather_fraction));
                 water.motion.observe(&self.world);
-                water.motion.ambient(&self.world,eye,self.camera.direction().as_dvec3(),[wind.x,wind.z],dt);
+                water.motion.ambient(
+                    &self.world, eye, self.camera.direction().as_dvec3(),
+                    [wind.x,wind.z], weather_frame.is_some(), dt,
+                );
                 water.motion.advance(dt);
             }
             let native = self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref())
@@ -4117,6 +4133,13 @@ impl ApplicationHandler for Viewer {
                 } else if !self.grabbed {
                     if state == ElementState::Pressed {
                         self.grab(true);
+                    }
+                } else if button == MouseButton::Middle {
+                    let down = state == ElementState::Pressed;
+                    if !down || (!self.player_edit.enabled && self.can_mine()) {
+                        if let Some(mining) = self.mining.as_mut().filter(|m| m.accepts_input) {
+                            mining.repeat(down);
+                        }
                     }
                 } else if self.aircraft.is_none()
                     && matches!(button, MouseButton::Left | MouseButton::Right)
@@ -5332,6 +5355,7 @@ pub fn run() -> Result<()> {
         last_preparation_present: None,
         benchmark_input_lock: benchmark_input_lock || adaptive_wait_quality,
         record_frames: std::env::var_os("FRONTIER_RECORD_FRAMES").map(PathBuf::from),
+        pick_replay: false,
         fixed_replay: benchmark_input_lock && !route_realtime
             && std::env::var("FRONTIER_FIXED_REPLAY").as_deref() == Ok("1"),
         benchmark_flight,
@@ -5435,6 +5459,37 @@ pub fn run() -> Result<()> {
     };
     let water_path = std::env::var_os("FRONTIER_WATER_SAVE").map(std::path::PathBuf::from);
     let play_path = std::env::var_os("FRONTIER_WORLD_SAVE").map(std::path::PathBuf::from);
+    // Reproduce holding the repeat button, with no synthetic edits, impulses
+    // or hidden tool replacements. Keep input replays isolated from player saves.
+    if std::env::var("FRONTIER_PICK_REPLAY").as_deref() == Ok("1") {
+        if !viewer.fixed_replay || !viewer.rolling_terrain || !viewer.visual_settings.native_lattice
+            || play_path.is_some() || water_path.is_some() || viewer.live_water.is_some()
+            || viewer.aircraft.is_some() || viewer.mining.is_some()
+            || std::env::var("FRONTIER_WAVE_RAFT").as_deref() == Ok("1")
+        {
+            return Err("FRONTIER_PICK_REPLAY needs fixed native playback without a save or raft".into());
+        }
+        viewer.pick_replay = true;
+        viewer.mining = Some(mining::Mining::new(true));
+    }
+    if std::env::var("FRONTIER_WAVE_RAFT").as_deref() == Ok("1") {
+        if play_path.is_some() || water_path.is_some() || viewer.play_water.is_none()
+            || viewer.world.seed() != 83 || !play_water::physical_surface(&viewer.world)
+        {
+            return Err("The raft fixture needs tools/waves_63.sh without a save".into());
+        }
+        let pivot = Cell::from_meters([-11004., 101.75, -28156.]);
+        let raft = voxel_waves::raft(pivot);
+        if !raft.voxels.iter().all(|v| {
+            let c = v.cell;
+            viewer.world.material(c) == Material::Air
+                && viewer.world.contains_water(Cell { y: c.y - 1, ..c })
+        }) {
+            return Err("The raft fixture needs open water at the seed 83 pond".into());
+        }
+        viewer.mining.get_or_insert_with(Default::default)
+            .ingest_detached(vec![raft], Vec3::ZERO, viewer.world.seed());
+    }
     if let Some(path) = &play_path {
         if water_path.is_some() || viewer.live_water.is_some() || viewer.play_water.is_none() || (viewer.mining.is_none() && !viewer.fixed_replay) {
             return Err("FRONTIER_WORLD_SAVE needs native play without separate water saves or the discrete driver".into());

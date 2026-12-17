@@ -9,6 +9,7 @@ pub const PLAYER_STRENGTH: RangeInclusive<f32> = 0.25..=3.;
 const REST_ANGLE: f32 = 0.23;
 pub(crate) const PICK_POINT_Z: i32 = 6;
 const FRACTURE_TRAVEL: f32 = 0.05 * EDGE;
+const PICK_TRAVEL: f32 = 0.22 * FRACTURE_TRAVEL;
 pub const FLOOR: f32 = -0.53125;
 const SKIN: f32 = 0.00015;
 // The lab's coarse shape represents a tool of about 3.6 kg at the
@@ -213,7 +214,7 @@ impl Lattice {
     // Small linear elastic solve with three translation and three rotation
     // coordinates per cell. Offsets are in voxel widths, so moment loads
     // are divided by EDGE before the solve.
-    fn strongest_overload(&self, index: usize, load: Load, area_scale: f32) -> Option<usize> {
+    fn elastic_response(&self, index: usize, load: Load) -> Option<Vec<Load>> {
         if self.voxels[index].is_none_or(|v| v.pinned) {
             return None;
         }
@@ -283,6 +284,11 @@ impl Lattice {
             rr = next;
         }
 
+        Some(solved)
+    }
+
+    fn strongest_overload(&self, index: usize, load: Load, area_scale: f32) -> Option<usize> {
+        let solved = self.elastic_response(index, load)?;
         self.bonds
             .iter()
             .enumerate()
@@ -397,6 +403,129 @@ impl Lattice {
         work: &mut f32,
     ) -> Fracture {
         self.fracture_scaled(i, point, force, work, EDGE)
+    }
+
+    // The compliant grip takes the stopping impulse over a longer interval
+    // than the initial point contact. Only the peak load changes. The rigid
+    // impulse, color rating and available fracture work are unchanged.
+    pub(crate) fn fracture_tool(
+        &mut self,
+        i: usize,
+        point: Vec3,
+        force: Vec3,
+        work: &mut f32,
+    ) -> Fracture {
+        const GRIP_RESPONSE: f32 = 0.014;
+        self.fracture(i, point, force * (IMPACT_DURATION / GRIP_RESPONSE), work)
+    }
+
+    // A point strike can drive a flake as a unit. Follow the elastic displacement
+    // field from the tip through intact faces, charging the *boundary* of each
+    // possible flake rather than crushing every interior bond. A crack already
+    // open has zero cost. A pinned cell cannot travel with the chip.
+    pub(crate) fn fracture_pick(
+        &mut self,
+        i: usize,
+        point: Vec3,
+        force: Vec3,
+        work: &mut f32,
+        edge: f32,
+    ) -> Fracture {
+        let Some(voxel) = self.voxels[i] else {
+            return Fracture::default();
+        };
+        let area = (edge / EDGE).powi(2);
+        let load = Load {
+            force,
+            torque: (point / edge - voxel.cell.as_vec3()).cross(force),
+        };
+        if *work <= 0. || force.length_squared() < 1e-8 || voxel.pinned {
+            return Fracture::default();
+        }
+        let solved = self.elastic_response(i, load).unwrap();
+        // The effective separation of brittle stone is much shorter than the
+        // pull-out distance for the shaft and head. The rating is still the
+        // weaker pigment of the two cells. Work scales with area and travel.
+        let travel = PICK_TRAVEL * (edge / EDGE);
+        let direction = force.normalize();
+        let driven = |j: usize| {
+            let Some(cell) = self.voxels[j] else {
+                return 0.;
+            };
+            if cell.pinned {
+                return 0.;
+            }
+            solved[j].force.dot(direction) / (cell.color.strength() * area)
+        };
+        let mut inside = vec![false; self.voxels.len()];
+        let mut queued = vec![false; self.voxels.len()];
+        // Calibrated normalized load levels for initiation and propagation.
+        // A seated point can extend a crack below its initiation threshold.
+        const INITIATION: f32 = 0.35;
+        const PROPAGATION: f32 = 0.052;
+        let mut front = vec![(i, driven(i))];
+        queued[i] = true;
+        let mut order = Vec::new();
+        let mut perimeter = 0f64;
+        let mut best = 0;
+        while !front.is_empty() {
+            let k = front
+                .iter()
+                .enumerate()
+                .max_by(|(_, (_, a)), (_, (_, b))| a.total_cmp(b))
+                .unwrap()
+                .0;
+            let (j, stress) = front.swap_remove(k);
+            // Require a seated point before considering a breakout. Farther
+            // cells only participate if the impulse actually drives them.
+            let threshold = if j == i { INITIATION } else { PROPAGATION };
+            if stress < threshold {
+                break;
+            }
+            order.push(j);
+            inside[j] = true;
+            for &link in &self.links[j] {
+                let bond = &self.bonds[link];
+                let n = bond.ends[0] ^ bond.ends[1] ^ j;
+                if bond.broken || self.voxels[n].is_none() {
+                    continue;
+                }
+                let cost = f64::from(bond.rating * area * travel);
+                if inside[n] {
+                    perimeter -= cost;
+                } else {
+                    perimeter += cost;
+                    if !queued[n] {
+                        queued[n] = true;
+                        front.push((n, driven(n)));
+                    }
+                }
+            }
+            // Reserve work for recoil and chip motion.
+            if perimeter > 0. && perimeter <= f64::from(*work) * 0.90 {
+                best = order.len();
+            }
+        }
+        if best == 0 {
+            return self.fracture_scaled(i, point, force, work, edge);
+        }
+        for j in &order[best..] {
+            inside[*j] = false;
+        }
+        let mut result = Fracture::default();
+        for bond in &mut self.bonds {
+            let [a, b] = bond.ends;
+            if !bond.broken && inside[a] != inside[b] {
+                if let (Some(a), Some(b)) = (self.voxels[a], self.voxels[b]) {
+                    *work = (*work - bond.rating * area * travel).max(0.);
+                    bond.broken = true;
+                    result.severed.push([a.cell, b.cell]);
+                    result.faces += 1;
+                }
+            }
+        }
+        result.loose = self.release_components();
+        result
     }
 
     pub(crate) fn fracture_scaled(
@@ -1324,6 +1453,98 @@ impl Lab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grip_compliance_preserves_the_effect_of_a_weak_shaft() {
+        let strike = |handle| {
+            let mut tool = Lab::new(Setup {
+                head: Rgb::RED,
+                handle,
+                ..Setup::default()
+            })
+            .tool;
+            let tip = IVec3::new(0, DEFAULT_HANDLE_VOXELS - 1, PICK_POINT_Z);
+            let at = tool.index(tip).unwrap();
+            let mut work = 100.;
+            tool.fracture_tool(at, tip.as_vec3() * EDGE, -Vec3::Z * 5500., &mut work)
+        };
+        assert_eq!(strike(Rgb::RED).faces, 0);
+        assert!(!strike(Rgb::WHITE).loose.is_empty());
+    }
+
+    fn bank(color: Rgb) -> Lattice {
+        let mut voxels = Vec::new();
+        for x in -3..=3 {
+            for y in -3..=3 {
+                for z in 0..=3 {
+                    let cell = IVec3::new(x, y, z);
+                    voxels.push(Voxel {
+                        cell,
+                        pinned: cell.abs().max_element() == 3,
+                        color,
+                    });
+                }
+            }
+        }
+        Lattice::new(voxels)
+    }
+
+    #[test]
+    fn point_strike_releases_a_connected_chip_and_pays_for_each_new_face() {
+        let stone = Rgb([160, 164, 168]);
+        let mut wall = bank(stone);
+        let before = wall.cells.len();
+        let at = wall.index(IVec3::ZERO).unwrap();
+        let mut work = 120.;
+        let hit = wall.fracture_pick(at, -Vec3::Z * EDGE * 0.5, Vec3::Z * 3500., &mut work, EDGE);
+        assert_eq!(hit.loose.len(), 1);
+        let chip = &hit.loose[0];
+        assert!(chip.len() > 10);
+        assert_eq!(wall.cells.len() + chip.len(), before);
+        assert!(chip.iter().all(|v| v.color == stone && !v.pinned));
+        assert!(chip.iter().any(|v| v.cell == IVec3::ZERO));
+        assert!(chip.iter().any(|v| v.cell.z > 0));
+        assert!(hit
+            .severed
+            .iter()
+            .all(|[a, b]| wall.cells.contains_key(a) != wall.cells.contains_key(b)));
+        let cost = hit.faces as f32 * stone.strength() * PICK_TRAVEL;
+        assert!((120. - work - cost).abs() < 0.001);
+        assert!(work > 0.);
+    }
+
+    #[test]
+    fn open_cracks_grow_the_chip_without_charging_the_same_face_twice() {
+        let strike = |cracks: &[[IVec3; 2]]| {
+            let mut wall = bank(Rgb([160, 164, 168]));
+            wall.apply_cracks(|face| cracks.contains(&face));
+            let at = wall.index(IVec3::ZERO).unwrap();
+            let mut work = 120.;
+            let hit =
+                wall.fracture_pick(at, -Vec3::Z * EDGE * 0.5, Vec3::Z * 3500., &mut work, EDGE);
+            (hit, work)
+        };
+        let (fresh, fresh_work) = strike(&[]);
+        let cracks = &fresh.severed[..fresh.severed.len() / 4];
+        let (damaged, remaining) = strike(cracks);
+        assert!(damaged.loose.iter().flatten().count() > fresh.loose.iter().flatten().count());
+        assert!(damaged.severed.iter().all(|face| !cracks.contains(face)));
+        assert!(remaining > fresh_work);
+    }
+
+    #[test]
+    fn insufficient_energy_or_reinforced_backing_resists_point_strike() {
+        for (color, mut work) in [(Rgb([160, 164, 168]), 0.01), (Rgb::RED, 120.)] {
+            let mut wall = bank(color);
+            let at = wall.index(IVec3::ZERO).unwrap();
+            let initial = work;
+            let hit =
+                wall.fracture_pick(at, -Vec3::Z * EDGE * 0.5, Vec3::Z * 3500., &mut work, EDGE);
+            assert_eq!(hit.faces, 0);
+            assert_eq!(work, initial);
+            assert!(hit.loose.is_empty());
+        }
+    }
 
     fn run_swing(setup: Setup, windup_ticks: usize) -> Lab {
         let mut lab = Lab::new(setup);

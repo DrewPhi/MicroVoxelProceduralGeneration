@@ -22,12 +22,14 @@ mod quarry_saw;
 #[path = "mining_session.rs"]
 pub(crate) mod session;
 
-const CHARGE_SECONDS: f32 = 0.70;
+const CHARGE_SECONDS: f32 = 0.55;
+const RECOVERY_SECONDS: f32 = 0.18;
 const PICK_REACH: f64 = 2.5;
 const HAND_REACH: f64 = 1.85;
 const STROKE_LIMIT: f32 = 0.62;
 const GRIP_TRAVEL_PER_RADIAN: f32 = 0.25;
-const PATCH_RADIUS: i32 = 2;
+const PICK_PATCH: i32 = 3;
+const HAND_PATCH: i32 = 2;
 const DIRECTIONS: [IVec3; 6] = [
     IVec3::X,
     IVec3::NEG_X,
@@ -212,6 +214,9 @@ struct Stroke {
     basis: Quat,
     swing_axis: Vec3,
     grip_travel: Vec3,
+    forward_travel: Vec3,
+    shoulder: Vec3,
+    angle: f32,
     motion: Motion,
     power: f32,
     elapsed: f32,
@@ -223,6 +228,13 @@ struct Stroke {
 }
 
 impl Stroke {
+    // Draw back beside the head. The shoulder finishes its sweep before
+    // impact, leaving the wrist and rotating tool to carry the final blow.
+    fn draw(angle: f32) -> f32 {
+        let t = ((-angle - 0.54) / 0.54).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    }
+
     fn new(camera: Camera, aim: Option<Aim>, charge: f32, revision: u64) -> Self {
         // Bring the beak down from the player's right shoulder. Rotate
         // around the viewing axis so the point still crosses the aim ray.
@@ -236,7 +248,9 @@ impl Stroke {
         // well clear of the face. The tip has forward momentum into the cut.
         let start_angle = -0.42 - 0.95 * charge;
         let grip_travel = camera.direction() * GRIP_TRAVEL_PER_RADIAN;
-        let position = aim_point + (start_angle * grip_travel - basis * tip).as_dvec3();
+        let shoulder = grip_basis(camera) * Vec3::new(-0.32, 0.10, 0.21);
+        let position = aim_point + (start_angle * grip_travel - basis * tip
+            + shoulder * Self::draw(start_angle)).as_dvec3();
         let anchor = Cell::from_meters(position.to_array());
         let motion = Motion {
             start: Pose {
@@ -251,6 +265,9 @@ impl Stroke {
             basis,
             swing_axis: basis * Vec3::X,
             grip_travel,
+            forward_travel: grip_travel,
+            shoulder,
+            angle: start_angle,
             motion,
             power: 0.85 + 2.15 * charge,
             elapsed: 0.,
@@ -258,6 +275,13 @@ impl Stroke {
             solid: HashMap::new(),
             cursor: None,
             revision,
+        }
+    }
+
+    fn relative_pose(&self, camera: Camera) -> Pose {
+        Pose {
+            position: (center(self.anchor) - camera.position).as_vec3() + self.motion.start.position,
+            rotation: self.motion.start.rotation,
         }
     }
 
@@ -383,24 +407,7 @@ impl Loose {
         let local_center =
             voxels.iter().map(|v| v.cell.as_vec3() * edge).sum::<Vec3>() / voxels.len() as f32;
         let voxel_mass = VOXEL_MASS * (edge / EDGE).powi(3);
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
-        let probes = voxels
-            .iter()
-            .flat_map(|v| {
-                let p = v.cell.as_vec3() * edge - local_center;
-                min = min.min(p);
-                max = max.max(p);
-                (0..8).map(move |corner| {
-                    p + (Vec3::new(
-                        (corner & 1) as f32,
-                        ((corner >> 1) & 1) as f32,
-                        (corner >> 2) as f32,
-                    ) - 0.5)
-                        * edge
-                })
-            })
-            .collect();
+        let (probes, min, max) = debris::chip_probes(&voxels, local_center, edge);
         let inverse = pickaxe::inertia_scaled(
             voxels
                 .iter()
@@ -486,6 +493,8 @@ impl Loose {
 pub struct Mining {
     pick: Option<Pick>,
     held: Option<Instant>,
+    repeat_charge: Option<f32>,
+    recovery: Option<(Pose, f32)>,
     stroke: Option<Stroke>,
     aim: Option<Aim>,
     aim_signature: Option<(DVec3, Vec3, u64, u64, usize)>,
@@ -587,6 +596,8 @@ impl Mining {
     }
 
     pub fn cancel(&mut self) {
+        self.repeat_charge = None;
+        self.recovery = None;
         self.held = None;
         self.stroke = None;
         self.physics_time = 0.;
@@ -595,12 +606,27 @@ impl Mining {
     }
 
     pub fn press(&mut self, now: Instant) {
-        if self.held.is_none() && self.stroke.is_none() {
+        if self.held.is_none() && self.stroke.is_none() && self.repeat_charge.is_none() {
             self.held = Some(now);
         }
     }
 
+    /// Hold the middle button for a sequence of ordinary, fully charged swings.
+    /// A release cancels the next windup, never a blow already in flight.
+    pub(crate) fn repeat(&mut self, down: bool) {
+        if !down {
+            self.repeat_charge = None;
+        } else if self.pick.is_some() && self.held.is_none() {
+            self.repeat_charge.get_or_insert(0.);
+        }
+    }
+
     fn charge(&self, now: Instant) -> Option<f32> {
+        if self.stroke.is_none() {
+            if let Some(seconds) = self.repeat_charge {
+                return Some((seconds / CHARGE_SECONDS).min(1.));
+            }
+        }
         self.held.map(|start| {
             (now.saturating_duration_since(start).as_secs_f32() / CHARGE_SECONDS).min(1.)
         })
@@ -655,6 +681,7 @@ impl Mining {
     }
 
     pub fn release(&mut self, world: &mut World, camera: Camera, now: Instant) {
+        if self.held.is_none() { return; }
         let Some(charge) = self.charge(now) else {
             return;
         };
@@ -684,7 +711,7 @@ impl Mining {
             if let Some(id) = aim.body {
                 self.strike_body(id, aim.hit.cell, aim.point, impulse, &mut work);
             } else {
-                self.break_terrain(world, aim.hit.cell, point, impulse, &mut work);
+                self.break_terrain(world, aim.hit.cell, point, impulse, normal, &mut work);
             }
         }
     }
@@ -695,7 +722,9 @@ impl Mining {
         };
         let body = &mut self.detached[index];
         let was_resting = body.sleeping();
-        let changed = body.strike(cell, point, impulse, work, PATCH_RADIUS, IMPACT_DURATION);
+        let pick = self.pick.is_some();
+        let radius = if pick { PICK_PATCH } else { HAND_PATCH };
+        let changed = body.strike(cell, point, impulse, work, radius, IMPACT_DURATION, pick);
         if was_resting && !body.sleeping() {
             self.contacts.wake(index, body);
         }
@@ -705,22 +734,22 @@ impl Mining {
         self.aim_signature = None;
     }
 
-    fn snapshot(world: &World, root: Cell) -> Vec<(Voxel, Material)> {
+    fn snapshot(world: &World, root: Cell, radius: i32) -> Vec<(Voxel, Material)> {
         let mut voxels = Vec::new();
-        for x in -PATCH_RADIUS..=PATCH_RADIUS {
-            for z in -PATCH_RADIUS..=PATCH_RADIUS {
+        for x in -radius..=radius {
+            for z in -radius..=radius {
                 let base = offset(root, IVec3::new(x, 0, z));
                 let column = world.column(base.x, base.z);
-                for y in -PATCH_RADIUS..=PATCH_RADIUS {
+                for y in -radius..=radius {
                     let at = IVec3::new(x, y, z);
                     let c = offset(root, at);
                     let material = column.canonical_material_without_fluid(c.y);
                     if !material.is_blocking() {
                         continue;
                     }
-                    let pinned = at.abs().max_element() == PATCH_RADIUS
+                    let pinned = at.abs().max_element() == radius
                         && DIRECTIONS.iter().any(|&direction| {
-                            (at + direction).abs().max_element() > PATCH_RADIUS
+                            (at + direction).abs().max_element() > radius
                                 && world.blocking_material(offset(c, direction)).is_blocking()
                         });
                     voxels.push((
@@ -757,12 +786,15 @@ impl Mining {
         root: Cell,
         point: Vec3,
         impulse: Vec3,
+        normal: Vec3,
         work: &mut f32,
     ) {
         if *work < 0.05 || impulse.length_squared() < 1e-5 {
             return;
         }
-        let mut records = Self::snapshot(world, root);
+        let pick = self.pick.is_some();
+        let radius = if pick { PICK_PATCH } else { HAND_PATCH };
+        let mut records = Self::snapshot(world, root, radius);
         // Scope the fracture to the body the hit was applied to. An unrelated
         // ledge or leaf cluster in the same sampling box cannot be released.
         let occupied: HashSet<_> = records.iter().map(|(voxel, _)| voxel.cell).collect();
@@ -788,7 +820,12 @@ impl Mining {
             })
         });
         let edge = voxel_size() as f32;
-        let outcome = lattice.fracture_scaled(index, point, impulse / IMPACT_DURATION, work, edge);
+        let force = impulse / IMPACT_DURATION;
+        let outcome = if pick {
+            lattice.fracture_pick(index, point, force, work, edge)
+        } else {
+            lattice.fracture_scaled(index, point, force, work, edge)
+        };
         if outcome.faces == 0 {
             return;
         }
@@ -809,7 +846,15 @@ impl Mining {
             .collect();
         let mass = removed.len() as f32 * VOXEL_MASS * (edge / EDGE).powi(3);
         self.remove_terrain(world, removed, impulse);
-        let momentum = (impulse * 0.24).clamp_length_max((2. * mass * *work * 0.25).sqrt());
+        // Reaction from the backing sends the broken flake out of the face.
+        // Retain tangential motion and pay for it from the remaining work.
+        let outgoing = if pick {
+            let inward = impulse.dot(normal).min(0.);
+            normal * (-inward) + (impulse - normal * inward) * 0.35
+        } else {
+            impulse
+        };
+        let momentum = (outgoing * 0.24).clamp_length_max((2. * mass * *work * 0.25).sqrt());
         let velocity = momentum / mass;
         *work = (*work - 0.5 * mass * velocity.length_squared()).max(0.);
         self.fractures
@@ -838,6 +883,10 @@ impl Mining {
         {
             return false;
         }
+        // The player drives the shoulder translation separately from the
+        // wrist torque. Clear the previous sweep tangent before evaluating
+        // that torque so side travel cannot twist the point off the aim ray.
+        stroke.grip_travel = stroke.forward_travel;
         let acceleration = if stroke.follow.is_some() {
             -stroke.motion.angular * 3.
         } else {
@@ -849,6 +898,14 @@ impl Mining {
                     .clamp_length_max(38. * stroke.power)
         };
         stroke.motion.angular = (stroke.motion.angular + dt * acceleration).clamp_length_max(36.);
+        // Use the same swept trajectory for geometry, velocity and impulse
+        // response, including a collision that interrupts the backswing.
+        let travel = stroke.motion.angular.dot(stroke.swing_axis) * dt;
+        if stroke.follow.is_none() && travel.abs() > 1e-6 {
+            let change = Stroke::draw(stroke.angle + travel) - Stroke::draw(stroke.angle);
+            stroke.grip_travel += stroke.shoulder * (change / travel);
+        }
+        stroke.angle += travel;
         stroke.motion.linear = stroke.grip_velocity(stroke.motion.angular);
         let mut hit = stroke.collide(pick, world, dt);
         let origin = center(stroke.anchor);
@@ -886,15 +943,14 @@ impl Mining {
         let impulse_to_spin =
             |j: Vec3| inverse * (arm.cross(j) + stroke.swing_axis * stroke.grip_travel.dot(j));
         let point_world = origin + hit.point.as_dvec3();
-        let target_velocity = hit
-            .body
-            .and_then(|id| self.detached.iter().find(|b| b.id == id))
-            .map_or(Vec3::ZERO, |b| b.world_velocity(point_world));
+        let body = hit.body.and_then(|id| self.detached.iter().find(|b| b.id == id));
+        let target_velocity = body.map_or(Vec3::ZERO, |b| b.world_velocity(point_world));
         let velocity = contact_velocity(angular_before) - target_velocity;
         let impulse = pickaxe::coupled_contact_impulse(
             velocity,
             hit.normal,
-            |j| contact_velocity(impulse_to_spin(j)),
+            |j| contact_velocity(impulse_to_spin(j))
+                + body.map_or(Vec3::ZERO, |b| b.pick_response(point_world, j)),
             0.,
         );
         let delta = impulse_to_spin(impulse);
@@ -912,7 +968,7 @@ impl Mining {
         if let Some(id) = hit.body {
             self.strike_body(id, hit.cell, point_world, -impulse, &mut work);
         } else {
-            self.break_terrain(world, hit.cell, local_point, -impulse, &mut work);
+            self.break_terrain(world, hit.cell, local_point, -impulse, hit.normal, &mut work);
         }
 
         // A contact that gives way transfers only the impulse associated with
@@ -931,7 +987,7 @@ impl Mining {
         };
         let pick = self.pick.as_mut().unwrap();
         let rotation = stroke.motion.start.rotation;
-        let outcome = pick.lattice.fracture(
+        let outcome = pick.lattice.fracture_tool(
             hit.moving,
             rotation.conjugate() * arm,
             rotation.conjugate() * (impulse * reaction / IMPACT_DURATION),
@@ -968,8 +1024,36 @@ impl Mining {
     }
 
     pub fn advance(&mut self, world: &mut World, camera: Camera, active: bool, dt: f32) {
+        self.advance_with_surface(world, camera, active, dt, None);
+    }
+
+    pub(crate) fn advance_with_surface(
+        &mut self,
+        world: &mut World,
+        camera: Camera,
+        active: bool,
+        dt: f32,
+        surface: Option<&crate::voxel_waves::Surface>,
+    ) {
         if !active {
             self.cancel();
+        }
+        if let Some((_, elapsed)) = &mut self.recovery {
+            *elapsed += dt;
+            if *elapsed >= RECOVERY_SECONDS {
+                self.recovery = None;
+            }
+        }
+        if self.stroke.is_none() && self.repeat_charge.is_some() {
+            let seconds = self.repeat_charge.unwrap() + dt;
+            if seconds >= CHARGE_SECONDS {
+                self.aim_at(world, camera);
+                self.stroke = Some(Stroke::new(camera, self.aim, 1., world.revision()));
+                self.repeat_charge = Some(0.);
+                self.physics_time = -(CHARGE_SECONDS - (seconds - dt));
+            } else {
+                self.repeat_charge = Some(seconds);
+            }
         }
         if let Some(mut stroke) = self.stroke.take() {
             self.physics_time += dt;
@@ -984,6 +1068,13 @@ impl Mining {
                 && !stroke.follow.is_some_and(|t| stroke.elapsed - t > 0.14)
             {
                 self.stroke = Some(stroke);
+            } else {
+                let end = stroke.relative_pose(camera);
+                let inverse = grip_basis(camera).conjugate();
+                self.recovery = Some((Pose {
+                    position: inverse * end.position,
+                    rotation: inverse * end.rotation,
+                }, 0.));
             }
         }
         self.support.poll(world, &mut self.detached);
@@ -992,7 +1083,7 @@ impl Mining {
             self.aim_signature = None;
         }
         let start = Self::profile_physics();
-        self.contacts.advance_observed(&mut self.detached, world, dt, Some(camera.position));
+        self.contacts.advance_with_surface(&mut self.detached, world, dt, Some(camera.position), surface);
         let contact = Self::profile_physics();
         let count = self.contacts.impacts.len();
         let cuts = crate::falling_body::impact::apply(
@@ -1092,22 +1183,30 @@ impl Mining {
     ) {
         if let Some(pick) = self.pick.as_ref().filter(|_| active) {
             let pose = if let Some(stroke) = &self.stroke {
-                Pose {
-                    position: (center(stroke.anchor) - camera.position).as_vec3()
-                        + stroke.motion.start.position,
-                    rotation: stroke.motion.start.rotation,
-                }
+                stroke.relative_pose(camera)
             } else {
                 let basis = grip_basis(camera);
                 let rest = Pose {
                     position: basis * Vec3::new(-0.44, -0.78, 0.70),
                     rotation: basis * Quat::from_rotation_x(0.27),
                 };
+                let ease = |u: f32| u * u * (3. - 2. * u);
+                let rest = if let Some((end, elapsed)) = self.recovery {
+                    let t = ease((elapsed / RECOVERY_SECONDS).clamp(0., 1.));
+                    // Keep the follow-through in the player's moving frame.
+                    let basis = grip_basis(camera);
+                    Pose {
+                        position: (basis * end.position).lerp(rest.position, t),
+                        rotation: (basis * end.rotation).slerp(rest.rotation, t),
+                    }
+                } else {
+                    rest
+                };
                 if let Some(draw_back) = self.charge(now) {
                     let stroke = Stroke::new(camera, self.aim, draw_back, 0);
                     let ready = (center(stroke.anchor) - camera.position).as_vec3()
                         + stroke.motion.start.position;
-                    let blend = (draw_back * 5.).clamp(0., 1.);
+                    let blend = ease((draw_back * 2.4).clamp(0., 1.));
                     Pose {
                         position: rest.position.lerp(ready, blend),
                         rotation: rest.rotation.slerp(stroke.motion.start.rotation, blend),
@@ -1255,10 +1354,6 @@ mod tests {
         let (width, depth) = if swings == 96 { (8, 4) } else { (90, 100) };
         let start_time = Instant::now();
         for swing in 0..swings {
-            // The tool itself wears out. Replace it without resetting the site.
-            if swing > 0 && swing % 96 == 0 {
-                mining.pick = Some(Pick::reinforced());
-            }
             if swing % 300 == 0 && swings > 96 {
                 eprintln!(
                     "swing {swing}, elapsed {:?}, {} pieces, {} awake, {} edits, {} bodies, {:?}",
@@ -1302,6 +1397,8 @@ mod tests {
             }
         }
         mining.finish_pending(&mut world).unwrap();
+        let tool = &mining.pick.as_ref().unwrap().lattice.voxels;
+        assert!(tool.iter().all(Option::is_some), "reinforced pick lost cells during sustained excavation");
         assert!(mining.mined > 100 && striking.len() > 15);
         if swings == 96 {
             assert!(mining.detached.is_empty());
@@ -1341,7 +1438,7 @@ mod tests {
                 *samples.last().unwrap(),
             ]
         };
-        eprintln!("{swings} swings into untouched stone at {:?}: {} voxels, {} strikes changed cells, {} loose pieces ({} peak awake), {} structural bodies; frame median/p95/p99/max ms {:?}, excavating frames {:?}, worker support/preparation total ms {:?}",
+        eprintln!("{swings} swings into untouched stone at {:?}: {} voxels, {} frames changed cells, {} loose pieces ({} peak awake), {} structural bodies; frame median/p95/p99/max ms {:?}, excavating frames {:?}, worker support/preparation total ms {:?}",
             root.center_m(), mining.mined, striking.len(), mining.fractures.len(), max_awake,
             mining.detached.len(), quantiles(&mut frames), quantiles(&mut striking), mining.support.times_ms);
     }
@@ -1415,9 +1512,19 @@ mod tests {
     #[test]
     fn reinforced_pick_excavates_a_solid_bank_with_repeated_swings() {
         let (mut world, root, mut camera) = supported_voxel(Material::Soil);
+        // The single post in supported_voxel sits under the cutting face.
+        // Once mined it used to drop the entire fixture, counting air where
+        // the wall should have been. Anchor a deeper bank at its outer edges.
+        for x in [-12, 12] {
+            for z in [1, 30] {
+                let base = offset(root, IVec3::new(x, 0, z));
+                let ground = world.column(base.x, base.z).ground_height_cells();
+                world.set_batch((ground-1..root.y-13).map(|y| (Cell { y, ..base }, Material::Stone)));
+            }
+        }
         world.set_batch((-13..=13).flat_map(|x| {
             (-13..=13).flat_map(move |y| {
-                (0..=18).map(move |z| {
+                (0..=32).map(move |z| {
                     let material = if z < 2 {
                         Material::Soil
                     } else {
@@ -1436,11 +1543,14 @@ mod tests {
                     camera.position = center(offset(root, IVec3::new(x, y, 0))) - DVec3::Z * 1.2;
                     full_swing(&mut mining, &mut world, camera);
                     swings += 1;
+                    if swings == 1 {
+                        assert_eq!(world.material(offset(root, IVec3::Z * 12)), Material::Stone);
+                    }
                 }
             }
         }
         let depth = |x, y| {
-            (0..19)
+            (0..33)
                 .take_while(|&z| {
                     !world
                         .blocking_material(offset(root, IVec3::new(x, y, z)))
@@ -1468,11 +1578,12 @@ mod tests {
             .flatten()
             .count();
         eprintln!("bank: {} detached in {swings} swings, 9×9 opening {opening} cells deep, deepest {peak} cells, tool {tool_remaining}/{original_pick}", mining.mined);
-        assert!(opening >= 2);
-        assert!(peak >= 4);
-        assert!(mining.mined >= 450);
+        assert!(opening >= 4);
+        assert!(peak >= 8);
+        assert!(mining.mined >= 1200);
         assert_eq!(tool_remaining, original_pick);
-        assert_eq!(world.material(offset(root, IVec3::Z * 12)), Material::Stone);
+        // Outside even a full reach plus one fracture patch.
+        assert_eq!(world.material(offset(root, IVec3::Z * 30)), Material::Stone);
     }
 
     #[test]
@@ -1559,3 +1670,7 @@ mod tests {
         assert_eq!(remaining, original_pick);
     }
 }
+
+#[cfg(test)]
+#[path = "mining_tunnel.rs"]
+mod tunnel;

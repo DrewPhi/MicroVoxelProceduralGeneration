@@ -162,6 +162,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     let mut flight_altitude: Option<f64> = None;
     let mut flight_heading: Option<f32> = None;
     let mut flight_wind = glam::Vec3::ZERO;
+    let mut weather_wind = None;
     let mut weather = None;
     let mut weather_age = 0.;
     let mut weather_day = 0;
@@ -877,6 +878,15 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
                     return Err("--flight-wind requires a finite speed of at most 100 m/s".into());
                 }
             }
+            "--weather-wind" => {
+                let value = args.next().ok_or("--weather-wind requires X,Z metres per second")?;
+                let (x,z) = value.split_once(',').ok_or("--weather-wind requires X,Z metres per second")?;
+                let wind = glam::Vec3::new(x.parse()?, 0., z.parse()?);
+                if !wind.is_finite() || wind.length() > 100. {
+                    return Err("--weather-wind requires a finite speed of at most 100 m/s".into());
+                }
+                weather_wind = Some(wind);
+            }
             "--weather" => {
                 let regime = args.next().ok_or("--weather requires off|dynamic|regional|clear|rain|convective")?;
                 weather = if regime == "off" { None } else {
@@ -973,7 +983,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
                 println!("--model-preview opens the aircraft studio. Run --model-preview --help for headless captures and pose controls.");
                 println!("--native-lattice selects the original Eroded voxel-column experiment. --native-detail selects exact relief with the legacy vegetation path. Both require 6.25 cm voxels and support a horizon of up to 7 km.");
                 println!("Add --flight-view chase or --flight-view pilot to fly an aircraft over rolling terrain. Click to take control. Shift/Ctrl increase/decrease throttle, W/S pitch down/up, A/D roll, Q/E rudder and ground steering, Z/X extend/retract flaps, Page Up/Down pitch trim, Space brakes, C changes view.");
-                println!("--weather off|dynamic|regional|clear|rain|convective enables a world-space atmosphere. --weather-age SECONDS advances the simulation before spawn. --weather-day DAY --weather-hour HOUR choose the initial local time. --weather-center X,Z anchors the region. --weather-latitude DEG sets the regional Coriolis reference. --weather-save PATH resumes and saves regional weather. --weather-speed 0..64 sets the time multiplier. --day-length SECONDS sets the solar day. --day-night on|off controls celestial lighting (on with weather). F4 opens the live weather radar. In flight N/M cycle the left/right display, K cycles weather products, comma/period change range, semicolon/apostrophe change altitude or tilt. --airborne-radar adds the stabilized sweep and profile.");
+                println!("--weather off|dynamic|regional|clear|rain|convective enables a world-space atmosphere. --weather-wind X,Z adds a prevailing wind in m/s without spawning an aircraft. --weather-age SECONDS advances the simulation before spawn. --weather-day DAY --weather-hour HOUR choose the initial local time. --weather-center X,Z anchors the region. --weather-latitude DEG sets the regional Coriolis reference. --weather-save PATH resumes and saves regional weather. --weather-speed 0..64 sets the time multiplier. --day-length SECONDS sets the solar day. --day-night on|off controls celestial lighting (on with weather). F4 opens the live weather radar. In flight N/M cycle the left/right display, K cycles weather products, comma/period change range, semicolon/apostrophe change altitude or tilt. --airborne-radar adds the stabilized sweep and profile.");
                 println!("--benchmark-flight advances the airborne aircraft with neutral controls at --route-step seconds per frame.");
                 println!("--aircraft skyhawk|da62|scout selects the aircraft. G cycles DA62 landing gear in flight. --flight-altitude METRES sets the airborne spawn height above terrain. --flight-heading DEGREES sets the spawn heading. --flight-wind X,Y,Z sets constant wind in world axes in m/s. --flight-parked starts seated on a flat dirt runway with rolling terrain. --flight-walkup starts beside the plane. V boards at either door or exits when stopped. O operates both doors while parked, L toggles freelook, Tab toggles the cockpit cursor, H toggles heading/altitude hold, and [ / ] tune COM.");
                 println!("Terrain detail: --preset eroded enables seed-wide dissected geological relief and denser middle coverage. --terrain-mid-detail on|off, --terrain-mid-cells 512|1024|2048, --terrain-mid-spacing 0.75|1|1.5|2|3|4 metres, --terrain-mid-strips on|off. Optional extra detail: --terrain-detail on --terrain-near-spacing 0.25|0.5|0.75|1|1.5 --terrain-near-cells 512|1024; --terrain-far-detail on|off. --terrain-depth-occlusion on|off reuses foreground depth before tracing the terrain. --natural-terrain-light on|off enables the shared terrain horizon and revised clouds. Experiments: --terrain-mid-error 0..4 pixels, --terrain-mid-tile-error 0..1 metres, --terrain-mid-boundary-ascent on|off, --terrain-gray, --formation-site X,Z (Landforms). For terrain-only captures, --capture-terrain-distance writes first-hit distance in metres to the float RGB readback.");
@@ -1019,6 +1029,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
         return Err(
             "--capture-coverage-shift is only for hybrid headless publication comparisons".into(),
         );
+    }
+    if weather_wind.is_some() && weather.is_none() {
+        return Err("--weather-wind requires an active --weather simulation".into());
     }
     if weather_checkpoint.is_some() && weather != Some(frontier_runtime::weather::Regime::Regional)
     {
@@ -1502,7 +1515,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
             age_seconds: weather_age,
             day: weather_day,
             hour: weather_hour,
-            prevailing_wind: flight_wind,
+            prevailing_wind: weather_wind.unwrap_or(flight_wind),
             center: weather_center,
             day_length,
             latitude_deg: weather_latitude,
@@ -1640,6 +1653,19 @@ fn seeded_spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prevailing_wind_without_an_aircraft() {
+        let parse = |mode, wind| parse_args(
+            ["--preset", "eroded", "--weather", mode, "--weather-wind", wind]
+                .into_iter().map(str::to_string),
+        );
+        let opts = parse("convective", "20,-3").unwrap().unwrap();
+        assert!(opts.flight_chase.is_none());
+        assert_eq!(opts.world_weather.unwrap().prevailing_wind, glam::Vec3::new(20.,0.,-3.));
+        assert!(parse("clear", "NaN,1").is_err());
+        assert!(parse("off", "1,1").is_err());
+    }
+
     fn timed(scene: &str) -> Vec<String> {
         [
             "--scene",

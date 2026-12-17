@@ -71,6 +71,14 @@ impl FallingBody {
         AXES.iter().any(|&d| self.cracks.contains(&key(p, p + d)))
     }
 
+    // Include both translation and spin in the relative contact velocity.
+    // A loose chip can accelerate much more easily than an anchored wall.
+    pub(crate) fn pick_response(&self, point: DVec3, impulse: Vec3) -> Vec3 {
+        let r = (point - self.center).as_vec3();
+        let spin = self.inertia.inverse_world(self.rotation, r.cross(impulse));
+        (impulse + spin.cross(r)) / self.mass
+    }
+
     /// Keep the instrument's same swept, rotated cube test in the body's
     /// local frame. Returned normal and point are in the stroke anchor frame.
     pub(crate) fn sweep_pick(
@@ -95,12 +103,18 @@ impl FallingBody {
         let half = glam::Mat3::from_quat(local_motion.start.rotation).abs()
             * Vec3::splat(pickaxe::EDGE * 0.5)
             + Vec3::splat(edge * 0.5);
+        // A nearby spinning chip can have very high relative speed at
+        // the grip. Only its occupied grid bounds can contain a target.
+        let [offset, radius] = self.local_box;
+        let middle = self.center_local + offset;
+        let first = ((middle - radius) / edge).floor().as_ivec3();
+        let last = ((middle + radius) / edge).ceil().as_ivec3();
         let mut nearest = None;
         for (moving, local) in tool.surface_cells() {
             let origin = local_motion.start.transform(local);
             let extent = half + Vec3::splat(local_motion.speed_bound(local) * limit + 0.0003);
-            let lo = ((origin - extent) / edge).ceil().as_ivec3();
-            let hi = ((origin + extent) / edge).floor().as_ivec3();
+            let lo = ((origin - extent) / edge).ceil().as_ivec3().max(first);
+            let hi = ((origin + extent) / edge).floor().as_ivec3().min(last);
             for x in lo.x..=hi.x {
                 for z in lo.z..=hi.z {
                     for y in lo.y..=hi.y {
@@ -144,28 +158,42 @@ impl FallingBody {
         work: &mut f32,
         patch: i32,
         duration: f32,
+        pick: bool,
     ) -> bool {
         let (center, rotation) = self.face_pose(at);
         let inverse = rotation.conjugate();
-        let separated = self.propagate_impact(
+        let separated = self.propagate_contact(
             at,
             inverse * (point - center).as_vec3(),
             inverse * impulse / duration,
             work,
             patch,
+            pick,
         );
         // The unspent impact can accelerate a free piece even when a bond
         // is too strong to fracture. Bound the impulse by its kinetic energy.
         let torque = (point - self.center).as_vec3().cross(impulse);
         let angular = self.inertia.inverse_world(self.rotation, torque);
         let energy = (impulse.length_squared() + torque.dot(angular)) / (2. * self.mass);
-        let fraction = (*work / energy.max(1e-10)).sqrt().min(1.);
+        // Include the velocity at contact. Ignoring this cross term can
+        // repeatedly add energy to a chip already moving with the point.
+        let linear = impulse.dot(self.world_velocity(point));
+        let fraction = if energy + linear <= *work {
+            1.
+        } else {
+            let root = (linear * linear + 4. * energy * *work).sqrt();
+            if linear > 0. {
+                2. * *work / (root + linear)
+            } else {
+                (root - linear) / (2. * energy)
+            }
+        };
         if fraction > 0. && impulse.length_squared() > 1e-10 {
             self.velocity += impulse * (fraction / self.mass);
             self.angular += angular * (fraction / self.mass);
             self.resting = false;
             self.anchors.clear();
-            *work = (*work - energy * fraction * fraction).max(0.);
+            *work = (*work - (linear + energy * fraction) * fraction).max(0.);
         }
         separated
     }
@@ -177,6 +205,18 @@ impl FallingBody {
         load: Vec3,
         work: &mut f32,
         patch: i32,
+    ) -> bool {
+        self.propagate_contact(at, offset, load, work, patch, false)
+    }
+
+    fn propagate_contact(
+        &mut self,
+        at: Cell,
+        offset: Vec3,
+        load: Vec3,
+        work: &mut f32,
+        patch: i32,
+        pick: bool,
     ) -> bool {
         let root = coord(at);
         let mut voxels = Vec::new();
@@ -223,7 +263,11 @@ impl FallingBody {
         let mut lattice = Lattice::new(voxels);
         lattice.apply_cracks(|[a, b]| self.cracks.contains(&key(root + a, root + b)));
         let i = lattice.index(IVec3::ZERO).unwrap();
-        let result = lattice.fracture_scaled(i, offset, load, work, voxel_size() as f32);
+        let result = if pick {
+            lattice.fracture_pick(i, offset, load, work, voxel_size() as f32)
+        } else {
+            lattice.fracture_scaled(i, offset, load, work, voxel_size() as f32)
+        };
         if result.severed.is_empty() {
             return false;
         }
@@ -604,6 +648,20 @@ mod tests {
             7,
         )
     }
+    #[test]
+    fn moving_chip_cannot_gain_more_than_the_strike_budget() {
+        let mut chip = rod(1, Cell::default(), Material::Stone);
+        chip.velocity = Vec3::X * 4.;
+        let before = chip.kinetic_energy();
+        let mut work = 0.1;
+        let push = Vec3::X * 10.;
+        let point = chip.center;
+        assert!(chip.pick_response(point, push).x > 0.);
+        chip.strike(Cell::default(), point, push, &mut work, 3, pickaxe::IMPACT_DURATION, true);
+        let gain = chip.kinetic_energy() - before;
+        assert!(gain > 0. && gain + work <= 0.10001, "gain {gain} work {work}");
+    }
+
     #[test]
     fn joint_recoil_balances_momentum_and_charges_only_remaining_work() {
         let mut pieces = [2, 16, 24].map(|n| rod(n, Cell::default(), Material::Stone));

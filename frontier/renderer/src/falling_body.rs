@@ -666,7 +666,7 @@ impl FallingBody {
         if self.revision != Some(world.revision()) {
             cells.invalidate();
         }
-        self.advance_near(world, dt, &[], 0, &mut cells, &mut Vec::new());
+        self.advance_near(world, dt, &[], 0, &mut cells, &mut Vec::new(), None);
         self.isolated_cells = cells;
     }
 
@@ -678,8 +678,10 @@ impl FallingBody {
         epoch: u64,
         cells: &mut destruction::CollisionCells,
         impacts: &mut Vec<impact::CollisionWork>,
+        surface: Option<&crate::voxel_waves::Surface>,
     ) {
-        if self.revision != Some(world.revision()) || self.contacts_revision != epoch {
+        let wave = self.resting && self.touched_by_wave(surface);
+        if self.revision != Some(world.revision()) || self.contacts_revision != epoch || wave {
             if self.revision.is_none() {
                 // Procedural crowns can already interlock at the instant of a
                 // cut. A probe inside another plant has no entering face until
@@ -704,9 +706,9 @@ impl FallingBody {
                 .iter()
                 .all(|p| world.blocking_material(p.cell).is_blocking() || rigid(p.world));
             let flooded = self.resting
-                && self.immersion.revision != self.revision
+                && (self.immersion.revision != self.revision || wave)
                 && self.immersion.volume * density(Material::Water) as f32 > self.mass
-                && self.submerged(world).is_some_and(|(ratio, _)| ratio > 1.);
+                && self.submerged(world, surface).is_some_and(|(ratio, _)| ratio > 1.);
             if !supported || flooded {
                 self.anchors.clear();
                 self.resting = false;
@@ -718,7 +720,7 @@ impl FallingBody {
         self.clock += dt;
         while self.clock >= STEP && !self.resting {
             self.clock -= STEP;
-            self.tick(world, nearby, cells, impacts);
+            self.tick(world, nearby, cells, impacts, surface);
         }
     }
 
@@ -728,7 +730,18 @@ impl FallingBody {
         0.5 * self.mass * (self.velocity.length_squared() + spin as f32)
     }
 
-    fn submerged(&mut self, world: &World) -> Option<(f32, Vec3)> {
+    fn touched_by_wave(&self, surface: Option<&crate::voxel_waves::Surface>) -> bool {
+        surface.is_some_and(|water| {
+            let r = DVec3::splat(self.radius as f64);
+            self.immersion.volume * density(Material::Water) as f32 > self.mass
+                && water.touches(
+                    Cell::from_meters((self.center - r).to_array()),
+                    Cell::from_meters((self.center + r).to_array()),
+                )
+        })
+    }
+
+    fn submerged(&mut self, world: &World, surface: Option<&crate::voxel_waves::Surface>) -> Option<(f32, Vec3)> {
         let mut offset = Vec3::ZERO;
         let mut wet = 0;
         let water = &mut self.immersion;
@@ -740,7 +753,9 @@ impl FallingBody {
             if !current || water.cache[i].0 != cell {
                 water.cache[i] = (cell, world.contains_water(cell));
             }
-            if water.cache[i].1 {
+            // The cache holds only static occupancy. Crests and troughs
+            // change without incrementing the terrain revision.
+            if surface.and_then(|s| s.occupancy(cell)).unwrap_or(water.cache[i].1) {
                 offset += arm;
                 wet += 1;
             }
@@ -753,8 +768,8 @@ impl FallingBody {
         Some((ratio, offset / wet as f32))
     }
 
-    fn apply_water_forces(&mut self, world: &World) {
-        let Some((ratio, arm)) = self.submerged(world) else {
+    fn apply_water_forces(&mut self, world: &World, surface: Option<&crate::voxel_waves::Surface>) {
+        let Some((ratio, arm)) = self.submerged(world, surface) else {
             return;
         };
         let lift = Vec3::Y * (destruction::GRAVITY * STEP * ratio);
@@ -778,9 +793,10 @@ impl FallingBody {
         nearby: &[contacts::SolidBody<'_>],
         cells: &mut destruction::CollisionCells,
         impacts: &mut Vec<impact::CollisionWork>,
+        surface: Option<&crate::voxel_waves::Surface>,
     ) {
         let rotation = self.rotation;
-        self.apply_water_forces(world);
+        self.apply_water_forces(world, surface);
         let (next_rotation, next_center) = self.predicted_motion();
         let before = Pose {
             orientation: rotation,

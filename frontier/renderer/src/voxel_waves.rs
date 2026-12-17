@@ -1,8 +1,8 @@
 //! A local shallow-water surface with integer, volume-conserving cell transfers.
-//! Pressure and flux use continuous units. Occupancy changes only when enough
-//! flow crosses a native face to pay for a whole voxel.
+//! Flux is continuous. Splashes accumulate whole-cell transfers per face.
+//! Wind-driven flow rounds integrated column changes within each wet basin.
 use frontier_world::{voxel_size, Cell, Material, World};
-use glam::DVec3;
+use glam::{DVec3, Vec2};
 use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     time::Instant,
@@ -10,7 +10,7 @@ use std::{
 
 pub(crate) const SIDE: usize = 128;
 const COUNT: usize = SIDE * SIDE;
-pub(crate) const MAX_LIFT: i32 = 3;
+pub(crate) const MAX_LIFT: i32 = 8;
 const STEP: f32 = 1. / 120.;
 const LIFE: f32 = 5.;
 const MAX_IMPULSES: usize = 24;
@@ -60,6 +60,15 @@ struct Patch {
     edges: Vec<[Edge; 2]>,
     depth: Vec<f32>,
     current: [f32; 2],
+    // Wind is sampled from the world weather grid. Pressure forcing uses
+    // metres of equivalent water head, never direct changes to occupancy.
+    target_wind: Vec2,
+    wind: Vec2,
+    phase: Vec2,
+    pressure: Vec<f32>,
+    basins: Vec<Vec<usize>>,
+    candidates: Vec<(f32, usize)>,
+    weather_driven: bool,
     age: f32,
     through: u64,
 }
@@ -89,7 +98,9 @@ impl Surface {
     }
 
     pub(crate) fn fits_waterfall_contact(&self, point: DVec3) -> bool {
-        self.patch.as_ref().is_some_and(|p| p.fits(point, point.y, 7))
+        self.patch
+            .as_ref()
+            .is_some_and(|p| p.fits(point, point.y, 7))
     }
 
     pub fn frame(&self) -> Option<(u64, Bounds, &[i8])> {
@@ -160,7 +171,13 @@ impl Surface {
         }
     }
 
-    pub(crate) fn waterfall_contact(&mut self, world: &World, point: DVec3, strength: f32, radius: f64) {
+    pub(crate) fn waterfall_contact(
+        &mut self,
+        world: &World,
+        point: DVec3,
+        strength: f32,
+        radius: f64,
+    ) {
         self.contact(world, point, point.y, strength, radius);
         self.waterfall_hold = 0.7;
     }
@@ -168,9 +185,19 @@ impl Surface {
     // Wind/river disturbances enter the same pressure state as a footstep.
     // The short probe cadence bounds dry-terrain work and prefetches a patch
     // before the walker reaches the surface.
-    pub fn ambient(&mut self, world: &World, eye: DVec3, facing: DVec3, wind: [f32; 2], dt: f32) {
+    pub fn ambient(
+        &mut self,
+        world: &World,
+        eye: DVec3,
+        facing: DVec3,
+        wind: [f32; 2],
+        weather: bool,
+        dt: f32,
+    ) {
         self.waterfall_hold = (self.waterfall_hold - dt).max(0.);
-        if self.waterfall_hold > 0. { return; }
+        if self.waterfall_hold > 0. {
+            return;
+        }
         self.last_wind += dt;
         if self.last_wind < 0.42 || self.pending.is_some() {
             return;
@@ -179,6 +206,9 @@ impl Surface {
         let Some(terrain) = world.fbm_terrain().filter(|t| t.native_lattice_enabled()) else {
             return;
         };
+        if let Some(p) = self.patch.as_mut() {
+            p.target_wind = Vec2::ZERO;
+        }
         let horizontal = DVec3::new(facing.x, 0., facing.z).normalize_or_zero();
         let mut event = None;
         for d in [0., 1.35, 2.5, 4.0] {
@@ -198,6 +228,14 @@ impl Surface {
                 continue;
             }
             point.y = stage;
+            if weather {
+                if let Some(p) = self.patch.as_mut().filter(|p| p.fits(point, stage, 7)) {
+                    p.target_wind = Vec2::from_array(wind).clamp_length_max(36.);
+                    if p.target_wind.length_squared() > 1. {
+                        p.age = 0.;
+                    }
+                }
+            }
             let flow = terrain.surface_flow([cell.x, cell.z], stage).velocity_mps;
             let drive = 0.025 * wind[0].hypot(wind[1]) + 0.085 * flow[0].hypot(flow[1]) as f32;
             if drive > 0.04 {
@@ -342,7 +380,10 @@ impl Surface {
         let before = p.through;
         while self.clock >= STEP {
             self.clock -= STEP;
-            p.step();
+            // Only the last tick is observed by the renderer and buoyancy.
+            // Wind-driven flux ignores rounding, so intermediate integer
+            // surfaces would be discarded without being sampled.
+            p.step(self.clock < STEP);
         }
         self.transfers += p.through - before;
         if p.through != before && self.positions != p.occupied {
@@ -424,6 +465,13 @@ impl Patch {
             edges: vec![[Edge::default(); 2]; COUNT],
             depth,
             current,
+            target_wind: Vec2::ZERO,
+            wind: Vec2::ZERO,
+            phase: Vec2::ZERO,
+            pressure: vec![0.; COUNT],
+            basins: Vec::new(),
+            candidates: Vec::new(),
+            weather_driven: false,
             age: LIFE,
             through: 0,
         };
@@ -449,6 +497,82 @@ impl Patch {
         }
     }
 
+    // A wind train can drive many adjacent faces across the one-cell
+    // threshold at different times. Rounding each face independently leaves
+    // alternating spikes in otherwise smooth water. Integrate flux first,
+    // then assign whole-cell displacements within each connected basin.
+    fn build_basins(&mut self) {
+        self.basins.clear();
+        let mut seen = vec![false; COUNT];
+        for seed in 0..COUNT {
+            if seen[seed] || self.depth[seed] == 0. {
+                continue;
+            }
+            seen[seed] = true;
+            let mut basin = vec![seed];
+            let mut next = 0;
+            while next < basin.len() {
+                let i = basin[next];
+                next += 1;
+                for (axis, stride) in [1, SIDE].into_iter().enumerate() {
+                    for j in [i.wrapping_sub(stride), i + stride] {
+                        if j < COUNT && !seen[j] && self.edges[i.min(j)][axis].section > 0. {
+                            seen[j] = true;
+                            basin.push(j);
+                        }
+                    }
+                }
+            }
+            self.basins.push(basin);
+        }
+    }
+
+    fn publish_crests(&mut self, edge: f32) {
+        if !self.weather_driven {
+            self.build_basins();
+            self.weather_driven = true;
+        }
+        for basin in &self.basins {
+            let mut net = 0i32;
+            for &i in basin {
+                let col = self.columns[i];
+                let floor = -(col.depth.saturating_sub(1).min(MAX_LIFT as u8) as i8);
+                let cells = ((self.height[i] / edge).round() as i8).clamp(floor, col.room as i8);
+                self.step_height[i] = f32::from(cells);
+                net += i32::from(cells);
+            }
+            // Return surplus units to the closest rounding boundaries.
+            // Only move toward zero so a dry bed or low roof stays valid.
+            let sign = net.signum() as f32;
+            let mut left = net.unsigned_abs() as usize;
+            while left > 0 {
+                self.candidates.clear();
+                for &i in basin {
+                    let n = self.step_height[i];
+                    if n * sign > 0. {
+                        self.candidates
+                            .push(((self.height[i] - n * edge) * sign, i));
+                    }
+                }
+                let take = left.min(self.candidates.len());
+                if take < self.candidates.len() {
+                    self.candidates.select_nth_unstable_by(take, |a, b| {
+                        a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+                    });
+                }
+                for &(_, i) in &self.candidates[..take] {
+                    self.step_height[i] -= sign;
+                }
+                left -= take;
+            }
+            for &i in basin {
+                let n = self.step_height[i] as i8;
+                self.through += (n - self.occupied[i]).max(0) as u64;
+                self.occupied[i] = n;
+            }
+        }
+    }
+
     fn index(&self, cell: [i64; 2]) -> Option<usize> {
         let x = cell[0] - self.origin[0];
         let z = cell[1] - self.origin[1];
@@ -466,7 +590,12 @@ impl Patch {
         }
         self.index([c.x, c.z]).is_some_and(|i| {
             let col = self.columns[i];
-            col.depth > 0 && (f64::from(col.head) * voxel_size() - stage).abs() < 0.30
+            // A collision can come from the current crest or trough, even
+            // when the displaced face is outside the static layer tolerance.
+            let base = f64::from(col.head) * voxel_size();
+            let moved = base + f64::from(self.occupied[i]) * voxel_size();
+            col.depth > 0
+                && ((base - stage).abs() < 0.30 || (moved - stage).abs() < 0.5 * voxel_size())
         })
     }
 
@@ -500,7 +629,54 @@ impl Patch {
         self.age = 0.;
     }
 
-    fn step(&mut self) {
+    // A pair of travelling pressure disturbances drives the existing
+    // depth-limited edge solver. With no open faces there is no movement.
+    // Evaluate sin(k.x x + k.z z - wt) with two short separable tables.
+    fn wind_pressure(&mut self) {
+        if self.wind == Vec2::ZERO && self.target_wind == Vec2::ZERO {
+            return;
+        }
+        self.wind += (self.target_wind - self.wind) * (STEP / 1.25);
+        self.pressure.fill(0.);
+        let speed2 = self.wind.length_squared();
+        if speed2 < 0.01 {
+            if self.target_wind == Vec2::ZERO {
+                self.wind = Vec2::ZERO;
+            }
+            return;
+        }
+        // Air dynamic pressure / (water density * gravity). Limit the
+        // forcing in extreme gusts for this eight metre surface domain.
+        // Approximate wind fetch outside the small patch. Saturate
+        // pressure as waves steepen instead of growing without bound.
+        let fetch_gain = 1. + 3.5 / (1. + speed2 / 80.);
+        let head = (fetch_gain * 0.5 * 1.225 * speed2 / (1000. * 9.81)).min(0.057);
+        let d = self.wind.normalize();
+        let side = Vec2::new(-d.y, d.x);
+        for (band, dir, wavelength, gain) in
+            [(0, d, 3.6, 1.0), (1, d * 0.8 + side * 0.6, 1.65, 0.4)]
+        {
+            let k = std::f32::consts::TAU / wavelength;
+            let pitch = dir * (k * voxel_size() as f32);
+            // Gravity-wave dispersion for the solver's effective depth.
+            let omega = (9.81 * k * (0.42 * k).tanh()).sqrt();
+            self.phase[band] = (self.phase[band] + STEP * omega) % std::f32::consts::TAU;
+            let axis: [(f32, f32); SIDE] =
+                std::array::from_fn(|x| (pitch.x * (x as f32 - SIDE as f32 * 0.5)).sin_cos());
+            for (z, row) in self.pressure.chunks_exact_mut(SIDE).enumerate() {
+                let (a, b) =
+                    (pitch.y * (z as f32 - SIDE as f32 * 0.5) - self.phase[band]).sin_cos();
+                for (p, &(s, c)) in row.iter_mut().zip(&axis) {
+                    *p += head * gain * (s * b + c * a);
+                }
+            }
+        }
+    }
+
+    fn step(&mut self, publish: bool) {
+        self.wind_pressure();
+        let waves = self.weather_driven || self.wind != Vec2::ZERO;
+        let feedback = if waves { 0. } else { 0.13 };
         let edge = voxel_size() as f32;
         let dt_dx = STEP / edge;
         let time = (self.age / LIFE).clamp(0., 1.);
@@ -512,8 +688,12 @@ impl Patch {
                     continue;
                 }
                 let j = if axis == 0 { i + 1 } else { i + SIDE };
-                let lhs = self.height[i] + 0.13 * edge * f32::from(self.occupied[i]);
-                let rhs = self.height[j] + 0.13 * edge * f32::from(self.occupied[j]);
+                let lhs = self.height[i]
+                    + self.pressure[i]
+                    + feedback * edge * f32::from(self.occupied[i]);
+                let rhs = self.height[j]
+                    + self.pressure[j]
+                    + feedback * edge * f32::from(self.occupied[j]);
                 e.speed = ((e.speed - (rhs - lhs) * 9.81 * dt_dx) * friction).clamp(-3.0, 3.0);
                 let current = self.current[axis];
                 let advection = current
@@ -525,6 +705,9 @@ impl Patch {
                 let transfer = (e.speed * e.section + advection) * dt_dx;
                 self.step_height[i] -= transfer;
                 self.step_height[j] += transfer;
+                if waves {
+                    continue;
+                }
                 e.credit = (e.credit + transfer / edge).clamp(-2.0, 2.0);
                 let s: i8 = if e.credit >= 1. {
                     1
@@ -552,6 +735,9 @@ impl Patch {
         }
         for (height, change) in self.height.iter_mut().zip(&self.step_height) {
             *height = (*height + change) * 0.996;
+        }
+        if waves && publish {
+            self.publish_crests(edge);
         }
     }
 
@@ -583,6 +769,29 @@ impl Patch {
             rise,
             fall,
         })
+    }
+}
+
+// Physical reference object for the pond launcher and the solver test.
+// A single plank of native wood cells. No imposed pose or scripted forces.
+pub(crate) fn raft(pivot: Cell) -> frontier_world::tree_felling::DetachedVoxelBody {
+    use frontier_world::{tree_felling::DetachedVoxelBody, vegetation::PlantVoxel};
+    DetachedVoxelBody {
+        pivot,
+        module: None,
+        voxels: (-9..9)
+            .flat_map(|x| {
+                (-4..4).map(move |z| PlantVoxel {
+                    cell: Cell {
+                        x: pivot.x + x,
+                        z: pivot.z + z,
+                        ..pivot
+                    },
+                    material: Material::Wood,
+                    color: Material::Wood.color(),
+                })
+            })
+            .collect(),
     }
 }
 
@@ -632,7 +841,7 @@ mod tests {
         let mut peak = 0;
         for _ in 0..150 {
             patch.age += STEP;
-            patch.step();
+            patch.step(true);
             let sum: i32 = patch.occupied.iter().map(|&v| i32::from(v)).sum();
             assert_eq!(sum, 0, "the patch may only transfer existing whole cells");
             assert!(patch.occupied.iter().all(|&v| (-3..=3).contains(&v)));
@@ -714,5 +923,129 @@ mod tests {
             s.elapsed().as_secs_f64() * 1000.
         );
         assert_eq!(found, [true, true]);
+    }
+
+    #[test]
+    fn contact_with_the_moved_waterline_keeps_the_patch() {
+        let mut p = flat();
+        let i = SIDE * 64 + 64;
+        p.columns[i].room = MAX_LIFT as u8;
+        p.occupied[i] = MAX_LIFT as i8;
+        p.occupied[i + 1] = -(MAX_LIFT as i8);
+        for (x, offset) in [(64, MAX_LIFT), (65, -MAX_LIFT)] {
+            let pos = DVec3::new(x as f64, offset as f64, 64.) * voxel_size();
+            assert!(p.fits(pos, pos.y, 7));
+            assert!(p.fits(pos, 0., 7));
+            assert!(!p.fits(pos, -pos.y, 7));
+        }
+    }
+
+    #[test]
+    fn batching_wind_steps_preserves_every_published_cell() {
+        let mut reference = flat();
+        let mut batched = flat();
+        for patch in [&mut reference, &mut batched] {
+            patch.age = 0.;
+            patch.target_wind = Vec2::new(25., 7.);
+        }
+        for group in 0..60 {
+            if group == 40 {
+                reference.target_wind = Vec2::ZERO;
+                batched.target_wind = Vec2::ZERO;
+            }
+            for tick in 0..4 {
+                reference.step(true);
+                batched.step(tick == 3);
+            }
+            assert_eq!(reference.occupied, batched.occupied);
+            assert_eq!(reference.height, batched.height);
+        }
+        assert!(batched.through > 0);
+    }
+
+    #[test]
+    fn storm_never_moves_water_across_a_wall_or_into_a_ceiling() {
+        let mut p = flat();
+        let wall = SIDE / 2;
+        for z in 0..SIDE {
+            let i = z * SIDE + wall;
+            p.depth[i] = 0.;
+            p.columns[i] = Column::default();
+            p.columns[i - 1].room = 0;
+        }
+        p.build_edges();
+        p.target_wind = Vec2::new(25., 7.);
+        p.age = 0.;
+        for _ in 0..400 {
+            p.step(true);
+            let mut pools = [0i32; 2];
+            for row in p.occupied.chunks_exact(SIDE) {
+                assert_eq!(row[wall], 0);
+                assert!(row[wall - 1] <= 0);
+                pools[0] += row[..wall].iter().map(|&n| i32::from(n)).sum::<i32>();
+                pools[1] += row[wall+1..].iter().map(|&n| i32::from(n)).sum::<i32>();
+            }
+            assert_eq!(pools, [0, 0]);
+        }
+        assert!(p.through > 0);
+    }
+
+    #[test]
+    fn storm_crests_transfer_native_water_and_rock_a_floating_raft() {
+        use crate::falling_body::{contacts::SettledBodies, FallingBody};
+
+        let mut world = World::new(7);
+        let cell = |x, y: i64, z| Cell { x, y: 900 + y, z };
+        world.set_fluid_occupancy((40..88).flat_map(|x| {
+            (40..88).flat_map(move |z| (-10..0).map(move |y| (cell(x, y, z), true)))
+        }));
+        let run = |speed| {
+            let mut patch = flat();
+            patch.columns.fill(Column {
+                head: 900,
+                depth: 9,
+                room: MAX_LIFT as u8,
+            });
+            patch.age = 0.;
+            patch.target_wind = Vec2::X * speed;
+            let mut surf = Surface {
+                patch: Some(patch),
+                ..Default::default()
+            };
+            let mut raft = [FallingBody::new(
+                raft(cell(64, -1, 64)),
+                glam::Vec3::ZERO,
+                7,
+            )];
+            let mut contacts = SettledBodies::default();
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            let mut angle = 0.0f32;
+            let mut roughness = 0i64;
+            for tick in 0..240 {
+                surf.advance(1. / 60.);
+                let p = surf.patch.as_ref().unwrap();
+                let sum: i32 = p.occupied.iter().map(|&v| i32::from(v)).sum();
+                assert_eq!(sum, 0);
+                assert!(p.occupied.iter().all(|&v| v.abs() <= MAX_LIFT as i8));
+                assert!(p.height.iter().all(|h| h.is_finite()));
+                contacts.advance_with_surface(&mut raft, &world, 1. / 60., None, Some(&surf));
+                if tick > 120 {
+                    let (c, r) = raft[0].world_pose();
+                    lo = lo.min(c.y);
+                    hi = hi.max(c.y);
+                    angle = angle.max((r * glam::Vec3::Y).y.clamp(-1., 1.).acos());
+                    roughness += p.occupied.iter().map(|&v| i64::from(v).pow(2)).sum::<i64>();
+                }
+            }
+            eprintln!("wind={speed} m/s, cells^2={roughness}, heave={} m, tilt={} degrees, seconds of solver work={}",hi-lo,angle.to_degrees(),surf.cpu_ms/1000.);
+            (roughness, hi - lo, angle)
+        };
+        let calm = run(0.);
+        let breeze = run(8.);
+        let storm = run(27.);
+        assert_eq!(calm.0, 0);
+        assert!(storm.0 > breeze.0 && breeze.0 > calm.0);
+        assert!(storm.1 > calm.1 + 0.01 && storm.2 > calm.2 + 0.015);
     }
 }

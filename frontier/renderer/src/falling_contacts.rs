@@ -201,6 +201,17 @@ impl SettledBodies {
         dt: f32,
         eye: Option<DVec3>,
     ) {
+        self.advance_with_surface(bodies, world, dt, eye, None);
+    }
+
+    pub(crate) fn advance_with_surface(
+        &mut self,
+        bodies: &mut [FallingBody],
+        world: &World,
+        dt: f32,
+        eye: Option<DVec3>,
+        surface: Option<&crate::voxel_waves::Surface>,
+    ) {
         self.water_motion.clear();
         self.impacts.clear();
         if bodies.is_empty() && self.ids.is_empty() {
@@ -212,7 +223,7 @@ impl SettledBodies {
         }
         let substeps = (dt / STEP).ceil().max(1.) as usize;
         for step in 0..substeps {
-            self.advance_one(bodies, world, dt / substeps as f32, eye, step);
+            self.advance_one(bodies, world, dt / substeps as f32, eye, step, surface);
         }
     }
 
@@ -223,6 +234,7 @@ impl SettledBodies {
         dt: f32,
         eye: Option<DVec3>,
         step: usize,
+        surface: Option<&crate::voxel_waves::Surface>,
     ) {
         if bodies.len() < self.ids.len()
             || self
@@ -253,6 +265,7 @@ impl SettledBodies {
             if body.resting
                 && body.revision == Some(world.revision())
                 && body.contacts_revision == self.epoch
+                && !body.touched_by_wave(surface)
             {
                 continue;
             }
@@ -290,7 +303,7 @@ impl SettledBodies {
                 })
                 .collect();
             let before = moving::State::from_body(body);
-            body.advance_near(world, dt, &nearby, self.epoch, &mut self.collision_cells, &mut self.impacts);
+            body.advance_near(world, dt, &nearby, self.epoch, &mut self.collision_cells, &mut self.impacts, surface);
             if !was_resting || !body.resting {
                 self.awake.push(moving::Travel::new(i, before, body));
             }
