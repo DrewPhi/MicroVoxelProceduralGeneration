@@ -318,8 +318,9 @@ impl FallingBody {
         if faces.len() > 256 && cache.wide.is_empty() && crate::physics::enabled() {
             cache.wide.resize(4096, None);
         }
-        let sweep = (self.velocity.length() + self.angular.length() * self.radius) * dt
-            > voxel_size() as f32 * 0.50001
+        let sweep = dt <= STEP / 32.
+            && (self.velocity.length() + self.angular.length() * self.radius) * dt
+                > voxel_size() as f32 * 0.5
             && crate::physics::enabled();
         let response = pressure(
             faces,
