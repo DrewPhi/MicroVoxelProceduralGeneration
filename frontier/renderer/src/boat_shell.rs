@@ -157,6 +157,10 @@ impl Shell {
         Ok(Arc::new(shell))
     }
 
+    pub(super) fn sealed(&self) -> bool {
+        self.lids.is_empty()
+    }
+
     pub(super) fn build(&self, layout: Layout) -> Result<(Hull, Vec<PlantVoxel>)> {
         let mut cells = self.solids.clone();
         let mut parts = Geometry::default();
@@ -175,9 +179,7 @@ impl Shell {
             }
         }
         let seat = IVec3::new(0, 5, 0);
-        if !cells.contains_key(&seat) {
-            return Err("Missing middle seat at (0,5,0)".into());
-        }
+        check_seat(|p| cells.get(&p).map_or(Material::Air, |c| c.0))?;
         let mut connected = HashSet::from([seat]);
         let mut stack = vec![seat];
         while let Some(p) = stack.pop() {
@@ -211,10 +213,71 @@ impl Shell {
             parts.voxels.push(v);
             parts.points.push((p.as_vec3() * E, true, rim));
         }
-        parts.finish(true).ok_or_else(|| {
-            format!("Expected one hold with valid exterior ports for {layout:?}").into()
-        })
+        let result = parts.finish(true).ok_or_else(|| {
+            format!("Expected one hold with valid exterior ports for {layout:?}")
+        })?;
+        self.check_air(result.0.hold.as_ref().unwrap(), layout)?;
+        Ok(result)
     }
+
+    // There is only one gas pressure in this trial. An overhang that
+    // traps a second isolated bubble would need its own air inventory.
+    // Walk down and sideways from the open deck (or tank ceiling).
+    fn check_air(&self, hold: &physics::Hold, layout: Layout) -> Result<()> {
+        let mut unseen: HashSet<_> = hold.native_cells().iter().copied().collect();
+        for p in hold.ports() {
+            unseen.remove(p);
+        }
+        let mut stack = Vec::new();
+        if self.sealed() {
+            let top = *unseen
+                .iter()
+                .max_by_key(|p| p.y)
+                .ok_or("Missing tank interior")?;
+            unseen.remove(&top);
+            stack.push(top);
+        } else {
+            for p in &self.lids {
+                let under = *p - IVec3::Y;
+                if !unseen.remove(&under) {
+                    return Err(format!("Blocked deck opening for {layout:?}").into());
+                }
+                stack.push(under);
+            }
+        }
+        while let Some(p) = stack.pop() {
+            for d in SIDES.into_iter().chain([IVec3::NEG_Y]) {
+                if unseen.remove(&(p + d)) {
+                    stack.push(p + d);
+                }
+            }
+        }
+        if !unseen.is_empty() {
+            return Err(format!("Additional trapped air pocket for {layout:?}").into());
+        }
+        Ok(())
+    }
+}
+
+// The standard thwart is five rows deep. Require a continuous 43.75 cm
+// seat and the ordinary player footprint above it. Convert hull cell
+// centres into the corner-origin grid used by the walking controller.
+fn check_seat(material: impl Fn(IVec3) -> Material) -> Result<()> {
+    if !(-2..=2).all(|z| (-3..=3).all(|x| material(IVec3::new(x, 5, z)).is_blocking())) {
+        return Err("The seat requires solid X -3..3, Y 5, Z -2..2".into());
+    }
+    let edge = f64::from(E);
+    let eye = [
+        edge * 0.5,
+        6. * edge + crate::walking::EYE_HEIGHT,
+        edge * 0.5,
+    ];
+    if crate::walking::aabb_blocked(eye, |c| {
+        material(IVec3::new(c.x as i32, c.y as i32, c.z as i32))
+    }) {
+        return Err("The hull or ballast blocks the rower above the seat".into());
+    }
+    Ok(())
 }
 
 impl Boat {
@@ -303,6 +366,56 @@ mod tests {
             } else {
                 assert!(boat.center.y > -0.5);
             }
+        }
+    }
+
+    #[test]
+    fn stock_and_punt_leave_boarding_clearance_in_every_layout() {
+        let shell = Shell::parse(PUNT).unwrap();
+        for cargo in [-1, 0, 1] {
+            for breach in [false, true] {
+                let layout = Layout { cargo, breach };
+                for (_, cells) in [hull(layout, true), shell.build(layout).unwrap()] {
+                    let solids: HashMap<_, _> = cells
+                        .iter()
+                        .map(|c| {
+                            (
+                                IVec3::new(c.cell.x as i32, c.cell.y as i32, c.cell.z as i32),
+                                c.material,
+                            )
+                        })
+                        .collect();
+                    check_seat(|p| solids.get(&p).copied().unwrap_or(Material::Air)).unwrap();
+                }
+            }
+        }
+        let (mut boat, _) = Boat::configured_shell(false, true, Some(shell));
+        boat.initialized = true;
+        let eye = boat.exit_eye(1.);
+        let velocity = boat.disembark(eye).unwrap();
+        assert!(boat.reboard(eye, velocity));
+    }
+
+    #[test]
+    fn reject_missing_support_obstructions_and_hidden_pockets() {
+        for (bad, expected) in [
+            (
+                PUNT.replace("wood -9 5 -2 9 5 2", "wood -9 5 0 9 5 0"),
+                "seat requires",
+            ),
+            (format!("{PUNT}wood 0 6 0 0 6 0"), "blocks the rower"),
+            (format!("{PUNT}cargo 4 6 0 4 6 0"), "blocks the rower"),
+            (format!("{PUNT}cargo 9 7 3 9 7 3"), "Blocked deck opening"),
+            (
+                format!("{PUNT}wood -9 4 -3 9 4 -3\nwood -9 4 3 9 4 3"),
+                "trapped air pocket",
+            ),
+        ] {
+            let err = Shell::parse(&bad)
+                .err()
+                .expect("invalid layout")
+                .to_string();
+            assert!(err.contains(expected), "{err}");
         }
     }
 

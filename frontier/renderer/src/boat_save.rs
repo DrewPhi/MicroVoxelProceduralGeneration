@@ -9,6 +9,8 @@ use std::{io::Read, path::Path};
 // crossing back into a launcher without hinge support.
 // 07 embeds the bounded source ahead of a normal trial record. A
 // checkpoint never follows a filesystem path or trusts cached topology.
+// 08 preserves the amount of trapped air across venting and patching.
+const AIR: &[u8; 8] = b"FVHULL08";
 const SHELL: &[u8; 8] = b"FVHULL07";
 const HINGES: &[u8; 8] = b"FVHULL06";
 const SESSION: &[u8; 8] = b"FVHULL04";
@@ -30,6 +32,10 @@ impl Boat {
         }
         let hold = self.hull.hold.as_ref().ok_or("No trial hold")?;
         let mut out = Vec::new();
+        if let Some(air) = &self.air {
+            out.extend(AIR);
+            out.extend(air.reference.to_le_bytes());
+        }
         if let Some(shell) = &self.shell {
             out.extend(SHELL);
             out.extend((shell.source.len() as u32).to_le_bytes());
@@ -100,6 +106,19 @@ impl Boat {
         if fingerprint(payload).to_le_bytes() != check {
             return Err("Trial checksum mismatch".into());
         }
+        let (payload, gas) = if let Some(mut body) = payload.strip_prefix(AIR) {
+            let mut buf = [0; 8];
+            body.read_exact(&mut buf)?;
+            let volume = f64::from_le_bytes(buf);
+            // A tank never starts with more atmospheric air than fits
+            // inside the supported construction bounds.
+            if !(0. ..=21. * 10. * 53. * f64::from(E).powi(3)).contains(&volume) {
+                return Err("Invalid trapped air volume".into());
+            }
+            (body, Some(volume))
+        } else {
+            (payload, None)
+        };
         let (payload, shell) = if let Some(mut body) = payload.strip_prefix(SHELL) {
             let mut length = [0; 4];
             body.read_exact(&mut length)?;
@@ -208,6 +227,15 @@ impl Boat {
         {
             return Err("Invalid boat mass or time".into());
         }
+        if let Some(volume) = gas {
+            boat.air
+                .as_mut()
+                .ok_or("Gas inventory requires a closed tank")?
+                .reference = volume;
+        } else if boat.air.is_some() {
+            // 07 treated all tanks as vented, including on resume.
+            boat.air = Some(boat_air::Air::ambient(boat.hull.hold.as_ref().unwrap()));
+        }
         boat.timeline = physics::Clock {
             tick,
             debt,
@@ -273,6 +301,7 @@ impl Boat {
             || bytes.starts_with(WITH_OVERFLOW)
             || bytes.starts_with(HINGES)
             || bytes.starts_with(SHELL)
+            || bytes.starts_with(AIR)
         {
             let (boat, models, ocean) = Self::decode(bytes)?;
             (boat, models, crate::voxel_waves::Surface::default(), ocean)

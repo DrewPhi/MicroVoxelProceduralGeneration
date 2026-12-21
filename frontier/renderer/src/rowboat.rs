@@ -4,6 +4,8 @@ use frontier_world::{tree_felling::DetachedVoxelBody, vegetation::PlantVoxel, Ce
 use glam::{DVec3, IVec3, Quat, Vec3};
 use std::f32::consts::TAU;
 
+#[path = "boat_air.rs"]
+mod boat_air;
 #[path = "boat_bank.rs"]
 mod boat_bank;
 #[path = "boat_boarding.rs"]
@@ -311,6 +313,7 @@ fn level(field: &Field, p: DVec3) -> f32 {
 }
 
 pub(crate) struct Boat {
+    air: Option<boat_air::Air>,
     shell: Option<Arc<boat_shell::Shell>>,
     hull: Hull,
     ashore_spin: Option<DVec3>,
@@ -369,6 +372,10 @@ impl Boat {
         let rot = Quat::from_rotation_y(24f32.atan2(-84.) + if broadside { TAU / 4. } else { 0. });
         (
             Self {
+                air: shell
+                    .as_ref()
+                    .filter(|s| s.sealed())
+                    .map(|_| boat_air::Air::ambient(hull.hold.as_ref().unwrap())),
                 hull,
                 shell,
                 ashore_spin: None,
@@ -451,8 +458,18 @@ impl Boat {
         // an open reservoir in both ocean and channel scenes. Credit that
         // boundary once, independently of the finite waterfall parcel pool.
         // Expanding the hold later must not pull this water back on board.
-        let retained = next.hold.as_mut().unwrap().fluid.exchange(stored);
+        let patch = if self.air.is_some() && self.layout.breach && !layout.breach {
+            boat_air::Air::patch_displacement(self.hull.hold.as_ref().unwrap())
+        } else {
+            0.
+        };
+        let retained = next.hold.as_mut().unwrap().fluid.exchange(stored - patch);
         self.refit_overflow += stored - retained;
+        // Moving cargo requires opening the hatch, which vents the gas.
+        // Cutting/patching a port alone preserves the gas inventory.
+        if self.air.is_some() && self.layout.cargo != layout.cargo {
+            self.air = Some(boat_air::Air::ambient(next.hold.as_ref().unwrap()));
+        }
         self.layout = layout;
         let old = self.hull.com;
         self.hull = next;
@@ -793,10 +810,15 @@ impl Boat {
             let previous = hold.fluid.water();
             hold.fluid.exchange(f64::from(ingress * DT));
             if !hold.ports().is_empty() {
-                hold.exchange_ports(f64::from(DT), |hole| {
+                let head = |hole: DVec3| {
                     let p = self.center + (self.rot * (hole.as_vec3() - self.hull.com)).as_dvec3();
                     f64::from(sample(p)) - p.y
-                });
+                };
+                if let Some(air) = &mut self.air {
+                    air.exchange(hold, f64::from(DT), head);
+                } else {
+                    hold.exchange_ports(f64::from(DT), head);
+                }
             }
             if self.bail && self.ashore_spin.is_none() {
                 hold.fluid.exchange(-0.018 * f64::from(DT));
