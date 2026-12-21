@@ -4,6 +4,12 @@
 
 [Watch the 26-second gameplay preview](reference/physics64/preview.mp4) · 720p at 30 fps. Clips from the recorded trial at `fa630b5` show the pickaxe, flat throw, calm rowing, river, beach and broadside storm. To rebuild it, run `python3 -B tools/preview_64.py output/movies output/preview.mp4` after recording.
 
+## Slab cold start at cae5af8
+
+The first contact loop used to construct all 32 plant models even for a probe high above a single rock. Native cell queries now reject heights outside tested bounds and share individual models with the render atlas. Tests cover both rock scales. [All 36 locked views](reference/physics64/flora-native.json) match 4078bd6 and the historical lock in hit buffers, linear RGB and decoded pixels. The five hardware water checks, both renderer switch settings and the scale suite passed.
+
+[Ten alternating fresh-process pairs](reference/physics64/slab.csv) compare 4a2bfc5 (stack-test) with cae5af8 (flora-test) in the renderer diagnostic profile. Each process ran the ignored hundred_metre_slab_impacts test with FRONTIER_PHYSICS_64, FRONTIER_PHYSICS_TIMING, FRONTIER_IMPACT_JOINTS and FRONTIER_JOINT_RECOIL set to 1. The median worst update fell from 799.24 to 1.91 ms. First contact-loop time fell from 799.20 to 0.70 ms. Median update p95 rose from 0.585 to 0.593 ms and the separate synchronous worker drain rose from 102.09 to 105.71 ms. Every run split on frame 84 with three identical reported masses, 192 terrain edits and 409,600,000 cells. The test ends after the first split. A renderer that already loaded the full plant atlas will not see this cold-start saving.
+
 ## Stack support and storage order
 
 [Ten-minute replay and scale checks](reference/physics64/stacks.txt) cover 16 four-body columns, two storage orders and both switch settings. No pose changed over 54,000 idle ticks. Removing one foundation in the reversed legacy list took three extra ticks to release the top. In 6.4 all four blocks fell on the first tick in both orders. Each dropped 625 mm and settled with 0.875 mm gaps. The other 60 bodies stayed fixed. The test measures axis-aligned stacks. Elevation order does not establish the support graph for overhangs or cyclic contacts.
