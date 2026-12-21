@@ -537,6 +537,8 @@ impl Spillway {
         }
     }
 
+    pub(super) fn active_columns(&self) -> usize { self.active.len() }
+
     pub fn step(&mut self, seconds: f32, drop_room: usize, drops: &mut Vec<Drop>) {
         if crate::physics::enabled() {
             self.transport::<true>(seconds, drop_room, drops);
@@ -804,6 +806,7 @@ impl Spillway {
         (head > bed && (bed..=head).contains(&foot.y)).then_some(head)
     }
 
+    #[cfg(test)]
     pub fn publish_columns(&self, words: &mut Vec<u32>) -> Option<FlowMap> {
         self.publish_layout(words, false)
     }

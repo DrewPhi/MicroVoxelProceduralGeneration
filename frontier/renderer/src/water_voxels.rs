@@ -13,6 +13,8 @@ use std::{
 
 #[path = "water_resume.rs"]
 mod resume;
+#[path = "reach_jobs.rs"]
+mod reach_jobs;
 
 const ACTIVE_RANGE: f64 = 68.;
 const RESURVEY_DISTANCE: f64 = 18.;
@@ -102,6 +104,10 @@ pub(crate) struct WaterVoxels {
     flow_words: Vec<u32>,
     flow_generation: u64,
     drops: Vec<Drop>,
+    reach_drops: Vec<Vec<Drop>>,
+    reach_columns: Vec<(Option<FlowMap>, Vec<u32>)>,
+    #[cfg(test)]
+    serial_reaches: bool,
     landing_clock: f32,
     landing_anchor: Option<DVec3>,
     landing_misses: u8,
@@ -333,14 +339,16 @@ impl WaterVoxels {
         #[cfg(test)]
         let publication=std::time::Instant::now();
         self.flow_generation = self.flow_generation.wrapping_add(1);
-        let mut slot = 0;
         let sparse = self.sources.len() > LOCAL_SOURCES;
-        for s in self.sources.iter().filter_map(|source| source.spillway.as_ref()) {
-            if let Some(map) = native.then(|| s.publish_layout(&mut self.flow_words, sparse)).flatten() {
-                self.flow_maps[slot] = map;
-                slot += 1;
-            } else {
-                s.runs(&mut self.runs);
+        if !(native && sparse && self.fixed && crate::physics::enabled() && self.publish_pinned()) {
+            let mut slot = 0;
+            for s in self.sources.iter().filter_map(|source| source.spillway.as_ref()) {
+                if let Some(map) = native.then(|| s.publish_layout(&mut self.flow_words, sparse)).flatten() {
+                    self.flow_maps[slot] = map;
+                    slot += 1;
+                } else {
+                    s.runs(&mut self.runs);
+                }
             }
         }
         for parcel in &self.airborne {
@@ -450,19 +458,26 @@ impl WaterVoxels {
         // Keep the publication order and the single-reach path unchanged.
         let count = self.sources.len();
         let first = if remaining > 1 { self.ticks as usize % count } else { 0 };
+        let batched = self.fixed && count > LOCAL_SOURCES && remaining == count;
+        if batched {
+            self.transport_pinned(first);
+        }
         let (head, tail) = self.sources.split_at_mut(first);
-        for source in tail.iter_mut().chain(head) {
+        for (rank, source) in tail.iter_mut().chain(head).enumerate() {
             if let Some(spillway) = &mut source.spillway {
-                self.drops.clear();
-                spillway.step(
-                    STEP as f32,
-                    MAX_AIRBORNE
-                        .saturating_sub(self.airborne.len())
-                        .div_ceil(remaining),
-                    &mut self.drops,
-                );
+                let drops = if batched {
+                    &self.reach_drops[(first + rank) % count]
+                } else {
+                    self.drops.clear();
+                    spillway.step(
+                        STEP as f32,
+                        MAX_AIRBORNE.saturating_sub(self.airborne.len()).div_ceil(remaining),
+                        &mut self.drops,
+                    );
+                    &self.drops
+                };
                 remaining -= 1;
-                for drop in &self.drops {
+                for drop in drops {
                     for offset in 0..drop.units {
                         let cell = Cell {
                             y: drop.cell.y + i64::from(offset),

@@ -57,6 +57,7 @@ fn sixteen_pinned_sources() {
         let mut near = make();
         let mut far = make();
         let mut times = Vec::new();
+        let mut serial = Vec::new();
         let mut peak = 0;
         let mut checkpoint = 0;
         for tick in 0..360 {
@@ -68,7 +69,10 @@ fn sixteen_pinned_sources() {
             let start_time = Instant::now();
             near.advance_with_columns(&world, start, STEP as f32, &surface, true);
             times.push(start_time.elapsed().as_secs_f64() * 1000.);
+            far.serial_reaches = true;
+            let reference = Instant::now();
             far.advance_with_columns(&world, eye, STEP as f32, &surface, true);
+            serial.push(reference.elapsed().as_secs_f64() * 1000.);
             let [incoming, upper, film, pool, out, _, back, imports] = near.spillway_counts();
             assert_eq!(
                 incoming + back + imports,
@@ -76,6 +80,7 @@ fn sixteen_pinned_sources() {
             );
             assert_eq!(near.spillway_counts(), far.spillway_counts());
             assert_eq!(near.ticks, tick + 1);
+            assert!(near.flow_maps == far.flow_maps);
             assert_eq!(near.flow_words, far.flow_words);
             assert_eq!(near.render_cells, far.render_cells);
             peak = peak.max(near.airborne.len());
@@ -97,6 +102,8 @@ fn sixteen_pinned_sources() {
             .as_ref()
             .is_some_and(|f| f.film > 0 || f.released > 0)));
         times.sort_by(f64::total_cmp);
+        serial.sort_by(f64::total_cmp);
+        eprintln!("serial p50_ms={:.4} p95_ms={:.4} max_ms={:.4} parallel mean ms transport/parcels/publication {:?}",serial[180],serial[342],serial[359],near.cost.map(|t| t*1000./360.));
         let maps = near.flow_maps.iter().filter(|m| m.layout[0] > 0).count();
         eprintln!("pinned={count} ticks={} p50_ms={:.4} p95_ms={:.4} max_ms={:.4} peak={peak} maps={maps} bytes={} runs={} checkpoint={checkpoint}",near.ticks,times[180],times[342],times[359],near.flow_words.len()*4,near.runs.len());
         assert_eq!(maps, count);
