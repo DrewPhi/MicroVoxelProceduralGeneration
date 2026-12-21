@@ -532,6 +532,14 @@ impl Spillway {
     }
 
     pub fn step(&mut self, seconds: f32, drop_room: usize, drops: &mut Vec<Drop>) {
+        if crate::physics::enabled() {
+            self.transport::<true>(seconds, drop_room, drops);
+        } else {
+            self.transport::<false>(seconds, drop_room, drops);
+        }
+    }
+
+    fn transport<const FAST: bool>(&mut self, seconds: f32, drop_room: usize, drops: &mut Vec<Drop>) {
         let edge = voxel_size() as f32;
         let cfl_speed = 0.80 * edge / seconds;
         // A prescribed source is a maximum rate, not an upstream tank.
@@ -629,116 +637,16 @@ impl Spillway {
         debug_assert!(self.active.iter().all(|&i|self.depth[i]==self.available[i]));
         for n in 0..self.active.len() {
             let i = self.active[n];
-            for dir in 0..4 {
-                let j = self.neighbor(i,dir);
-                if j == OUTSIDE || (dir & 1 != 0 && self.depth[j] != 0) {
-                    continue;
-                }
-                let (lo, hi) = if dir & 1 == 0 { (i, j) } else { (j, i) };
-                let axis = dir / 2;
-                let a = self.cols[lo];
-                let b = self.cols[hi];
-                let ha = if !a.reservoir {
-                    a.bottom + i32::from(self.depth[lo])
-                } else {
-                    a.head
-                };
-                let hb = if !b.reservoir {
-                    b.bottom + i32::from(self.depth[hi])
-                } else {
-                    b.head
-                };
-                let face = &mut self.faces[lo][axis];
-                // A face-local inertial update. Equal heads and zero momenta
-                // remain at rest, including across unequal bed heights.
-                if ha == hb && face.speed == 0. && face.credit == 0. {
-                    continue;
-                }
-                let acceleration = G * (ha - hb) as f32;
-                face.speed = ((face.speed + acceleration * seconds)
-                    / (1. + seconds * 2.8 * face.speed.abs()))
-                .clamp(-cfl_speed, cfl_speed);
-                let speed = face.speed;
-                let (from, to, tail_head) = if speed >= 0. {
-                    (lo, hi, hb)
-                } else {
-                    (hi, lo, ha)
-                };
-                let sender = self.cols[from];
-                let receiver = self.cols[to];
-                let head = sender.bottom + i32::from(self.depth[from]);
-                if self.available[from] == 0 || sender.reservoir || head <= receiver.bottom {
-                    face.credit = 0.;
-                    continue;
-                }
-                let depth = i32::from(self.depth[from]).min(head - receiver.bottom) as f32;
-                let total = face.credit + depth * speed.abs() * seconds / edge;
-                let units = (total as u16).min(self.available[from]);
-                face.credit = total.fract();
-                if units == 0 {
-                    continue;
-                }
-                if sender.bottom - tail_head > i32::from(self.depth[from]).max(20)
-                    && !receiver.reservoir
-                {
-                    let units = units.min(slots as u16);
-                    if units == 0 {
-                        continue;
-                    }
-                    let [dx, dz] = DIRS[axis * 2 + usize::from(speed < 0.)];
-                    drops.push(Drop {
-                        cell: self.cell(to, head - i32::from(units)),
-                        units,
-                        velocity: DVec3::new(
-                            dx as f64 * f64::from(speed.abs()),
-                            0.,
-                            dz as f64 * f64::from(speed.abs()),
-                        ),
-                    });
-                    slots -= usize::from(units);
-                    self.change(from, -(units as i16));
-                    self.available[from] -= units;
-                    self.released += u64::from(units);
-                    self.film -= u64::from(units);
-                } else if receiver.reservoir {
-                    if (ha - hb) as f32 * speed <= 0. {
-                        continue;
-                    }
-                    let live_head = head + i32::from(self.delta[from]);
-                    let units = units.min((live_head - receiver.head).max(0) as u16);
-                    if units == 0 {
-                        continue;
-                    }
-                    self.change(from, -(units as i16));
-                    self.available[from] -= units;
-                    self.film -= u64::from(units);
-                    let impulse = (speed * speed
-                        + 2. * G * ((sender.bottom - receiver.head) as f32 * edge).max(0.))
-                    .sqrt();
-                    self.land(
-                        u64::from(units),
-                        self.cell(to, receiver.head - 1),
-                        f64::from(impulse),
-                    );
-                } else {
-                    let to_depth = i32::from(self.depth[to]) + i32::from(self.delta[to]);
-                    let live_head = head + i32::from(self.delta[from]);
-                    let difference = live_head - receiver.bottom - to_depth;
-                    // Each transferred cell lowers the donor and raises the
-                    // receiver. Use the staged levels to keep several incoming
-                    // faces from overshooting and swapping whole columns.
-                    // Round odd head differences up to permit native wetting.
-                    let equalizing = (difference + 1).div_euclid(2);
-                    let level_advection = difference == 0 && speed.abs() * seconds > edge * 0.28;
-                    let spare = i32::from(receiver.room) - to_depth;
-                    let n = units
-                        .min(spare.min(equalizing.max(i32::from(level_advection))).max(0) as u16);
-                    if n == 0 {
-                        continue;
-                    }
-                    self.change(from, -(n as i16));
-                    self.change(to, n as i16);
-                    self.available[from] -= n;
+            if FAST {
+                // Keep the old donor order. Specializing by direction removes
+                // per-face axis selection, parity and neighbor-offset branches.
+                self.face_step(i,0,seconds,cfl_speed,edge,&mut slots,drops);
+                self.face_step(i,1,seconds,cfl_speed,edge,&mut slots,drops);
+                self.face_step(i,2,seconds,cfl_speed,edge,&mut slots,drops);
+                self.face_step(i,3,seconds,cfl_speed,edge,&mut slots,drops);
+            } else {
+                for dir in 0..4 {
+                    self.face_step(i,dir,seconds,cfl_speed,edge,&mut slots,drops);
                 }
             }
         }
@@ -759,6 +667,121 @@ impl Spillway {
             self.dirty_mark[i] = false;
         }
         self.outflow += std::mem::take(&mut self.pool);
+    }
+
+    #[inline(always)]
+    fn face_step(&mut self,i:usize,dir:usize,seconds:f32,cfl_speed:f32,edge:f32,
+                 slots:&mut usize,drops:&mut Vec<Drop>) {
+        let j = self.neighbor(i,dir);
+        if j == OUTSIDE || (dir & 1 != 0 && self.depth[j] != 0) {
+            return;
+        }
+        let (lo, hi) = if dir & 1 == 0 { (i, j) } else { (j, i) };
+        let axis = dir / 2;
+        let a = self.cols[lo];
+        let b = self.cols[hi];
+        let ha = if !a.reservoir {
+            a.bottom + i32::from(self.depth[lo])
+        } else {
+            a.head
+        };
+        let hb = if !b.reservoir {
+            b.bottom + i32::from(self.depth[hi])
+        } else {
+            b.head
+        };
+        let face = &mut self.faces[lo][axis];
+        // A face-local inertial update. Equal heads and zero momenta
+        // remain at rest, including across unequal bed heights.
+        if ha == hb && face.speed == 0. && face.credit == 0. {
+            return;
+        }
+        let acceleration = G * (ha - hb) as f32;
+        face.speed = ((face.speed + acceleration * seconds)
+            / (1. + seconds * 2.8 * face.speed.abs()))
+        .clamp(-cfl_speed, cfl_speed);
+        let speed = face.speed;
+        let (from, to, tail_head) = if speed >= 0. {
+            (lo, hi, hb)
+        } else {
+            (hi, lo, ha)
+        };
+        let sender = self.cols[from];
+        let receiver = self.cols[to];
+        let head = sender.bottom + i32::from(self.depth[from]);
+        if self.available[from] == 0 || sender.reservoir || head <= receiver.bottom {
+            face.credit = 0.;
+            return;
+        }
+        let depth = i32::from(self.depth[from]).min(head - receiver.bottom) as f32;
+        let total = face.credit + depth * speed.abs() * seconds / edge;
+        let units = (total as u16).min(self.available[from]);
+        face.credit = total.fract();
+        if units == 0 {
+            return;
+        }
+        if sender.bottom - tail_head > i32::from(self.depth[from]).max(20)
+            && !receiver.reservoir
+        {
+            let units = units.min(*slots as u16);
+            if units == 0 {
+                return;
+            }
+            let [dx, dz] = DIRS[axis * 2 + usize::from(speed < 0.)];
+            drops.push(Drop {
+                cell: self.cell(to, head - i32::from(units)),
+                units,
+                velocity: DVec3::new(
+                    dx as f64 * f64::from(speed.abs()),
+                    0.,
+                    dz as f64 * f64::from(speed.abs()),
+                ),
+            });
+            *slots -= usize::from(units);
+            self.change(from, -(units as i16));
+            self.available[from] -= units;
+            self.released += u64::from(units);
+            self.film -= u64::from(units);
+        } else if receiver.reservoir {
+            if (ha - hb) as f32 * speed <= 0. {
+                return;
+            }
+            let live_head = head + i32::from(self.delta[from]);
+            let units = units.min((live_head - receiver.head).max(0) as u16);
+            if units == 0 {
+                return;
+            }
+            self.change(from, -(units as i16));
+            self.available[from] -= units;
+            self.film -= u64::from(units);
+            let impulse = (speed * speed
+                + 2. * G * ((sender.bottom - receiver.head) as f32 * edge).max(0.))
+            .sqrt();
+            self.land(
+                u64::from(units),
+                self.cell(to, receiver.head - 1),
+                f64::from(impulse),
+            );
+        } else {
+            let to_depth = i32::from(self.depth[to]) + i32::from(self.delta[to]);
+            let live_head = head + i32::from(self.delta[from]);
+            let difference = live_head - receiver.bottom - to_depth;
+            // Each transferred cell lowers the donor and raises the
+            // receiver. Use the staged levels to keep several incoming
+            // faces from overshooting and swapping whole columns.
+            // Round odd head differences up to permit native wetting.
+            let equalizing = (difference + 1).div_euclid(2);
+            let level_advection = difference == 0 && speed.abs() * seconds > edge * 0.28;
+            let spare = i32::from(receiver.room) - to_depth;
+            let n = units
+                .min(spare.min(equalizing.max(i32::from(level_advection))).max(0) as u16);
+            if n == 0 {
+                return;
+            }
+            self.change(from, -(n as i16));
+            self.change(to, n as i16);
+            self.available[from] -= n;
+        }
     }
 
     pub fn contains(&self, cell: Cell) -> bool {
@@ -1082,3 +1105,7 @@ mod tests {
         assert_eq!(after.upper, upper);
     }
 }
+
+#[cfg(test)]
+#[path = "film_replay.rs"]
+mod film_replay;
