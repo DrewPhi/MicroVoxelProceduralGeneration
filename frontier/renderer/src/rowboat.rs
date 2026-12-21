@@ -470,7 +470,13 @@ impl Boat {
             }
             *h as f32 * E
         };
-        for _ in 0..steps {
+        for remaining in (0..steps).rev() {
+            if physics::enabled() {
+                let tick = self.timeline.tick - remaining * physics::VEHICLE;
+                self.elapsed = physics::seconds(tick);
+            } else {
+                self.elapsed += DT;
+            }
             let before = crate::destruction::Pose {
                 center: self.center,
                 orientation: self.rot,
@@ -628,7 +634,6 @@ impl Boat {
                 self.update_payload(self.hull.com);
             }
         }
-        self.elapsed += DT;
         self.peak_roll = self.peak_roll.max(up.x.atan2(up.y).abs().to_degrees());
         self.peak_pitch = self
             .peak_pitch
@@ -690,6 +695,17 @@ mod tests {
     use super::*;
     use crate::ocean::Ocean;
     use glam::Vec2;
+
+    #[test]
+    fn elapsed_at_half_hour_matches_deadline() {
+        if !physics::enabled() {
+            return;
+        }
+        let mut boat = Boat::configured(false, true).0;
+        boat.timeline.tick = 1800 * physics::HZ - 4 * physics::VEHICLE;
+        boat.advance(&Field::default(), Vec3::ZERO, 1. / 30., [0.; 2]);
+        assert_eq!(boat.elapsed, 1800.);
+    }
 
     #[test]
     fn trial_ballast_breach_resume_and_bail() {

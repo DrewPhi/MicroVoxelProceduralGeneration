@@ -354,6 +354,7 @@ fn run(period: usize) {
             durations.clear();
         }
     }
+    assert_eq!(main.boat.elapsed, (6 * period) as f32 / 30.);
     assert!(saved.is_some() && wet > 0.);
     let end = main.water.voxels.upstream_faces().len();
     eprintln!(

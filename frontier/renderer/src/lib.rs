@@ -2247,6 +2247,7 @@ struct Viewer {
     pointer: Option<winit::dpi::PhysicalPosition<f64>>,
     minimized: bool,
     last_frame: Instant,
+    presentation: physics::Presentation,
     fps_start: Instant,
     frames: u32,
     capture_number: u32,
@@ -2886,6 +2887,9 @@ impl Viewer {
         }
     }
     fn resize(&mut self, width: u32, height: u32) {
+        if self.minimized && width>0 && height>0 && physics::enabled() {
+            self.last_frame = Instant::now();
+        }
         self.minimized = width == 0 || height == 0;
         self.width = width.max(1);
         self.height = height.max(1);
@@ -2938,7 +2942,14 @@ impl Viewer {
         // A frame-clock route alone does not fix the walking integrator.
         // Keep measured presentation intervals real in either mode.
         let fixed_step = self.fixed_replay || self.benchmark_flight;
-        let dt = if fixed_step { self.route_step as f32 } else { interval.as_secs_f32().min(0.1) };
+        let simulation_seconds = if fixed_step {
+            self.route_step
+        } else if physics::enabled() {
+            self.presentation.advance(interval).as_secs_f64()
+        } else {
+            interval.as_secs_f64().min(0.1)
+        };
+        let dt = simulation_seconds as f32;
         self.last_frame = now;
         if self.player_edit.enabled {
             self.retry_queued_player_action();
@@ -2968,7 +2979,7 @@ impl Viewer {
             self.world_weather.as_ref().map(|weather| weather.frame())
         };
         self.weather_clock.tick(
-            if fixed_step { self.route_step } else { interval.as_secs_f64().min(0.25) },
+            if fixed_step || physics::enabled() { simulation_seconds } else { interval.as_secs_f64().min(0.25) },
             self.visual_settings.time_speed,
             self.visual_settings.day_length,
             weather_frame.as_ref().map(|frame| frame.current.time),
@@ -4180,7 +4191,12 @@ impl ApplicationHandler for Viewer {
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => self.resize(size.width, size.height),
-            WindowEvent::Occluded(value) => self.minimized = value,
+            WindowEvent::Occluded(value) => {
+                if self.minimized && !value && physics::enabled() {
+                    self.last_frame = Instant::now();
+                }
+                self.minimized = value;
+            }
             WindowEvent::Focused(false) => {
                 self.cockpit_cursor = false;
                 self.keys.clear();
@@ -5552,6 +5568,7 @@ pub fn run() -> Result<()> {
         pointer: None,
         minimized: false,
         last_frame: now,
+        presentation: Default::default(),
         fps_start: now,
         frames: 0,
         capture_number: 0,
@@ -5818,6 +5835,14 @@ pub fn run() -> Result<()> {
             r#","fixed_replay":{},"native_shading_filter":{}}}"#,
             viewer.fixed_replay, viewer.visual_settings.native_shading_filter
         ));
+        if physics::enabled() {
+            let p=&viewer.presentation;
+            json.pop();
+            json.push_str(&format!(
+                r#","interactive_physics":{{"requested_ns":{},"admitted_ns":{},"peak_debt_ns":{},"outstanding_ns":{},"delayed_frames":{}}}}}"#,
+                p.requested.as_nanos(),p.admitted.as_nanos(),p.peak_debt.as_nanos(),
+                p.outstanding().as_nanos(),p.delayed));
+        }
         let streaming = viewer
             .terrain_streamer
             .as_ref()
