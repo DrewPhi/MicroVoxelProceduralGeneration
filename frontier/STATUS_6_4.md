@@ -2,6 +2,8 @@
 
 **Decision — keep the trial opt-in.** The playable branch is `6.4-changes`. The [launch guide, ownership and rollback notes](PHYSICS_6_4.md) cover controls, persistence and system boundaries. The [original plan](PLAN_6_4.md) is the acceptance contract. A checked box below applies to the named experiment only. Full retirement of the old paths requires the remaining gates and player review.
 
+[Watch the 26-second gameplay preview](reference/physics64/preview.mp4) · 720p at 30 fps. Clips from the recorded trial at `fa630b5` show the pickaxe, flat throw, calm rowing, river, beach and broadside storm. To rebuild it, run `python3 -B tools/preview_64.py output/movies output/preview.mp4` after recording.
+
 ## Evidence by phase
 
 | Phase | Implemented and exercised | Remaining release gate |
@@ -77,3 +79,5 @@ The final release executable at `4078bd6` has SHA-256 `502dcdef53377584d4379b573
 | Broadside storm | +0.63% | +0.80% | +1.19% | +0.77% | No |
 
 Mining timing varies between batches. The throw slowdown repeated, even though its p50 decreased. Prioritize wet rendering during water entry and the finite film update before expanding the active body count or switching defaults.
+
+[Five additional 720p walking pairs](reference/physics64/final-walk.json) on the rebuilt executable used the same 3,600-frame runs and 560-frame warmup. Paired p50, p95 and p99 changed by +0.149%, +0.028% and +0.243%, with no additional hitches over 50 ms. The p95 upper bound reached +3.229%. Five pairs are below the ten-pair minimum. Keep this result separate from the earlier sustained launch set.

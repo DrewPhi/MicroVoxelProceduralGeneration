@@ -319,4 +319,3 @@ FRONTIER_FIXED_REPLAY=1 tools/rowboat_63.sh storm \
 6. Cache mass properties on an ordinary mined piece. Compare every edit against a full recomputation and follow that piece through sleep and reload.
 
 Stop the first review cycle here. A defensible baseline, a runner that can detect a deliberately bad result and one correct object lifecycle make the larger migrations independently testable.
-
