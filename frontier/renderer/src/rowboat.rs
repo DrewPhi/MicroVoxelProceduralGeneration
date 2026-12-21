@@ -6,6 +6,8 @@ use std::f32::consts::TAU;
 
 #[path = "boat_bank.rs"]
 mod boat_bank;
+#[path = "boat_boarding.rs"]
+mod boat_boarding;
 #[path = "boat_river.rs"]
 mod boat_river;
 #[path = "boat_save.rs"]
@@ -146,17 +148,12 @@ fn hull(layout: Layout, trial: bool) -> (Hull, Vec<PlantVoxel>) {
         }
     }
     // A seated load with its centre above the middle thwart.
-    let load = 85.;
-    let seat = Vec3::Y * 0.69;
+    let passenger = boat_boarding::passenger();
+    let load = passenger.kg as f32;
+    let seat = passenger.center.as_vec3();
     mass += load;
     let mut com = (center + seat * load) / mass;
     let exact = (physics::enabled() || trial).then(|| {
-        let passenger = physics::Mass {
-            kg: f64::from(load),
-            center: seat.as_dvec3(),
-            inertia: glam::DMat3::from_diagonal(glam::DVec3::new(0.08, 0.045, 0.06))
-                * f64::from(load),
-        };
         voxels
             .iter()
             .map(|v| {
@@ -273,6 +270,7 @@ fn level(field: &Field, p: DVec3) -> f32 {
 
 pub(crate) struct Boat {
     hull: Hull,
+    ashore_spin: Option<DVec3>,
     pub layout: Layout,
     pub bail: bool,
     pub moored: bool,
@@ -312,13 +310,14 @@ impl Boat {
         boat.oars = oar_hinge::enabled().then(oar_hinge::pair);
         (boat, pieces)
     }
-    fn configured(broadside: bool, trial: bool) -> (Self, Vec<DetachedVoxelBody>) {
+    pub(crate) fn configured(broadside: bool, trial: bool) -> (Self, Vec<DetachedVoxelBody>) {
         let (hull, wood) = hull(Layout::default(), trial);
         // Oppose the principal swell, or turn the identical boat a quarter turn.
         let rot = Quat::from_rotation_y(24f32.atan2(-84.) + if broadside { TAU / 4. } else { 0. });
         (
             Self {
                 hull,
+                ashore_spin: None,
                 layout: Layout::default(),
                 bail: false,
                 moored: false,
@@ -383,7 +382,7 @@ impl Boat {
     // Rebuild geometry only after a physical edit. Preserve the pivot
     // and the velocity of that point when the centre of mass moves.
     pub fn refit(&mut self, layout: Layout, models: &mut crate::mining::Mining) {
-        if !self.trial() || self.layout == layout {
+        if !self.trial() || !self.aboard() || self.layout == layout {
             return;
         }
         let (mut next, wood) = hull(layout, true);
@@ -408,7 +407,17 @@ impl Boat {
     fn update_payload(&mut self, old: Vec3) {
         let hold = self.hull.hold.as_ref().unwrap();
         let payload = hold.payload().0;
-        let mass = self.hull.dry.join(payload);
+        // Sample arms and terrain probes stay relative to the original
+        // seated dry frame, even as water enters the unattended hull.
+        let dry = if self.aboard() {
+            self.hull.dry
+        } else {
+            self.hull
+                .dry
+                .without(boat_boarding::passenger())
+                .expect("trial must retain the hull")
+        };
+        let mass = dry.join(payload);
         let com = mass.center.as_vec3();
         let shift = com - old;
         self.center += (self.rot * shift).as_dvec3();
@@ -646,7 +655,11 @@ impl Boat {
         let previous = [self.blade(0), self.blade(1)];
         self.phase = (self.phase + DT * TAU * 0.59) % TAU;
         for i in 0..2 {
-            let input = if self.capsize.is_some() { 0. } else { drive[i] };
+            let input = if !self.aboard() || self.capsize.is_some() {
+                0.
+            } else {
+                drive[i]
+            };
             self.stroke[i] += (input - self.stroke[i]).clamp(-3. * DT, 3. * DT);
             let (pin, r) = self.blade(i);
             let tip = Vec3::X * if i == 0 { -21. * E } else { 21. * E };
@@ -709,7 +722,7 @@ impl Boat {
                     f64::from(sample(p)) - p.y
                 });
             }
-            if self.bail {
+            if self.bail && self.ashore_spin.is_none() {
                 hold.fluid.exchange(-0.018 * f64::from(DT));
             }
             if hold.fluid.water() != previous {

@@ -17,6 +17,11 @@ const WITH_OVERFLOW: &[u8; 8] = b"FVHULL05";
 
 impl Boat {
     pub(crate) fn encode(&self, ocean: &Ocean) -> Result<Vec<u8>> {
+        // A stand-alone hull record has no walking-controller state. A
+        // seated record would duplicate the detached passenger on reload.
+        if !self.aboard() {
+            return Err("Reboard before saving the hull".into());
+        }
         if !self.initialized || ocean.field.limit() == 0 {
             return Err("Wait for the first ocean tick".into());
         }
@@ -280,6 +285,9 @@ impl Boat {
         world: &frontier_world::World,
         restore: bool,
     ) -> Result<()> {
+        if !self.aboard() {
+            return Err("Reboard before using the hull checkpoint".into());
+        }
         let path = Path::new(if self.stage() > 0. {
             "output/play64/channel.bin"
         } else {

@@ -14,7 +14,7 @@ from physics_routes_64 import command, BOATS, THROWS
 def record(binary, folder, scene, candidate):
     hull = scene.startswith("hull-")
     aircraft = scene.startswith("da62-")
-    trial = scene.removeprefix("hull-")
+    trial = "calm" if scene == "hull-boarding" else scene.removeprefix("hull-")
     folder.mkdir(exist_ok=False)
     require(shutil.disk_usage(folder).free > 3 * 1024**3, "Insufficient disk for temporary PNGs")
     cmd, count, fps = command("calm" if hull else "flight" if aircraft else trial, folder, 720)
@@ -28,6 +28,8 @@ def record(binary, folder, scene, candidate):
     env = {k: v for k, v in os.environ.items() if not k.startswith("FRONTIER_")}
     env.update(FRONTIER_PHYSICS_64=str(int(candidate)), FRONTIER_FIXED_REPLAY="1",
                PHYSICS_BENCH_BIN=str(binary), OCEAN_BIN=str(binary))
+    if scene == "hull-boarding":
+        env.update(FRONTIER_BOARDING="1", FRONTIER_OAR_HINGES="1")
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         frames = Path(tmp)
         env["FRONTIER_RECORD_FRAMES"] = tmp
@@ -39,6 +41,10 @@ def record(binary, folder, scene, candidate):
                 and report["projection"]["far_m"] == 6000 and report["visual"]["render_scale"] == 1
                 and report["output"] == {"width": 1280, "height": 720}
                 and not report["native_shading_filter"], "changed capture settings")
+        if scene == "hull-boarding":
+            log = (folder / "run.log").read_text()
+            require(log.count("aboard=false") == 1 and log.count("aboard=true") == 1
+                    and "oar input " in log, "missing seat or drive transition")
         if aircraft:
             state = report["aircraft"]
             require(state["occupied"] and state["chase_view"] == (scene == "da62-chase")
@@ -64,7 +70,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("output", "baseline", "candidate"):
         parser.add_argument(key, type=Path)
-    parser.add_argument("--scenes", nargs="+", choices=BOATS+THROWS+("pick", "da62-pilot", "da62-chase")+tuple(
+    parser.add_argument("--scenes", nargs="+", choices=BOATS+THROWS+("pick", "da62-pilot", "da62-chase", "hull-boarding")+tuple(
         "hull-"+s for s in BOATS+("river", "beach")), default=[
         "pick", "beam", "flat", "hull-calm", "hull-river", "hull-beach"])
     args = parser.parse_args()

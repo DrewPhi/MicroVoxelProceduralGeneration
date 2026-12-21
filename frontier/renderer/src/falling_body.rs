@@ -1030,6 +1030,17 @@ impl FallingBody {
             self.contact_axes = None;
             return;
         }
+        self.rebuild_axes();
+    }
+
+    // Kinematic models change orientation without ever going to sleep.
+    // Keep the same oriented-cell overlap test as the settled walker.
+    pub(crate) fn model_collider(&mut self) -> BodyCollider<'_> {
+        self.rebuild_axes();
+        self.collider()
+    }
+
+    fn rebuild_axes(&mut self) {
         let inverse = self.rotation.conjugate();
         let local = [Vec3::X, Vec3::Y, Vec3::Z];
         let world = local.map(|v| inverse * v);

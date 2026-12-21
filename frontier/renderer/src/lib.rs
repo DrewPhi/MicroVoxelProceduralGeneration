@@ -58,6 +58,7 @@ mod voxel_waves;
 mod ocean;
 mod collision_cache;
 mod rowboat;
+mod boarding;
 mod shore;
 mod water_voxel_gpu;
 mod naadf;
@@ -3039,7 +3040,11 @@ impl Viewer {
             && self.settings_ui.as_ref().is_none_or(|ui| !ui.owns_cursor());
         let piloting = !self.benchmark_input_lock
             && (self.grabbed || clicking_cockpit || watching_weather && self.aircraft.is_some());
-        if self.rowing.is_none() && self.skipping.is_none() && (piloting || self.benchmark_flight) && self.pending_teleport.is_none()
+        let seat_replay = self.fixed_replay && self.rowing.as_ref().is_some_and(|(boat,_)|boat.trial()) && boarding::enabled();
+        if seat_replay { self.seat_replay()?; }
+        let swimming_beside_boat = self.rowing.as_ref().is_some_and(|(boat,_)| !boat.aboard());
+        if (self.rowing.is_none() || swimming_beside_boat) && self.skipping.is_none()
+            && (piloting || self.benchmark_flight || swimming_beside_boat) && self.pending_teleport.is_none()
         {
             if let Some(plane) = &mut self.aircraft {
                 let axis = |positive, negative| {
@@ -3133,7 +3138,7 @@ impl Viewer {
                     (KeyCode::ControlLeft, -Vec3::Y),
                     (KeyCode::ControlRight, -Vec3::Y),
                 ] {
-                    if self.keys.contains(&key) {
+                    if piloting && self.keys.contains(&key) {
                         movement += direction;
                     }
                 }
@@ -3157,14 +3162,14 @@ impl Viewer {
                         3.
                     }
                 };
-                if self.visual_settings.walking && self.world.fbm_terrain().is_some() {
+                if (self.visual_settings.walking || swimming_beside_boat) && self.world.fbm_terrain().is_some() {
                     let before = self.walking.physical_eye()
                         .map_or(self.camera.position, DVec3::from_array);
                     let stage = self.play_water.as_ref().and_then(|_| {
                         play_water::surface(&self.world, before, before.y - walking::EYE_HEIGHT)
                     });
-                    let dive = self.keys.contains(&KeyCode::ControlLeft)
-                        || self.keys.contains(&KeyCode::ControlRight);
+                    let dive = piloting && (self.keys.contains(&KeyCode::ControlLeft)
+                        || self.keys.contains(&KeyCode::ControlRight));
                     let wet_stage=self.play_water.as_ref().and_then(|water| {
                         water.voxels.surface_at(before, before.y - walking::EYE_HEIGHT)
                             .or_else(|| water.motion.stage(before, stage))
@@ -3180,6 +3185,9 @@ impl Viewer {
                         m.prepare_foot_contact(before, [horizontal.x as f64, horizontal.z as f64], dt, self.walking.crouch_offset());
                     }
                     let mining = self.mining.as_ref();
+                    let hull = self.rowing.as_mut()
+                        .and_then(|(_,models)|models.detached.first_mut())
+                        .map(|body|body.model_collider());
                     let collider = self
                         .parked_aircraft
                         .as_ref()
@@ -3197,10 +3205,13 @@ impl Viewer {
                         DVec3::from_array(self.walking.advance_presented_sampled(
                             self.camera.position.to_array(),
                             [horizontal.x as f64, horizontal.z as f64],
-                            self.keys.contains(&KeyCode::Space),
+                            piloting && self.keys.contains(&KeyCode::Space),
                             dt as f64,
                             self.visual_settings.step_smoothing,
                             |cell| {
+                                if let Some(material) = hull.as_ref().and_then(|h|h.material(cell)) {
+                                    return material;
+                                }
                                 if let Some((kind, origin, inverse)) = collider {
                                     let local = inverse
                                         * (DVec3::from_array(cell.center_m()) - origin).as_vec3();
@@ -3433,8 +3444,10 @@ impl Viewer {
             water.voxels.apply_landings(&self.world, &mut water.motion, self.camera.position, dt);
         }
         if let Some((boat, models)) = &mut self.rowing {
-            let key = |code| f32::from(piloting && self.keys.contains(&code));
-            let drive = if self.fixed_replay { [1.; 2] } else {
+            let key = |code| f32::from(piloting && !swimming_beside_boat && self.keys.contains(&code));
+            let drive = if swimming_beside_boat || (seat_replay && boat.elapsed < 4.5) {
+                [0.; 2]
+            } else if self.fixed_replay { [1.; 2] } else {
                 let row = key(KeyCode::KeyW) - key(KeyCode::KeyS);
                 let turn = key(KeyCode::KeyA) - key(KeyCode::KeyD);
                 [(row+turn).clamp(-1.,1.), (row-turn).clamp(-1.,1.)]
@@ -3445,7 +3458,7 @@ impl Viewer {
             wind.y = 0.;
             let water = &mut self.play_water.as_mut().unwrap().motion;
             if boat.trial() {
-                if self.fixed_replay {
+                if self.fixed_replay && !seat_replay {
                     let layout=rowboat::Layout {
                         cargo: if boat.elapsed<1. {0} else if boat.elapsed<5. {1} else {-1},
                         breach:(2.0..6.0).contains(&boat.elapsed),
@@ -3468,9 +3481,11 @@ impl Viewer {
                 body.set_model_pose(pivot, rotation);
             }
             // Orbit the centre of mass without inheriting the boat's roll.
-            self.camera.pitch = self.camera.pitch.clamp(-1.3, -0.23);
-            let focus = boat.position() + DVec3::Y * 0.25;
-            self.camera.position = focus - self.camera.direction().as_dvec3() * 4.8;
+            if boat.aboard() {
+                self.camera.pitch = self.camera.pitch.clamp(-1.3, -0.23);
+                let focus = boat.position() + DVec3::Y * 0.25;
+                self.camera.position = focus - self.camera.direction().as_dvec3() * 4.8;
+            }
         }
         let terrain_started = Instant::now();
         self.poll_terrain();
@@ -4292,6 +4307,12 @@ impl ApplicationHandler for Viewer {
                         return;
                     }
                     if event.state == ElementState::Pressed {
+                        if self.rowing.is_some() && matches!(key, KeyCode::KeyV | KeyCode::KeyF) {
+                            if self.grabbed && key == KeyCode::KeyV && !event.repeat {
+                                self.change_seat();
+                            }
+                            return;
+                        }
                         if key == KeyCode::F6 && !event.repeat && physics::enabled() {
                             if let Some(mining) = &mut self.mining {
                                 mining.inspect_target(&self.world, self.camera);
@@ -4308,9 +4329,13 @@ impl ApplicationHandler for Viewer {
                         }
                         self.keys.insert(key);
                         if key == KeyCode::KeyR && !event.repeat {
-                            if let Some((boat, models)) = &mut self.rowing { boat.reset(models); }
+                            if let Some((boat, models)) = &mut self.rowing {
+                                let ashore = !boat.aboard();
+                                boat.reset(models);
+                                if ashore { self.set_walking(false); }
+                            }
                         }
-                        if let Some((boat,models))=self.rowing.as_mut().filter(|(boat,_)|boat.trial() && !event.repeat) {
+                        if let Some((boat,models))=self.rowing.as_mut().filter(|(boat,_)|boat.trial() && boat.aboard() && !event.repeat) {
                             if matches!(key, KeyCode::F5|KeyCode::F9) {
                                 if let Some(water)=self.play_water.as_mut() {
                                     match boat.checkpoint(models,&mut water.motion,&self.world,key==KeyCode::F9) {

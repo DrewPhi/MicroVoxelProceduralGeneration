@@ -27,6 +27,8 @@ pub(crate) fn stride(velocity: [f64; 2], crouch: f64) -> [f64; 2] {
 #[derive(Default)]
 pub struct WalkingCamera {
     vertical_velocity: f64,
+    inherited: [f64; 2],
+    velocity: [f64; 3],
     grounded: bool,
     jump_was_held: bool,
     last_eye: Option<[f64; 3]>,
@@ -40,6 +42,8 @@ pub struct WalkingCamera {
 }
 impl WalkingCamera {
     pub fn reset(&mut self) {
+        self.inherited = [0.; 2];
+        self.velocity = [0.; 3];
         self.vertical_velocity = 0.;
         self.grounded = false;
         self.jump_was_held = false;
@@ -51,6 +55,19 @@ impl WalkingCamera {
         self.water_height = None;
         self.wet_fraction = 0.;
         self.current = [0.; 2];
+    }
+
+    pub(crate) fn leave_seat(&mut self, eye: [f64; 3], velocity: [f64; 3]) {
+        self.reset();
+        self.last_eye = Some(eye);
+        self.presented_eye = Some(eye);
+        self.velocity = velocity;
+        self.inherited = [velocity[0], velocity[2]];
+        self.vertical_velocity = velocity[1];
+    }
+
+    pub(crate) fn velocity(&self) -> [f64; 3] {
+        self.velocity
     }
 
     pub fn water_input(&mut self, height: Option<f64>, dive: bool, current: [f64; 2]) {
@@ -158,6 +175,7 @@ impl WalkingCamera {
             .last_eye
             .is_none_or(|last| last.into_iter().zip(eye).any(|(a, b)| (a - b).abs() > 2.));
         if relocated {
+            self.inherited = [0.; 2];
             self.crouch = 0.;
             self.vertical_velocity = 0.;
             self.grounded = false;
@@ -178,6 +196,7 @@ impl WalkingCamera {
         // Convert from the physical camera to the fixed-height reference
         // used for foot sweeps. Only the top of the AABB changes.
         eye[1] += self.crouch;
+        let start = eye;
         let elapsed = dt.min(0.25);
         if self.dive_held
             && crate::physics::enabled()
@@ -202,8 +221,8 @@ impl WalkingCamera {
         let speed = horizontal[0]
             .abs()
             .max(horizontal[1].abs())
-            .max(self.current[0].abs() + horizontal[0].abs())
-            .max(self.current[1].abs() + horizontal[1].abs())
+            .max(self.current[0].abs() + horizontal[0].abs() + self.inherited[0].abs())
+            .max(self.current[1].abs() + horizontal[1].abs() + self.inherited[1].abs())
             .max(self.vertical_velocity.abs() + GRAVITY * elapsed);
         let steps = (elapsed * 120.)
             .ceil()
@@ -218,7 +237,17 @@ impl WalkingCamera {
                 // A wader keeps footing in shallow water. At full immersion
                 // sustained flow carries a swimmer through the same solid sweeps.
                 let drift = self.current[axis / 2] * wet * wet;
-                let delta = (velocity / resistance + drift) * sub_dt;
+                // Seat momentum persists in air. Drag acts relative to
+                // the surrounding current, and foot contact brakes drift.
+                let coast = &mut self.inherited[axis / 2];
+                let delta = (velocity / resistance + drift + *coast) * sub_dt;
+                if *coast != 0. {
+                    let drag = if self.grounded { 12. } else { 5.2 * wet };
+                    *coast /= 1. + drag * sub_dt;
+                    if coast.abs() < 1e-6 {
+                        *coast = 0.;
+                    }
+                }
                 let allowed = sweep(eye, self.crouch, axis, delta, &mut solid);
                 if (allowed - delta).abs() > EPS && self.grounded {
                     let mut stepped = false;
@@ -243,6 +272,9 @@ impl WalkingCamera {
                         continue;
                     }
                 }
+                if (allowed - delta).abs() > EPS {
+                    *coast = 0.;
+                }
                 eye[axis] += allowed;
             }
             let swim = ((wet - 0.37) / 0.33).clamp(0., 1.);
@@ -259,6 +291,8 @@ impl WalkingCamera {
             }
         }
         self.wet_fraction = immersion(self.water_height, eye[1]);
+        self.velocity = [(eye[0] - start[0]) / elapsed, self.vertical_velocity,
+                         (eye[2] - start[2]) / elapsed];
         eye[1] -= self.crouch;
         self.last_eye = Some(eye);
         eye
@@ -391,6 +425,26 @@ mod tests {
             Material::Air
         }
     }
+    #[test]
+    fn leaving_a_moving_seat_preserves_velocity_until_water_contact() {
+        let mut w = WalkingCamera::default();
+        let eye = [0., 4., 0.];
+        w.leave_seat(eye, [1., 0., -2.]);
+        let next = w.advance_sampled(eye, [0.; 2], false, 0.1, |_| Material::Air);
+        assert!((next[0] - 0.1).abs() < 1e-8 && (next[2] + 0.2).abs() < 1e-8);
+        assert!(w.velocity()[1] < 0.);
+        w.water_input(Some(5.), false, [0.; 2]);
+        let pos = w.advance_sampled(next, [0.; 2], false, 0.1, |_| Material::Air);
+        assert!(w.velocity()[0] > 0. && w.velocity()[0] < 1.);
+        let stop = w.advance_sampled(pos, [0.; 2], false, 0.25, |c| {
+            if c.x >= 7 { Material::Stone } else { Material::Air }
+        });
+        assert!(stop[0] <= 7. * voxel_size() - HALF_WIDTH + EPS);
+        assert_eq!(w.inherited[0], 0.);
+        w.reset();
+        assert_eq!(w.velocity(), [0.; 3]);
+    }
+
     #[test]
     fn dry_ctrl_preserves_feet_and_requires_headroom_to_stand() {
         let room = |c: Cell| {
