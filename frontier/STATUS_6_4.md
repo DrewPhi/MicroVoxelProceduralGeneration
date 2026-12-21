@@ -4,6 +4,29 @@
 
 [Watch the 26-second gameplay preview](reference/physics64/preview.mp4) · 720p at 30 fps. Clips from the recorded trial at `fa630b5` show the pickaxe, flat throw, calm rowing, river, beach and broadside storm. To rebuild it, run `python3 -B tools/preview_64.py output/movies output/preview.mp4` after recording.
 
+## Laptop measurements at 04ff580
+
+[240 gameplay launches](reference/physics64/crawl-routes.json) compare 1732aee and 04ff580 with 6.4 enabled on both sides. Each row uses ten alternating pairs on the Radeon 760M. All paired paths and outcomes matched. All [36 native scenes](reference/physics64/crawl-native.json) also matched the preceding candidate. The five GPU water tests passed. The tests are short, including the initial gameplay input.
+
+| Route | Frame p95 ms | Paired p95 change | 95% upper bound | GPU p95 change | Extra frames over 50 ms | All short timing limits |
+|---|---:|---:|---:|---:|---:|---|
+| pick-720 | 13.96 | -1.63% | +0.80% | -0.02% | +0 | Open |
+| flat-720 | 18.87 | -0.04% | +0.05% | -0.10% | +0 | Open |
+| calm-720 | 18.89 | +0.15% | +0.55% | +0.02% | +0 | Open |
+| beam-720 | 29.17 | -0.07% | +0.16% | -0.18% | +0 | Pass |
+| open-720 | 21.05 | +0.35% | +0.80% | +0.54% | +0 | Open |
+| shore-720 | 20.66 | -0.22% | +0.61% | +0.21% | +0 | Open |
+| pick-1080 | 30.14 | -1.67% | -0.44% | -0.18% | +0 | Open |
+| flat-1080 | 39.99 | +0.06% | +0.46% | +0.08% | -1 | Open |
+| calm-1080 | 34.65 | -0.27% | +0.43% | -0.32% | +0 | Pass |
+| beam-1080 | 56.98 | -0.08% | +0.30% | -0.05% | +24 | Open |
+| open-1080 | 43.55 | +0.07% | +0.48% | -0.03% | +0 | Open |
+| shore-1080 | 45.97 | -0.13% | +0.97% | -0.19% | -1 | Open |
+
+Only beam at 720p and calm at 1080p passed every short timing limit. At 1080p the broadside storm spent 56.98 ms at p95 and crossed the 50 ms threshold 24 extra times across the ten repeats. Pickaxe p95 improved at both resolutions, though 720p p99 rose 3.92%. The strict release gate remains open.
+
+[80 further launches](reference/physics64/hinge-routes.json) compare both oar modes on the same 04ff580 executable. Use `--both64 --hull --hinges --scenes calm beam --pairs 10` with tools/physics_routes_64.py. The loaded calm boat covered 4.36 m with the current controls and 3.17 m with the hinges, which supplied 817.2 J. The broadside fixture capsized at 4.52 and 4.62 seconds respectively. Paired p95 changes in calm and storm were +0.74% and −0.97% at 720p, −0.69% and +0.07% at 1080p. All follow-camera paths differed, so these compare gameplay cost with different visible work.
+
 ## Tunnel clearance
 
 [Two excavation and traversal runs](reference/physics64/crouch.txt) used the walking controller with live collisions after the scripted cut. The 16.025 m tunnel required crouching after upright pushing stalled at 0.9 m. The walker made 131 contacts that supplied 27.61 J without gathering any rubble. In the separate 1.0875 m tunnel, crouching reached 0.9625 m. Gathering and dropping ten fragments behind the walker completed the crossing. Both tests now require reaching the end while conserving chips. These runs exercise traversal after excavation. They do not time a player manually clearing the face during each swing. The workspace passed with 813 active renderer tests in each mode.
