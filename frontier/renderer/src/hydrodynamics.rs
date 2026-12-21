@@ -100,16 +100,30 @@ impl Impact {
 
 // Resolve the instantaneous waterline at the moving face, including
 // native waves. Edited pools can have multiple stacked water layers.
-pub(super) struct DepthCache([Option<(Cell, i8)>; 256]);
+type Entry = Option<(Cell, i8)>;
+pub(super) struct DepthCache {
+    small: [Entry; 256],
+    wide: Vec<Entry>,
+}
 
 impl DepthCache {
     pub(super) fn new() -> Self {
-        Self([None; 256])
+        Self {
+            small: [None; 256],
+            wide: Vec::new(),
+        }
     }
     fn depth(&mut self, world: &World, surface: Option<&Surface>, p: DVec3) -> f32 {
         let c = Cell::from_meters(p.to_array());
-        let index = (c.x & 7) | ((c.z & 7) << 3) | ((c.y & 3) << 6);
-        let slot = &mut self.0[index as usize];
+        let slot = if self.wide.is_empty() {
+            let index = (c.x & 7) | ((c.z & 7) << 3) | ((c.y & 3) << 6);
+            &mut self.small[index as usize]
+        } else {
+            // A tilted plate can span several hundred cells. Avoid mapping
+            // parallel faces 8 or 16 columns apart onto the same entries.
+            let index = (c.x & 4095) + 23 * (c.z & 4095) + 523 * (c.y & 4095);
+            &mut self.wide[(index & 4095) as usize]
+        };
         let n = match *slot {
             Some((key, n)) if key == c => n,
             _ => {
@@ -138,13 +152,43 @@ fn water_cells(world: &World, surface: Option<&Surface>, c: Cell) -> i8 {
 }
 
 impl FallingBody {
+    // Volume quadrature can miss an entire wet face of a regular solid.
+    // Build boundary loads from the actual shape once on first entry.
+    // This never walks a large slab's intervals or a sparse bounding box.
+    fn pressure_cells(&self) -> std::borrow::Cow<'_, [Vec3]> {
+        let samples = &self.immersion.samples;
+        let edge = voxel_size();
+        let count = (f64::from(self.immersion.volume) / edge.powi(3)).round() as usize;
+        if count <= samples.len() || count > 4096 || !crate::physics::enabled() {
+            return std::borrow::Cow::Borrowed(samples);
+        }
+        let mut cells = Vec::with_capacity(count);
+        for grid in &self.grids.grid {
+            let (lo, [sx, sy, sz, offset]) = grid.block();
+            for z in 0..sz {
+                for y in 0..sy {
+                    let row = offset + sx * (y + sy * z);
+                    for x in 0..sx {
+                        if self.grids.cells[(row + x) as usize] != 0 {
+                            let p = lo + IVec3::new(x as i32, y as i32, z as i32);
+                            cells.push(
+                                (p.as_dvec3() * edge - self.center_local.as_dvec3()).as_vec3(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(cells.len(), count);
+        std::borrow::Cow::Owned(cells)
+    }
+
     fn exposed_faces(&self) -> Vec<Face> {
         let mut faces = Vec::new();
         let edge = voxel_size() as f32;
-        // Same deterministic volume quadrature as buoyancy. Each sampled
-        // voxel represents its share of the volume, including on restore.
-        let area = self.immersion.volume / (self.immersion.samples.len() as f32 * edge);
-        for &arm in &self.immersion.samples {
+        let cells = self.pressure_cells();
+        let area = self.immersion.volume / (cells.len() as f32 * edge);
+        for &arm in cells.iter() {
             let p = ((arm + self.center_local) / edge).round().as_ivec3();
             for dir in [
                 IVec3::X,
@@ -246,8 +290,12 @@ impl FallingBody {
                     .current(self.center, h.visible_top as f64 * voxel_size());
             }
         }
+        let faces = self.immersion.hydro.faces.as_ref().unwrap();
+        if faces.len() > 256 && cache.wide.is_empty() && crate::physics::enabled() {
+            cache.wide.resize(4096, None);
+        }
         let response = pressure(
-            self.immersion.hydro.faces.as_ref().unwrap(),
+            faces,
             self.center,
             self.rotation,
             relative,
@@ -347,3 +395,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "pressure_oracle.rs"]
+mod oracle;

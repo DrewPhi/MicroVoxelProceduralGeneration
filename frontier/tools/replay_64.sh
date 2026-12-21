@@ -18,7 +18,7 @@ case "${1:-check}" in
   scale)
     "${render[@]}" -- --ignored --nocapture --test-threads=1 \
       flight_tick_budget wreckage_replay_benchmark crash_crater_collapse_and_player_crossing \
-      recutting_a_full_alder native_airframe_parts_rotate heading_sweep dry_native_water_collision_cost \
+      recutting_a_full_alder native_airframe_parts_rotate heading_sweep pressure_cost_by_body_size dry_native_water_collision_cost \
       five_metre_river_impact five_pinned_spillways many_falling_stones_close_the_inlet \
       quarry_release_with_a_running_river cut_the_river_ledge migrate_legacy_ledge_and_recover river_dam_stops_supply \
       split_a_hundred_metre_stone_slab settled_and_moving_voxel_groups_with_a_walker sleeper_capacity_and_recovery \
