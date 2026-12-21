@@ -4,7 +4,7 @@
 
 The 6.4 release demonstration is a boat built from ordinary voxel bodies. Load one side with rock. Row into the swell. Cut a hole below the waterline. Watch the hull list as water enters, beach it on a bank, then patch and bail it. Save halfway through. The same boat must finish the same sequence after reload. The same contact, water and fracture code must also handle a loose plank, a falling boulder and a damaged aircraft wing.
 
-**Release rule.** Give every physical quantity one owner. Migrate one interaction at a time. Require evidence of correct motion, equivalent work, native visual fidelity and equal or better performance before switching a default. Keep a known-good path until the replacement passes. All thresholds below are proposals to freeze in Phase 0. No 6.4 measurements exist yet.
+**Release rule.** Give every physical quantity one owner. Migrate one interaction at a time. Require evidence of correct motion, equivalent work, native visual fidelity and equal or better performance before switching a default. Keep a known-good path until the replacement passes. All thresholds below are proposals to freeze in Phase 0. [Qualification results and remaining work](STATUS_6_4.md) track the current trial. Each checklist item groups several requirements. Open items can have passing subtests.
 
 ## What stays fixed
 
@@ -12,7 +12,7 @@ The 6.4 release demonstration is a boat built from ordinary voxel bodies. Load o
 - Keep resting objects present, solid, mineable and recoverable. Sleep means skipping validated work. Looking away must never decide whether a bridge collapses, a boat drifts or a waterfall drains.
 - A bond fails under load. No durability timer, random snapping, decorative sub-voxel dust or artificial bounce count. A chip must come from actual material. Preserve useful excavation speed and hand clearance.
 - Preserve weather-driven ocean motion, persistent source-fed waterfalls and finite water where supply is limited. No obligation to simulate the entire ocean cell by cell. No dependency on a terrain generator rewrite or instantaneous mountain deletion.
-- Keep the branch and player saves intact during planning. At implementation start preserve the exact baseline binary and use protected copies of saves. Keep work on `6.3-changes` unless a separate branch is requested. No automatic promotion to main.
+- Keep the branch and player saves intact during planning. At implementation start preserve the exact baseline binary and use protected copies of saves. The 6.4 trial uses a dedicated `6.4-changes` branch based on the pinned 6.3 tip. No automatic promotion to main.
 
 ## Where 6.3 actually starts
 
@@ -312,7 +312,7 @@ FRONTIER_FIXED_REPLAY=1 tools/rowboat_63.sh storm \
 ### First six changes to review independently
 
 1. Freeze the 6.3 binary, environment, saves and native captures. Record which fixtures reproduce and investigate mismatches.
-2. Introduce a paired runner, provisionally `tools/compare_64.py`, and validate on A/A, an injected stall, a missing simulation tick and a changed image. This tool is proposed.
+2. Introduce a paired runner, provisionally `tools/compare_64.py`, and validate on A/A, an injected stall, a missing simulation tick and a changed image. The runner is in the trial branch.
 3. Add read-only counters for ownership, timing, work queues and physical state to the reference harness. Quantify their overhead.
 4. Record tick-indexed inputs. Reproduce one walking route, a skip and a pillar cut across two fresh processes.
 5. Introduce unit and material adapters with compatibility values. Review density and controller differences in isolated calibration replays.

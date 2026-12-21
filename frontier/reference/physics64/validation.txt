@@ -1,0 +1,147 @@
+Trial 4078bd681f6c000b1876ede0a5d1f9835274fb79
+Rust 1.99.1, CPU library tests with reduced renderer optimization. Times are diagnostic.
+Selected test output, excluding compilation warnings, successful routine tests, and progress counters.
+
+tools/replay_64.sh check and scale
+Ran 7 tests in 0.031s
+Ran 4 tests in 0.402s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 787 passed; 0 failed; 93 ignored; 0 measured; 0 filtered out; finished in 22.76s
+test result: ok. 44 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.83s
+test result: ok. 269 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 14.14s
+test result: ok. 787 passed; 0 failed; 93 ignored; 0 measured; 0 filtered out; finished in 22.38s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test aircraft::tests::crash_crater_collapse_and_player_crossing ... crater: 192 directly excavated native cells; roof [Stone, Soil, Wood] [270, 105, 90] before, [31, 14, 7] directly excavated, [239, 91, 83] on 1 rigid groups; descended 0.624m. Walker moved 0.581m across the debris with 185 occupied collision queries.
+test aircraft::tests::flight_tick_budget ... seeded-world air, 5600 samples @ 60 Hz (ms): p50=0.2621 p95=0.2792 p99=0.2840
+test aircraft::tests::wreckage_replay_benchmark ... Da62 first wreck tick Some(51), slowest airframe Some(51), debris Some(53)
+Da62 [total,p95,p99,max] ms: all [148.126264, 1.0924319999999998, 5.672506, 21.201386999999997] airframe [31.584301000000004, 0.843241, 0.851767, 20.121439000000002] terrain [0.28512099999999996, 4e-5, 0.00037099999999999996, 0.278425] debris [116.247622, 1.038481, 4.463234, 12.915507]; 115 bodies, 4317 excavated, fingerprint 43ebd467bfd28b7d
+Skyhawk first wreck tick Some(53), slowest airframe Some(53), debris Some(53)
+Skyhawk [total,p95,p99,max] ms: all [129.759916, 0.782366, 4.541271, 20.473344] airframe [22.440873, 0.7656050000000001, 0.782818, 13.21318] terrain [0.26522799999999996, 2.9999999999999997e-5, 0.00011999999999999999, 0.258959] debris [107.04545300000005, 0.697367, 4.541171, 7.000984]; 101 bodies, 2008 excavated, fingerprint 42cee0caa41fecef
+Scout first wreck tick Some(49), slowest airframe Some(49), debris Some(49)
+Scout [total,p95,p99,max] ms: all [105.30297199999998, 0.767068, 2.0314349999999997, 17.72168] airframe [18.076728, 0.045905999999999995, 0.7712450000000001, 10.545373999999999] terrain [0.270596, 3.1e-5, 0.00019, 0.264399] debris [86.94761499999998, 0.6548660000000001, 2.031355, 6.911867]; 73 bodies, 2469 excavated, fingerprint b6ce4ac268288e60
+test falling_body::contacts::moving::scale::sleeper_capacity_and_recovery ... sleep ramp bodies=0 build_ms=0.001 settle_ticks=1 cold_p95_ms=0.0006 cold_max_ms=0.0006 residual_ms=0.000 idle_p95_ms=0.0001 one_edit_ms=0.0000 exact_queries=0 inline_bytes=1008 process_rss_kib=98932
+sleep ramp bodies=1 build_ms=0.012 settle_ticks=11 cold_p95_ms=0.0387 cold_max_ms=0.0387 residual_ms=0.000 idle_p95_ms=0.0001 one_edit_ms=0.0043 exact_queries=1 inline_bytes=1008 process_rss_kib=99080
+sleep ramp bodies=100 build_ms=0.194 settle_ticks=11 cold_p95_ms=0.4228 cold_max_ms=0.4228 residual_ms=0.000 idle_p95_ms=0.0002 one_edit_ms=0.0137 exact_queries=100 inline_bytes=1008 process_rss_kib=99352
+sleep ramp bodies=1024 build_ms=0.499 settle_ticks=11 cold_p95_ms=1.9455 cold_max_ms=1.9455 residual_ms=0.000 idle_p95_ms=0.0019 one_edit_ms=0.2640 exact_queries=1024 inline_bytes=1008 process_rss_kib=99520
+sleep ramp bodies=10000 build_ms=5.294 settle_ticks=11 cold_p95_ms=20.6870 cold_max_ms=20.6870 residual_ms=0.000 idle_p95_ms=0.0374 one_edit_ms=3.6728 exact_queries=10000 inline_bytes=1008 process_rss_kib=99660
+test falling_body::contacts::tests::settled_and_moving_voxel_groups_with_a_walker ... 128 settled groups, 0 falling, settled: physics p50/p95 0.0003/0.0005 ms, walking p50/p95 0.0064/0.0419 ms, 596 occupied collision queries
+128 settled groups, 32 falling, mixed: physics p50/p95 0.0519/0.0617 ms, walking p50/p95 0.0013/0.0422 ms, 76 occupied collision queries
+1024 settled groups, 0 falling, settled: physics p50/p95 0.0019/0.0019 ms, walking p50/p95 0.0052/0.0442 ms, 596 occupied collision queries
+1024 settled groups, 64 falling, mixed: physics p50/p95 0.1274/0.1395 ms, walking p50/p95 0.0014/0.0440 ms, 76 occupied collision queries
+test falling_body::fracture::tests::recutting_a_full_alder_prepares_native_pieces_off_thread ... remined 130197-cell native alder into 3 groups: enqueue 0.049 ms, background total 59.698 ms, publish 0.038 ms
+test falling_body::hydrodynamics::oracle::pressure_cost_by_body_size ... pressure cost cells=64 faces=96 steps=10 first_ms=0.1684 p50_ms=0.0566 p95_ms=0.1548 peak_impulse=40.1297
+pressure cost cells=512 faces=384 steps=10 first_ms=0.2868 p50_ms=0.1857 p95_ms=0.1935 peak_impulse=87.1426
+pressure cost cells=4096 faces=1536 steps=11 first_ms=1.3594 p50_ms=0.7297 p95_ms=0.7396 peak_impulse=143.9394
+pressure cost cells=4913 faces=23 steps=11 first_ms=0.0301 p50_ms=0.0131 p95_ms=0.0136 peak_impulse=107.2701
+test falling_body::replay::detached_alder_dropped_from_a_ledge_fractures_on_real_terrain ... alder: 2788.6658 kg of original wood and foliage in 5 fragments; 169 fixed substeps, CPU p95 0.447 ms
+test falling_body::rock_runs::tests::split_a_hundred_metre_stone_slab ... 409600000 cells, 265000000 kg, 256000 joint cuts 22.90856ms, split 108.902682ms, 8200798 bytes, write 1.836487ms, read 34.769176ms
+test falling_body::scale_replay::native_airframe_parts_rotate_and_settle_far_from_origin ... generic production-airframe lattice stress: 17 parts, 41362 voxels, coordinates +/-1e9m, geometry 4.31 ms, 1228 ticks p50/p95/max [0.0098, 0.5831, 0.9046] ms, still awake []
+test falling_body::water_replay::sleeping_native_bodies_skip_water_probes ... 1,024 supported sleeping native bodies, water observation 0.000016 ms/frame
+test mining::session::tests::five_metre_river_impact ... 529 open faces, chosen Cell { x: 29550, y: 2554, z: 58237 }, head 2555
+78732 native cells released, support/preparation [74.32651999999999, 0.154732] ms
+2 bodies after 11 frames, 2 resting, 530 open → 529 open, [68722, 149, 306276, 0, 4581, 4581, 241978, 306]
+6402915 save bytes, 3 pieces after mining, 530 reopened faces
+test mining::session::tests::release_replay::cut_the_river_ledge_from_a_camera ... ledge camera DVec3(1862.40625, 162.65625, 3639.84375) toward DVec3(1844.40625, 162.65625, 3639.84375), 341139 cells, water [5323, 2958, 2365]
+ledge 6.062 m drop, 525 -> 525 inlet faces, 2 bodies, 2 asleep, [14901, 2956, 11945] water
+test mining::session::tests::release_replay::many_falling_stones_close_the_inlet ... 5928 native cells, 439 resting of 439 pieces, 529 -> 0 open faces, water [5888, 2955, 2933]
+1 faces reopened by mining after restart
+test mining::session::tests::release_replay::migrate_legacy_ledge_and_recover ... legacy river migration old_bytes=11733295 new_bytes=11733584 old_read=344.563467ms commit=30.257431ms new_read=339.415791ms counts=[5323, 2958, 2365]
+test mining::session::tests::release_replay::quarry_release_with_a_running_river ... generated quarry 9780357 bytes, support/build [424.907334, 0.625861] ms, 2 bodies after 0.999 m of travel, water [7961, 2964, 4997]
+test mining::session::tests::river_dam_stops_supply_and_reopens_at_a_distant_camera ... 5489 gate cells, 529 open faces -> 0, 1796 airborne
+test mining::tests::repeated_swings_on_uncut_mountain_measure_frame_and_support_work ... 4608 frames in 2.154830833s, 17 awake, 3571 edits, Some("VmHWM:\t  503540 kB")
+96 swings into untouched stone at [1875.03125, 1162.09375, -249.96875]: 3571 voxels, 160 frames changed cells, 189 loose pieces (112 peak awake), 0 structural bodies; frame median/p95/p99/max ms [0.427678, 1.008082, 1.3709580000000001, 2.550915], excavating frames [1.1492390000000001, 1.678288, 1.94976, 2.550915], worker support/preparation total ms [559.0794429999999, 0.03867999999999999]
+test mining::tests::two_hours_of_mountain_mining ... swing 0, elapsed 20ns, 0 pieces, 0 awake, 0 edits, 0 bodies, Some("VmHWM:\t  503540 kB")
+432000 frames in 182.493936509s, 12 awake, 207548 edits, Some("VmHWM:\t  520804 kB")
+9000 swings into untouched stone at [1875.03125, 1162.09375, -249.96875]: 207526 voxels, 11102 frames changed cells, 12974 loose pieces (185 peak awake), 14 structural bodies; frame median/p95/p99/max ms [0.285208, 1.340049, 1.787013, 18.732395999999998], excavating frames [1.277351, 2.343995, 2.7846759999999997, 18.732395999999998], worker support/preparation total ms [39212.99048899988, 2.7609660000000056]
+test mining::tunnel::one_hour_of_tunnelling ... tunnel 0 swings, 0 cells, depth 0, 0 dry, tool 89/89, 0 chips, 0 awake, wall 0.0s
+Final 3990 swings, 155 dry, 163957 excavated, 260 clear cells, 9108 pieces
+test mining::tunnel::walk_a_metre_into_stone ... tunnel 0 swings, 0 cells, depth 0, 0 dry, tool 89/89, 0 chips, 0 awake, wall 0.0s
+Final 272 swings, 5 dry, 12475 excavated, 21 clear cells, 650 pieces
+test play_water::impact::tests::dry_native_water_collision_cost ... dry Eroded sky at DVec3(237.0, 1200.0, -164.0), 128 awake × 26 occupied probes, cold 0.0488 ms, p50/p95 0.0099/0.0214 ms
+test rowboat::tests::heading_sweep ... wave wind 19 beam=false capsizes 0/12, peak rolls [23, 17, 17, 16, 16, 25, 25, 19, 18, 24, 16, 23]
+wave wind 19 beam=true capsizes 4/12, peak rolls [180, 180, 46, 45, 51, 47, 60, 62, 52, 65, 99, 180]
+wave wind 0 beam=true capsizes 0/12, peak rolls [15, 12, 12, 13, 10, 11, 11, 12, 11, 11, 11, 10]
+test water_voxels::tests::five_pinned_spillways_share_the_native_parcel_pool ... reach Cell { x: 29528, y: 2538, z: 58419 }, [175316, 9, 0, 5759], 1715 released
+5 reaches 5.726 ms/tick, 3072 peak parcels, 4865808 column bytes
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 856 filtered out; finished in 283.79s
+test falling_body::rock_runs::hundred_metre_slab_impacts_native_mountain ... pre-released 100 m slab at DVec3(1875.0, 1198.3125, -250.0), mass 265000000
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 879 filtered out; finished in 1.14s
+quarry 1.380276184s, 2055688 point entries and 515844 cavities
+test stone_cuts::tests::generated_mountain_detaches_409600000_native_cells ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 277 filtered out; finished in 1.60s
+
+tools/replay_64.sh gpu
+test rolling_terrain::water_ray_replay::displaced_voxels_match_both_gpu_interfaces ... adapter: AdapterInfo { name: "AMD Radeon 760M Graphics (RADV PHOENIX)", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: "radv", driver_info: "Mesa 25.2.8-0ubuntu0.24.04.2", backend: Vulkan }
+70 water comparisons (rays and any direct height samples), maximum ray error 0.003 mm
+test rolling_terrain::water_ray_replay::ocean_gpu_matches_occupancy_and_six_km_phases ... adapter: AdapterInfo { name: "AMD Radeon 760M Graphics (RADV PHOENIX)", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: "radv", driver_info: "Mesa 25.2.8-0ubuntu0.24.04.2", backend: Vulkan }
+24197 water comparisons (rays and any direct height samples), maximum ray error 0.022 mm
+test rolling_terrain::water_ray_replay::river_and_excavated_water_interfaces_match_native_dda ... adapter: AdapterInfo { name: "AMD Radeon 760M Graphics (RADV PHOENIX)", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: "radv", driver_info: "Mesa 25.2.8-0ubuntu0.24.04.2", backend: Vulkan }
+optical flags 64, cases [490, 53, 731, 240], rays 1514, mismatches 0, max 0.000666 m
+optical flags 192, cases [490, 53, 731, 240], rays 1514, mismatches 0, max 0.000666 m
+test rolling_terrain::water_ray_replay::two_separated_wakes_match_cpu_interfaces ... adapter: AdapterInfo { name: "AMD Radeon 760M Graphics (RADV PHOENIX)", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: "radv", driver_info: "Mesa 25.2.8-0ubuntu0.24.04.2", backend: Vulkan }
+24197 water comparisons (rays and any direct height samples), maximum ray error 0.020 mm
+test rolling_walk::waterfall_walk_replay::walk_from_bank_under_the_falling_water ... seed 40961 walked 24.14 m to DVec3(3941.976, 64.375, 8528.656); water 4.573 m, roof 1.312 m
+seed 19 walked 33.49 m to DVec3(1851.634, 149.188, 3651.344); water 4.482 m, roof 1.625 m
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 875 filtered out; finished in 5.84s
+
+tools/replay_64.sh mixed
+test mining::session::tests::mixed_replay::mixed_river_half_hour ... Start river DVec3(1862.40625, 140.625, 3665.84375), ledge [Cell { x: 29518, y: 2554, z: 58237 }, Cell { x: 29518, y: 2555, z: 58237 }], 529 open faces
+phase 0 tick 9000 elapsed 153.987257836s p50/p95/max [17.216663, 17.895451, 288.27152900000004] ms, 1 bodies, ledger [6465770, 99, 1015101, 0, 5797237, 5797237, 241978, 107633], Rowboat: 300.00s, 3.34m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+single history mean ms hull, wake, rigid, waterfall [1.1286021651111084, 0.5969806056666652, 0.0012117261111111144, 15.382238303888874]
+film, parcels, publication ms [12.179081777333204, 2.243635129666668, 0.9023985136666696]
+phase 1 tick 18000 elapsed 307.732443473s p50/p95/max [16.990440999999997, 17.791361, 23.884972] ms, 1 bodies, ledger [12786572, 86, 1014909, 0, 12224801, 12224801, 241978, 214198], Rowboat: 600.00s, 3.53m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+single history mean ms hull, wake, rigid, waterfall [0.8789173444444424, 0.6041813455555565, 0.0011531959999999974, 15.59811111377774]
+film, parcels, publication ms [12.387496966666664, 2.2885919281111233, 0.9213015694444386]
+phase 2 tick 27000 elapsed 446.655574415s p50/p95/max [15.165025, 16.645068, 312.804035] ms, 2 bodies, ledger [18770249, 44, 915866, 0, 18415750, 18415750, 241978, 322113], Rowboat: 900.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+single history mean ms hull, wake, rigid, waterfall [1.1242530422222128, 0.5965018743333331, 0.0010221763333333378, 13.713052914888845]
+film, parcels, publication ms [10.794667094222298, 2.0229814955555514, 0.8003486281111118]
+Mid-breach checkpoint 3185495+4288 bytes, encode 16.454855ms, restore 467.925324ms
+phase 3 tick 36000 elapsed 738.245813729s p50/p95/max [32.111657, 34.632619000000005, 539.551903] ms, 2 bodies, ledger [24777453, 48, 915039, 0, 24532092, 24532092, 241978, 430359], Rowboat: 1200.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+single history mean ms hull, wake, rigid, waterfall [1.1357848239999955, 0.6366049445555588, 0.0015315783333333273, 14.472459100111186]
+film, parcels, publication ms [11.437899697444411, 2.1415031396666784, 0.8923430917777729]
+phase 4 tick 45000 elapsed 1030.539365043s p50/p95/max [32.154842, 34.692904, 62.355159] ms, 2 bodies, ledger [30787761, 41, 915880, 0, 30649467, 30649467, 241978, 538295], Rowboat: 1500.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+single history mean ms hull, wake, rigid, waterfall [1.1361001810000007, 0.6363221471111088, 0.001531997222222222, 14.504600214111072]
+film, parcels, publication ms [11.45183476666661, 2.1556932192222256, 0.8962685299999985]
+DA62 aileron lattice 269 cells
+DA62 aileron lattice 269 cells
+phase 5 tick 54000 elapsed 1360.523417273s p50/p95/max [36.166446, 38.701831999999996, 592.1704169999999] ms, 3 bodies, ledger [37096315, 93, 1012578, 0, 36967904, 36967904, 241978, 645225], Rowboat: 1800.00s, 3.37m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+single history mean ms hull, wake, rigid, waterfall [0.8738352906666668, 0.6480707572222214, 0.003987939222222253, 16.805271384444513]
+film, parcels, publication ms [13.21988146622217, 2.457018590333345, 1.013947653666665]
+Final gate 534 -> 401 -> 531, released set 2321 cells, wet fraction 1
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 879 filtered out; finished in 1360.87s
+
+Pressure and contact comparisons
+All pairs before pressure changes
+test falling_body::contacts::moving::scale::moving_index_matches_all_native_pairs ... moving index all-pairs oracle tested=3840 hits=349
+Before cache expansion, 6.4 then switch off
+test falling_body::hydrodynamics::oracle::compare_wet_faces_to_exhaustive_boxes ... pressure oracle shape=6x2x8 cases=96 faces=152/152 missed=0 force_error_pct=0.0000 moment_error_pct=0.0000
+pressure oracle shape=12x1x12 cases=96 faces=336/336 missed=0 force_error_pct=0.0000 moment_error_pct=0.0000
+pressure oracle shape=8x8x8 cases=96 faces=384/384 missed=0 force_error_pct=0.0000 moment_error_pct=0.0000
+pressure oracle shape=16x16x16 cases=96 faces=1536/1536 missed=0 force_error_pct=0.0000 moment_error_pct=0.0000
+pressure oracle shape=32x2x8 cases=96 faces=672/672 missed=0 force_error_pct=0.0000 moment_error_pct=0.0000
+test falling_body::hydrodynamics::oracle::pressure_cost_by_body_size ... pressure cost cells=64 faces=96 steps=10 first_ms=0.0926 p50_ms=0.0545 p95_ms=0.0640 peak_impulse=40.1297
+pressure cost cells=512 faces=384 steps=10 first_ms=0.3408 p50_ms=0.2524 p95_ms=0.2606 peak_impulse=87.1426
+pressure cost cells=4096 faces=1536 steps=11 first_ms=2.1385 p50_ms=1.5111 p95_ms=1.5244 peak_impulse=143.9394
+pressure cost cells=4913 faces=23 steps=11 first_ms=0.0306 p50_ms=0.0129 p95_ms=0.0135 peak_impulse=107.2701
+test falling_body::hydrodynamics::oracle::compare_wet_faces_to_exhaustive_boxes ... pressure oracle shape=6x2x8 cases=96 faces=152/152 missed=0 force_error_pct=0.0000 moment_error_pct=0.0000
+pressure oracle shape=12x1x12 cases=96 faces=232/336 missed=0 force_error_pct=6.6985 moment_error_pct=13.0037
+pressure oracle shape=8x8x8 cases=96 faces=80/384 missed=4 force_error_pct=34.2894 moment_error_pct=139.1557
+pressure oracle shape=16x16x16 cases=96 faces=44/1536 missed=27 force_error_pct=125.7291 moment_error_pct=536.3508
+pressure oracle shape=32x2x8 cases=96 faces=120/672 missed=13 force_error_pct=11.4848 moment_error_pct=26.6892
+test falling_body::hydrodynamics::oracle::pressure_cost_by_body_size ... pressure cost cells=64 faces=96 steps=10 first_ms=0.1100 p50_ms=0.0549 p95_ms=0.0636 peak_impulse=40.1297
+pressure cost cells=512 faces=80 steps=10 first_ms=0.0449 p50_ms=0.0297 p95_ms=0.0771 peak_impulse=27.3021
+pressure cost cells=4096 faces=44 steps=11 first_ms=0.0278 p50_ms=0.0087 p95_ms=0.0091 peak_impulse=0.0659
+pressure cost cells=4913 faces=23 steps=11 first_ms=0.0276 p50_ms=0.0114 p95_ms=0.0120 peak_impulse=107.2701
+Expanded cache
+test falling_body::hydrodynamics::oracle::compare_wet_faces_to_exhaustive_boxes ... pressure oracle shape=6x2x8 cases=96 faces=152/152 missed=0 force_error_pct=0.0000 moment_error_pct=0.0000
+pressure oracle shape=12x1x12 cases=96 faces=336/336 missed=0 force_error_pct=0.0000 moment_error_pct=0.0000
+pressure oracle shape=8x8x8 cases=96 faces=384/384 missed=0 force_error_pct=0.0000 moment_error_pct=0.0000
+pressure oracle shape=16x16x16 cases=96 faces=1536/1536 missed=0 force_error_pct=0.0000 moment_error_pct=0.0000
+pressure oracle shape=32x2x8 cases=96 faces=672/672 missed=0 force_error_pct=0.0000 moment_error_pct=0.0000
+test falling_body::hydrodynamics::oracle::pressure_cost_by_body_size ... pressure cost cells=64 faces=96 steps=10 first_ms=0.0858 p50_ms=0.0551 p95_ms=0.1276 peak_impulse=40.1297
+pressure cost cells=512 faces=384 steps=10 first_ms=0.3273 p50_ms=0.1845 p95_ms=0.1908 peak_impulse=87.1426
+pressure cost cells=4096 faces=1536 steps=11 first_ms=1.3531 p50_ms=0.7307 p95_ms=0.7407 peak_impulse=143.9394
+pressure cost cells=4913 faces=23 steps=11 first_ms=0.0319 p50_ms=0.0130 p95_ms=0.0136 peak_impulse=107.2701

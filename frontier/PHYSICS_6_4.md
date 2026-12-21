@@ -1,0 +1,62 @@
+# MicroVoxel 6.4 physics trial
+
+Run these from `frontier/` on branch `6.4-changes`. Build with the Rust toolchain used for the project, a hardware Vulkan device and the checked-in Cargo lockfile. The measured laptop uses Rust 1.99.1. The 6.3 reference is revision `7de96c5eadd421b32d8f95e0aa7fc9d7451c821a`.
+
+```bash
+cargo build --release --locked --bin frontier --bin landscape
+tools/hull_64.sh calm
+tools/hull_64.sh beach
+tools/hull_64.sh river
+tools/hull_64.sh beam
+tools/play_64.sh
+FRONTIER_PHYSICS_64=1 tools/skip_63.sh flat
+```
+
+Choose one launcher at a time. The river and ocean launches are isolated from the mining world. The hull is a trial fixture. The ordinary boat, weather and flight launchers still accept their 6.3 arguments. Set `FRONTIER_PHYSICS_64=1` to select candidate integrations for an existing launcher. In an unconfigured launch the switch is off. The shared math extraction and shader data layout apply to both modes.
+
+## How to try the hull
+
+Click to capture input. W and S drive the oars forward and backward. A and D steer. Try a calm launch before running beam or gale. Press L to load 72 stone cells on one side. J moves them to the opposite side and K unloads them. Look for the list, the shape of the cargo and the position of the waterline. H removes nine actual floor cells. Let water enter for a few seconds, press F5 and watch how the load affects draft. H again patches the opening. Hold B to bail. F9 returns to the saved hull and sea state. R resets the hull. M attaches or releases a line near the launch buoy. Row into the bank in the beach launch.
+
+These are controlled actuator inputs. Loading supplies external mass, patching supplies planks and the pump removes water. There is no connection to a player inventory. The line is an invisible unilateral constraint at the bow with a maximum pull of 2,600 N. The hull remains the authored shape with an 85 kg seated rider, two driven blades and one vented hold. Automatic loading and bailing run only in the fixed trial replay.
+
+## State ownership
+
+Paths under renderer are relative to `renderer/src/`. The core crate `physics/` depends on math types. Rendering, input, procedural terrain and worker management stay outside it.
+
+| State and units | Writer and step | Readers and persistence |
+|---|---|---|
+| Interactive time in nanoseconds | Viewer in lib.rs passes elapsed duration to physics/src/presentation.rs. Admit up to 100 ms per frame and keep excess. Minimized intervals pause. | JSON interactive_physics tracks requested, admitted, outstanding and maximum debt. Fixed routes use their declared frame step. This is admission telemetry, not proof all downstream solvers drained. |
+| Rigid time in 1/720 s units | physics/src/lib.rs Clock stores whole deadlines and fractional input. Detached solids use 8 units, boats and aircraft use 6. | The clocks are local to each actor. A pick laboratory replay uses 3 units. The live pick stroke and the fluid worker retain their own accumulators. |
+| Position, spin and inertia | World points use f64 metres. Body-local vertices and most velocities use f32. physics/src/mass.rs joins kg, centres and kg m² tensors. rotation.rs handles free drift and torque. | rigid_rotation.rs stores tensors per unit mass. flight_dynamics.rs and rowboat.rs pass physical moments to the shared rotation code. Contact arms are measured from the current mass centre. |
+| Material | world/src/mechanics.rs supplies density. Tool and terrain bond rules use their own pigment conversions. | Keep calibrated plank density of 355 kg/m³ and character acceleration of 20 m/s². Gravity for flight is 9.80665 m/s². Rowing still uses 9.81. |
+| Contact | falling_contacts.rs indexes body candidates, destruction.rs sweeps probes and rigid_rotation.rs bounds chord error. boat_bank.rs uses those sweeps and physics/src/contact.rs with a fixed boundary. | collision_cache.rs checks world lineage and revision. Each sampled native cell has a validity bit. A statically supported body stays in query results. Body-specific resting and fracture rules remain. |
+| Character and tools | walking.rs owns physical eye and support. mining.rs owns stroke, terrain damage and dropped pieces. pickaxe.rs resolves the tool lattice. | The displayed eye may smooth a step. mining_tool_save.rs writes the physical state of the tool. Key state stays local. World edits invalidate the previous water and support observations. |
+| Detached solids | falling_body.rs stores pose, velocity, world angular velocity, support and shape. displacement.rs finds trapped air. hydrodynamics.rs computes loads on wet faces. | falling_checkpoint.rs retains relative birth order, native pigments, cracks and timing. Absolute IDs are allocated per process. Dense and sparse pocket searches are distinct. |
+| Aircraft | aircraft.rs steps controls and loads. flight_dynamics.rs applies section aerodynamics. aircraft_water.rs samples attached stations under the same mask that controls damage. | Fragment water loads live in fragment_water.rs. A detached node leaves the parent sample set. Aircraft cockpit, damage and control state have no unified world checkpoint yet. |
+| Ocean and atmosphere | world_weather.rs publishes atmosphere snapshots. Fixed candidate replays without mutable weather checkpoints hold an early forecast until its epoch. ocean.rs evolves the energy grid and evaluates an analytical field. | Camera-relative integer shader addresses recover world-space phases. This extends the swell across the 6 km view. Atmospheric and hydraulic clocks remain independent. |
+| Wet occupancy | medium.rs consults Surface plus World. voxel_waves.rs checks the shore and sea bands and falls back to canonical water. A solid lid stops the free-surface search. | A moving interface changes occupancy locally. It does not generate a river source. Drag uses the sampled current. Impact pressure distinguishes translating faces from pure spin. |
+| Local wakes | voxel_waves.rs and wave_regions.rs integrate up to two local 128×128 regions when enabled. Each publishes whole-cell offsets plus a lighting residue. native_lattice.rs uploads changed regions into separate 16 KiB slots. | The local domain is bounded. On overlap, the new region inherits heights, edge velocities and fractional transfers where columns agree. Cells outside the retained region are not a persistent global fluid grid. The impact detector still has a distance limit. |
+| Finite flow | water_voxels.rs owns airborne parcels and spillway.rs owns film, inlet supply, pressure storage and downstream outflow. play_water.rs owns the local edit worker. | Pinned reaches run outside the camera. The film tracks debit separately from newly received volume. New and restored observations carry the same pending gate cells. Airborne terrain queries use tagged native pages. |
+| Editable hull | rowboat.rs updates loaded mass and buoyancy. physics/src/hold.rs integrates partially filled layers. boat_river.rs checks generated water depth, and boat_bank.rs resolves soil contact. | boat_save.rs writes layout, water, body pose, angular motion, line state, stroke, integer time and ocean energy. The local liquid surface is level in body axes. No sloshing model or arbitrary dry-interior mask is implied. |
+
+## Save boundaries and rollback
+
+* `tools/play_64.sh` uses `output/play64/river-19.bin`. The ocean and beach share `output/play64/hull.bin`. The channel has its own `output/play64/channel.bin`.
+* To try a legacy world, copy a matching seed 19 save into an empty trial directory. Preserve the source. World readers recognize the earlier rigid prefixes and optional tool state. A newly written timed body uses FVFALL06. The optional native tool block uses FVPICK01. The trial boat uses FVHULL03. Older executables may reject these records.
+* Saving a mining world drains outstanding support, split and local flow work. Saving the standalone boat does not serialize the rest of a world. Its F9 restore rebuilds the ocean and models, clears local wakes and retains the current interactive weather session. Exact replay claims refer to the specified scripted forcing.
+* Stop at a checkpoint and keep the candidate save. Return to the original working tree or a build of the pinned 6.3 revision and use the untouched 6.3 save directory. Turning the candidate flag off alone does not restore the historical executable or reverse a save migration.
+
+## Replay lanes
+
+```bash
+tools/replay_64.sh check
+tools/replay_64.sh scale
+tools/replay_64.sh gpu
+tools/replay_64.sh smoke
+tools/replay_64.sh mixed
+```
+
+The check lane includes both switch states and integration tests. Scale includes expensive ignores. GPU requires real hardware. Smoke runs 1,080 presentations and mixed runs 54,000 at 30 Hz. The renderer library tests use a reduced compiler optimization setting for build turnaround. Only the separate uninstrumented release executables are used in frame-time comparisons.
+
+The mixed run drives a scripted seed 19 reach. It checks the integer water balance every frame. The original and restored histories run together after the breach. The second half's frame times therefore include two worlds. Identical checkpoint bytes are required after each remaining segment, including a segment in which one history observes the river from six kilometres away. This is a headless test with a tethered hull, scripted rock insertion, a constructed slab and partial gate, a wet capsule and a DA62 left aileron lattice with stone material. It does not exercise a player boarding, an inventory transaction, a full aircraft crash, or the camera-dependent rendering path.

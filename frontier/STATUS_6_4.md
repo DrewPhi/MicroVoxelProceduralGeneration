@@ -1,0 +1,79 @@
+# 6.4 qualification report
+
+**Decision — keep the trial opt-in.** The playable branch is `6.4-changes`. The [launch guide, ownership and rollback notes](PHYSICS_6_4.md) cover controls, persistence and system boundaries. The [original plan](PLAN_6_4.md) is the acceptance contract. A checked box below applies to the named experiment only. Full retirement of the old paths requires the remaining gates and player review.
+
+## Evidence by phase
+
+| Phase | Implemented and exercised | Remaining release gate |
+|---|---|---|
+| 00 · Reference | Preserved local 6.3 binaries at `7de96c5`, hashes, lock, adapter, contact sheet and 36 native captures. Ten alternating identical-build pairs at two resolutions on 14 short routes plus sustained walking. Tests reject injected delays, frame-count changes and changed views. | B01–B15 still need sustained coverage, instrumentation overhead and input latency. Some reference boat trajectories vary between launches. |
+| 01 · Ownership | Headless physics crate and [writer map](PHYSICS_6_4.md). Compare first differing samples at 30, 60, 90, 120 Hz and irregular cadence for free fall, tool, throw, boat and runway. Seek through a saved throw. | End-to-end input recording for arbitrary sessions, every worker order and field-level divergence tracing. |
+| 02 · Time and units | Integer 720 Hz clock with 8, 6 and 3 unit intervals for 90, 120 and 240 Hz. Presentation debt survives a 250 ms stall. Boat elapsed time reaches 1,800.00 s at 54,000 presentations. | The viewer and specialist loops still admit time separately. Complete the downstream debt audit and controller calibration. |
+| 03 · Mass | Shared mass moments, parallel-axis and rigid rotation calculations. Preserve compact stone spans. Test shifted cargo and carried liquid. | Generational identity, shape and material revisions and one inspection API across every representation. |
+| 04 · Queries | Compare the moving index against 3,840 exhaustive pairs, including fast rotation. All 349 contact pairs and fractions match. Real supports retain collision for 10,000 sleepers. A 6 km observation jump wakes none. | This tests rejection against the native narrow phase. Independent exact sweeps and an index shared by every actor remain open. |
+| 05 · Rigid contacts | Shared force, work, torque, rotation, point constraints and bank response. Support removal drops stacks. Tested pile and airframe behavior. | General joint graph, ten-minute pile drift, island scheduling and complete energy accounting for chips and split bodies. |
+| 06 · Medium | Water lookup distinguishes free surfaces, stacked layers and lids. GPU checks cover moving water, optical rays, the ocean and a walk under a waterfall. | One revisioned interface for every experimental fluid mode and all editing paths. |
+| 07 · Flotation | Sparse trapped-air search beyond the previous dense limit. The trial hull accepts off-axis cargo, a nine-cell breach, patching, water mass, bailing and save/restore. | Generic user-built compartments, dry-interior rendering, sloshing, arbitrary hull exchange and complete measurements at the size boundary. |
+| 08 · Impacts | Pressure centroid and reaction, current-relative approach, separate effect of spin. Five throws, 480 pressure cases and a contact-cost probe. | More than 4,096 cells still use bounded samples. Fast crossings can hit the 32-step limit. Full 3D reaction accounting and general slam loads are incomplete. |
+| 09 · River and waves | Two independent 128² wake regions 10 m apart, overlapping column inheritance, analytical swell, source accounting, dam/reopening and resurvey. Five pinned reaches and a distant-camera continuation. | Flux continuity across every merge or eviction, 16-source coverage and arbitrary simultaneous wakes. |
+| 10 · Rowing and character | Playable boat in ocean, channel and beach, controls, line, bank collision and timed flooding. In 12 wave phases per test, 4 beam-on capsizes, zero bow-on, zero calm. | General boarding, swimming alongside a hull, passenger momentum exchange, mechanically constrained oars and user-built boats. |
+| 11 · Aircraft | Flight loads, damaged station masks, attached and detached water interactions, runway trace and existing wreckage tests. | Integrated wing loss and full river crash, complete aircraft save and matched cockpit and exterior footage. The mixed run uses 269 aileron-shaped stone cells. |
+| 12 · Mining | Pigment and tool geometry, support and recoil checks, native chips, ledge, slab and tunnel fixtures. Reopening a plugged inlet after restore works. | One ledger for all bond work and material ownership. Compare player-controlled excavation against scripted walking and unassisted loose rubble. |
+| 13 · Persistence | Versioned rigid, tool and trial hull records. Restored 6.3 ledge, interrupted a temporary write, checked unchanged source, rejected invalid inputs, and obtained identical migrated bytes after reload. | One atomic checkpoint for weather, wake history, all bodies and controls. Full restart, resume and interactive-load tails across arbitrary ticks. |
+| 14 · Capacity | Settling and wet-face profiles, two-hour mining and a 30-minute river simulation including save, restore, a 6 km camera excursion and two concurrent histories. | Rendered interactive soak, all load doublings, worker starvation, memory pressure, throughput limits and recovery. |
+| 15 · Qualification | Published reproducible tests, matched captures, hardware comparisons, launch controls and known failures. | Performance gates below, explicit player review and missed tests above block changing defaults, deleting compatibility paths or merging. |
+
+## What the measurements mean
+
+- [x] **Baseline and noise.** AMD Ryzen 5 7640U and Radeon 760M, Vulkan RADV, AC, powersave governor. See [setup](reference/physics64/baseline.json), [short A/A](reference/physics64/routes-noise.json), [sustained A/A](reference/physics64/noise.json) and [gallery](reference/physics64/gallery.jpg). The gallery lock is the historical 760 m test. The gameplay comparisons use 6 km, render scale 1, MSAA 1 and no native shading filter.
+- [x] **Production comparison at `fa630b5`.** All 36 [locked captures](reference/physics64/native.json) matched. The [560 short launches](reference/physics64/routes.json) compare 14 routes at 720p and 1080p with ten pairs per route. Each run lasts 210–270 frames. The follow cameras change when the stone or boat moves differently. Use the per-run outcome and trajectory indices before interpreting timing.
+- [x] **Sustained walking at the same revision.** [Forty launches](reference/physics64/walk.json) of 3,600 frames each, 560 warmup frames and 3,039 measured intervals. Table entries are medians of run percentiles in ms. Percentages are medians of paired changes, which can differ from ratios of the two columns.
+
+| Resolution | 6.3 p50 / p95 / p99 | 6.4 p50 / p95 / p99 | Paired p50 / p95 / p99 | Change in hitches over 50 ms |
+|---|---|---|---|---|
+| 720p | 20.846 / 21.492 / 21.736 | 20.856 / 21.533 / 21.777 | +0.046% / +0.164% / +0.249% | 0 |
+| 1080p | 40.017 / 41.124 / 41.501 | 40.042 / 41.132 / 41.552 | +0.093% / −0.003% / −0.008% | 0 |
+
+- [ ] **Equal-or-faster.** Positive medians fail the strict rule even if their upper bounds are small. Identical-build controls also produce small positive changes. Walking misses the 16.67 ms target on both builds. The short 1080p mining p95 moved +3.80% with a +10.95% upper bound. Its identical-build p95 varies widely. All 210 recorded mining PNGs matched across versions, including the 28 impacts, 277 detached cells and 15 pieces.
+- [x] **Camera experiment.** Two skips in both flat trials, 49.28 m versus 55.33 m in 3 s. The short 1080p p95 rose 4.69%. In the [40-launch diagnostic](reference/physics64/isolation.json), hold the rendered eye path constant and toggle the 6.4 physics in one binary. GPU p95 rose 6.27% on the original path and 6.50% on the candidate path. Rigid p95 changed by about 0.02 ms. Changing the eye alone reduced p95. The visible stone, active water and wakes still differ, so this isolates camera motion only.
+- [x] **Rejected optimization.** Testing separate horizontal bounds for the two wakes in the shader increased p95 by 0.64%, 0.67% and 0.89% in [60 matched 1080p runs](reference/physics64/wake-experiment.json). Removed that experiment. The retained path uses a shared conservative envelope and separate occupied cells.
+
+## Final physics checks at `4078bd6`
+
+The [selected test output](reference/physics64/validation.txt) includes the diagnostic profile and sample counts. CPU library times use reduced optimization for the renderer. Compare them within that profile only. Flag-specific tests can skip their own assertions in compatibility mode.
+
+- [x] **Pressure.** The old 96 volume samples missed 27 nonzero reference loads in 96 cases on a 16³ box. In the trial, pressures on bodies through 4,096 cells use actual exposed faces, cached at first entry. All five rectangular cases agreed with exhaustive loads across 480 combinations of angle, speed, spin and water height. The larger depth cache cut p95 in the 4,096-cell probe from 1.52 to 0.74 ms with unchanged peak impulse. This recovers formerly omitted work at a cost. The 4,913-cell probe still uses only 23 sampled faces. Buoyancy quadrature remains separate.
+- [x] **World integrity.** The interrupted ledge write preserved 11,733,295 original bytes. A 6.4 save occupied 11,733,584 bytes, took 30.26 ms to commit and 339.42 ms to restore in this run. The second save was identical. A separate 439-piece dam closed 529 faces. Mining after restart reopened one.
+- [x] **Capacity.** Ten thousand supported stones took 20.69 ms on the worst cold step and 0.037 ms at idle p95. Removing a single support cost 3.67 ms. The separate 409,600,000-cell stone fixture split in 108.9 ms, excluding cuts. This exceeds a frame budget. Five surveyed reaches took 5.73 ms per tick with 3,072 peak parcels. Only three of those reaches emitted airborne water in the fixture.
+- [x] **Mining.** One simulated hour, 3,990 swings, 155 dry swings, 163,957 excavated cells, 9,108 pieces and 16.025 m walked. The scripted player uses floor-to-head clearance and the settled-material query. Separate two-hour test, 9,000 swings, 207,526 excavated cells, 12,974 pieces, 185 peak awake. CPU p95 1.34 ms, worst frame 18.73 ms.
+- [x] **Mixed river.** The scripted 54,000-frame simulation took 1,360.87 s. Each frame satisfied the finite water budget. Inlet faces went from 534 to 401 and recovered to 531. The mid-breach checkpoint encoded in 16.45 ms and restored in 467.93 ms. Original and restored histories agreed at subsequent segment boundaries. The final five minutes measured 38.70 ms p95 with both histories running and a 592 ms maximum. One history spent 16.81 ms on the waterfall on average, including 13.22 ms of film work. This leaves limited headroom. See the [precise fixture scope](PHYSICS_6_4.md#replay-lanes).
+- [x] **GPU.** Five tests, including a 6 km phase check and native water interfaces for two wakes ten metres apart. Maximum ray error 0.020 mm on the separated wakes. Both 1,514-ray river checks had zero mismatches and maximum error 0.666 mm.
+- [ ] **Visual review.** Nine 720p clips, 2,430 native frames in [the recording manifest](reference/physics64/recordings.json), captured at `fa630b5` or on the baseline. They are separate from timing. Review samples show the beam-on boat rolling between 1 and 2 seconds and the beach landing around 7–9 seconds. The river clip shows a strong color boundary around 5 seconds. [6.3 also shows the boundary without a boat](reference/physics64/river-63.png) at eye (1869.28766, 142.916937, 3665.249725), target (1867.28766, 140.916937, 3669.249725) in eroded seed 19 with physical surf and ocean. It persists under both transmission settings. Root cause and player sign-off remain open.
+
+## Reproduce
+
+Use the [launch guide](PHYSICS_6_4.md) for build and CPU/GPU checks. For paired measurements, put the two independently built executables outside Cargo's target directory. Supply clean output paths. In the example `A` is the pinned 6.3 executable and `B` is the trial under review. Rerun the same controls with A on both sides and the short route runner's `--aa` option for the noise floor. Use `--both64` for comparisons between two trial builds. Keep recording and compilation outside timing windows.
+
+```bash
+python3 -B tools/physics_routes_64.py output/compare "$A" "$B" --pairs 10
+python3 -B tools/report_routes_64.py output/compare.json output/compare --require-full
+python3 -B tools/compare_64.py output/walk "$A" "$B" --physics64 --repeats 10 --frames 3600 --warmup 560
+python3 -B tools/report_walk_64.py output/walk output/walk.json
+python3 -B tools/phase0.py capture output/locked --binary "$B" --physics64 --repeats 3 --lock reference/gallery/phase0-760m.json
+python3 -B tools/record_64.py output/movies "$A" "$B"
+```
+
+To isolate the flat throw after collecting the two primary trajectories, build a separate executable with `cargo build --release --locked --bin frontier --features frontier-renderer/skip-camera-replay`. Copy it to `$D`, then run `python3 -B tools/skip_camera_64.py output/isolate "$D" output/compare`. It rejects a changed eye path or mismatched throw result. Rebuild without the feature before normal play.
+
+## Rebuilt release checks
+
+The final release executable at `4078bd6` has SHA-256 `502dcdef53377584d4379b5730b3765001e7274132219581ed8875bbe6ff176d`. After the pressure change, all [36 native captures](reference/physics64/final-native.json) matched the previous candidate and historical lock, including the primary hits, linear RGB and decoded pixels. The [80-launch retest](reference/physics64/final-routes.json) compared this binary directly with the frozen 6.3 build. It is a targeted repeat. The earlier sustained walking measurements apply to `fa630b5`.
+
+| 1080p · ten pairs each | Frame p50 | Frame p95 | p95 upper bound | GPU p95 | Same view and outcome |
+|---|---:|---:|---:|---:|---|
+| Flat throw | −0.92% | +4.58% | +4.99% | +5.02% | No |
+| Mining | −0.60% | −0.06% | +1.20% | −0.23% | Yes |
+| Open ocean | +0.82% | +0.91% | +1.84% | +0.93% | Yes |
+| Broadside storm | +0.63% | +0.80% | +1.19% | +0.77% | No |
+
+Mining timing varies between batches. The throw slowdown repeated, even though its p50 decreased. Prioritize wet rendering during water entry and the finite film update before expanding the active body count or switching defaults.
