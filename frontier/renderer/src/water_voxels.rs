@@ -18,7 +18,9 @@ const ACTIVE_RANGE: f64 = 68.;
 const RESURVEY_DISTANCE: f64 = 18.;
 const STEP: f64 = 1. / 90.;
 const PARCEL_LIFETIME: f64 = 5.;
-pub(super) const MAX_SOURCES: usize = 5;
+// Pinning is explicit. Keep ordinary camera discovery at its original budget.
+pub(super) const MAX_SOURCES: usize = 16;
+const LOCAL_SOURCES: usize = 5;
 pub(super) const MAX_AIRBORNE: usize = 3072;
 const MAX_CACHE_CELLS: usize = 32768;
 
@@ -332,8 +334,9 @@ impl WaterVoxels {
         let publication=std::time::Instant::now();
         self.flow_generation = self.flow_generation.wrapping_add(1);
         let mut slot = 0;
+        let sparse = self.sources.len() > LOCAL_SOURCES;
         for s in self.sources.iter().filter_map(|source| source.spillway.as_ref()) {
-            if let Some(map) = native.then(|| s.publish_columns(&mut self.flow_words)).flatten() {
+            if let Some(map) = native.then(|| s.publish_layout(&mut self.flow_words, sparse)).flatten() {
                 self.flow_maps[slot] = map;
                 slot += 1;
             } else {
@@ -752,7 +755,7 @@ fn discover(world: &World, eye: DVec3) -> Vec<Source> {
     reaches
         .into_iter()
         .filter_map(|(_, reach)| Source::for_reach(world, reach))
-        .take(MAX_SOURCES)
+        .take(LOCAL_SOURCES)
         .collect()
 }
 
@@ -1020,7 +1023,7 @@ mod tests {
         ]
         .map(DVec3::from_array);
         let mut sources = anchored_sources(&world, &anchors);
-        sources.truncate(MAX_SOURCES);
+        sources.truncate(5);
         assert_eq!(sources.len(), 5);
         let mut water = WaterVoxels {
             sources,
@@ -1258,3 +1261,7 @@ mod tests {
         assert!(runs.iter().any(|r| r.face == 2 && r.width > 1));
     }
 }
+
+#[cfg(test)]
+#[path = "source_capacity.rs"]
+mod source_capacity;

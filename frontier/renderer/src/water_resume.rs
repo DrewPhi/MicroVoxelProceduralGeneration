@@ -32,7 +32,7 @@ impl WaterVoxels {
             .filter(|t| t.physical_waterfalls())
             .ok_or("Automatic spillways need native physical terrain")?;
         if !(1..=MAX_SOURCES).contains(&limit) {
-            return Err("Use auto or auto:1 through auto:5 for waterfall discovery".into());
+            return Err("Use auto or auto:1 through auto:16 for waterfall discovery".into());
         }
         // One large terrain query can exceed the watershed coverage bound.
         // Tile the view, deduplicate shared channels, then verify each key
@@ -80,12 +80,15 @@ impl WaterVoxels {
         let anchors = water_anchors();
         let requested = std::env::var("FRONTIER_WATER_ANCHORS").unwrap_or_default();
         if requested.split(';').count() != anchors.len() {
-            return Err("Expected one to five world-space waterfall anchors".into());
+            return Err("Expected one to sixteen world-space waterfall anchors".into());
         }
         Ok(anchors)
     }
 
     pub(crate) fn fixed_reaches(world: &World, anchors: Vec<DVec3>) -> crate::Result<Self> {
+        if !(1..=MAX_SOURCES).contains(&anchors.len()) {
+            return Err("Expected one to sixteen physical waterfall anchors".into());
+        }
         let sources = anchored_sources(world, &anchors);
         if sources.is_empty() || sources.len() != anchors.len() {
             return Err("Water save needs distinct physical FRONTIER_WATER_ANCHORS".into());

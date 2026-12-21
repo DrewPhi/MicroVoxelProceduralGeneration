@@ -18,12 +18,18 @@ pub(super) fn write_span(words: &mut [u32], [offset, bounds]: [usize; 2], width:
     let head = bed + depth;
     words[offset + x + z * width] = (head << 16) | bed;
     let block = bounds + 3 * (x / FLOW_BLOCK + (z / FLOW_BLOCK) * block_stride);
-    let [envelope, intersection, coverage] = <[u32; 3]>::try_from(&words[block..block + 3]).unwrap();
+    update_block(words, block, bed, head);
+}
+
+#[inline]
+fn update_block(words: &mut [u32], block: usize, bed:u32, head:u32) {
+    let [envelope, intersection, packed] = <[u32; 3]>::try_from(&words[block..block + 3]).unwrap();
+    let coverage = packed & 127;
     let lo = if coverage == 0 { bed } else { bed.min(envelope & 65535) };
     let hi = if coverage == 0 { head } else { head.min(intersection >> 16) };
     words[block] = (head.max(envelope >> 16) << 16) | lo;
     words[block + 1] = (hi << 16) | bed.max(intersection & 65535);
-    words[block + 2] = coverage + 1;
+    words[block + 2] = packed + 1;
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -799,6 +805,12 @@ impl Spillway {
     }
 
     pub fn publish_columns(&self, words: &mut Vec<u32>) -> Option<FlowMap> {
+        self.publish_layout(words, false)
+    }
+
+    // In sparse maps, the coverage word contains a 25-bit absolute
+    // offset and a 7-bit count. Each occupied block retains all 64 columns.
+    pub(super) fn publish_layout(&self, words: &mut Vec<u32>, sparse: bool) -> Option<FlowMap> {
         if self.active.is_empty() { return None; }
         let mut low = [usize::MAX; 2];
         let mut high = [0; 2];
@@ -821,7 +833,7 @@ impl Spillway {
             ((self.origin[axis] + high[axis] as i64 - origin[axis]) as usize).next_multiple_of(FLOW_BLOCK)
         });
         let offset = words.len();
-        let bounds = offset + width * height;
+        let bounds = if sparse {offset} else {offset + width * height};
         let end = bounds + 3 * (width / FLOW_BLOCK) * (height / FLOW_BLOCK);
         if end > MAX_FLOW_WORDS { return None; }
         words.resize(end, 0);
@@ -832,12 +844,29 @@ impl Spillway {
             let z = ((i / row_stride) as i64 + crop[1]) as usize;
             let bed = (self.cols[i].bottom - vertical[0]) as u32;
             let depth = u32::from(self.depth[i]);
-            write_span(words, [offset, bounds], width, x, z, bed, depth);
+            if sparse {
+                let block = bounds + 3 * (x / 8 + z / 8 * (width / 8));
+                let mut ptr = (words[block + 2] >> 7) as usize;
+                if ptr == 0 {
+                    ptr = words.len();
+                    if ptr + 64 > MAX_FLOW_WORDS {
+                        words.truncate(offset);
+                        return None;
+                    }
+                    words.resize(ptr + 64, 0);
+                    words[block + 2] = (ptr as u32) << 7;
+                }
+                let head = bed + depth;
+                words[ptr + x % 8 + 8 * (z % 8)] = (head << 16) | bed;
+                update_block(words, block, bed, head);
+            } else {
+                write_span(words, [offset, bounds], width, x, z, bed, depth);
+            }
         }
         Some(FlowMap {
             origin,
             vertical,
-            layout: [width as u32, height as u32, offset as u32, bounds as u32],
+            layout: [width as u32, height as u32, if sparse {u32::MAX} else {offset as u32}, bounds as u32],
         })
     }
 

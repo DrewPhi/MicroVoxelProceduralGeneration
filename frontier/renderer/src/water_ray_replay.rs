@@ -12,6 +12,12 @@ const KERNEL: &str = r#"
     if id.x>=arrayLength(&optical_first) {return;}
     let start=optical_samples[2u*id.x];
     let ray=optical_samples[2u*id.x+1u];
+    if start.w == -3. {
+        let m=FlowView(vec4i(0),vec4u(16u,8u,0xffffffffu,0u));
+        let v=flow_word(m,vec2u(start.xy));
+        optical_first[id.x]=vec2u(0u,bitcast<u32>(f32(v)));
+        return;
+    }
     if start.w == -2. {
         optical_first[id.x]=vec2u(select(7u,0u,dry_interior(start.xyz)),0u);
         return;
@@ -178,6 +184,21 @@ fn river_and_excavated_water_interfaces_match_native_dda() {
         .set(crate::rowboat::mask_probe(eye, &mut samples, &mut expected));
     lattice.prepare(&gpu.queue, camera, [8, 8], false, false);
     eprintln!("{} rotated compartment probes", expected.len() - rays);
+    // Two block headers followed by the second block's 64 native cells.
+    let mut words = vec![0u32,0,0,0,0,(6<<7)|64];
+    words.extend(1..=64);
+    for y in 0..8 {
+        for x in 0..16 {
+            samples.push([x as f32,y as f32,0.,-3.]);
+            samples.push([0.;4]);
+            expected.push((0, if x<8 {0.} else {f64::from(1+x-8+y*8)}));
+        }
+    }
+    let flow = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label:Some("sparse flow addresses"),
+        contents:bytemuck::cast_slice(&words),
+        usage:wgpu::BufferUsages::STORAGE,
+    });
     let code=format!("const NATIVE_SHADING_FILTER:bool=false;\n{SOURCE}\nfn foreground_at(p:vec2u)->f32 {{return 1.;}}\n{}\n{}",
         native_lattice::SHADER,KERNEL);
     let shader = gpu
@@ -218,9 +239,9 @@ fn river_and_excavated_water_interfaces_match_native_dda() {
     let mut bindings: Vec<_> = lattice
         .bindings()
         .into_iter()
-        .filter(|b| matches!(b.binding, 32 | 33 | 34 | 35 | 40 | 50 | 59 | 73))
+        .filter(|b| matches!(b.binding, 32 | 33 | 34 | 35 | 40 | 50 | 59))
         .collect();
-    for (binding, buf) in [(9, &rolling.native_view), (71, &input), (72, &output)] {
+    for (binding, buf) in [(9, &rolling.native_view), (71, &input), (72, &output), (73, &flow)] {
         bindings.push(wgpu::BindGroupEntry {
             binding,
             resource: buf.as_entire_binding(),

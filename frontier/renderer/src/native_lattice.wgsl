@@ -30,7 +30,7 @@ struct LatticeView {
     visibility_rect:vec4u,
     visibility_water_min:vec4f,
     visibility_water_max:vec4f,
-    flowing_water:array<FlowView,5>,
+    flowing_water:array<FlowView,16>,
     ocean_grid:vec4i,
     ocean_phase:array<vec4i,2>,
     ocean_dx:array<vec4i,2>,

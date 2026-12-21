@@ -7,14 +7,25 @@ fn decoded_flow_span(word:u32,base:i32) -> vec2i {
     return base+vec2i(i32(word&65535u),i32(word>>16u));
 }
 
+fn flow_word(map:FlowView, local:vec2u) -> u32 {
+    if map.address.z == 0xffffffffu {
+        let q=local>>vec2u(3u);
+        let entry=map.address.w+3u*(q.x+q.y*(map.address.x>>3u));
+        let base=flowing_columns[entry+2u]>>7u;
+        if base==0u {return 0u;}
+        return flowing_columns[base+(local.x&7u)+8u*(local.y&7u)];
+    }
+    return flowing_columns[map.address.z+local.x+local.y*map.address.x];
+}
+
 fn flow_column(cell:vec2i) -> vec2i {
     var result=vec2i(0);
-    for(var i=0u;i<5u;i+=1u) {
+    for(var i=0u;i<16u;i+=1u) {
         let map=lattice_view.flowing_water[i];
         if map.address.x==0u {break;}
         let local=cell-map.bounds.xy;
         if all(local>=vec2i(0)) && all(local<vec2i(map.address.xy)) {
-            let word=flowing_columns[map.address.z+u32(local.x)+u32(local.y)*map.address.x];
+            let word=flow_word(map,vec2u(local));
             let span=decoded_flow_span(word,map.bounds.z);
             if span.y>span.x && (result.y==result.x || span.y>result.y) {result=span;}
         }
@@ -23,7 +34,7 @@ fn flow_column(cell:vec2i) -> vec2i {
 }
 
 fn flow_overlap(lo:vec2i,hi:vec2i,y0:f32,y1:f32) -> bool {
-    for(var i=0u;i<5u;i+=1u) {
+    for(var i=0u;i<16u;i+=1u) {
         let map=lattice_view.flowing_water[i];
         if map.address.x==0u {break;}
         if all(lo<map.bounds.xy+vec2i(map.address.xy)) && all(hi>map.bounds.xy)
@@ -38,7 +49,7 @@ fn flow_overlap(lo:vec2i,hi:vec2i,y0:f32,y1:f32) -> bool {
 // while wet only if every column contains its entire height interval.
 fn flow_block_class(block:vec2i,y0:f32,y1:f32) -> u32 {
     var classification=0u;
-    for(var i=0u;i<5u;i+=1u) {
+    for(var i=0u;i<16u;i+=1u) {
         let map=lattice_view.flowing_water[i];
         if map.address.x==0u {break;}
         let local=block-map.bounds.xy;
@@ -50,7 +61,7 @@ fn flow_block_class(block:vec2i,y0:f32,y1:f32) -> u32 {
             let span=vec2f(decoded_flow_span(broad,map.bounds.z))*.0625;
             if min(y0,y1)>=span.y+.002 || max(y0,y1)<span.x-.002 {continue;}
             classification=1u;
-            if flowing_columns[entry+2u]==64u {
+            if (flowing_columns[entry+2u]&127u)==64u {
                 let full=vec2f(decoded_flow_span(flowing_columns[entry+1u],map.bounds.z))*.0625;
                 if min(y0,y1)>full.x+.002 && max(y0,y1)<full.y-.002 {return 2u;}
             }
@@ -119,7 +130,7 @@ fn trace_flow_map(map:FlowView,ray:vec3f,near:f32,far:f32) -> LatticeHit {
             stop=min(end,min(cross.x,cross.y));
             low=cell;
             high=cell;
-            let word=flowing_columns[map.address.z+u32(cell.x)+u32(cell.y)*map.address.x];
+            let word=flow_word(map,vec2u(cell));
             if word!=0u && stop>t {
                 let span=vec2f(decoded_flow_span(word,map.bounds.z))*.0625;
                 let y=fma(t,ray.y,lattice_view.eye.y);
@@ -144,7 +155,7 @@ fn trace_flow_map(map:FlowView,ray:vec3f,near:f32,far:f32) -> LatticeHit {
 fn trace_supported_flow(ray:vec3f,near:f32,far:f32) -> LatticeHit {
     var limit=far;
     var best=lattice_miss(-1.);
-    for(var i=0u;i<5u;i+=1u) {
+    for(var i=0u;i<16u;i+=1u) {
         let map=lattice_view.flowing_water[i];
         if map.address.x==0u {break;}
         let candidate=trace_flow_map(map,ray,near,limit);
