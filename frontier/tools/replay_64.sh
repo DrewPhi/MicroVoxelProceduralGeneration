@@ -8,6 +8,17 @@ profile=(--config 'profile.release.package.frontier-renderer.codegen-units=16'
          --config 'profile.release.package.frontier-renderer.opt-level=1')
 render=(cargo test --release --locked -p frontier-renderer --lib "${profile[@]}")
 case "${1:-check}" in
+  focus)
+    # A single candidate subsystem, no ignores, device or timing assumptions.
+    case "${2:-}" in
+      mining) filters=(mining:: walking::) ;;
+      hull) filters=(rowboat::) ;;
+      water) filters=(medium:: spillway:: water_voxels:: play_water:: ocean::) ;;
+      flight) filters=(aircraft:: aircraft_model:: atmosphere::) ;;
+      *) echo "usage: $0 focus {mining|hull|water|flight}" >&2; exit 2 ;;
+    esac
+    "${render[@]}" -- --test-threads=3 "${filters[@]}"
+    ;;
   check)
     python3 -B -m unittest discover -s tools -p 'test_phase0.py'
     python3 -B -m unittest discover -s tools -p 'test_*64.py'
@@ -39,5 +50,5 @@ case "${1:-check}" in
       displaced_voxels_match_both_gpu_interfaces two_separated_wakes_match_cpu_interfaces ocean_gpu_matches_occupancy_and_six_km_phases \
       river_and_excavated_water_interfaces_match_native_dda walk_from_bank_under_the_falling_water
     ;;
-  *) echo "usage: $0 [check|scale|smoke|mixed|gpu]" >&2; exit 2 ;;
+  *) echo "usage: $0 [focus|check|scale|smoke|mixed|gpu]" >&2; exit 2 ;;
 esac

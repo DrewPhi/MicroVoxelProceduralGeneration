@@ -78,6 +78,10 @@ Paths under renderer are relative to `renderer/src/`. The core crate `physics/` 
 
 ## Replay lanes
 
+For an ordinary change, choose the affected subsystem. For example, run `tools/replay_64.sh focus hull` after changing buoyancy. Other targets are `mining`, `water` and `flight`. Each runs regular candidate tests only. Use `check` before integration or after changes to shared code. Run the relevant stress case when the risk involves scale or time. Reserve full repetitions and hardware comparisons for release decisions or a reproducible regression.
+
+Compare the same workload before and after on each device. Record adapter, driver, resolution and both build hashes. Separate differing trajectories from matched work. For a timing spot check, start with one affected route and one resolution. Short results are diagnostic. A laptop result alone cannot establish performance on other GPUs. Keep simulation results independent of adapter, frame rate and worker count. Avoid per-device branches and quality changes.
+
 ```bash
 tools/replay_64.sh check
 tools/replay_64.sh scale
