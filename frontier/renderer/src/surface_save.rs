@@ -7,6 +7,7 @@ const MOTION: &[u8; 8] = b"FVSURF01";
 
 impl Interactions {
     pub(crate) fn replace_motion(&mut self, mut staged: Self) {
+        staged.motion.invalidate_uploads(&self.motion);
         staged.motion.shore = self.motion.shore.take();
         self.motion = staged.motion;
         self.wet = staged.wet;

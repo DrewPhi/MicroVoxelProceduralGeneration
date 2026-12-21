@@ -284,6 +284,7 @@ impl Boat {
         surface: &mut crate::voxel_waves::Surface,
         world: &frontier_world::World,
         restore: bool,
+        mut sky: crate::save_file::Atmosphere,
     ) -> Result<()> {
         if !self.aboard() {
             return Err("Reboard before using the hull checkpoint".into());
@@ -296,12 +297,14 @@ impl Boat {
         if restore {
             let mut bytes = Vec::new();
             std::fs::File::open(path)?
-                .take(MAX_SESSION as u64 + 1)
+                .take((MAX_SESSION + crate::save_file::EXTRA + 24) as u64 + 1)
                 .read_to_end(&mut bytes)?;
-            let (next, bodies, mut restored) = Self::decode_session(world, &bytes)?;
+            let (payload, climate) = crate::save_file::split_play(&bytes)?;
+            let (next, bodies, mut restored) = Self::decode_session(world, payload)?;
             if (next.stage() > 0.) != (self.stage() > 0.) {
                 return Err("Wrong trial seed".into());
             }
+            sky.restore(climate)?;
             *self = next;
             *models = bodies;
             restored.invalidate_uploads(surface);
@@ -310,7 +313,7 @@ impl Boat {
         } else {
             let bytes = self.encode_session(world, surface)?;
             std::fs::create_dir_all(path.parent().unwrap())?;
-            crate::save_file::publish(path, &bytes)?;
+            sky.publish(path, &bytes)?;
         }
         Ok(())
     }

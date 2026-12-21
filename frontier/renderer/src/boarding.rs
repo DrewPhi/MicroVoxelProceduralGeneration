@@ -59,8 +59,11 @@ impl Viewer {
                 eprintln!("No clear space alongside the boat");
                 return;
             };
+            // Face the gunwale with the horizon in view when the rider
+            // settles into the water, instead of looking at their feet.
+            let aim = boat.position().with_y(eye.y);
             self.camera
-                .set_explicit_pose(Some(eye.to_array()), Some(boat.position().to_array()));
+                .set_explicit_pose(Some(eye.to_array()), Some(aim.to_array()));
             self.set_walking(true);
             self.walking.leave_seat(eye.to_array(), speed.to_array());
         } else {

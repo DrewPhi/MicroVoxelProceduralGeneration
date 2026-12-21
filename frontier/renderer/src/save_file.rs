@@ -42,10 +42,71 @@ use crate::spillway::checkpoint::{check, fingerprint, word};
 const SCENE_LIMIT: usize = crate::aircraft::Aircraft::FLIGHT_LIMIT + 2 * 1024 * 1024;
 const LIMIT: usize = SCENE_LIMIT + crate::world_weather::WEATHER_LIMIT + 32;
 
-struct Climate<'a> {
+pub(crate) struct Climate<'a> {
     speed: f32,
     day_night: bool,
     state: &'a [u8],
+}
+
+pub(crate) struct Atmosphere<'a> {
+    pub session: Option<&'a mut crate::world_weather::Session>,
+    pub clock: &'a mut crate::world_weather::Clock,
+    pub settings: &'a mut crate::settings::VisualSettings,
+}
+pub(crate) const EXTRA: usize = crate::world_weather::WEATHER_LIMIT + 32;
+
+impl Atmosphere<'_> {
+    // The inner records validate their own versions, seed and length.
+    // Only interactive sessions have a weather owner.
+    pub fn publish(&self, path: &Path, scene: &[u8]) -> crate::Result<()> {
+        if !crate::physics::enabled() {
+            return Ok(publish(path, scene)?);
+        }
+        let weather = crate::world_weather::encode_weather(self.session.as_deref(), self.clock)?;
+        let climate = Climate {
+            state: &weather,
+            speed: self.settings.time_speed,
+            day_night: self.settings.day_night,
+        };
+        let header = pack_session(&[], climate)?;
+        // Keep the envelope bounded regardless of mining world size.
+        // A separate checksum connects the two records, without a second
+        // allocation of every cell in a large mine.
+        let mut tag = b"FVPLAYW1".to_vec();
+        tag.extend((header.len() as u64).to_le_bytes());
+        tag.extend(fingerprint(scene).to_le_bytes());
+        tag.extend(header);
+        publish_with(path, |file| {
+            file.write_all(&tag)?;
+            file.write_all(scene)
+        })?;
+        Ok(())
+    }
+
+    pub fn restore(&mut self, climate: Option<Climate<'_>>) -> crate::Result<()> {
+        if let Some(climate) = climate {
+            let clock =
+                crate::world_weather::restore_weather(self.session.as_deref_mut(), climate.state)?;
+            self.settings.time_speed = climate.speed;
+            self.settings.day_night = climate.day_night;
+            self.settings.day_length = clock.solar.length_seconds();
+            *self.clock = clock;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn split_play(bytes: &[u8]) -> crate::Result<(&[u8], Option<Climate<'_>>)> {
+    let Some(mut src) = bytes.strip_prefix(b"FVPLAYW1") else {
+        return Ok((bytes, None));
+    };
+    let n = usize::try_from(word(&mut src)?)?;
+    let sum = word(&mut src)?;
+    check(n <= EXTRA && n < src.len())?;
+    let (header, scene) = src.split_at(n);
+    let (rest, climate) = unpack_session(header)?;
+    check(climate.is_some() && rest.is_empty() && sum == fingerprint(scene))?;
+    Ok((scene, climate))
 }
 
 fn pack_session(scene: &[u8], climate: Climate<'_>) -> crate::Result<Vec<u8>> {
@@ -152,16 +213,12 @@ impl crate::Viewer {
             };
             // Weather is the last fallible step. Only exchange the live
             // scene and surface once the worker accepts its checkpoint.
-            if let Some(climate) = climate {
-                let clock = crate::world_weather::restore_weather(
-                    self.world_weather.as_mut(),
-                    climate.state,
-                )?;
-                self.visual_settings.time_speed = climate.speed;
-                self.visual_settings.day_night = climate.day_night;
-                self.visual_settings.day_length = clock.solar.length_seconds();
-                self.weather_clock = clock;
+            Atmosphere {
+                session: self.world_weather.as_mut(),
+                clock: &mut self.weather_clock,
+                settings: &mut self.visual_settings,
             }
+            .restore(climate)?;
             if let Some((water, surface)) = self.play_water.as_mut().zip(staged) {
                 water.replace_motion(surface);
             }
@@ -240,6 +297,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn play_file_rejects_torn_weather_or_scene_and_preserves_legacy_bytes() {
+        use frontier_runtime::weather::SolarClock;
+        let path =
+            std::env::temp_dir().join(format!("frontier-play-envelope-{}", std::process::id()));
+        let mut clock = crate::world_weather::Clock::new(400., SolarClock::new(400., 1200.));
+        let mut settings = crate::settings::VisualSettings::default();
+        settings.time_speed = 2.;
+        let mut sky = Atmosphere {
+            session: None,
+            clock: &mut clock,
+            settings: &mut settings,
+        };
+        sky.publish(&path, b"world").unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let (scene, climate) = split_play(&bytes).unwrap();
+        assert_eq!(scene, b"world");
+        if !crate::physics::enabled() {
+            assert!(climate.is_none());
+            return;
+        }
+        sky.clock.seconds = 600.;
+        sky.settings.time_speed = 0.;
+        sky.restore(climate).unwrap();
+        assert_eq!(sky.clock.seconds, 400.);
+        assert_eq!(sky.settings.time_speed, 2.);
+        for i in 8..bytes.len() {
+            assert!(split_play(&bytes[..i]).is_err());
+            bytes[i] ^= 1;
+            assert!(split_play(&bytes).is_err());
+            bytes[i] ^= 1;
+        }
+        assert!(split_play(b"world").unwrap().1.is_none());
+    }
     #[test]
     fn failed_rename_releases_only_our_sibling() {
         let dir = std::env::temp_dir().join(format!("frontier-publication-{}", std::process::id()));

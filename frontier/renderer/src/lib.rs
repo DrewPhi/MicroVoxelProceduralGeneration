@@ -3205,7 +3205,8 @@ impl Viewer {
                         DVec3::from_array(self.walking.advance_presented_sampled(
                             self.camera.position.to_array(),
                             [horizontal.x as f64, horizontal.z as f64],
-                            piloting && self.keys.contains(&KeyCode::Space),
+                            (piloting && self.keys.contains(&KeyCode::Space))
+                                || (swimming_beside_boat && seat_replay),
                             dt as f64,
                             self.visual_settings.step_smoothing,
                             |cell| {
@@ -4338,7 +4339,8 @@ impl ApplicationHandler for Viewer {
                         if let Some((boat,models))=self.rowing.as_mut().filter(|(boat,_)|boat.trial() && boat.aboard() && !event.repeat) {
                             if matches!(key, KeyCode::F5|KeyCode::F9) {
                                 if let Some(water)=self.play_water.as_mut() {
-                                    match boat.checkpoint(models,&mut water.motion,&self.world,key==KeyCode::F9) {
+                                    match boat.checkpoint(models,&mut water.motion,&self.world,key==KeyCode::F9,
+                                        save_file::Atmosphere{session:self.world_weather.as_mut(),clock:&mut self.weather_clock,settings:&mut self.visual_settings}) {
                                         Ok(())=>eprintln!("Hull trial checkpoint {key:?}: {}",boat.summary()),
                                         Err(e)=>eprintln!("Hull trial checkpoint failed: {e}"),
                                     }
@@ -5687,7 +5689,8 @@ pub fn run() -> Result<()> {
         if water_path.is_some() || viewer.live_water.is_some() || viewer.play_water.is_none() || (viewer.mining.is_none() && !viewer.fixed_replay) {
             return Err("FRONTIER_WORLD_SAVE needs native play without separate water saves or the discrete driver".into());
         }
-        let (world, mining, water) = mining::session::start(path, &viewer.world, red_pickaxe, viewer.camera.position)?;
+        let (world, mining, water) = mining::session::start(path, &viewer.world, red_pickaxe, viewer.camera.position,
+            save_file::Atmosphere{session:viewer.world_weather.as_mut(),clock:&mut viewer.weather_clock,settings:&mut viewer.visual_settings})?;
         viewer.world = world;
         viewer.mining = Some(mining);
         viewer.play_water = Some(water);
@@ -5760,8 +5763,9 @@ pub fn run() -> Result<()> {
         shore.report();
     }
     if let Some(path) = play_path.filter(|_| viewer.error.is_none()) {
-        mining::session::save(&path, &mut viewer.world, viewer.mining.as_mut().ok_or("No mining session")?,
-            viewer.play_water.as_mut().ok_or("No water session")?)?;
+        mining::session::save_play(&path, &mut viewer.world, viewer.mining.as_mut().ok_or("No mining session")?,
+            viewer.play_water.as_mut().ok_or("No water session")?,
+            Some(save_file::Atmosphere{session:viewer.world_weather.as_mut(),clock:&mut viewer.weather_clock,settings:&mut viewer.visual_settings}))?;
     }
     if let (Some(path), Some(water)) = (&water_path, &viewer.play_water) {
         if viewer.error.is_none() { water.voxels.save_session(&viewer.world, path)?; }

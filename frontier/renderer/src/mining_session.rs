@@ -401,6 +401,7 @@ pub(crate) fn start(
     world: &World,
     red: bool,
     spawn: DVec3,
+    mut sky: crate::save_file::Atmosphere,
 ) -> Result<(World, Mining, Interactions)> {
     let setting = std::env::var("FRONTIER_WATER_ANCHORS").unwrap_or_default();
     let automatic = setting == "auto" || setting.starts_with("auto:");
@@ -413,7 +414,7 @@ pub(crate) fn start(
         Vec::new()
     };
     let file = if path.try_exists()? {
-        if path.metadata()?.len() > MAX_BYTES {
+        if path.metadata()?.len() > MAX_BYTES + crate::save_file::EXTRA as u64 + 24 {
             return Err("Oversized native play save".into());
         }
         Some(std::fs::read(path)?)
@@ -421,7 +422,15 @@ pub(crate) fn start(
         None
     };
     let selected = automatic.then(|| anchors.clone());
-    let (world, m, mut water) = load(world.clone(), red, anchors, file.as_deref())?;
+    let (payload, climate) = match file.as_deref() {
+        None => (None, None),
+        Some(bytes) => {
+            let (data, climate) = crate::save_file::split_play(bytes)?;
+            if data.len() as u64 > MAX_BYTES {return Err("Oversized native play save".into());}
+            (Some(data), climate)
+        }
+    };
+    let (world, m, mut water) = load(world.clone(), red, anchors, payload)?;
     if let Some(selected) = selected {
         if file.is_none() {
             water.rubble.selected = selected;
@@ -430,19 +439,33 @@ pub(crate) fn start(
         }
         eprintln!("Persistent waterfalls at {:?}", water.rubble.selected);
     }
+    sky.restore(climate)?;
     Ok((world, m, water))
 }
 
+#[cfg(test)]
 pub(crate) fn save(
+    path: &Path, world: &mut World, m: &mut Mining, water: &mut Interactions,
+) -> Result<()> {
+    save_play(path, world, m, water, None)
+}
+
+pub(crate) fn save_play(
+
     path: &Path,
     world: &mut World,
     m: &mut Mining,
     water: &mut Interactions,
+    sky: Option<crate::save_file::Atmosphere>,
 ) -> Result<()> {
     m.finish_pending(world)?;
     water.finish_local(world)?;
     let bytes = encode(world, m, water)?;
-    crate::save_file::publish(path, &bytes)?;
+    if let Some(sky) = sky {
+        sky.publish(path, &bytes)?;
+    } else {
+        crate::save_file::publish(path, &bytes)?;
+    }
     Ok(())
 }
 
