@@ -280,6 +280,9 @@ impl Surface {
     }
 
     fn deposit_here(&mut self,world:&World,event:Impulse) {
+        if !world.fbm_terrain().is_some_and(|terrain| terrain.native_lattice_enabled()) {
+            return;
+        }
         let Impulse { point, stage, .. } = event;
         if let Some(patch) = self.patch.as_mut().filter(|p| p.fits(point, stage, 7)) {
             patch.kick(event);

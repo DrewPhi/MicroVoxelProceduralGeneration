@@ -16,15 +16,15 @@ impl Jolt {
 
 pub(super) struct Feedback {
     pub camera_motion: bool,
-    attitude: Option<Quat>,
-    eye: Vec3,
-    eye_velocity: Vec3,
-    load_average: Option<Vec3>,
-    swing_average: Vec3,
-    gust: f32,
-    recent_intensity: f32,
-    jolt_cooldown: f32,
-    pending_jolt: Jolt,
+    pub(super) attitude: Option<Quat>,
+    pub(super) eye: Vec3,
+    pub(super) eye_velocity: Vec3,
+    pub(super) load_average: Option<Vec3>,
+    pub(super) swing_average: Vec3,
+    pub(super) gust: f32,
+    pub(super) recent_intensity: f32,
+    pub(super) jolt_cooldown: f32,
+    pub(super) pending_jolt: Jolt,
     pub jolts: u32,
 }
 

@@ -2,14 +2,18 @@
 //! Persist the load, hull edits and ocean. Camera and keys are transient.
 use super::*;
 use crate::{mining::Mining, ocean::Ocean, spillway::checkpoint::fingerprint, Result};
-use std::{
-    io::{Read, Write},
-    path::Path,
-};
+use std::{io::Read, path::Path};
 
+// 06 prefixes the ordinary 03/05 body with both dynamic sweeps. One
+// checksum covers the entire payload. Refuse to discard live motion when
+// crossing back into a launcher without hinge support.
+const HINGES: &[u8; 8] = b"FVHULL06";
 const SESSION: &[u8; 8] = b"FVHULL04";
 const MAX_SESSION: usize = 1 << 20;
 const MAGIC: &[u8; 8] = b"FVHULL03";
+// Keep the original body bytes when no overflow has occurred. The wake
+// envelope (04) carries a length-delimited body of either version.
+const WITH_OVERFLOW: &[u8; 8] = b"FVHULL05";
 
 impl Boat {
     pub(crate) fn encode(&self, ocean: &Ocean) -> Result<Vec<u8>> {
@@ -17,7 +21,21 @@ impl Boat {
             return Err("Wait for the first ocean tick".into());
         }
         let hold = self.hull.hold.as_ref().ok_or("No trial hold")?;
-        let mut out = MAGIC.to_vec();
+        let mut out = Vec::new();
+        if let Some(oars) = &self.oars {
+            out.extend(HINGES);
+            for oar in oars {
+                for f in oar.state() {
+                    out.extend(f.to_le_bytes());
+                }
+            }
+        }
+        if self.refit_overflow > 0. {
+            out.extend(WITH_OVERFLOW);
+            out.extend(self.refit_overflow.to_le_bytes());
+        } else {
+            out.extend(MAGIC);
+        }
         out.push((self.layout.cargo + 1) as u8);
         out.push(self.layout.breach as u8);
         out.push(((self.start_rot * Vec3::Z).x.abs() > 0.5) as u8);
@@ -59,20 +77,61 @@ impl Boat {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<(Self, Mining, Ocean)> {
+        Self::decode_mode(bytes, oar_hinge::enabled())
+    }
+
+    pub(super) fn decode_mode(bytes: &[u8], allow_hinges: bool) -> Result<(Self, Mining, Ocean)> {
         let (payload, check) = bytes
             .split_at_checked(bytes.len().saturating_sub(8))
             .ok_or("Missing trial state")?;
         if fingerprint(payload).to_le_bytes() != check {
             return Err("Trial checksum mismatch".into());
         }
-        let mut data = payload.strip_prefix(MAGIC).ok_or("Unknown trial version")?;
+        let (payload, oars) = if let Some(mut data) = payload.strip_prefix(HINGES) {
+            if !allow_hinges {
+                return Err(
+                    "This save requires FRONTIER_PHYSICS_64=1 and FRONTIER_OAR_HINGES=1".into(),
+                );
+            }
+            let mut pair = oar_hinge::pair();
+            for oar in &mut pair {
+                let mut state = [0.; 4];
+                for v in &mut state {
+                    let mut b = [0; 8];
+                    data.read_exact(&mut b)?;
+                    *v = f64::from_le_bytes(b);
+                }
+                if !oar.restore(state) {
+                    return Err("Invalid oar motion".into());
+                }
+            }
+            (data, Some(pair))
+        } else {
+            (payload, None)
+        };
+        let (mut data, overflow) = if let Some(mut body) = payload.strip_prefix(WITH_OVERFLOW) {
+            let mut buf = [0; 8];
+            body.read_exact(&mut buf)?;
+            let value = f64::from_le_bytes(buf);
+            if !value.is_finite() || value <= 0. || value > u64::MAX as f64 {
+                return Err("Invalid refit overflow".into());
+            }
+            (body, value)
+        } else {
+            (
+                payload.strip_prefix(MAGIC).ok_or("Unknown trial version")?,
+                0.,
+            )
+        };
         let mut flags = [0; 4];
         data.read_exact(&mut flags)?;
         if flags[0] > 2 || flags[1] > 1 || flags[2] > 1 || flags[3] > 1 {
             return Err("Invalid boat layout".into());
         }
         let (mut boat, pieces) = Self::configured(flags[2] != 0, true);
+        boat.oars = oars;
         boat.moored = flags[3] != 0;
+        boat.refit_overflow = overflow;
         let mut start = [0f64; 3];
         for d in &mut start {
             let mut bytes = [0; 8];
@@ -184,7 +243,10 @@ impl Boat {
         if bytes.len() > MAX_SESSION {
             return Err("Oversized trial checkpoint".into());
         }
-        let (boat, models, mut surface, ocean) = if bytes.starts_with(MAGIC) {
+        let (boat, models, mut surface, ocean) = if bytes.starts_with(MAGIC)
+            || bytes.starts_with(WITH_OVERFLOW)
+            || bytes.starts_with(HINGES)
+        {
             let (boat, models, ocean) = Self::decode(bytes)?;
             (boat, models, crate::voxel_waves::Surface::default(), ocean)
         } else {
@@ -240,12 +302,7 @@ impl Boat {
         } else {
             let bytes = self.encode_session(world, surface)?;
             std::fs::create_dir_all(path.parent().unwrap())?;
-            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-            let mut f = std::fs::File::create_new(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            drop(f);
-            std::fs::rename(tmp, path)?;
+            crate::save_file::publish(path, &bytes)?;
         }
         Ok(())
     }

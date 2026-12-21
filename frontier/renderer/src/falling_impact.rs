@@ -31,6 +31,28 @@ pub(super) enum Surface {
     Body(BodySite),
 }
 
+/// Track admitted work per simulation session. Charge large joints only
+/// at installation so stale and superseded worker results cannot be billed
+/// twice. Residual work includes inelastic loss and pending reservations.
+#[derive(Default, Debug)]
+pub(crate) struct CollisionLedger {
+    pub impacts: u64,
+    pub input_j: f64,
+    pub crush_j: f64,
+    pub bond_j: f64,
+    pub faces: u64,
+    pub excavation_j: f64,
+    pub exported_cells: u64,
+    pub joint_j: f64,
+    pub recoil_j: f64,
+}
+
+impl CollisionLedger {
+    pub(crate) fn unallocated_j(&self) -> f64 {
+        self.input_j - self.crush_j - self.bond_j - self.excavation_j - self.joint_j - self.recoil_j
+    }
+}
+
 pub(crate) struct CollisionWork {
     mover: BodySite,
     surface: Surface,
@@ -88,6 +110,8 @@ pub(crate) fn apply(
         .collect();
     let mut cuts = Vec::new();
     for impact in impacts.drain(..) {
+        fractures.ledger.impacts += 1;
+        fractures.ledger.input_j += f64::from(impact.joules);
         let mut break_at = |site: BodySite, impulse: Vec3, work: &mut f32| {
             let Some(&index) = indices.get(&site.id) else {
                 return;
@@ -108,6 +132,7 @@ pub(crate) fn apply(
                     return;
                 }
                 *work -= crush;
+                fractures.ledger.crush_j += f64::from(crush);
             }
             let load = site.inverse * impulse / impact.duration;
             let cost = voxel_size() as f32;
@@ -116,7 +141,11 @@ pub(crate) fn apply(
             } else {
                 2
             };
+            let initial = *work;
+            let faces = body.cracks.len();
             let local = body.propagate_impact(site.cell, site.offset, load, work, patch);
+            fractures.ledger.faces += (body.cracks.len() - faces) as u64;
+            fractures.ledger.bond_j += f64::from(initial) - f64::from(*work);
             let joint = if body.stone.is_some()
                 && crate::woodland_volume::render_option("FRONTIER_IMPACT_JOINTS", false)
             {
@@ -137,7 +166,7 @@ pub(crate) fn apply(
             }
             Surface::Terrain(contact) => {
                 if world.blocking_material(contact.hit.cell) == contact.hit.material {
-                    destruction::excavate(
+                    let (count, spent) = destruction::excavate_accounted(
                         world,
                         destruction::Impact {
                             contact,
@@ -147,6 +176,8 @@ pub(crate) fn apply(
                         impact.span,
                         |cell| cuts.push(cell),
                     );
+                    fractures.ledger.exported_cells += count as u64;
+                    fractures.ledger.excavation_j += spent;
                 }
             }
         }
@@ -256,6 +287,14 @@ mod tests {
             }
             let cracked: usize = bodies.iter().map(|b| b.cracks.len()).sum();
             assert_eq!(count(&bodies), initial);
+            let ledger = &fractures.ledger;
+            assert_eq!(ledger.exported_cells, removed as u64);
+            assert_eq!(ledger.excavation_j > 0., removed > 0);
+            assert!(
+                ledger.unallocated_j() >= -1e-6 * ledger.input_j,
+                "{ledger:?}"
+            );
+            eprintln!("impact ledger {ledger:?}");
             (bodies.len(), removed, cracked)
         };
 
@@ -324,6 +363,8 @@ mod tests {
             fractures.finish(&mut bodies);
         }
         assert!(beam_broken_at_contact);
+        assert!(fractures.ledger.faces > 0 && fractures.ledger.bond_j > 0.);
+        assert!(fractures.ledger.unallocated_j() >= -1e-6 * fractures.ledger.input_j);
         assert_eq!(count(&bodies), native_cells);
     }
 }

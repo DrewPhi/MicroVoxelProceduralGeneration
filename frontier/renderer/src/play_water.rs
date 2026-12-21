@@ -368,6 +368,8 @@ impl Default for LocalFlow {
 
 #[path="local_flow_save.rs"]
 mod local_flow_save;
+#[path = "surface_save.rs"]
+mod surface_save;
 
 struct FlowRequest {
     state: Box<LocalFlow>,

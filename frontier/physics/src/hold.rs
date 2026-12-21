@@ -3,24 +3,31 @@
 //! and displaced volume. Assume hydrostatic equilibrium in the local up
 //! direction. This model does not resolve transient sloshing.
 use crate::{liquid::Compartment, Mass};
-use glam::DVec3;
+use glam::{DVec3, IVec3};
+#[path = "compartments.rs"]
+mod compartments;
 use std::collections::BTreeMap;
 
 pub struct Hold {
     pub fluid: Compartment,
     layers: Vec<(f64, Mass)>,
+    cells: Vec<IVec3>,
+    ports: Vec<IVec3>,
     density: f64,
     edge: f64,
 }
 
 impl Hold {
     pub fn build(cells: impl Iterator<Item = DVec3>, edge: f64, density: f64) -> Option<Self> {
-        if !(edge > 0. && density > 0.) {
+        if !(edge > 0. && density > 0. && density.is_finite() && edge.is_finite()) {
             return None;
         }
         let mut levels = BTreeMap::new();
         let mut count = 0;
         for center in cells {
+            if !center.is_finite() {
+                return None;
+            }
             let point = Mass::block(density, center, DVec3::splat(edge));
             levels
                 .entry((center.y / edge).round() as i64)
@@ -35,6 +42,8 @@ impl Hold {
         Some(Self {
             fluid: Compartment::new(f64::from(count) * edge.powi(3), 0.)?,
             layers,
+            cells: Vec::new(),
+            ports: Vec::new(),
             density,
             edge,
         })
@@ -49,6 +58,24 @@ impl Hold {
         dt: f64,
         openings: impl IntoIterator<Item = (f64, f64)>,
     ) -> f64 {
+        let volume = self.face_transfer(dt, openings);
+        self.fluid.exchange(volume)
+    }
+
+    /// Query exterior head at each puncture in local metres. All heads
+    /// refer to the same tick and only this compartment receives the net.
+    pub fn exchange_ports(&mut self, dt: f64, mut sample: impl FnMut(DVec3) -> f64) -> f64 {
+        let volume = self.face_transfer(
+            dt,
+            self.ports.iter().map(|p| {
+                let local = p.as_dvec3() * self.edge;
+                (local.y, sample(local))
+            }),
+        );
+        self.fluid.exchange(volume)
+    }
+
+    fn face_transfer(&self, dt: f64, openings: impl IntoIterator<Item = (f64, f64)>) -> f64 {
         if !dt.is_finite() || dt <= 0. {
             return 0.;
         }
@@ -67,7 +94,7 @@ impl Hold {
                 Compartment::opening_flux(self.edge * self.edge, head)
             })
             .sum::<f64>();
-        self.fluid.exchange(rate * dt)
+        rate * dt
     }
 
     /// Return water mass, centre and inertia, plus height of the liquid

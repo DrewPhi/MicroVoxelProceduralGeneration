@@ -25,7 +25,7 @@ impl State {
         (
             encode(&self.world, &self.mining, &mut self.water).unwrap(),
             self.boat
-                .encode_session(&self.world, &mut self.water.motion)
+                .encode(&self.water.motion.ocean)
                 .unwrap(),
         )
     }
@@ -251,10 +251,11 @@ fn run(period: usize) {
             assert!(main.boat.carried_water() > 0.);
             let checkpoint = main.save();
             let write = start.elapsed();
-            let (world, mining, mut water) =
+            let (world, mining, water) =
                 load(base.clone(), true, vec![LIP], Some(&checkpoint.0)).unwrap();
-            let (boat, models, motion) = Boat::decode_session(&world, &checkpoint.1).unwrap();
-            water.motion = motion;
+            let (boat, models, _) = Boat::decode(&checkpoint.1).unwrap();
+            // The world owns the wave history. The hull cannot repair a
+            // missing ocean or wake when comparing continuation bytes.
             let mut copy = State {
                 world,
                 mining,

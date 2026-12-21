@@ -45,6 +45,12 @@ fn number(input: &mut &[u8]) -> Result<f32> {
 impl Surface {
     pub(crate) fn write_wakes(&mut self, world: &World, out: &mut Vec<u8>) -> Result<()> {
         self.observe_regions(world, true);
+        // A survey started before a terrain edit can be rejected during
+        // observation. Its replacement now owns the same immutable world
+        // as this save and must finish before we serialize its impulses.
+        if self.pending.is_some() || self.secondary.as_ref().is_some_and(|s| s.pending.is_some()) {
+            self.observe_regions(world, true);
+        }
         out.extend(world.seed().to_le_bytes());
         out.extend(voxel_size().to_le_bytes());
         out.push(self.secondary.is_some() as u8);

@@ -11,11 +11,12 @@ use crate::{
     Result,
 };
 use std::{
-    io::{Read, Write},
+    io::Read,
     path::Path,
 };
 
 const MAGIC: &[u8; 8] = b"FVPLAY01";
+const BAG: &[u8; 8] = b"FVBAG001";
 const SURVEY: &[u8; 8] = b"FVREACH1";
 const MAX_BYTES: u64 = 2 << 30;
 
@@ -124,8 +125,8 @@ pub(super) fn encode(world: &World, m: &Mining, water: &mut Interactions) -> Res
         cell(&mut out, b);
         out.extend([x as u8, y as u8]);
     }
-    out.extend((m.fractures.len() as u64).to_le_bytes());
-    for p in &m.fractures {
+    out.extend(((m.fractures.len() + m.bag.pieces.len()) as u64).to_le_bytes());
+    for p in m.fractures.iter().chain(&m.bag.pieces) {
         let b = &p.body;
         for n in b.pose.center.to_array() {
             out.extend(n.to_le_bytes());
@@ -155,7 +156,16 @@ pub(super) fn encode(world: &World, m: &Mining, water: &mut Interactions) -> Res
         }
     }
     tool_save::write(&mut out, m);
+    if !m.bag.pieces.is_empty() {
+        if !m.bag.valid() {
+            return Err("Invalid fragment storage".into());
+        }
+        out.extend(BAG);
+        out.extend((m.bag.pieces.len() as u64).to_le_bytes());
+    }
+    m.labels.write(&mut out, &m.detached);
     water.write_local(world, &mut out)?;
+    water.write_motion(world, &mut out)?;
     if water.rubble.enabled {
         if !water.rubble.selected.is_empty() {
             out.extend(SURVEY);
@@ -327,7 +337,20 @@ pub(super) fn load(
             m.fractures.push(reader.chip()?);
         }
         reader.tool(&mut m, world.revision())?;
+        if let Some(rest) = reader.0.strip_prefix(BAG) {
+            reader.0 = rest;
+            let n = usize::try_from(word(&mut reader.0)?)?;
+            if !(1..=m.fractures.len()).contains(&n) {
+                return Err("Invalid stored fragment count".into());
+            }
+            m.bag.pieces = m.fractures.split_off(m.fractures.len() - n);
+            if !m.bag.valid() {
+                return Err("Invalid stored fragment volume".into());
+            }
+        }
+        m.labels = body_labels::Labels::read(&mut reader.0, &m.detached)?;
         water.read_local(&world, &mut reader.0)?;
+        water.read_motion(&world, &mut reader.0)?;
         if let Some(rest) = reader.0.strip_prefix(SURVEY) {
             reader.0 = rest;
             let count = reader.count(24)?;
@@ -419,18 +442,13 @@ pub(crate) fn save(
     m.finish_pending(world)?;
     water.finish_local(world)?;
     let bytes = encode(world, m, water)?;
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
-    let mut f = std::fs::File::create_new(&tmp)?;
-    f.write_all(&bytes)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(tmp, path)?;
+    crate::save_file::publish(path, &bytes)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     mod mixed_replay { include!("mixed_replay.rs"); }
     mod release_replay {
         include!("release_replay.rs");

@@ -57,7 +57,10 @@ def summarize(scene, data, log, height, frames, hz):
                           r" deg, peak pitch ([.\d]+) deg, flooded ([.\d]+)%, capsize (\S+)", log)
         require(match and abs(float(match[1]) - 8.) < 0.02, "missing boat time")
         result.update(distance_m=float(match[2]), roll=float(match[3]), pitch=float(match[4]),
-                      flood_pct=float(match[5]), capsize=match[6])
+                      flood_pct=float(match[5]), capsize=match[6].rstrip(","))
+        work = re.search(r"oar input ([.\d]+) J", log)
+        if work:
+            result["oar_work_j"] = float(work[1])
     elif scene == "pick":
         result = data["mining"]
         require(result["impacts"] > 0, "missing pick input")
@@ -80,12 +83,13 @@ def main():
     parser.add_argument("--scenes", nargs="+", choices=ROUTES, default=ROUTES)
     parser.add_argument("--pairs", type=int, default=3)
     parser.add_argument("--hull", action="store_true", help="Replay the editable trial hull on both 6.4 builds")
+    parser.add_argument("--hinges", action="store_true", help="Use the dynamic oars on the candidate side only")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--aa", action="store_true", help="Run two unmodified reference passes")
     modes.add_argument("--both64", action="store_true", help="Compare two 6.4 builds with physics enabled")
     args = parser.parse_args()
     require(args.pairs > 0, "expected at least one pair")
-    if args.hull:
+    if args.hull or args.hinges:
         require(args.both64 and set(args.scenes) <= set(BOATS), "Hull trials require --both64 and boat routes")
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
@@ -95,6 +99,8 @@ def main():
     report = dict(sha256=hashes, physics64=[args.both64, not args.aa], routes={})
     if args.hull:
         report["hull_trial"] = True
+    if args.hinges:
+        report["hinges"] = [False, True]
     for h in args.heights:
         for scene in args.scenes:
             key = f"{scene}-{h}"
@@ -113,6 +119,8 @@ def main():
                                FRONTIER_FIXED_REPLAY="1", FRONTIER_PHYSICS_64=str(int(report["physics64"][side])))
                     if args.hull:
                         env["FRONTIER_HULL_TRIAL"] = "1"
+                    if args.hinges and side:
+                        env["FRONTIER_OAR_HINGES"] = "1"
                     if scene != "pick":
                         env.update(FRONTIER_OCEAN="1", FRONTIER_SURF="1")
                     print(directory.name, flush=True)
@@ -122,6 +130,8 @@ def main():
                                        stderr=subprocess.STDOUT, timeout=180)
                     raw = directory / ("pick/run.json" if scene == "pick" else "run.json")
                     pair[side] = summarize(scene, json.loads(raw.read_text()), log.read_text(), h, frames, hz)
+                    if args.hinges:
+                        require(("oar_work_j" in pair[side]["result"]) == bool(side), "wrong oar mode")
                 pairs.append(pair)
                 matched = all(a["trajectory"] == b["trajectory"] for a, b in pairs)
                 report["routes"][key] = dict(pairs=pairs, timing=evaluate(pairs), same_camera=matched)

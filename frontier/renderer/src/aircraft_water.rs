@@ -46,6 +46,8 @@ impl Aircraft {
         let local = frame.transpose();
         let loading = self.dynamics.loading;
         let omega = self.dynamics.angular_velocity;
+        #[cfg(test)]
+        let dry = *total;
         let mut drag = Forces::default();
         let mut nodes = [Forces::default(); COUNT];
         let mut weighted = Vec3::ZERO;
@@ -53,6 +55,9 @@ impl Aircraft {
         let mut weight = 0.;
         let asset = asset_for(self.kind());
         let gravity = local * Vec3::Y * physics::GRAVITY;
+        // Sample the same posed native cells that render and detach. A
+        // retracted undercarriage should not plough through the water.
+        let joints = aircraft_damage::pose_joints(self.presentation(pose));
         let attached = self.attached();
         for (i, node) in asset.structure.iter().enumerate() {
             if !live(attached, i) {
@@ -69,13 +74,14 @@ impl Aircraft {
             // positions and lever arms come from unmerged native cells.
             let area = (cell_volume * n as f32).powf(2. / 3.) / n as f32;
             for j in 0..n {
-                let (_, cell, _) = asset.cells[i][(2 * j + 1) * count / (2 * n)];
-                let mut station = (cell.as_vec3() + 0.5) * aircraft_damage::EDGE;
+                let (part, cell, _) = asset.cells[i][(2 * j + 1) * count / (2 * n)];
+                let rest = (cell.as_vec3() + 0.5) * aircraft_damage::EDGE;
+                let mut station = joints[part as usize].transform_point3(rest);
                 if (1..17).contains(&i) {
                     station = aircraft_damage::flex_point(
                         self.kind(),
                         station,
-                        station.x,
+                        rest.x,
                         self.dynamics.wing_flex,
                     );
                 }
@@ -99,6 +105,8 @@ impl Aircraft {
             }
         }
         if weight <= 0. {
+            #[cfg(test)]
+            self.check_water_resultant(dry, *total);
             return;
         }
         let scale = dissipative_scale(
@@ -115,12 +123,43 @@ impl Aircraft {
             load.force += d.force * scale;
             load.moment += d.moment * scale;
         }
+        #[cfg(test)]
+        self.check_water_resultant(dry, *total);
         if let Some(s) = surface.as_mut() {
             let p = start + (frame * (weighted / weight)).as_dvec3();
             if let Some(head) = crate::play_water::surface(world, p, p.y) {
                 s.push(world, p, head, -(frame * drag.force) * (scale * STEP), 0.45);
             }
         }
+    }
+
+    // Structural loads use a different origin for every station. Move each
+    // wrench back to the flight CG before checking it against the force and
+    // moment actually applied. Normalize by the terms before cancellation.
+    #[cfg(test)]
+    fn check_water_resultant(&self, dry: Forces, total: Forces) {
+        let asset = asset_for(self.kind());
+        let mut sum = dry;
+        let mut f = dry.force.length();
+        let mut m = dry.moment.length();
+        for (i, load) in self.wet_nodes.iter().enumerate() {
+            if !live(self.attached(), i) {
+                assert_eq!((load.force, load.moment), (Vec3::ZERO, Vec3::ZERO));
+            }
+            let arm = asset.structure[i].center - self.dynamics.loading.center;
+            sum.apply(load.force, arm);
+            sum.moment += load.moment;
+            f += load.force.length();
+            m += load.moment.length() + arm.cross(load.force).length();
+        }
+        assert!(
+            total.force.distance(sum.force) <= 0.001 + f * 1e-5,
+            "water resultant {total:?} vs stations {sum:?}"
+        );
+        assert!(
+            total.moment.distance(sum.moment) <= 0.001 + m * 1e-5,
+            "water moment {total:?} vs stations {sum:?}"
+        );
     }
 }
 
@@ -159,3 +198,7 @@ mod tests {
         assert!(removed.force.y < loads.force.y);
     }
 }
+
+#[cfg(test)]
+#[path = "aircraft_river.rs"]
+mod river;

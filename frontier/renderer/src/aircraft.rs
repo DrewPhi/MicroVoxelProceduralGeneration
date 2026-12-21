@@ -13,6 +13,8 @@ pub(super) mod airframe;
 mod dynamics;
 #[path = "aircraft_water.rs"]
 mod aircraft_water;
+#[path = "aircraft_checkpoint.rs"]
+pub(super) mod checkpoint;
 use dynamics::{Deflection, Dynamics, Forces, STEP};
 pub(crate) use dynamics::{SectionFlow, WING_SECTIONS};
 
@@ -564,6 +566,16 @@ impl Aircraft {
                 self.dynamics.velocity,
                 self.dynamics.angular_velocity,
             );
+            if crate::physics::enabled() {
+                // The cabin is the unjointed root, so the final transfer
+                // creates one body. Its collision inertia includes the
+                // remaining native geometry instead of the flight tensor.
+                // Preserve spin momentum across this change of basis.
+                let body = damage.fragments.last_mut().unwrap();
+                let spin = self.dynamics.loading.inertia * self.dynamics.angular_velocity;
+                body.angular = body.pose.orientation * (body.shape.inverse_inertia * spin);
+                body.velocity = self.dynamics.velocity;
+            }
         }
     }
 
@@ -664,14 +676,22 @@ impl Aircraft {
             wing_flex: *flex,
             ..pose
         };
+        let first_fragment = damage.fragments.len();
         for &mask in &components[1..] {
             aircraft_damage::separate(mask, damage, pose, cg, mass, self.dynamics.velocity, omega);
         }
         let removed = damage.active & !components[0];
         damage.active = components[0];
         self.dynamics.attached = damage.active;
+        let before = self.dynamics.loading;
         self.dynamics.loading.remove(kind, removed);
-        self.dynamics.velocity += axes * omega.cross(self.dynamics.loading.center - cg);
+        if crate::physics::enabled() {
+            self.dynamics.balance_split(
+                before, axes, pose.pose.position, &damage.fragments[first_fragment..],
+            );
+        } else {
+            self.dynamics.velocity += axes * omega.cross(self.dynamics.loading.center - cg);
+        }
         self.hold = None;
     }
 

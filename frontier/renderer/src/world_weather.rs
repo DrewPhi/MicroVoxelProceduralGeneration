@@ -6,7 +6,7 @@ use frontier_runtime::weather::{
 use glam::{DVec3, Vec3};
 use std::time::{Duration, Instant};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::File,
     io::{self, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
@@ -32,12 +32,15 @@ impl Config {
 }
 
 /// Presentation time is capped at the latest complete solver state. A slow
-/// worker accumulates at most one step of credit, including at high speeds.
+/// worker can build debt. In 6.4 each presentation consumes at most one
+/// extra weather interval. Pausing intentionally cancels queued fast-forward.
 pub struct Clock {
     pub seconds: f64,
     pub solar: SolarClock,
     pub achieved: f32,
-    credit: f64,
+    pub(crate) credit: f64,
+    pub(crate) peak_credit: f64,
+    pub(crate) cancelled: f64,
 }
 
 impl Clock {
@@ -47,19 +50,29 @@ impl Clock {
             solar,
             achieved: 0.,
             credit: 0.,
+            peak_credit: 0.,
+            cancelled: 0.,
         }
     }
 
     pub fn tick(&mut self, elapsed: f64, speed: f32, day_length: f64, latest: Option<f64>) {
         self.solar.retime(self.seconds, day_length);
         if speed == 0. {
+            self.cancelled += self.credit;
             self.credit = 0.;
             self.achieved = 0.;
             return;
         }
         let before = self.seconds;
         let delta = elapsed * f64::from(speed);
-        if let Some(latest) = latest {
+        if crate::physics::enabled() {
+            let requested = self.credit + delta;
+            let available = latest.map_or(f64::INFINITY, |t| (t - before).max(0.));
+            let advance = requested.min(delta + f64::from(STEP_SECONDS)).min(available);
+            self.seconds += advance;
+            self.credit = requested - advance;
+            self.peak_credit = self.peak_credit.max(self.credit);
+        } else if let Some(latest) = latest {
             let budget = self.credit + delta;
             let advanced = budget.min((latest - self.seconds).max(0.));
             self.seconds += advanced;
@@ -374,24 +387,11 @@ impl Worker {
 }
 
 fn write_checkpoint(simulation: &Simulation, path: &Path) -> io::Result<()> {
-    let mut temporary = path.as_os_str().to_os_string();
-    temporary.push(format!(".{}.tmp", std::process::id()));
-    let temporary = PathBuf::from(temporary);
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    let result = (|| {
+    crate::save_file::publish_with(path, |file| {
         let mut output = BufWriter::new(file);
         simulation.write_checkpoint(&mut output)?;
-        output.flush()?;
-        output.get_ref().sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+        output.flush()
+    })
 }
 
 enum Command {
@@ -609,6 +609,25 @@ mod tests {
             first.interpolate_wind(DVec3::ZERO, 1.),
             new.interpolate_wind(DVec3::ZERO, 0.)
         );
+    }
+
+    #[test]
+    fn weather_debt_survives_worker_stall_and_recovers_one_step_at_a_time() {
+        if !crate::physics::enabled() { return; }
+        let mut clock = Clock::new(0., SolarClock::new(0., 1200.));
+        for _ in 0..8 { clock.tick(0.25, 4., 1200., Some(0.)); }
+        assert_eq!(clock.credit, 8.);
+        for t in 1..=4 {
+            clock.tick(0.25, 4., 1200., Some(50.));
+            assert_eq!(clock.seconds, 3. * f64::from(t));
+            assert_eq!(clock.seconds + clock.credit, 8. + f64::from(t));
+        }
+        assert_eq!(clock.credit, 0.);
+        assert_eq!(clock.peak_credit, 8.);
+        clock.tick(0.25, 4., 1200., Some(12.));
+        clock.tick(0., 0., 1200., Some(12.));
+        assert_eq!(clock.cancelled, 1.);
+        assert_eq!(clock.credit, 0.);
     }
 
     #[test]

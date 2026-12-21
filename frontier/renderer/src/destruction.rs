@@ -293,7 +293,24 @@ pub(crate) fn toughness(material: Material) -> f32 {
 
 /// Excavate a connected patch below the actual contact. Each removed voxel
 /// spends fracture work scaled by its physical volume and remaining support.
-pub(crate) fn excavate(world: &mut World, impact: Impact, span: f32, mut removed: impl FnMut(Cell)) -> usize {
+pub(crate) fn excavate(
+    world: &mut World,
+    impact: Impact,
+    span: f32,
+    removed: impl FnMut(Cell),
+) -> usize {
+    excavate_accounted(world, impact, span, removed).0
+}
+
+/// Return the exported native cells and the sum of their support-dependent
+/// fracture costs. No work is charged when a candidate remains in place.
+pub(crate) fn excavate_accounted(
+    world: &mut World,
+    impact: Impact,
+    span: f32,
+    mut removed: impl FnMut(Cell),
+) -> (usize, f64) {
+    let mut spent = 0.;
     let edge = frontier_world::voxel_size();
     let material = impact.contact.hit.material;
     let mut work = impact.energy
@@ -303,7 +320,7 @@ pub(crate) fn excavate(world: &mut World, impact: Impact, span: f32, mut removed
             _ => 0.055,
         };
     if work < toughness(material) * edge.powi(3) as f32 {
-        return 0;
+        return (0, 0.);
     }
     let origin = impact.contact.hit.cell;
     let normal = impact.contact.normal;
@@ -339,6 +356,7 @@ pub(crate) fn excavate(world: &mut World, impact: Impact, span: f32, mut removed
         sampled.insert(cell, Material::Air);
         selected.push(cell);
         work -= cost;
+        spent += f64::from(cost);
         if selected.len() == 192 {
             break;
         }
@@ -357,7 +375,7 @@ pub(crate) fn excavate(world: &mut World, impact: Impact, span: f32, mut removed
         removed(c);
         (c, Material::Air)
     }));
-    count
+    (count, spent)
 }
 
 fn neighbors(cell: Cell) -> [Cell; 6] {
@@ -775,3 +793,6 @@ fn supported_below(world: &World, point: DVec3) -> bool {
     )
     .is_some_and(|hit| hit.normal == [0, 1, 0])
 }
+
+#[path = "scene_checkpoint.rs"]
+mod scene_checkpoint;

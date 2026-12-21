@@ -49,7 +49,102 @@ fn block(c: Cell) -> [i64; 3] {
 }
 
 impl Debris {
-    fn wake(&mut self, pieces: &mut [Loose], cell: Cell) {
+    // Query indexed sleepers only in the swept walking neighbourhood.
+    // Newly detached and restored fragments may not be indexed yet.
+    pub(super) fn near_walk(
+        &self,
+        origin: DVec3,
+        range: DVec3,
+        count: usize,
+        ids: &mut Vec<usize>,
+    ) {
+        ids.clear();
+        ids.extend_from_slice(&self.active);
+        ids.extend(self.indexed..count);
+        if !self.blocks.is_empty() {
+            let span = range + self.wake_reach;
+            let lo = block(Cell::from_meters((origin - span).to_array()));
+            let hi = block(Cell::from_meters((origin + span).to_array()));
+            let volume = (0..3).fold(1i64, |v, i| v.saturating_mul(hi[i] - lo[i] + 1));
+            let mut add = |cells: &HashSet<Cell>| {
+                for c in cells {
+                    if let Some(group) = self.asleep.get(c) {
+                        ids.extend_from_slice(group);
+                    }
+                }
+            };
+            if volume > self.blocks.len() as i64 {
+                for (key, cells) in &self.blocks {
+                    if (0..3).all(|i| (lo[i]..=hi[i]).contains(&key[i])) {
+                        add(cells);
+                    }
+                }
+            } else {
+                for z in lo[2]..=hi[2] {
+                    for y in lo[1]..=hi[1] {
+                        for x in lo[0]..=hi[0] {
+                            if let Some(cells) = self.blocks.get(&[x, y, z]) {
+                                add(cells);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+    }
+
+    // A kick or a pick-up affects one fragment. Other pieces may share
+    // its support without participating in this contact.
+    pub(super) fn wake_one(&mut self, pieces: &mut [Loose], id: usize) {
+        let piece = &mut pieces[id];
+        piece.quiet = 0.;
+        let Some(cell) = piece.support_cell.take() else {
+            return;
+        };
+        let Some(group) = self.asleep.get_mut(&cell) else {
+            return;
+        };
+        let Some(slot) = group.iter().position(|&i| i == id) else {
+            return;
+        };
+        group.swap_remove(slot);
+        self.active.push(id);
+        if group.is_empty() {
+            self.wake(pieces, cell);
+        }
+    }
+
+    // Salvage is applied before integration. Remove the stored fragment
+    // from both the moving and sleeping indexes, repairing the swapped ID.
+    pub(super) fn extract(&mut self, pieces: &mut Vec<Loose>, id: usize) -> Loose {
+        let last = pieces.len() - 1;
+        self.stepped.clear();
+        if id < self.indexed {
+            self.wake_one(pieces, id);
+            self.active.retain(|&i| i != id);
+            if last != id {
+                if last >= self.indexed {
+                    self.active.push(id);
+                } else if let Some(i) = self.active.iter_mut().find(|i| **i == last) {
+                    *i = id;
+                } else {
+                    let c = pieces[last].support_cell.expect("sleeping chip support");
+                    let group = self.asleep.get_mut(&c).expect("indexed chip support");
+                    let i = group
+                        .iter_mut()
+                        .find(|i| **i == last)
+                        .expect("sleeping chip");
+                    *i = id;
+                }
+            }
+        }
+        self.indexed = self.indexed.min(last);
+        pieces.swap_remove(id)
+    }
+
+    pub(super) fn wake(&mut self, pieces: &mut [Loose], cell: Cell) {
         if let Some(ids) = self.asleep.remove(&cell) {
             let key = block(cell);
             let supports = self.blocks.get_mut(&key).unwrap();

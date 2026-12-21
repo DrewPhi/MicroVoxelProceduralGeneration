@@ -2,6 +2,7 @@
 //! against the frozen binary. No render or terrain resource belongs to this module.
 use glam::{DMat3, DVec3, Vec3};
 pub mod contact;
+pub mod hinge;
 mod hold;
 pub mod liquid;
 mod mass;

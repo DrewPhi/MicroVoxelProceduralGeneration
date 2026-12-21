@@ -13,17 +13,21 @@ from physics_routes_64 import command, BOATS, THROWS
 
 def record(binary, folder, scene, candidate):
     hull = scene.startswith("hull-")
+    aircraft = scene.startswith("da62-")
     trial = scene.removeprefix("hull-")
     folder.mkdir(exist_ok=False)
     require(shutil.disk_usage(folder).free > 3 * 1024**3, "Insufficient disk for temporary PNGs")
-    cmd, count, fps = command("calm" if hull else trial, folder, 720)
+    cmd, count, fps = command("calm" if hull else "flight" if aircraft else trial, folder, 720)
+    if aircraft:
+        cmd.extend(["--aircraft", "da62", "--flight-view", scene.removeprefix("da62-"),
+                    "--benchmark-flight", "--weather", "off"])
     if hull:
         cmd[:2] = ["tools/hull_64.sh", trial]
         count = 330
         cmd[cmd.index("--frames")+1] = str(count)
     env = {k: v for k, v in os.environ.items() if not k.startswith("FRONTIER_")}
     env.update(FRONTIER_PHYSICS_64=str(int(candidate)), FRONTIER_FIXED_REPLAY="1",
-               PHYSICS_BENCH_BIN=str(binary))
+               PHYSICS_BENCH_BIN=str(binary), OCEAN_BIN=str(binary))
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         frames = Path(tmp)
         env["FRONTIER_RECORD_FRAMES"] = tmp
@@ -35,6 +39,10 @@ def record(binary, folder, scene, candidate):
                 and report["projection"]["far_m"] == 6000 and report["visual"]["render_scale"] == 1
                 and report["output"] == {"width": 1280, "height": 720}
                 and not report["native_shading_filter"], "changed capture settings")
+        if aircraft:
+            state = report["aircraft"]
+            require(state["occupied"] and state["chase_view"] == (scene == "da62-chase")
+                    and state["speed_mps"] > 0, "aircraft did not fly in requested view")
         pngs = sorted(frames.glob("*.png"))
         require([p.name for p in pngs] == [f"{i:06}.png" for i in range(count)], "missing frames")
         hashes = list(map(digest, pngs))
@@ -56,7 +64,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("output", "baseline", "candidate"):
         parser.add_argument(key, type=Path)
-    parser.add_argument("--scenes", nargs="+", choices=BOATS+THROWS+("pick",)+tuple(
+    parser.add_argument("--scenes", nargs="+", choices=BOATS+THROWS+("pick", "da62-pilot", "da62-chase")+tuple(
         "hull-"+s for s in BOATS+("river", "beach")), default=[
         "pick", "beam", "flat", "hull-calm", "hull-river", "hull-beach"])
     args = parser.parse_args()

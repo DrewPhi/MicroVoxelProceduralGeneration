@@ -159,7 +159,8 @@ impl FallingBody {
         patch: i32,
         duration: f32,
         pick: bool,
-    ) -> bool {
+    ) -> (bool, usize, f32) {
+        let faces = self.cracks.len();
         let (center, rotation) = self.face_pose(at);
         let inverse = rotation.conjugate();
         let separated = self.propagate_contact(
@@ -170,6 +171,7 @@ impl FallingBody {
             patch,
             pick,
         );
+        let after_bonds = *work;
         // The unspent impact can accelerate a free piece even when a bond
         // is too strong to fracture. Bound the impulse by its kinetic energy.
         let torque = (point - self.center).as_vec3().cross(impulse);
@@ -195,7 +197,7 @@ impl FallingBody {
             self.anchors.clear();
             *work = (*work - (linear + energy * fraction) * fraction).max(0.);
         }
-        separated
+        (separated, self.cracks.len() - faces, after_bonds)
     }
 
     pub(super) fn propagate_impact(
@@ -468,6 +470,7 @@ struct Pending {
 
 #[derive(Default)]
 pub(crate) struct Fractures {
+    pub(crate) ledger: super::impact::CollisionLedger,
     pending: VecDeque<(u64, Option<rock_runs::Joint>)>,
     worker: Option<Pending>,
 }
@@ -515,7 +518,7 @@ impl Fractures {
                     .join()
                     .unwrap_or_else(|_| Source::read(&bodies[i]).split(job.joint));
                 if Arc::ptr_eq(&job.cracks, &bodies[i].cracks) {
-                    changed |= Self::install(bodies, i, pieces, job.joint);
+                    changed |= self.install(bodies, i, pieces, job.joint);
                 } else {
                     self.queue_contact(job.id, job.joint);
                 }
@@ -530,7 +533,7 @@ impl Fractures {
             };
             let source = Source::read(&bodies[i]);
             if source.grids.cells.len() <= 2048 || wait {
-                changed |= Self::install(bodies, i, source.split(joint), joint);
+                changed |= self.install(bodies, i, source.split(joint), joint);
             } else {
                 let cracks = source.cracks.clone();
                 match thread::Builder::new()
@@ -546,7 +549,8 @@ impl Fractures {
                         })
                     }
                     Err(_) => {
-                        changed |= Self::install(bodies, i, Source::read(&bodies[i]).split(joint), joint)
+                        changed |=
+                            self.install(bodies, i, Source::read(&bodies[i]).split(joint), joint)
                     }
                 }
             }
@@ -556,9 +560,9 @@ impl Fractures {
 
     // Equal and opposite impulses along the line joining the two large
     // fragments preserve linear and angular momentum. Ignore minor spalls.
-    fn separate(pieces: &mut [FallingBody], mass: f32, surplus: f32) {
+    fn separate(pieces: &mut [FallingBody], mass: f32, surplus: f32) -> f64 {
         if pieces.len() < 2 || surplus <= 0. || !surplus.is_finite() {
-            return;
+            return 0.;
         }
         let mut a = 0;
         let mut b = 1;
@@ -574,10 +578,10 @@ impl Fractures {
             }
         }
         if pieces[b].mass < mass * 0.05 {
-            return;
+            return 0.;
         }
         let Some(axis) = (pieces[a].center - pieces[b].center).try_normalize() else {
-            return;
+            return 0.;
         };
         let reduced = 1. / (1. / f64::from(pieces[a].mass) + 1. / f64::from(pieces[b].mass));
         let speed = (pieces[a].velocity - pieces[b].velocity).as_dvec3().dot(axis);
@@ -589,9 +593,11 @@ impl Fractures {
             let body = &mut pieces[i];
             body.velocity += (impulse * (sign / f64::from(body.mass))).as_vec3();
         }
+        energy
     }
 
     fn install(
+        &mut self,
         bodies: &mut Vec<FallingBody>,
         index: usize,
         mut pieces: Vec<FallingBody>,
@@ -612,8 +618,9 @@ impl Fractures {
             piece.timeline = parent.timeline;
         }
         if let Some(joint) = joint {
+            self.ledger.joint_j += f64::from(joint.work) - f64::from(joint.surplus);
             if crate::woodland_volume::render_option("FRONTIER_JOINT_RECOIL", false) {
-                Self::separate(&mut pieces, parent.mass, joint.surplus);
+                self.ledger.recoil_j += Self::separate(&mut pieces, parent.mass, joint.surplus);
             }
         }
         let mut iter = pieces.into_iter();
@@ -649,6 +656,21 @@ mod tests {
             7,
         )
     }
+    #[test]
+    fn repeated_contact_cannot_charge_a_severed_face_twice() {
+        let mut pair = rod(2, Cell::default(), Material::Stone);
+        let load = Vec3::Y * 1_000_000.;
+        let mut work = 100.;
+        assert!(pair.propagate_impact(Cell::default(), Vec3::ZERO, load, &mut work, 2));
+        assert!(work > 0. && work < 100.);
+        assert_eq!(pair.cracks.len(), 1);
+        // Repeat before the fracture worker has installed the children.
+        let after = work;
+        assert!(!pair.propagate_impact(Cell::default(), Vec3::ZERO, load, &mut work, 2));
+        assert_eq!(work, after);
+        assert_eq!(pair.cracks.len(), 1);
+    }
+
     #[test]
     fn moving_chip_cannot_gain_more_than_the_strike_budget() {
         let mut chip = rod(1, Cell::default(), Material::Stone);
@@ -686,12 +708,13 @@ mod tests {
         };
         let (p, l, e) = totals(&pieces);
         let chip = pieces[0].velocity;
-        Fractures::separate(&mut pieces, mass, 100.);
+        let charged = Fractures::separate(&mut pieces, mass, 100.);
         let (q, j, k) = totals(&pieces);
         assert_eq!(chip, pieces[0].velocity);
         assert!((p - q).length() < 1e-5 && (l - j).length() < 1e-4);
-        assert!((k - e - 6.).abs() < 1e-5);
-        Fractures::separate(&mut pieces, mass, 0.);
+        assert_eq!(charged, 6.);
+        assert!((k - e - charged).abs() < 1e-5);
+        assert_eq!(Fractures::separate(&mut pieces, mass, 0.), 0.);
         assert_eq!(totals(&pieces), (q, j, k));
     }
 

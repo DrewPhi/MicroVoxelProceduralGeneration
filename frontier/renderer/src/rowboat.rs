@@ -12,6 +12,8 @@ mod boat_river;
 mod boat_save;
 #[path = "interior_mask.rs"]
 mod interior_mask;
+#[path = "oar_hinge.rs"]
+mod oar_hinge;
 use interior_mask::Interior;
 const E: f32 = 1. / 16.;
 use crate::physics::{self, ROUNDED_GRAVITY as G, WATER as RHO};
@@ -57,7 +59,6 @@ pub(crate) struct Layout {
 struct Hull {
     dry: physics::Mass,
     hold: Option<physics::Hold>,
-    openings: Vec<Vec3>,
     sections: Sections,
     interior: Interior,
     air_volume: f32,
@@ -73,6 +74,7 @@ fn hull(layout: Layout, trial: bool) -> (Hull, Vec<PlantVoxel>) {
     let mut voxels = Vec::new();
     let mut points = Vec::new();
     let mut openings = Vec::new();
+    let mut lids = Vec::new();
     let mut center = Vec3::ZERO;
     let mut mass = 0.;
     let plank = E.powi(3) * physics::PLANK_DENSITY;
@@ -88,6 +90,12 @@ fn hull(layout: Layout, trial: bool) -> (Hull, Vec<PlantVoxel>) {
         *word = rise as u32;
         for i in 0..=4 {
             *word |= (half(rise + i) as u32) << (4 + 4 * i);
+        }
+        if trial {
+            // Cap the opening one cell above the gunwale during discovery.
+            // The caps follow the stepped sheer and contribute no mass.
+            let width = half(7 + rise);
+            lids.extend((-width..=width).map(|x| IVec3::new(x, 8 + rise, z)));
         }
         for y in rise..=7 + rise {
             let w = half(y);
@@ -106,7 +114,7 @@ fn hull(layout: Layout, trial: bool) -> (Hull, Vec<PlantVoxel>) {
                 let p = IVec3::new(x, y, z);
                 let v = p.as_vec3() * E;
                 if missing {
-                    openings.push(v);
+                    openings.push(p);
                 }
                 if solid {
                     let grain =
@@ -131,7 +139,9 @@ fn hull(layout: Layout, trial: bool) -> (Hull, Vec<PlantVoxel>) {
                     mass += plank;
                     center += v * plank;
                 }
-                points.push((v, solid, rim));
+                if solid || !trial {
+                    points.push((v, solid, rim));
+                }
             }
         }
     }
@@ -166,20 +176,32 @@ fn hull(layout: Layout, trial: bool) -> (Hull, Vec<PlantVoxel>) {
     }
     let moment = |r: Vec3| Vec3::splat(r.length_squared() + E * E / 6.) - r * r;
     let mut inertia = load * (moment(seat - com) + Vec3::new(0.08, 0.045, 0.06));
-    let air_volume = (points.len() - voxels.len()) as f32 * E.powi(3);
-    let voids = points
-        .iter()
-        .filter(|(_, solid, _)| !*solid)
-        .map(|(p, _, _)| *p);
     let (hold, interior) = if trial {
-        let grid = Interior::build(voids.clone().map(|v| (v / E).as_ivec3()))
+        let solids = voxels
+            .iter()
+            .map(|v| IVec3::new(v.cell.x as i32, v.cell.y as i32, v.cell.z as i32));
+        let mut holds =
+            physics::Hold::discover(solids, lids, openings, f64::from(E), f64::from(RHO))
+                .expect("trial shell has valid openings");
+        assert_eq!(holds.len(), 1, "trial hull needs one connected compartment");
+        let hold = holds.pop().unwrap();
+        let grid = Interior::build(hold.native_cells().iter().copied())
             .expect("trial compartment fits the native mask");
-        let hold = physics::Hold::build(voids.map(|p| p.as_dvec3()), f64::from(E), f64::from(RHO))
-            .expect("trial compartment has volume");
+        // Preserve the native scan order for reproducible torque sums.
+        points.extend(
+            hold.native_cells()
+                .iter()
+                .map(|p| (p.as_vec3() * E, false, false)),
+        );
+        points.sort_unstable_by_key(|(p, _, _)| {
+            let cell = (*p / E).as_ivec3();
+            (cell.z, cell.y, cell.x)
+        });
         (Some(hold), grid)
     } else {
         (None, Interior::default())
     };
+    let air_volume = (points.len() - voxels.len()) as f32 * E.powi(3);
     let samples = points
         .into_iter()
         .map(|(v, solid, rim)| {
@@ -202,7 +224,6 @@ fn hull(layout: Layout, trial: bool) -> (Hull, Vec<PlantVoxel>) {
     (
         Hull {
             hold,
-            openings,
             dry: exact.unwrap_or(physics::Mass {
                 kg: f64::from(mass),
                 center: com.as_dvec3(),
@@ -261,7 +282,10 @@ pub(crate) struct Boat {
     omega: Vec3,
     phase: f32,
     stroke: [f32; 2],
+    oars: Option<[oar_hinge::Oar; 2]>,
     flood: f32,
+    // Cumulative cubic metres returned to the prescribed exterior during edits.
+    refit_overflow: f64,
     timeline: physics::Clock,
     clock: f32,
     pub elapsed: f32,
@@ -280,11 +304,13 @@ pub(crate) struct Boat {
 
 impl Boat {
     pub fn new(broadside: bool) -> (Self, Vec<DetachedVoxelBody>) {
-        Self::configured(
+        let (mut boat, pieces) = Self::configured(
             broadside,
             physics::enabled()
                 && crate::woodland_volume::render_option("FRONTIER_HULL_TRIAL", false),
-        )
+        );
+        boat.oars = oar_hinge::enabled().then(oar_hinge::pair);
+        (boat, pieces)
     }
     fn configured(broadside: bool, trial: bool) -> (Self, Vec<DetachedVoxelBody>) {
         let (hull, wood) = hull(Layout::default(), trial);
@@ -302,7 +328,9 @@ impl Boat {
                 omega: Vec3::ZERO,
                 phase: 0.,
                 stroke: [0.; 2],
+                oars: None,
                 flood: 0.,
+                refit_overflow: 0.,
                 timeline: physics::Clock::default(),
                 clock: 0.,
                 elapsed: 0.,
@@ -325,10 +353,14 @@ impl Boat {
         let pin = Vec3::new(side * 10., 8., -2.) * E - self.hull.com;
         let s = self.stroke[i];
         let sweep = 0.56 * self.phase.cos() * s;
+        let yaw = self
+            .oars
+            .as_ref()
+            .map_or(-side * sweep, |oars| oars[i].angle as f32);
         let dip = 0.09 + (0.17 + 0.32 * self.phase.sin()) * s.abs();
         (
             pin,
-            Quat::from_rotation_y(-side * sweep) * Quat::from_rotation_z(-side * dip),
+            Quat::from_rotation_y(yaw) * Quat::from_rotation_z(-side * dip),
         )
     }
     pub fn position(&self) -> DVec3 {
@@ -341,6 +373,7 @@ impl Boat {
     pub fn reset(&mut self, models: &mut crate::mining::Mining) {
         let side = (self.start_rot * Vec3::Z).x.abs() > 0.5;
         let (mut boat, pieces) = Self::configured(side, self.trial());
+        boat.oars = self.oars.is_some().then(oar_hinge::pair);
         boat.set_launch(self.start, self.start_rot);
         *self = boat;
         models.detached.clear();
@@ -355,7 +388,12 @@ impl Boat {
         }
         let (mut next, wood) = hull(layout, true);
         let stored = self.hull.hold.as_ref().unwrap().fluid.water();
-        next.hold.as_mut().unwrap().fluid.exchange(stored);
+        // A patch or ballast may displace carried water. The trial samples
+        // an open reservoir in both ocean and channel scenes. Credit that
+        // boundary once, independently of the finite waterfall parcel pool.
+        // Expanding the hold later must not pull this water back on board.
+        let retained = next.hold.as_mut().unwrap().fluid.exchange(stored);
+        self.refit_overflow += stored - retained;
         self.layout = layout;
         let old = self.hull.com;
         self.hull = next;
@@ -615,6 +653,27 @@ impl Boat {
             let arm = pin + r * tip;
             let p = self.center + (self.rot * arm).as_dvec3();
             let wet = ((sample(p) - p.y as f32) / (3. * E) + 0.5).clamp(0., 1.);
+            if let Some(oars) = &mut self.oars {
+                let desired = if self.capsize.is_some() {
+                    0.
+                } else {
+                    let side = if i == 0 { -1. } else { 1. };
+                    -side * 0.56 * self.phase.cos() * self.stroke[i]
+                };
+                let j = oars[i].step(
+                    &self.hull,
+                    pin,
+                    r,
+                    tip,
+                    velocity + self.omega.cross(arm),
+                    wet,
+                    desired,
+                    &mut loads,
+                );
+                self.wake[i + 1].0 = p;
+                self.wake[i + 1].1 -= self.rot * j;
+                continue;
+            }
             let speed = velocity + self.omega.cross(arm) + (r * tip - previous[i].1 * tip) / DT;
             let normal = r * Vec3::Z;
             let vn = speed.dot(normal);
@@ -644,12 +703,11 @@ impl Boat {
         if let Some(hold) = &mut self.hull.hold {
             let previous = hold.fluid.water();
             hold.fluid.exchange(f64::from(ingress * DT));
-            if !self.hull.openings.is_empty() {
-                let apertures = self.hull.openings.iter().map(|&hole| {
-                    let p = self.center + (self.rot * (hole - self.hull.com)).as_dvec3();
-                    (f64::from(hole.y), f64::from(sample(p)) - p.y)
+            if !hold.ports().is_empty() {
+                hold.exchange_ports(f64::from(DT), |hole| {
+                    let p = self.center + (self.rot * (hole.as_vec3() - self.hull.com)).as_dvec3();
+                    f64::from(sample(p)) - p.y
                 });
-                hold.exchange_faces(f64::from(DT), apertures);
             }
             if self.bail {
                 hold.fluid.exchange(-0.018 * f64::from(DT));
@@ -710,7 +768,18 @@ impl Boat {
         let distance = (self.center - self.start)
             .as_vec3()
             .dot(self.start_rot * Vec3::Z);
-        format!("Rowboat: {:.2}s, {:.2}m along starting course, peak roll {:.1} deg, peak pitch {:.1} deg, flooded {:.1}%, capsize {}",self.elapsed,distance,self.peak_roll,self.peak_pitch,100.*self.flood,self.capsize.map_or_else(||"none".to_owned(),|t|format!("{t:.2}s")))
+        let mut summary = format!("Rowboat: {:.2}s, {:.2}m along starting course, peak roll {:.1} deg, peak pitch {:.1} deg, flooded {:.1}%, capsize {}",self.elapsed,distance,self.peak_roll,self.peak_pitch,100.*self.flood,self.capsize.map_or_else(||"none".to_owned(),|t|format!("{t:.2}s")));
+        if let Some(oars) = &self.oars {
+            let joules = oars.iter().map(|o| o.state()[2]).sum::<f64>();
+            summary.push_str(&format!(", oar input {joules:.2} J"));
+        }
+        if self.refit_overflow > 0. {
+            summary.push_str(&format!(
+                ", refit overflow {:.3} L",
+                self.refit_overflow * 1000.
+            ));
+        }
+        summary
     }
 }
 
@@ -729,6 +798,63 @@ mod tests {
         boat.timeline.tick = 1800 * physics::HZ - 4 * physics::VEHICLE;
         boat.advance(&Field::default(), Vec3::ZERO, 1. / 30., [0.; 2]);
         assert_eq!(boat.elapsed, 1800.);
+    }
+
+    #[test]
+    fn full_hold_refit_returns_overflow_once_across_reload() {
+        let (mut boat, pieces) = Boat::configured(false, true);
+        let mut models = crate::mining::Mining::default();
+        models.ingest_detached(pieces, Vec3::ZERO, 7);
+        let mut ocean = Ocean::default();
+        ocean.advance(START, 7, 1. / 30., |_| Vec2::ZERO);
+        boat.advance(&ocean.field, Vec3::ZERO, 1. / 30., [0.; 2]);
+        let old = boat.encode(&ocean).unwrap();
+        assert!(old.starts_with(b"FVHULL03"));
+        assert_eq!(Boat::decode(&old).unwrap().0.refit_overflow, 0.);
+        boat.refit(
+            Layout {
+                cargo: 0,
+                breach: true,
+            },
+            &mut models,
+        );
+        boat.hull.hold.as_mut().unwrap().fluid.exchange(10.);
+        boat.update_payload(boat.hull.com);
+        let full = boat.carried_water();
+        let edge3 = f64::from(E).powi(3);
+        boat.refit(
+            Layout {
+                cargo: 1,
+                breach: true,
+            },
+            &mut models,
+        );
+        assert_eq!(boat.refit_overflow, 72. * edge3);
+        assert_eq!(boat.carried_water() + boat.refit_overflow, full);
+        let saved = boat.encode(&ocean).unwrap();
+        assert!(saved.starts_with(b"FVHULL05"));
+        let (mut boat, mut models, sea) = Boat::decode(&saved).unwrap();
+        assert_eq!(boat.encode(&sea).unwrap(), saved);
+        boat.refit(
+            Layout {
+                cargo: -1,
+                breach: true,
+            },
+            &mut models,
+        );
+        assert_eq!(boat.refit_overflow, 72. * edge3);
+        boat.refit(
+            Layout {
+                cargo: -1,
+                breach: false,
+            },
+            &mut models,
+        );
+        assert_eq!(boat.refit_overflow, 81. * edge3);
+        boat.refit(Layout::default(), &mut models);
+        assert_eq!(boat.refit_overflow, 81. * edge3);
+        assert_eq!(boat.carried_water() + boat.refit_overflow, full);
+        assert!(boat.flood < 1.);
     }
 
     #[test]

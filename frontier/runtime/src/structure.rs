@@ -56,6 +56,40 @@ impl<const N: usize> Default for Structure<N> {
 }
 
 impl<const N: usize> Structure<N> {
+    /// Persistent yield work. Reactions are scratch and are replaced by
+    /// the next solve before they are consumed.
+    pub fn joint_state(&self, node: usize) -> ([f32; 3], bool) {
+        let s = self.states[node];
+        (s.work, s.severed)
+    }
+
+    /// Restore only states the joint solver could have produced. The root
+    /// and unassigned slots have no joint and always carry zero work.
+    pub fn restore_joint(
+        &mut self,
+        node: usize,
+        joint: Option<&Joint>,
+        work: [f32; 3],
+        severed: bool,
+    ) -> bool {
+        let Some(state) = self.states.get_mut(node) else {
+            return false;
+        };
+        let valid = match joint {
+            None => !severed && work == [0.; 3],
+            Some(j) => {
+                work.iter()
+                    .zip(&j.members)
+                    .all(|(&w, m)| (0. ..=m.toughness).contains(&w))
+                    && severed == work.iter().zip(&j.members).all(|(&w, m)| w >= m.toughness)
+            }
+        };
+        if valid {
+            *state = State { work, severed };
+        }
+        valid
+    }
+
     pub fn reaction(&self, node: usize) -> Load {
         self.reactions[node]
     }

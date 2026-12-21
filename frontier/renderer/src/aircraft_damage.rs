@@ -595,6 +595,9 @@ impl Default for Damage {
     }
 }
 
+#[path = "aircraft_fragment_checkpoint.rs"]
+mod checkpoint;
+
 pub struct FragmentStructure {
     kind: ModelKind,
     mask: u64,

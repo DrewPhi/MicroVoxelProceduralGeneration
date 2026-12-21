@@ -66,6 +66,8 @@ def main():
         control = {k: raw[k] for k in ["sha256", "physics64"]}
         if raw.get("hull_trial"):
             control["hull_trial"] = True
+        if "hinges" in raw:
+            control["hinges"] = raw["hinges"]
         if report is not None and control != report:
             raise ValueError("Builds or candidate flags changed")
         report = control

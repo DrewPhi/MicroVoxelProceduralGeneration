@@ -3,7 +3,7 @@
 use super::*;
 use crate::spillway::checkpoint::{check, fingerprint, word};
 use std::{
-    io::{self, Write},
+    io,
     path::Path,
 };
 
@@ -116,12 +116,7 @@ impl WaterVoxels {
 
     pub(crate) fn save_session(&self, world: &World, path: &Path) -> crate::Result<()> {
         let bytes = self.checkpoint(world)?;
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(format!(".{}.tmp", std::process::id()));
-        let mut file = std::fs::File::create_new(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(tmp, path)?;
+        crate::save_file::publish(path, &bytes)?;
         Ok(())
     }
 

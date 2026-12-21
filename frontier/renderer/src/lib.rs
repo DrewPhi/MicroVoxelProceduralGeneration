@@ -4,6 +4,7 @@ mod adaptive_gpu;
 mod adaptive_stream;
 mod adaptive_view;
 mod aircraft;
+mod save_file;
 mod aircraft_damage;
 mod aircraft_model;
 mod aircraft_shadow;
@@ -3171,6 +3172,13 @@ impl Viewer {
                     self.walking.water_input(wet_stage, dive, play_water::surface_flow(&self.world, before, stage).velocity_mps);
                     let horizontal =
                         Vec3::new(movement.x, 0., movement.z).normalize_or_zero() * speed.min(6.);
+                    if let Some(m) = &mut self.mining {
+                        if physics::enabled() {
+                            m.salvage(&self.world, self.camera, self.keys.contains(&KeyCode::BracketLeft),
+                                self.keys.contains(&KeyCode::BracketRight), dt);
+                        }
+                        m.prepare_foot_contact(before, [horizontal.x as f64, horizontal.z as f64], dt);
+                    }
                     let mining = self.mining.as_ref();
                     let collider = self
                         .parked_aircraft
@@ -3200,7 +3208,7 @@ impl Viewer {
                                         return frontier_world::Material::Stone;
                                     }
                                 }
-                                if let Some(material) = mining.and_then(|m|m.settled_material(cell)) {
+                                if let Some(material) = mining.and_then(|m|m.walking_material(cell)) {
                                     return material;
                                 }
                                 self.world.blocking_material(cell)
@@ -3286,6 +3294,9 @@ impl Viewer {
                         .or_else(|| water.motion.stage(before, stage))
                 });
                 self.walking.water_input(wet_stage, false, play_water::surface_flow(&self.world, before, stage).velocity_mps);
+                if let Some(m) = &mut self.mining {
+                    m.prepare_foot_contact(before, velocity, dt);
+                }
                 let mining = self.mining.as_ref();
                 self.camera.position = DVec3::from_array(self.walking.advance_presented_sampled(
                     self.camera.position.to_array(),
@@ -3293,7 +3304,7 @@ impl Viewer {
                     false,
                     dt as f64,
                     self.visual_settings.step_smoothing,
-                    |cell| mining.and_then(|m|m.settled_material(cell))
+                    |cell| mining.and_then(|m|m.walking_material(cell))
                         .unwrap_or_else(||self.world.blocking_material(cell)),
                 ));
                 if let Some(water) = &mut self.play_water {
@@ -4281,6 +4292,20 @@ impl ApplicationHandler for Viewer {
                         return;
                     }
                     if event.state == ElementState::Pressed {
+                        if key == KeyCode::F6 && !event.repeat && physics::enabled() {
+                            if let Some(mining) = &mut self.mining {
+                                mining.inspect_target(&self.world, self.camera);
+                            }
+                            return;
+                        }
+                        if physics::enabled() && self.aircraft.is_some() && self.rowing.is_none()
+                            && !event.repeat && matches!(key, KeyCode::F5 | KeyCode::F9)
+                        {
+                            if let Err(e) = self.flight_checkpoint(key == KeyCode::F9) {
+                                eprintln!("Flight checkpoint failed: {e}");
+                            }
+                            return;
+                        }
                         self.keys.insert(key);
                         if key == KeyCode::KeyR && !event.repeat {
                             if let Some((boat, models)) = &mut self.rowing { boat.reset(models); }
@@ -5867,6 +5892,11 @@ pub fn run() -> Result<()> {
             viewer.fixed_replay, viewer.visual_settings.native_shading_filter
         ));
         if physics::enabled() {
+            let w=&viewer.weather_clock;
+            json.pop();
+            json.push_str(&format!(
+                r#","weather_time":{{"outstanding_s":{},"peak_debt_s":{},"cancelled_on_pause_s":{}}}}}"#,
+                w.credit,w.peak_credit,w.cancelled));
             let p=&viewer.presentation;
             json.pop();
             json.push_str(&format!(

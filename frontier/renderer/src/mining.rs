@@ -17,10 +17,16 @@ use std::{
 
 #[path = "mining_debris.rs"]
 mod debris;
+#[path = "mining_foot.rs"]
+mod foot;
 #[path = "quarry_saw.rs"]
 mod quarry_saw;
+#[path = "mining_salvage.rs"]
+mod salvage;
 #[path = "mining_session.rs"]
 pub(crate) mod session;
+#[path = "mining_work.rs"]
+mod work;
 
 const CHARGE_SECONDS: f32 = 0.55;
 const RECOVERY_SECONDS: f32 = 0.18;
@@ -90,6 +96,7 @@ pub struct Overlay {
     pub outline: Option<[[f32; 2]; 4]>,
     pub charge: Option<f32>,
     cracked: bool,
+    bag_litres: Option<f64>,
 }
 
 impl Overlay {
@@ -105,6 +112,15 @@ impl Overlay {
         let rect = ctx.screen_rect();
         let cursor = rect.center();
         let bright = Color32::from_rgb(244, 245, 237);
+        if let Some(litres) = self.bag_litres {
+            painter.text(
+                cursor + Vec2::new(0., 32.),
+                egui::Align2::CENTER_TOP,
+                format!("Fragments {litres:.2} / 12 L"),
+                egui::FontId::proportional(14.),
+                bright,
+            );
+        }
         let shade = Color32::from_rgba_premultiplied(0, 0, 0, 185);
         let target = Color32::from_rgb(255, 213, 134);
         if let Some(outline) = self.outline {
@@ -494,8 +510,11 @@ impl Loose {
     }
 }
 
+#[path = "body_labels.rs"]
+mod body_labels;
 #[derive(Default)]
 pub struct Mining {
+    labels: body_labels::Labels,
     pick: Option<Pick>,
     held: Option<Instant>,
     repeat_charge: Option<f32>,
@@ -510,10 +529,13 @@ pub struct Mining {
     fracture_clearance: destruction::Clearance,
     fracture_cells: destruction::CollisionCells,
     debris: debris::Debris,
+    foot: foot::Foot,
+    bag: salvage::Bag,
     broken_faces: HashMap<[Cell; 2], [Material; 2]>,
     physics_time: f32,
     pub mined: usize,
     pub impacts: u64,
+    ledger: work::StrikeLedger,
     pub(crate) support: crate::impact_support::ImpactSupport,
     pub(crate) accepts_input: bool,
 }
@@ -570,6 +592,14 @@ impl Mining {
     }
 
     pub(crate) fn report(&self) -> String {
+        if Self::profile_physics().is_some() {
+            let structural = &self.body_fractures.ledger;
+            eprintln!(
+                "strike ledger {:?}, structural {structural:?}, unallocated_j={}",
+                self.ledger,
+                structural.unallocated_j()
+            );
+        }
         let sleeping = self.detached.iter().filter(|b| b.sleeping()).count();
         let mut cpu_words = 0;
         let mut gpu_words = 0;
@@ -635,6 +665,22 @@ impl Mining {
         self.held.map(|start| {
             (now.saturating_duration_since(start).as_secs_f32() / CHARGE_SECONDS).min(1.)
         })
+    }
+
+    pub(crate) fn inspect_target(&mut self, world: &World, camera: Camera) {
+        self.aim_at(world, camera);
+        let target = self
+            .aim
+            .and_then(|a| a.body)
+            .and_then(|id| self.detached.iter().find(|b| b.id == id));
+        match target {
+            Some(b) => {
+                if let Some(n) = self.labels.inspect(b.id, &self.detached) {
+                    eprintln!("Saved object #{n}  {}", b.inspect());
+                }
+            }
+            None => eprintln!("Aim at a detached body within mining reach"),
+        }
     }
 
     fn aim_at(&mut self, world: &World, camera: Camera) {
@@ -711,6 +757,7 @@ impl Mining {
             let closing = (-relative.dot(normal)).max(0.);
             let impulse = -normal * (mass * closing);
             let mut work = crate::physics::stopping_work(closing, mass * closing);
+            let budget = work;
             let point = (aim.point - center(aim.hit.cell)).as_vec3();
             self.impacts += 1;
             if let Some(id) = aim.body {
@@ -718,6 +765,7 @@ impl Mining {
             } else {
                 self.break_terrain(world, aim.hit.cell, point, impulse, normal, &mut work);
             }
+            self.ledger.finish(budget, budget, work);
         }
     }
 
@@ -729,7 +777,12 @@ impl Mining {
         let was_resting = body.sleeping();
         let pick = self.pick.is_some();
         let radius = if pick { PICK_PATCH } else { HAND_PATCH };
-        let changed = body.strike(cell, point, impulse, work, radius, IMPACT_DURATION, pick);
+        let budget = *work;
+        let (changed, faces, after_bonds) =
+            body.strike(cell, point, impulse, work, radius, IMPACT_DURATION, pick);
+        self.ledger.target_faces += faces as u64;
+        self.ledger.target_bonds_j += f64::from(budget) - f64::from(after_bonds);
+        self.ledger.body_motion_j += f64::from(after_bonds) - f64::from(*work);
         if was_resting && !body.sleeping() {
             self.contacts.wake(index, body);
         }
@@ -825,12 +878,15 @@ impl Mining {
             })
         });
         let edge = voxel_size() as f32;
+        let budget = *work;
         let force = impulse / IMPACT_DURATION;
         let outcome = if pick {
             lattice.fracture_pick(index, point, force, work, edge)
         } else {
             lattice.fracture_scaled(index, point, force, work, edge)
         };
+        self.ledger.target_faces += u64::from(outcome.faces);
+        self.ledger.target_bonds_j += f64::from(budget) - f64::from(*work);
         if outcome.faces == 0 {
             return;
         }
@@ -850,6 +906,7 @@ impl Mining {
             .map(|v| offset(root, v.cell))
             .collect();
         let mass = removed.len() as f32 * VOXEL_MASS * (edge / EDGE).powi(3);
+        self.ledger.terrain_cells += removed.len() as u64;
         self.remove_terrain(world, removed, impulse);
         // Reaction from the backing sends the broken flake out of the face.
         // Retain tangential motion and pay for it from the remaining work.
@@ -861,7 +918,9 @@ impl Mining {
         };
         let momentum = (outgoing * 0.24).clamp_length_max((2. * mass * *work * 0.25).sqrt());
         let velocity = momentum / mass;
-        *work = (*work - 0.5 * mass * velocity.length_squared()).max(0.);
+        let ejection = 0.5 * mass * velocity.length_squared();
+        self.ledger.ejection_j += f64::from(ejection);
+        *work = (*work - ejection).max(0.);
         self.fractures
             .extend(outcome.loose.into_iter().map(|voxels| {
                 Loose::new(
@@ -992,12 +1051,16 @@ impl Mining {
         };
         let pick = self.pick.as_mut().unwrap();
         let rotation = stroke.motion.start.rotation;
+        let tool_budget = work;
         let outcome = pick.lattice.fracture_tool(
             hit.moving,
             rotation.conjugate() * arm,
             rotation.conjugate() * (impulse * reaction / IMPACT_DURATION),
             &mut work,
         );
+        self.ledger.tool_faces += u64::from(outcome.faces);
+        self.ledger.tool_bonds_j += f64::from(tool_budget) - f64::from(work);
+        self.ledger.tool_cells += outcome.loose.iter().map(|v| v.len() as u64).sum::<u64>();
         let through = !target_held || pick.lattice.voxels[hit.moving].is_none();
         let spent = available - work;
         if through {
@@ -1009,6 +1072,8 @@ impl Mining {
         } else {
             stroke.motion.angular += delta;
         }
+        self.ledger
+            .finish(before - energy(stroke.motion.angular), available, work);
         if !outcome.loose.is_empty() {
             let origin = center(stroke.anchor) + stroke.motion.start.position.as_dvec3();
             let grip_velocity = stroke.grip_velocity(stroke.motion.angular);
@@ -1172,6 +1237,8 @@ impl Mining {
             visible: true,
             outline,
             charge: self.charge(now),
+            bag_litres: (!self.bag.pieces.is_empty() || self.bag.cooldown > 0.)
+                .then(|| self.bag.volume() * 1000.),
             cracked,
         }
     }
@@ -1494,6 +1561,7 @@ mod tests {
                 .sum::<usize>(),
             1
         );
+        mining.ledger.check(&mining);
         assert_eq!(world.material(offset(root, IVec3::Z)), Material::Stone);
     }
 
@@ -1556,6 +1624,7 @@ mod tests {
                 }
             }
         }
+        mining.ledger.check(&mining);
         let depth = |x, y| {
             (0..33)
                 .take_while(|&z| {

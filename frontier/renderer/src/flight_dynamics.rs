@@ -26,8 +26,8 @@ const DISK_AREA: f32 = std::f32::consts::PI * 0.965 * 0.965;
 pub(super) struct Loading {
     pub mass: f32,
     pub center: Vec3,
-    inertia: Mat3,
-    inverse_inertia: Mat3,
+    pub(super) inertia: Mat3,
+    pub(super) inverse_inertia: Mat3,
 }
 
 impl Default for Loading {
@@ -299,11 +299,11 @@ pub(super) struct Dynamics {
     pub velocity: Vec3,
     pub angular_velocity: Vec3,
     pub loading: Loading,
-    separation: [f32; SECTIONS],
+    pub(super) separation: [f32; SECTIONS],
     pub wing_separation: [f32; 2],
     pub wing_flex: [f32; 2],
     pub stall_warning: bool,
-    stall_sensor_aoa: f32,
+    pub(super) stall_sensor_aoa: f32,
     pub airspeed: f32,
     pub equivalent_airspeed: f32,
     pub alpha: f32,
@@ -694,5 +694,36 @@ impl Dynamics {
         self.angular_velocity = next;
         let rotation = Quat::from_scaled_axis((omega + next) * (0.5 * dt));
         Mat3::from_quat((Quat::from_mat3(&body) * rotation).normalize())
+    }
+}
+
+impl Dynamics {
+    /// Resolve momentum once per split, about the old world mass centre
+    /// in its translating frame. Detached pieces carry their actual spin,
+    /// including chip recoil and the fragment solver's inertia floors.
+    pub(super) fn balance_split(
+        &mut self,
+        before: Loading,
+        frame: Mat3,
+        origin: DVec3,
+        fragments: &[crate::destruction::Fragment],
+    ) {
+        let axes = frame.as_dmat3();
+        let center = origin + axes * before.center.as_dvec3();
+        let mut linear = DVec3::ZERO;
+        let mut angular = axes * (before.inertia.as_dmat3() * self.angular_velocity.as_dvec3());
+        for part in fragments {
+            let q = part.pose.orientation.as_dquat();
+            let inertia = part.shape.inverse_inertia.as_dmat3().inverse();
+            let impulse = (part.velocity - self.velocity).as_dvec3() * f64::from(part.shape.mass);
+            linear -= impulse;
+            angular -= (part.pose.center - center).cross(impulse)
+                + q * (inertia * (q.conjugate() * part.angular.as_dvec3()));
+        }
+        let shift = axes * (self.loading.center - before.center).as_dvec3();
+        angular -= shift.cross(linear);
+        self.velocity += (linear / f64::from(self.loading.mass)).as_vec3();
+        self.angular_velocity = (self.loading.inverse_inertia.as_dmat3() *
+            (axes.transpose() * angular)).as_vec3();
     }
 }

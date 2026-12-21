@@ -212,6 +212,13 @@ fn drive_tunnel(limit: i32, budget: usize) -> (f64, usize) {
     }
     mining.repeat(false);
     mining.finish_pending(&mut world).unwrap();
+    mining.ledger.check(&mining);
+    eprintln!(
+        "strike ledger {:?} joules_per_target_bond={:.6}",
+        mining.ledger,
+        mining.ledger.target_bonds_j / mining.ledger.target_faces as f64
+    );
+    replay_with_rubble(&mining, &world, foot, depth);
     // Walk first. Jump only at a blocked step, so the hull can use all
     // 28 cells of overhead clearance when approaching the last intact face.
     let mut blocked = false;
@@ -246,5 +253,232 @@ fn drive_tunnel(limit: i32, budget: usize) -> (f64, usize) {
         mining.mined,
         mining.fractures.len()
     );
+    if crate::physics::enabled() {
+        push_through(&mut mining, &mut world, foot, depth as f64 * edge - 0.226);
+    }
     (camera.position.z - foot.z, frames)
+}
+
+// Compare fresh walks from the entrance on the same frozen excavation.
+// Rasterize the centre of each actual chip voxel through its final pose.
+// This is a static occupancy probe, not chip contact with a moving player.
+fn replay_with_rubble(mining: &Mining, world: &World, foot: DVec3, depth: i32) {
+    let mut occupied = HashSet::new();
+    for chip in &mining.fractures {
+        let pose = chip.body.pose;
+        for voxel in &chip.voxels {
+            let local = voxel.cell.as_vec3() * chip.edge - chip.local_center;
+            let p = pose.center + (pose.orientation * local).as_dvec3();
+            occupied.insert(Cell::from_meters(p.to_array()));
+        }
+    }
+    assert!(!occupied.is_empty());
+    let goal = depth as f64 * voxel_size() - 0.226;
+    let walk = |rubble: bool| {
+        let mut controller = WalkingCamera::default();
+        let mut eye = (foot + DVec3::Y * EYE_HEIGHT - DVec3::Z * 1.28).to_array();
+        let mut jump = false;
+        let mut contacts = 0usize;
+        let mut furthest = eye[2];
+        let mut stall = 0;
+        for _ in 0..((goal + 4.) * 60.) as usize {
+            let previous = eye[2];
+            eye =
+                controller.advance_presented_sampled(eye, [0., 1.5], jump, 1. / 60., false, |c| {
+                    if rubble && occupied.contains(&c) {
+                        contacts += 1;
+                        Material::Stone
+                    } else {
+                        mining
+                            .settled_material(c)
+                            .unwrap_or_else(|| world.blocking_material(c))
+                    }
+                });
+            jump = !jump && (eye[2] - previous).abs() < 1e-7;
+            if eye[2] > furthest + 1e-7 {
+                stall = 0;
+                furthest = eye[2];
+            } else {
+                stall += 1;
+            }
+            if stall >= 180 || furthest - foot.z >= goal {
+                break;
+            }
+        }
+        (furthest - foot.z, contacts)
+    };
+    let (control, _) = walk(false);
+    let (blocked, contacts) = walk(true);
+    eprintln!("rubble walk target_m={goal:.4} control_m={control:.4} rubble_m={blocked:.4} occupied={} contact_queries={contacts} complete={}",occupied.len(),blocked>=goal);
+    assert!(blocked.is_finite() && control.is_finite());
+}
+
+// Repeat the final approach under ordinary gravity. Existing chips must be
+// advanced after each walk so blocked steps really wait on chip motion.
+fn push_through(mining: &mut Mining, world: &mut World, foot: DVec3, goal: f64) -> f64 {
+    let mut walk = WalkingCamera::default();
+    let mut camera = Camera {
+        position: foot + DVec3::Y * EYE_HEIGHT - DVec3::Z * 1.28,
+        ..Camera::fixture()
+    };
+    let mut jump = false;
+    let mut stall = 0;
+    let mut best = -1.28;
+    let mut ticks = 0;
+    let mut assisted = false;
+    let mut gathered = 0;
+    let mut dropped = 0;
+    let before = mining
+        .fractures
+        .iter()
+        .map(|f| f.voxels.len())
+        .sum::<usize>();
+    for _ in 0..((goal + 4.) * 240.) as usize {
+        let old = camera.position;
+        let input = [0., 1.5];
+        if assisted {
+            // After the unassisted trial stalls, look down at the feet
+            // and then behind to put the same fragments back on the floor.
+            // The same hand reach, visibility, cooldown and volume limits
+            // as live input apply, including while the path is blocked.
+            let count = mining.bag.pieces.len();
+            let drop = count > 0;
+            let gather = !drop && stall >= 18;
+            let mut aim = camera;
+            aim.yaw = if drop { std::f32::consts::PI } else { 0. };
+            aim.pitch = if drop {
+                -0.65
+            } else {
+                [-1.43, -1.55, -1.31, -1.49][(ticks / 12) % 4]
+            };
+            mining.salvage(world, aim, gather, drop, 1. / 60.);
+            gathered += usize::from(mining.bag.pieces.len() > count);
+            dropped += usize::from(mining.bag.pieces.len() < count);
+        }
+        mining.prepare_foot_contact(old, input, 1. / 60.);
+        camera.position = DVec3::from_array(walk.advance_presented_sampled(
+            old.to_array(),
+            input,
+            jump,
+            1. / 60.,
+            false,
+            |c| {
+                mining
+                    .walking_material(c)
+                    .unwrap_or_else(|| world.blocking_material(c))
+            },
+        ));
+        jump = !jump && (old.z - camera.position.z).abs() < 1e-7 && (!assisted || stall < 18);
+        mining.advance(world, camera, false, 1. / 60.);
+        ticks += 1;
+        let progress = camera.position.z - foot.z;
+        if progress > best + 1e-7 {
+            best = progress;
+            stall = 0;
+        } else {
+            stall += 1;
+        }
+        if !assisted && stall >= 240 {
+            eprintln!("pushing rubble walk target_m={goal:.4} walked_m={best:.4} ticks={ticks} impulses={} supplied_j={:.4} complete=false",mining.foot.impulses,mining.foot.supplied_j);
+            assisted = true;
+            stall = 0;
+        }
+        if stall >= 480 || best >= goal {
+            break;
+        }
+    }
+    assert!(mining.bag.valid());
+    assert_eq!(gathered, dropped + mining.bag.pieces.len());
+    assert_eq!(
+        before,
+        mining
+            .fractures
+            .iter()
+            .chain(&mining.bag.pieces)
+            .map(|f| f.voxels.len())
+            .sum::<usize>()
+    );
+    if best < goal {
+        let toes = camera.position - DVec3::Y * EYE_HEIGHT;
+        let mut chips = 0;
+        let mut fixed = 0;
+        for x in -4..=4 {
+            for y in 0..=28 {
+                let c = Cell::from_meters(
+                    (toes
+                        + DVec3::new(
+                            x as f64 * 0.055,
+                            (y as f64 * voxel_size() + 0.001).min(1.74999),
+                            0.25,
+                        ))
+                    .to_array(),
+                );
+                if mining.foot.cells.contains(&c) {
+                    chips += 1;
+                }
+                if world.blocking_material(c).is_blocking() || mining.settled_material(c).is_some()
+                {
+                    fixed += 1;
+                }
+            }
+        }
+        eprintln!(
+            "blocking samples foot_rel={:?} chip={chips} fixed={fixed}",
+            toes - foot
+        );
+    }
+    let trial = if assisted {
+        "salvage assisted"
+    } else {
+        "pushing"
+    };
+    eprintln!("{trial} rubble walk target_m={goal:.4} walked_m={best:.4} ticks={ticks} gathered={gathered} dropped={dropped} impulses={} supplied_j={:.4} complete={}",mining.foot.impulses,mining.foot.supplied_j,best>=goal);
+    assert!(mining.foot.supplied_j <= 240. * ticks as f64 / 60. + 0.001);
+    best
+}
+
+#[test]
+fn walking_moves_sleeping_chips_without_removing_them() {
+    if !crate::physics::enabled() {
+        return;
+    }
+    let mut w = World::new(17);
+    let anchor = Cell {
+        x: 0,
+        y: 1200,
+        z: 0,
+    };
+    let foot = center(anchor) - DVec3::splat(voxel_size() * 0.5);
+    for x in -8..=8 {
+        for z in -30..=40 {
+            w.set(offset(anchor, IVec3::new(x, -1, z)), Material::Stone);
+        }
+    }
+    let mut m = Mining::new(true);
+    let mut chip = Loose::new(
+        vec![Voxel {
+            cell: IVec3::ZERO,
+            color: Rgb::GRAY,
+            pinned: false,
+        }],
+        center(anchor),
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        voxel_size() as f32,
+    );
+    chip.support_cell = Some(offset(anchor, IVec3::NEG_Y));
+    chip.quiet = 0.5;
+    m.fractures.push(chip);
+    m.advance(&mut w, Camera::fixture(), false, 1. / 60.);
+    assert!(m.debris.active.is_empty());
+    let pos = m.fractures[0].body.pose.center;
+    let eye = foot + DVec3::Y * EYE_HEIGHT - DVec3::Z * 0.23;
+    m.prepare_foot_contact(eye, [0., 0.], 1. / 60.);
+    assert!(m.walking_material(anchor).is_some());
+    assert_eq!(m.foot.impulses, 0);
+    let distance = push_through(&mut m, &mut w, foot, 0.9);
+    assert!(distance >= 0.9 && m.foot.impulses > 0);
+    assert!(m.fractures[0].body.pose.center.distance(pos) > 0.005);
+    assert_eq!(m.fractures[0].voxels[0].color, Rgb::GRAY);
 }

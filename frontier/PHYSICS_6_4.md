@@ -16,9 +16,17 @@ For a fresh mining save, `FRONTIER_WATER_ANCHORS=auto:16` requests up to sixteen
 
 Choose one launcher at a time. The river and ocean launches are isolated from the mining world. The hull is a trial fixture. The ordinary boat, weather and flight launchers still accept their 6.3 arguments. Set `FRONTIER_PHYSICS_64=1` to select candidate integrations for an existing launcher. In an unconfigured launch the switch is off. The shared math extraction and shader data layout apply to both modes.
 
+## Mining and aircraft controls
+
+In `tools/play_64.sh`, switch to walking and look down at loose chips. Hold **[** to gather and **]** to put them back. The bag holds 12 litres of whole fragments within 1.85 m reach. Their cells and colors survive a save. Carried mass does not yet change walking speed. Foot contact pushes loose pieces during walking. Larger rubble can still block the passage. Aim at a detached rigid body and press **F6** for a terminal report of material counts, mass, inertia and bounds. The saved object number follows that piece through a mining reload. The separate runtime ID changes on load so pending contacts cannot bind to a restored body.
+
+During a 6.4 flight, **F5** writes a checkpoint under `output/play64/` by seed and model. **F9** loads it while aboard the same model. This includes the camera, aircraft, detached wreckage and, when present, the analytical ocean and local wakes. Terrain must still match. Wait for pending support cuts to finish. Weather, finite spillways, shoreline experiments and edits to the world have separate lifetimes. Loading clears held keys. Use a separate save directory for older builds.
+
 ## How to try the hull
 
 Click to capture input. W and S drive the oars forward and backward. A and D steer. Try a calm launch before running beam or gale. Press L to load 72 stone cells on one side. J moves them to the opposite side and K unloads them. Look for the list, the shape of the cargo and the position of the waterline. H removes nine actual floor cells. Let water enter for a few seconds, press F5 and watch how the load affects draft. H again patches the opening. Hold B to bail. F9 returns to the saved hull and sea state. R resets the hull. M attaches or releases a line near the launch buoy. Row into the bank in the beach launch.
+
+For dynamic sweep, launch `FRONTIER_OAR_HINGES=1 tools/hull_64.sh calm`. Keep the flag when loading a hinged save. A motor drives each oar about the pin with a 95 N m torque limit and a 150 W power limit. The downward dip still follows the stroke cycle.
 
 These are controlled actuator inputs. Loading supplies external mass, patching supplies planks and the pump removes water. There is no connection to a player inventory. The line is an invisible unilateral constraint at the bow with a maximum pull of 2,600 N. The hull remains the authored shape with an 85 kg seated rider, two driven blades and one vented hold. Automatic loading and bailing run only in the fixed trial replay.
 
