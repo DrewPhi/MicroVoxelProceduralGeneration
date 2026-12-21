@@ -24,7 +24,9 @@ impl State {
         self.mining.finish_pending(&mut self.world).unwrap();
         (
             encode(&self.world, &self.mining, &mut self.water).unwrap(),
-            self.boat.encode(&self.water.motion.ocean).unwrap(),
+            self.boat
+                .encode_session(&self.world, &mut self.water.motion)
+                .unwrap(),
         )
     }
     fn ledger(&self) {
@@ -59,6 +61,7 @@ impl State {
         for (point, j) in self.boat.wake {
             self.water.motion.push(&self.world, point, stage, j, 0.18);
         }
+        self.water.motion.finish_replay_patch(&self.world);
         self.water.motion.advance(DT);
         let waves = Instant::now();
         self.mining
@@ -250,8 +253,8 @@ fn run(period: usize) {
             let write = start.elapsed();
             let (world, mining, mut water) =
                 load(base.clone(), true, vec![LIP], Some(&checkpoint.0)).unwrap();
-            let (boat, models, ocean) = Boat::decode(&checkpoint.1).unwrap();
-            water.motion.ocean = ocean;
+            let (boat, models, motion) = Boat::decode_session(&world, &checkpoint.1).unwrap();
+            water.motion = motion;
             let mut copy = State {
                 world,
                 mining,

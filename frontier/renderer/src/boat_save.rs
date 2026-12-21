@@ -1,5 +1,5 @@
 //! Standalone ocean and river trials. No player-world data lives in this file.
-//! Persist the load, hull edits and ocean. Camera, wakes and keys are transient.
+//! Persist the load, hull edits and ocean. Camera and keys are transient.
 use super::*;
 use crate::{mining::Mining, ocean::Ocean, spillway::checkpoint::fingerprint, Result};
 use std::{
@@ -7,6 +7,8 @@ use std::{
     path::Path,
 };
 
+const SESSION: &[u8; 8] = b"FVHULL04";
+const MAX_SESSION: usize = 1 << 20;
 const MAGIC: &[u8; 8] = b"FVHULL03";
 
 impl Boat {
@@ -158,10 +160,62 @@ impl Boat {
         Ok((boat, models, ocean))
     }
 
+    pub(crate) fn encode_session(
+        &self,
+        world: &frontier_world::World,
+        surface: &mut crate::voxel_waves::Surface,
+    ) -> Result<Vec<u8>> {
+        let body = self.encode(&surface.ocean)?;
+        let mut bytes = SESSION.to_vec();
+        bytes.extend((body.len() as u64).to_le_bytes());
+        bytes.extend(body);
+        surface.write_wakes(world, &mut bytes)?;
+        bytes.extend(fingerprint(&bytes).to_le_bytes());
+        if bytes.len() > MAX_SESSION {
+            return Err("Oversized trial checkpoint".into());
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn decode_session(
+        world: &frontier_world::World,
+        bytes: &[u8],
+    ) -> Result<(Self, Mining, crate::voxel_waves::Surface)> {
+        if bytes.len() > MAX_SESSION {
+            return Err("Oversized trial checkpoint".into());
+        }
+        let (boat, models, mut surface, ocean) = if bytes.starts_with(MAGIC) {
+            let (boat, models, ocean) = Self::decode(bytes)?;
+            (boat, models, crate::voxel_waves::Surface::default(), ocean)
+        } else {
+            let (payload, sum) = bytes.split_at(bytes.len().saturating_sub(8));
+            if fingerprint(payload).to_le_bytes() != sum {
+                return Err("Hull session checksum mismatch".into());
+            }
+            let mut input = payload
+                .strip_prefix(SESSION)
+                .ok_or("Unsupported hull session")?;
+            let n = usize::try_from(crate::spillway::checkpoint::word(&mut input)?)?;
+            let (body, mut tail) = input.split_at_checked(n).ok_or("Missing hull payload")?;
+            let (boat, models, ocean) = Self::decode(body)?;
+            let surface = crate::voxel_waves::Surface::read_wakes(world, &mut tail)?;
+            if !tail.is_empty() {
+                return Err("Unexpected wake data".into());
+            }
+            (boat, models, surface, ocean)
+        };
+        if world.seed() != if boat.stage() > 0. { 19 } else { 7 } {
+            return Err("Wrong trial seed".into());
+        }
+        surface.ocean = ocean;
+        Ok((boat, models, surface))
+    }
+
     pub fn checkpoint(
         &mut self,
         models: &mut Mining,
         surface: &mut crate::voxel_waves::Surface,
+        world: &frontier_world::World,
         restore: bool,
     ) -> Result<()> {
         let path = Path::new(if self.stage() > 0. {
@@ -172,18 +226,19 @@ impl Boat {
         if restore {
             let mut bytes = Vec::new();
             std::fs::File::open(path)?
-                .take(16384)
+                .take(MAX_SESSION as u64 + 1)
                 .read_to_end(&mut bytes)?;
-            let (next, bodies, ocean) = Self::decode(&bytes)?;
+            let (next, bodies, mut restored) = Self::decode_session(world, &bytes)?;
             if (next.stage() > 0.) != (self.stage() > 0.) {
                 return Err("Wrong trial seed".into());
             }
             *self = next;
             *models = bodies;
-            *surface = Default::default();
-            surface.ocean = ocean;
+            restored.invalidate_uploads(surface);
+            restored.shore = surface.shore.take();
+            *surface = restored;
         } else {
-            let bytes = self.encode(&surface.ocean)?;
+            let bytes = self.encode_session(world, surface)?;
             std::fs::create_dir_all(path.parent().unwrap())?;
             let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
             let mut f = std::fs::File::create_new(&tmp)?;

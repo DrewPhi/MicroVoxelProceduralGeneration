@@ -4288,7 +4288,7 @@ impl ApplicationHandler for Viewer {
                         if let Some((boat,models))=self.rowing.as_mut().filter(|(boat,_)|boat.trial() && !event.repeat) {
                             if matches!(key, KeyCode::F5|KeyCode::F9) {
                                 if let Some(water)=self.play_water.as_mut() {
-                                    match boat.checkpoint(models,&mut water.motion,key==KeyCode::F9) {
+                                    match boat.checkpoint(models,&mut water.motion,&self.world,key==KeyCode::F9) {
                                         Ok(())=>eprintln!("Hull trial checkpoint {key:?}: {}",boat.summary()),
                                         Err(e)=>eprintln!("Hull trial checkpoint failed: {e}"),
                                     }

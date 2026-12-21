@@ -37,6 +37,8 @@ pub(crate) fn sea_level(world:&World,field:&crate::ocean::Field,cell:Cell,local:
 pub(crate) const SIDE: usize = 128;
 #[path="wave_regions.rs"]
 mod regions;
+#[path = "wake_checkpoint.rs"]
+mod checkpoint;
 const COUNT: usize = SIDE * SIDE;
 pub(crate) const MAX_LIFT: i32 = 8;
 const STEP: f32 = 1. / 120.;
@@ -81,6 +83,7 @@ pub(crate) struct Bounds {
 }
 
 struct Patch {
+    stage: f64,
     origin: [i64; 2],
     columns: Vec<Column>,
     occupied: Vec<i8>,
@@ -597,11 +600,12 @@ impl Patch {
         });
         let absolute = (flow[0].abs() + flow[1].abs()).max(2.5);
         let current = flow.map(|v| (v * 2.5 / absolute) as f32);
-        Self::new(origin, columns, depth, current)
+        Self { stage, ..Self::new(origin, columns, depth, current) }
     }
 
     fn new(origin: [i64; 2], columns: Vec<Column>, depth: Vec<f32>, current: [f32; 2]) -> Self {
         let mut patch = Self {
+            stage: 0.,
             origin,
             columns,
             occupied: vec![0; COUNT],
