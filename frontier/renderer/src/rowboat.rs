@@ -12,6 +12,9 @@ mod boat_boarding;
 mod boat_river;
 #[path = "boat_save.rs"]
 mod boat_save;
+#[path = "boat_shell.rs"]
+mod boat_shell;
+use std::sync::Arc;
 #[path = "interior_mask.rs"]
 mod interior_mask;
 #[path = "oar_hinge.rs"]
@@ -147,96 +150,135 @@ fn hull(layout: Layout, trial: bool) -> (Hull, Vec<PlantVoxel>) {
             }
         }
     }
-    // A seated load with its centre above the middle thwart.
-    let passenger = boat_boarding::passenger();
-    let load = passenger.kg as f32;
-    let seat = passenger.center.as_vec3();
-    mass += load;
-    let mut com = (center + seat * load) / mass;
-    let exact = (physics::enabled() || trial).then(|| {
-        voxels
-            .iter()
-            .map(|v| {
-                let density = if v.material == Material::Wood {
-                    f64::from(physics::PLANK_DENSITY)
-                } else {
-                    frontier_world::mechanics::density(v.material)
-                };
-                let p = DVec3::new(v.cell.x as f64, v.cell.y as f64, v.cell.z as f64);
-                physics::Mass::block(density, p * f64::from(E), DVec3::splat(f64::from(E)))
-            })
-            .fold(passenger, physics::Mass::join)
-    });
-    if let Some(m) = exact {
-        mass = m.kg as f32;
-        com = m.center.as_vec3();
-    }
-    let moment = |r: Vec3| Vec3::splat(r.length_squared() + E * E / 6.) - r * r;
-    let mut inertia = load * (moment(seat - com) + Vec3::new(0.08, 0.045, 0.06));
-    let (hold, interior) = if trial {
-        let solids = voxels
-            .iter()
-            .map(|v| IVec3::new(v.cell.x as i32, v.cell.y as i32, v.cell.z as i32));
-        let mut holds =
-            physics::Hold::discover(solids, lids, openings, f64::from(E), f64::from(RHO))
-                .expect("trial shell has valid openings");
-        assert_eq!(holds.len(), 1, "trial hull needs one connected compartment");
-        let hold = holds.pop().unwrap();
-        let grid = Interior::build(hold.native_cells().iter().copied())
-            .expect("trial compartment fits the native mask");
-        // Preserve the native scan order for reproducible torque sums.
-        points.extend(
-            hold.native_cells()
-                .iter()
-                .map(|p| (p.as_vec3() * E, false, false)),
-        );
-        points.sort_unstable_by_key(|(p, _, _)| {
-            let cell = (*p / E).as_ivec3();
-            (cell.z, cell.y, cell.x)
-        });
-        (Some(hold), grid)
-    } else {
-        (None, Interior::default())
-    };
-    let air_volume = (points.len() - voxels.len()) as f32 * E.powi(3);
-    let samples = points
-        .into_iter()
-        .map(|(v, solid, rim)| {
-            let arm = v - com;
-            if solid {
-                inertia += moment(arm) * plank;
-            }
-            Sample { arm, solid, rim }
-        })
-        .collect();
-    let tensor = exact.map_or_else(
-        || glam::DMat3::from_diagonal(inertia.as_dvec3()),
-        |m| m.inertia,
-    );
-    inertia = Vec3::new(
-        tensor.x_axis.x as f32,
-        tensor.y_axis.y as f32,
-        tensor.z_axis.z as f32,
-    );
-    (
-        Hull {
-            hold,
-            dry: exact.unwrap_or(physics::Mass {
-                kg: f64::from(mass),
-                center: com.as_dvec3(),
-                inertia: tensor,
-            }),
-            sections,
-            interior,
-            air_volume,
-            samples,
-            mass,
-            com,
-            inertia,
-            rigid: physics::Rotation::new(tensor),
-        },
+    Geometry {
+        sections,
         voxels,
-    )
+        points,
+        openings,
+        lids,
+        center,
+        mass,
+    }
+    .finish(trial)
+    .expect("stock boat has one valid compartment")
+}
+
+// Input geometry from either source feeds exactly the same native model.
+#[derive(Default)]
+struct Geometry {
+    sections: Sections,
+    voxels: Vec<PlantVoxel>,
+    points: Vec<(Vec3, bool, bool)>,
+    openings: Vec<IVec3>,
+    lids: Vec<IVec3>,
+    // Legacy single-precision sums are unused in the editable trial.
+    center: Vec3,
+    mass: f32,
+}
+
+impl Geometry {
+    fn finish(self, trial: bool) -> Option<(Hull, Vec<PlantVoxel>)> {
+        let Self {
+            sections,
+            voxels,
+            mut points,
+            openings,
+            lids,
+            center,
+            mut mass,
+        } = self;
+        let plank = E.powi(3) * physics::PLANK_DENSITY;
+        // A seated load with its centre above the middle thwart.
+        let passenger = boat_boarding::passenger();
+        let load = passenger.kg as f32;
+        let seat = passenger.center.as_vec3();
+        mass += load;
+        let mut com = (center + seat * load) / mass;
+        let exact = (physics::enabled() || trial).then(|| {
+            voxels
+                .iter()
+                .map(|v| {
+                    let density = if v.material == Material::Wood {
+                        f64::from(physics::PLANK_DENSITY)
+                    } else {
+                        frontier_world::mechanics::density(v.material)
+                    };
+                    let p = DVec3::new(v.cell.x as f64, v.cell.y as f64, v.cell.z as f64);
+                    physics::Mass::block(density, p * f64::from(E), DVec3::splat(f64::from(E)))
+                })
+                .fold(passenger, physics::Mass::join)
+        });
+        if let Some(m) = exact {
+            mass = m.kg as f32;
+            com = m.center.as_vec3();
+        }
+        let moment = |r: Vec3| Vec3::splat(r.length_squared() + E * E / 6.) - r * r;
+        let mut inertia = load * (moment(seat - com) + Vec3::new(0.08, 0.045, 0.06));
+        let (hold, interior) = if trial {
+            let solids = voxels
+                .iter()
+                .map(|v| IVec3::new(v.cell.x as i32, v.cell.y as i32, v.cell.z as i32));
+            let mut holds =
+                physics::Hold::discover(solids, lids, openings, f64::from(E), f64::from(RHO))?;
+            if holds.len() != 1 {
+                return None;
+            }
+            let hold = holds.pop()?;
+            let grid = Interior::build(hold.native_cells().iter().copied())?;
+            // Preserve the native scan order for reproducible torque sums.
+            points.extend(
+                hold.native_cells()
+                    .iter()
+                    .map(|p| (p.as_vec3() * E, false, false)),
+            );
+            points.sort_unstable_by_key(|(p, _, _)| {
+                let cell = (*p / E).as_ivec3();
+                (cell.z, cell.y, cell.x)
+            });
+            (Some(hold), grid)
+        } else {
+            (None, Interior::default())
+        };
+        let air_volume = (points.len() - voxels.len()) as f32 * E.powi(3);
+        let samples = points
+            .into_iter()
+            .map(|(v, solid, rim)| {
+                let arm = v - com;
+                if solid {
+                    inertia += moment(arm) * plank;
+                }
+                Sample { arm, solid, rim }
+            })
+            .collect();
+        let tensor = exact.map_or_else(
+            || glam::DMat3::from_diagonal(inertia.as_dvec3()),
+            |m| m.inertia,
+        );
+        inertia = Vec3::new(
+            tensor.x_axis.x as f32,
+            tensor.y_axis.y as f32,
+            tensor.z_axis.z as f32,
+        );
+        Some((
+            Hull {
+                hold,
+                dry: exact.unwrap_or(physics::Mass {
+                    kg: f64::from(mass),
+                    center: com.as_dvec3(),
+                    inertia: tensor,
+                }),
+                sections,
+                interior,
+                air_volume,
+                samples,
+                mass,
+                com,
+                inertia,
+                rigid: physics::Rotation::new(tensor),
+            },
+            voxels,
+        ))
+    }
 }
 
 fn oar(side: i32) -> Vec<PlantVoxel> {
@@ -269,6 +311,7 @@ fn level(field: &Field, p: DVec3) -> f32 {
 }
 
 pub(crate) struct Boat {
+    shell: Option<Arc<boat_shell::Shell>>,
     hull: Hull,
     ashore_spin: Option<DVec3>,
     pub layout: Layout,
@@ -311,12 +354,23 @@ impl Boat {
         (boat, pieces)
     }
     pub(crate) fn configured(broadside: bool, trial: bool) -> (Self, Vec<DetachedVoxelBody>) {
-        let (hull, wood) = hull(Layout::default(), trial);
+        Self::configured_shell(broadside, trial, None)
+    }
+    fn configured_shell(
+        broadside: bool,
+        trial: bool,
+        shell: Option<Arc<boat_shell::Shell>>,
+    ) -> (Self, Vec<DetachedVoxelBody>) {
+        let (hull, wood) = shell.as_ref().map_or_else(
+            || hull(Layout::default(), trial),
+            |s| s.build(Layout::default()).expect("validated launch layout"),
+        );
         // Oppose the principal swell, or turn the identical boat a quarter turn.
         let rot = Quat::from_rotation_y(24f32.atan2(-84.) + if broadside { TAU / 4. } else { 0. });
         (
             Self {
                 hull,
+                shell,
                 ashore_spin: None,
                 layout: Layout::default(),
                 bail: false,
@@ -371,7 +425,7 @@ impl Boat {
 
     pub fn reset(&mut self, models: &mut crate::mining::Mining) {
         let side = (self.start_rot * Vec3::Z).x.abs() > 0.5;
-        let (mut boat, pieces) = Self::configured(side, self.trial());
+        let (mut boat, pieces) = Self::configured_shell(side, self.trial(), self.shell.clone());
         boat.oars = self.oars.is_some().then(oar_hinge::pair);
         boat.set_launch(self.start, self.start_rot);
         *self = boat;
@@ -385,7 +439,13 @@ impl Boat {
         if !self.trial() || !self.aboard() || self.layout == layout {
             return;
         }
-        let (mut next, wood) = hull(layout, true);
+        if !(-1..=1).contains(&layout.cargo) {
+            return;
+        }
+        let (mut next, wood) = self.shell.as_ref().map_or_else(
+            || hull(layout, true),
+            |s| s.build(layout).expect("validated refit layout"),
+        );
         let stored = self.hull.hold.as_ref().unwrap().fluid.water();
         // A patch or ballast may displace carried water. The trial samples
         // an open reservoir in both ocean and channel scenes. Credit that
@@ -623,7 +683,22 @@ impl Boat {
                 * displaced;
             // Put the drag reaction on the leading wetted end. The
             // hydrostatic force itself must not drive a stationary wake.
-            let lead = Vec3::new(flow.x * 0.48, 0., flow.z * 1.12);
+            let (lead_x, lead_z, span_x, span_z, length, offset) =
+                self.shell
+                    .as_ref()
+                    .map_or((0.48, 1.12, 0.43, 1.15, 2.6, Vec3::ZERO), |s| {
+                        let r = s.half_extent;
+                        let origin = (s.mid - self.hull.com).with_y(0.);
+                        (
+                            r.x * 0.85,
+                            r.z * 0.85,
+                            r.x * 0.8,
+                            r.z * 0.9,
+                            2. * r.z,
+                            origin,
+                        )
+                    });
+            let lead = Vec3::new(flow.x * lead_x, 0., flow.z * lead_z);
             let lead = lead / flow.length().max(0.1);
             self.wake[0].0 = self.center + (self.rot * (cb + lead)).as_dvec3();
             self.wake[0].1 -= self.rot * drag * DT;
@@ -631,11 +706,12 @@ impl Boat {
             // Split the flow around the hull and let it converge astern.
             // Paired transverse impulses have zero net momentum.
             let speed = flow.z.abs().min(3.);
-            let flux = displaced / 2.6 * speed;
+            let flux = displaced / length * speed;
             for (j, side) in [-1., 1.].into_iter().enumerate() {
                 let impulse = self.rot * Vec3::X * (side * 0.5 * flux * speed * DT);
                 for (k, end) in [1., -1.].into_iter().enumerate() {
-                    let arm = Vec3::new(side * 0.43, cb.y, end * flow.z.signum() * 1.15);
+                    let arm =
+                        offset + Vec3::new(side * span_x, cb.y, end * flow.z.signum() * span_z);
                     let wake = &mut self.wake[3 + 2 * j + k];
                     wake.0 = self.center + (self.rot * arm).as_dvec3();
                     wake.1 += impulse * end;
@@ -743,7 +819,11 @@ impl Boat {
     // position bias recovers accumulated error without snapping to anchor.
     fn mooring_step(&mut self) {
         use physics::contact::{constrain, Site};
-        let arm = Vec3::new(0., 7. * E, 25. * E) - self.hull.com;
+        let arm = self
+            .shell
+            .as_ref()
+            .map_or(Vec3::new(0., 7. * E, 25. * E), |s| s.bow)
+            - self.hull.com;
         let r = glam::DMat3::from_quat(self.rot.as_dquat());
         let world_arm = r * arm.as_dvec3();
         let delta = self.start - (self.center + world_arm);

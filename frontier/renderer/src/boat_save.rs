@@ -7,6 +7,9 @@ use std::{io::Read, path::Path};
 // 06 prefixes the ordinary 03/05 body with both dynamic sweeps. One
 // checksum covers the entire payload. Refuse to discard live motion when
 // crossing back into a launcher without hinge support.
+// 07 embeds the bounded source ahead of a normal trial record. A
+// checkpoint never follows a filesystem path or trusts cached topology.
+const SHELL: &[u8; 8] = b"FVHULL07";
 const HINGES: &[u8; 8] = b"FVHULL06";
 const SESSION: &[u8; 8] = b"FVHULL04";
 const MAX_SESSION: usize = 1 << 20;
@@ -27,6 +30,11 @@ impl Boat {
         }
         let hold = self.hull.hold.as_ref().ok_or("No trial hold")?;
         let mut out = Vec::new();
+        if let Some(shell) = &self.shell {
+            out.extend(SHELL);
+            out.extend((shell.source.len() as u32).to_le_bytes());
+            out.extend(shell.source.as_bytes());
+        }
         if let Some(oars) = &self.oars {
             out.extend(HINGES);
             for oar in oars {
@@ -92,6 +100,19 @@ impl Boat {
         if fingerprint(payload).to_le_bytes() != check {
             return Err("Trial checksum mismatch".into());
         }
+        let (payload, shell) = if let Some(mut body) = payload.strip_prefix(SHELL) {
+            let mut length = [0; 4];
+            body.read_exact(&mut length)?;
+            let (source, data) = body
+                .split_at_checked(u32::from_le_bytes(length) as usize)
+                .ok_or("Missing embedded hull source")?;
+            (
+                data,
+                Some(boat_shell::Shell::parse(std::str::from_utf8(source)?)?),
+            )
+        } else {
+            (payload, None)
+        };
         let (payload, oars) = if let Some(mut data) = payload.strip_prefix(HINGES) {
             if !allow_hinges {
                 return Err(
@@ -133,7 +154,7 @@ impl Boat {
         if flags[0] > 2 || flags[1] > 1 || flags[2] > 1 || flags[3] > 1 {
             return Err("Invalid boat layout".into());
         }
-        let (mut boat, pieces) = Self::configured(flags[2] != 0, true);
+        let (mut boat, pieces) = Self::configured_shell(flags[2] != 0, true, shell);
         boat.oars = oars;
         boat.moored = flags[3] != 0;
         boat.refit_overflow = overflow;
@@ -251,6 +272,7 @@ impl Boat {
         let (boat, models, mut surface, ocean) = if bytes.starts_with(MAGIC)
             || bytes.starts_with(WITH_OVERFLOW)
             || bytes.starts_with(HINGES)
+            || bytes.starts_with(SHELL)
         {
             let (boat, models, ocean) = Self::decode(bytes)?;
             (boat, models, crate::voxel_waves::Surface::default(), ocean)

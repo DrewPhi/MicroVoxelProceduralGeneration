@@ -813,6 +813,21 @@ impl Spillway {
         })
     }
 
+    // Face velocities are signed in increasing X/Z, even on the
+    // negative face of the queried column. Closed faces carry no flux.
+    pub(super) fn foot_flow(&self, foot: Cell) -> Option<(i64, [f64; 2])> {
+        let head=self.surface_at(foot)?;
+        let i=self.index(foot)?;
+        let velocity=std::array::from_fn(|axis| {
+            let pos=self.neighbor(i,2*axis);
+            let neg=self.neighbor(i,2*axis+1);
+            let hi=if pos==OUTSIDE {0.} else {self.faces[i][axis].speed};
+            let lo=if neg==OUTSIDE {0.} else {self.faces[neg][axis].speed};
+            0.5*(f64::from(lo)+f64::from(hi))
+        });
+        Some((head,velocity))
+    }
+
     pub fn surface_at(&self, foot: Cell) -> Option<i64> {
         let i = self.index(foot)?;
         let bed = i64::from(self.cols[i].bottom);
@@ -1042,6 +1057,28 @@ impl Spillway {
 mod tests {
     use super::*;
     use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+
+    #[test]
+    fn foot_flow_uses_both_signed_faces_and_stops_at_a_wall() {
+        let terrain=FbmTerrain::new(19,FbmParams{
+            recipe:FbmRecipe::Eroded,..Default::default()
+        }).unwrap().with_native_detail().with_physical_waterfalls();
+        let reach=terrain.waterfall_reaches([1820.,3620.],[1880.,3690.])[0];
+        let mut s=Spillway::new(&World::from_fbm_terrain(terrain),reach).unwrap();
+        let i=s.size[0]+1;
+        s.cols[i]=Column{bottom:4,room:10,..Default::default()};
+        s.neighbors[i]=15;
+        s.depth[i]=6;
+        s.faces[i][0].speed=2.;
+        s.faces[i-1][0].speed=4.;
+        s.faces[i][1].speed=-4.;
+        s.faces[i-s.size[0]][1].speed=-2.;
+        assert_eq!(s.foot_flow(s.cell(i,6)),Some((10,[3.,-3.])));
+        s.neighbors[i]=1;
+        assert_eq!(s.foot_flow(s.cell(i,6)),Some((10,[1.,0.])));
+        assert_eq!(s.foot_flow(s.cell(i,3)),None);
+        assert_eq!(s.foot_flow(s.cell(i,11)),None);
+    }
 
     #[test]
     fn rubble_displaces_film_into_available_faces_before_pressure_storage() {

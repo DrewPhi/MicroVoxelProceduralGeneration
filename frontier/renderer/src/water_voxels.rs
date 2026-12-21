@@ -148,6 +148,13 @@ impl WaterVoxels {
         self.sources.iter().filter_map(|s| s.spillway.as_ref()).any(|s| s.contains(cell))
     }
 
+    pub(super) fn foot_flow(&self, point: DVec3, feet: f64) -> Option<(f64,[f64;2])> {
+        let foot=Cell::from_meters([point.x,feet+0.5*voxel_size(),point.z]);
+        self.sources.iter().filter_map(|source|source.spillway.as_ref()?.foot_flow(foot))
+            .max_by_key(|(head,_)|*head)
+            .map(|(head,flow)|(head as f64*voxel_size(),flow))
+    }
+
     pub(super) fn surface_at(&self, point: DVec3, feet: f64) -> Option<f64> {
         let foot = Cell::from_meters([point.x, feet + 0.5 * voxel_size(), point.z]);
         self.sources.iter().filter_map(|s| s.spillway.as_ref())

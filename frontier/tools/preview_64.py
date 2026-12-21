@@ -20,11 +20,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recordings", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--hulls", action="store_true", help="Use the two 6.4 playable vessel demonstrations")
     args = parser.parse_args()
+    clips = [
+        ("hull-boarding", 0, 2, "Hinged oars"),
+        ("hull-boarding", 2, 2, "Swim alongside"),
+        ("hull-boarding", 4, 5, "Reboard and row"),
+        ("hull-punt", 0, 2, "Custom punt   /   add ballast"),
+        ("hull-punt", 2, 4, "Breach   /   shift ballast"),
+        ("hull-punt", 6, 5, "Patch and bail"),
+    ] if args.hulls else CLIPS
     cmd = ["ffmpeg", "-v", "error", "-n", "-filter_complex_threads", "2"]
     filters = []
     builds = set()
-    for i, (scene, start, duration, label) in enumerate(CLIPS):
+    for i, (scene, start, duration, label) in enumerate(clips):
         directory = args.recordings / ("64-" + scene)
         video = directory / "play.mp4"
         meta = json.loads((directory / "manifest.json").read_text())
@@ -38,15 +47,15 @@ def main():
                        f"x=36:y=36:fontsize=22:fontcolor=white:box=1:boxborderw=12:"
                        f"boxcolor=black@0.62[v{i}]")
     require(len(builds) == 1, "mixed candidate builds")
-    inputs = "".join(f"[v{i}]" for i in range(len(CLIPS)))
-    filters.append(f"{inputs}concat=n={len(CLIPS)}:v=1:a=0[out]")
+    inputs = "".join(f"[v{i}]" for i in range(len(clips)))
+    filters.append(f"{inputs}concat=n={len(clips)}:v=1:a=0[out]")
     subprocess.run([*cmd, "-filter_complex", ";".join(filters), "-map", "[out]", "-an",
                     "-c:v", "libx264", "-threads", "4", "-pix_fmt", "yuv420p",
                     "-crf", "25", "-movflags", "+faststart", str(args.output)], check=True)
     probe = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
                                     "-show_entries", "stream=nb_frames", "-of", "csv=p=0",
                                     str(args.output)])
-    require(int(probe) == 30 * sum(c[2] for c in CLIPS), "incomplete preview")
+    require(int(probe) == 30 * sum(c[2] for c in clips), "incomplete preview")
 
 
 if __name__ == "__main__":

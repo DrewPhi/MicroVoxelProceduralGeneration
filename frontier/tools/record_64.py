@@ -14,7 +14,7 @@ from physics_routes_64 import command, BOATS, THROWS
 def record(binary, folder, scene, candidate):
     hull = scene.startswith("hull-")
     aircraft = scene.startswith("da62-")
-    trial = "calm" if scene == "hull-boarding" else scene.removeprefix("hull-")
+    trial = "calm" if scene in ("hull-boarding", "hull-punt") else scene.removeprefix("hull-")
     folder.mkdir(exist_ok=False)
     require(shutil.disk_usage(folder).free > 3 * 1024**3, "Insufficient disk for temporary PNGs")
     cmd, count, fps = command("calm" if hull else "flight" if aircraft else trial, folder, 720)
@@ -30,6 +30,8 @@ def record(binary, folder, scene, candidate):
                PHYSICS_BENCH_BIN=str(binary), OCEAN_BIN=str(binary))
     if scene == "hull-boarding":
         env.update(FRONTIER_BOARDING="1", FRONTIER_OAR_HINGES="1")
+    if scene == "hull-punt":
+        env.update(FRONTIER_HULL_FILE="examples/punt.hull", FRONTIER_OAR_HINGES="1")
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         frames = Path(tmp)
         env["FRONTIER_RECORD_FRAMES"] = tmp
@@ -70,7 +72,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("output", "baseline", "candidate"):
         parser.add_argument(key, type=Path)
-    parser.add_argument("--scenes", nargs="+", choices=BOATS+THROWS+("pick", "da62-pilot", "da62-chase", "hull-boarding")+tuple(
+    parser.add_argument("--scenes", nargs="+", choices=BOATS+THROWS+("pick", "da62-pilot", "da62-chase", "hull-boarding", "hull-punt")+tuple(
         "hull-"+s for s in BOATS+("river", "beach")), default=[
         "pick", "beam", "flat", "hull-calm", "hull-river", "hull-beach"])
     args = parser.parse_args()

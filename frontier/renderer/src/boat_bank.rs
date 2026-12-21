@@ -50,7 +50,8 @@ impl Boat {
             center: self.center,
             orientation: self.rot,
         };
-        let segments = rigid_rotation::arc_segments(before.orientation, after.orientation, 2.1);
+        let radius = self.shell.as_ref().map_or(2.1, |s| s.radius);
+        let segments = rigid_rotation::arc_segments(before.orientation, after.orientation, radius);
         let shift = self.hull.dry.center.as_vec3() - self.hull.com;
         let probes = self
             .hull

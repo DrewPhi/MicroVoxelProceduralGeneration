@@ -3165,16 +3165,10 @@ impl Viewer {
                 if (self.visual_settings.walking || swimming_beside_boat) && self.world.fbm_terrain().is_some() {
                     let before = self.walking.physical_eye()
                         .map_or(self.camera.position, DVec3::from_array);
-                    let stage = self.play_water.as_ref().and_then(|_| {
-                        play_water::surface(&self.world, before, before.y - walking::EYE_HEIGHT)
-                    });
+                    let sample = medium::character(&self.world, self.play_water.as_ref(), before);
                     let dive = piloting && (self.keys.contains(&KeyCode::ControlLeft)
                         || self.keys.contains(&KeyCode::ControlRight));
-                    let wet_stage=self.play_water.as_ref().and_then(|water| {
-                        water.voxels.surface_at(before, before.y - walking::EYE_HEIGHT)
-                            .or_else(|| water.motion.stage(before, stage))
-                    });
-                    self.walking.water_input(wet_stage, dive, play_water::surface_flow(&self.world, before, stage).velocity_mps);
+                    self.walking.water_input(sample.surface, dive, sample.current);
                     let horizontal =
                         Vec3::new(movement.x, 0., movement.z).normalize_or_zero() * speed.min(6.);
                     if let Some(m) = &mut self.mining {
@@ -3229,7 +3223,7 @@ impl Viewer {
                     if let Some(water) = &mut self.play_water {
                         let after = self.walking.physical_eye()
                             .map_or(self.camera.position, DVec3::from_array);
-                        water.player(&self.world, before, after, self.walking.wet_fraction(), stage, dt);
+                        water.player(&self.world, before, after, self.walking.wet_fraction(), sample.wake_stage, dt);
                     }
                 } else {
                     self.camera.position +=
@@ -3298,14 +3292,8 @@ impl Viewer {
                 ];
                 let before = self.walking.physical_eye()
                     .map_or(self.camera.position, DVec3::from_array);
-                let stage = self.play_water.as_ref().and_then(|_| {
-                    play_water::surface(&self.world, before, before.y - walking::EYE_HEIGHT)
-                });
-                let wet_stage=self.play_water.as_ref().and_then(|water| {
-                    water.voxels.surface_at(before, before.y - walking::EYE_HEIGHT)
-                        .or_else(|| water.motion.stage(before, stage))
-                });
-                self.walking.water_input(wet_stage, false, play_water::surface_flow(&self.world, before, stage).velocity_mps);
+                let sample = medium::character(&self.world, self.play_water.as_ref(), before);
+                self.walking.water_input(sample.surface, false, sample.current);
                 if let Some(m) = &mut self.mining {
                     m.prepare_foot_contact(before, velocity, dt, self.walking.crouch_offset());
                 }
@@ -3322,7 +3310,7 @@ impl Viewer {
                 if let Some(water) = &mut self.play_water {
                     let after = self.walking.physical_eye()
                         .map_or(self.camera.position, DVec3::from_array);
-                    water.player(&self.world, before, after, self.walking.wet_fraction(), stage, dt);
+                    water.player(&self.world, before, after, self.walking.wet_fraction(), sample.wake_stage, dt);
                 }
             } else {
                 self.camera.position = DVec3::from_array(pose.position);
@@ -5718,7 +5706,7 @@ pub fn run() -> Result<()> {
             || !ocean::coastal() || (!river && viewer.camera.position.distance(DVec3::new(0.,0.,-5500.))>15.) {
             return Err("Use tools/rowboat_63.sh or tools/hull_64.sh without player saves".into());
         }
-        let (mut boat, pieces) = rowboat::Boat::new(mode=="beam");
+        let (mut boat, pieces) = rowboat::Boat::from_launch(mode=="beam")?;
         if river {
             boat.launch_river(&viewer.world)?;
         } else if boat.trial() && woodland_volume::render_option("FRONTIER_HULL_BEACH", false) {

@@ -72,6 +72,53 @@ impl Water<'_> {
     }
 }
 
+/// Contact and wake input share a single instantaneous sample. Keep
+/// the undisplaced stage for the wake solver to avoid double counting.
+#[derive(Default)]
+pub(crate) struct FootWater {
+    pub surface: Option<f64>,
+    pub wake_stage: Option<f64>,
+    pub current: [f64; 2],
+}
+
+pub(crate) fn character(
+    world: &World,
+    water: Option<&crate::play_water::Interactions>,
+    eye: DVec3,
+) -> FootWater {
+    let Some(water) = water else {
+        return FootWater::default();
+    };
+    let feet = eye.y - crate::walking::EYE_HEIGHT;
+    let base = crate::play_water::surface(world, eye, feet);
+    if crate::physics::enabled() {
+        if let Some((head, current)) = water.voxels.foot_flow(eye, feet) {
+            return FootWater {
+                surface: Some(head),
+                wake_stage: Some(head),
+                current,
+            };
+        }
+        let surface = water.motion.stage(eye, base);
+        // An advancing crest can wet a previously dry beach cell.
+        // Its undisplaced reference plane is sea level.
+        let wake_stage = surface.map(|_| base.unwrap_or(0.));
+        return FootWater {
+            surface,
+            wake_stage,
+            current: crate::play_water::surface_flow(world, eye, wake_stage).velocity_mps,
+        };
+    }
+    FootWater {
+        surface: water
+            .voxels
+            .surface_at(eye, feet)
+            .or_else(|| water.motion.stage(eye, base)),
+        wake_stage: base,
+        current: crate::play_water::surface_flow(world, eye, base).velocity_mps,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
