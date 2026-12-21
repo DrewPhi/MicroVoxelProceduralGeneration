@@ -43,8 +43,8 @@ Paths under renderer are relative to `renderer/src/`. The core crate `physics/` 
 ## Save boundaries and rollback
 
 * `tools/play_64.sh` uses `output/play64/river-19.bin`. The ocean and beach share `output/play64/hull.bin`. The channel has its own `output/play64/channel.bin`.
-* To try a legacy world, copy a matching seed 19 save into an empty trial directory. Preserve the source. World readers recognize the earlier rigid prefixes and optional tool state. A newly written timed body uses FVFALL06. The optional native tool block uses FVPICK01. The trial boat uses FVHULL03. Older executables may reject these records.
-* Saving a mining world drains outstanding support, split and local flow work. Saving the standalone boat does not serialize the rest of a world. Its F9 restore rebuilds the ocean and models, clears local wakes and retains the current interactive weather session. Exact replay claims refer to the specified scripted forcing.
+* To try a legacy world, copy a matching seed 19 save into an empty trial directory. Preserve the source. World readers recognize the earlier rigid prefixes and optional tool state. A newly written timed body uses FVFALL06. The optional native tool block uses FVPICK01. The trial boat writes FVHULL04 and also reads FVHULL03. Older executables may reject these records.
+* Saving a mining world drains outstanding support, split and local flow work. Saving the standalone boat does not serialize the rest of a world. Its F9 restore rebuilds the ocean and models, restores both available wake regions after checking the water bed (older FVHULL03 files start with clear wakes) and retains the current interactive weather session. Exact replay claims refer to the specified scripted forcing.
 * Stop at a checkpoint and keep the candidate save. Return to the original working tree or a build of the pinned 6.3 revision and use the untouched 6.3 save directory. Turning the candidate flag off alone does not restore the historical executable or reverse a save migration.
 
 ## Replay lanes

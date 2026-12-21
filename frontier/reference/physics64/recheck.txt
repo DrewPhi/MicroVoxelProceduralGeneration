@@ -1,0 +1,47 @@
+suite at e8dd3b5
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 791 passed; 0 failed; 95 ignored; 0 measured; 0 filtered out; finished in 22.59s
+test result: ok. 44 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.82s
+test result: ok. 269 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 14.11s
+test result: ok. 791 passed; 0 failed; 95 ignored; 0 measured; 0 filtered out; finished in 22.32s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test falling_body::hydrodynamics::boundary::tests::pressure_slab_preserves_each_projected_area ... slab pressure 409600000 cells, 3072 native face samples, build 497.263µs
+test falling_body::hydrodynamics::oracle::pressure_cost_by_body_size ... pressure cost cells=64 faces=96 steps=10 first_ms=0.2090 p50_ms=0.0554 p95_ms=0.0719 peak_impulse=40.1297
+pressure cost cells=512 faces=384 steps=10 first_ms=0.2851 p50_ms=0.1874 p95_ms=0.1946 peak_impulse=87.1426
+pressure cost cells=4096 faces=1536 steps=11 first_ms=1.3731 p50_ms=0.7410 p95_ms=0.7529 peak_impulse=143.9394
+pressure cost cells=4913 faces=1734 steps=11 first_ms=2.2127 p50_ms=0.8399 p95_ms=0.8586 peak_impulse=145.7266
+9000 swings into untouched stone at [1875.03125, 1162.09375, -249.96875]: 207526 voxels, 11102 frames changed cells, 12974 loose pieces (185 peak awake), 14 structural bodies; frame median/p95/p99/max ms [0.280933, 1.316844, 1.759273, 20.849949], excavating frames [1.271107, 2.317696, 2.737803, 20.849949], worker support/preparation total ms [39262.830114, 3.1809680000000147]
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 860 filtered out; finished in 283.41s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 885 filtered out; finished in 1.13s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 277 filtered out; finished in 1.60s
+retest at e8dd3b5
+24197 water comparisons (rays and any direct height samples), maximum ray error 0.022 mm
+optical flags 64, cases [490, 53, 731, 240], rays 1514, mismatches 0, max 0.000666 m
+optical flags 192, cases [490, 53, 731, 240], rays 1514, mismatches 0, max 0.000666 m
+24197 water comparisons (rays and any direct height samples), maximum ray error 0.020 mm
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 881 filtered out; finished in 5.83s
+mixed at e8dd3b5
+phase 0 tick 9000 elapsed 153.626161123s p50/p95/max [17.006849000000003, 18.49749, 317.087791] ms, 1 bodies, ledger [6465770, 99, 1015101, 0, 5797237, 5797237, 241978, 107633], Rowboat: 300.00s, 3.34m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+single history mean ms hull, wake, rigid, waterfall [0.9948830271111132, 0.6097113255555565, 0.0010299233333333358, 15.463276189888933]
+film, parcels, publication ms [12.206431052666698, 2.269834402444427, 0.9263717642222186]
+phase 1 tick 18000 elapsed 305.111773832s p50/p95/max [16.721384999999998, 17.571327, 28.406213] ms, 1 bodies, ledger [12786572, 86, 1014909, 0, 12224801, 12224801, 241978, 214198], Rowboat: 600.00s, 3.53m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+single history mean ms hull, wake, rigid, waterfall [0.7457148399999989, 0.610116514333331, 0.0008233942222222217, 15.474678747555632]
+film, parcels, publication ms [12.254998589888768, 2.296265969999983, 0.9228049657777764]
+phase 2 tick 27000 elapsed 441.094943515s p50/p95/max [14.872938000000001, 16.176847000000002, 311.070871] ms, 2 bodies, ledger [18770249, 44, 915866, 0, 18415750, 18415750, 241978, 322113], Rowboat: 900.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+single history mean ms hull, wake, rigid, waterfall [0.9851293327777768, 0.5955863659999997, 0.0008336438888888884, 13.526622510111073]
+film, parcels, publication ms [10.629096322111119, 2.017605952999984, 0.7855607865555566]
+Mid-breach checkpoint 3185495+348491 bytes, encode 16.729586ms, restore 469.938607ms
+phase 3 tick 36000 elapsed 726.841387899s p50/p95/max [31.468404999999997, 33.917121, 542.235215] ms, 2 bodies, ledger [24777453, 48, 915039, 0, 24532092, 24532092, 241978, 430359], Rowboat: 1200.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+single history mean ms hull, wake, rigid, waterfall [0.9930358673333307, 0.6459017142222228, 0.0014000455555555544, 14.264324097666655]
+film, parcels, publication ms [11.268271115444525, 2.1219673718888776, 0.8734219488888902]
+phase 4 tick 45000 elapsed 1013.809621432s p50/p95/max [31.583936, 34.10178, 56.870439000000005] ms, 2 bodies, ledger [30787761, 41, 915880, 0, 30649467, 30649467, 241978, 538295], Rowboat: 1500.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+single history mean ms hull, wake, rigid, waterfall [0.9966639224444444, 0.6479214684444455, 0.00138799422222222, 14.321731670777792]
+film, parcels, publication ms [11.306034021666711, 2.1382503349999746, 0.876643137444447]
+phase 5 tick 54000 elapsed 1334.75571689s p50/p95/max [35.241912, 37.071611, 589.951572] ms, 3 bodies, ledger [37096315, 93, 1012578, 0, 36967904, 36967904, 241978, 645225], Rowboat: 1800.00s, 3.37m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+single history mean ms hull, wake, rigid, waterfall [0.7428383052222244, 0.6466752637777782, 0.003937547, 16.428396712111137]
+film, parcels, publication ms [12.941095093444455, 2.419558519222218, 0.9528386053333292]
+Final gate 534 -> 401 -> 531, released set 2321 cells, wet fraction 1
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 885 filtered out; finished in 1335.16s
