@@ -1,0 +1,91 @@
+//! Storage and carried mass for a vented compartment. Build from the
+//! actual interior cell centres. Each horizontal layer has its own inertia
+//! and displaced volume. Assume hydrostatic equilibrium in the local up
+//! direction. This model does not resolve transient sloshing.
+use crate::{liquid::Compartment, Mass};
+use glam::DVec3;
+use std::collections::BTreeMap;
+
+pub struct Hold {
+    pub fluid: Compartment,
+    layers: Vec<(f64, Mass)>,
+    density: f64,
+    edge: f64,
+}
+
+impl Hold {
+    pub fn build(cells: impl Iterator<Item = DVec3>, edge: f64, density: f64) -> Option<Self> {
+        if !(edge > 0. && density > 0.) {
+            return None;
+        }
+        let mut levels = BTreeMap::new();
+        let mut count = 0;
+        for center in cells {
+            let point = Mass::block(density, center, DVec3::splat(edge));
+            levels
+                .entry((center.y / edge).round() as i64)
+                .and_modify(|m: &mut Mass| *m = m.join(point))
+                .or_insert(point);
+            count += 1;
+        }
+        let layers = levels
+            .into_values()
+            .map(|mass| (mass.center.y - edge * 0.5, mass))
+            .collect();
+        Some(Self {
+            fluid: Compartment::new(f64::from(count) * edge.powi(3), 0.)?,
+            layers,
+            density,
+            edge,
+        })
+    }
+
+    /// Return water mass, centre and inertia, plus height of the liquid
+    /// relative to the design origin. A partially filled layer occupies
+    /// the lower part of every cell, including its reduced intrinsic moment.
+    pub fn payload(&self) -> (Mass, f64) {
+        let mut payload = Mass::point(0., DVec3::ZERO);
+        let mut remaining = self.fluid.water() * self.density;
+        let mut height = self.layers[0].0;
+        for &(base, layer) in &self.layers {
+            if remaining <= 0. {
+                break;
+            }
+            let fraction = (remaining / layer.kg).min(1.);
+            height = base + self.edge * fraction;
+            let difference = (self.edge * self.edge / 12.) * (1. - fraction * fraction) * layer.kg;
+            let mut part = layer;
+            part.kg *= fraction;
+            part.center.y = base + 0.5 * self.edge * fraction;
+            part.inertia = (part.inertia
+                - glam::DMat3::from_diagonal(DVec3::new(difference, 0., difference)))
+                * fraction;
+            payload = payload.join(part);
+            remaining -= layer.kg;
+        }
+        (payload, height)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn half_layer_and_uneven_sides() {
+        let cells = [DVec3::ZERO, DVec3::X, DVec3::Y];
+        let mut hold = Hold::build(cells.into_iter(), 1., 1000.).unwrap();
+        hold.fluid.exchange(1.);
+        let (water, height) = hold.payload();
+        assert_eq!(height, 0.);
+        let explicit = Mass::block(1000., DVec3::new(0.5, -0.25, 0.), DVec3::new(2., 0.5, 1.));
+        assert_eq!(water.center, explicit.center);
+        assert!(water.inertia.abs_diff_eq(explicit.inertia, 1e-9));
+        hold.fluid.exchange(9.);
+        let (water, height) = hold.payload();
+        assert_eq!(height, 1.5);
+        assert_eq!(water.kg, 3000.);
+        assert!((water.center.x - 1. / 3.).abs() < 1e-8);
+        hold.fluid.exchange(-3.);
+        assert_eq!(hold.payload().0.kg, 0.);
+    }
+}

@@ -2,18 +2,7 @@
 //! object axes and moments are about the loaded node's center of mass.
 use glam::Vec3;
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Load {
-    pub force: Vec3,
-    pub moment: Vec3,
-}
-
-impl Load {
-    pub fn apply(&mut self, force: Vec3, arm: Vec3) {
-        self.force += force;
-        self.moment += arm.cross(force);
-    }
-}
+pub use frontier_physics::Load;
 
 /// Calibrated strength of a member in newtons and newton metres. A joint's
 /// members work in parallel. Lower stiffness from yielding transfers load.

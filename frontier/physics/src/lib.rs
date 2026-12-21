@@ -1,6 +1,14 @@
 //! Common SI conventions. Keep 6.3 gameplay calibrations explicit while comparing
 //! against the frozen binary. No render or terrain resource belongs to this module.
 use glam::{DMat3, DVec3, Vec3};
+pub mod contact;
+mod hold;
+pub mod liquid;
+mod mass;
+pub use hold::Hold;
+mod rotation;
+pub use mass::Mass;
+pub use rotation::{point_inertia, Rotation};
 pub const GRAVITY: f32 = 9.80665;
 pub const ROUNDED_GRAVITY: f32 = 9.81;
 pub const CHARACTER_GRAVITY: f64 = 20.;
@@ -52,7 +60,7 @@ pub fn cuboid(size: DVec3) -> DVec3 {
     (DVec3::splat(square.element_sum()) - square) / 12.
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Load {
     pub force: Vec3,
     pub moment: Vec3,
