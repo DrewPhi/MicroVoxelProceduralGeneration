@@ -29,10 +29,15 @@ case "${1:-check}" in
       --ignored --nocapture --test-threads=1 hundred_metre_slab_impacts
     cargo test --release --locked -p frontier-world --lib -- --ignored --nocapture generated_mountain_detaches
     ;;
+  smoke|mixed)
+    scenario=mixed_river_smoke
+    if [[ $1 == mixed ]]; then scenario=mixed_river_half_hour; fi
+    "${render[@]}" -- --ignored --nocapture --test-threads=1 "$scenario"
+    ;;
   gpu)
     "${render[@]}" -- --ignored --nocapture --test-threads=1 \
       displaced_voxels_match_both_gpu_interfaces ocean_gpu_matches_occupancy_and_six_km_phases \
       river_and_excavated_water_interfaces_match_native_dda walk_from_bank_under_the_falling_water
     ;;
-  *) echo "usage: $0 [check|scale|gpu]" >&2; exit 2 ;;
+  *) echo "usage: $0 [check|scale|smoke|mixed|gpu]" >&2; exit 2 ;;
 esac

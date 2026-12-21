@@ -114,6 +114,7 @@ impl Spillway {
         self.feed_credit = f64::from_bits(word(input)?);
         check((0.0..1.0).contains(&self.feed_credit))?;
         self.depth.fill(0);
+        self.available.fill(0);
         self.active.clear();
         let count = word(input)?;
         check(count <= self.cols.len() as u64)?;
@@ -127,6 +128,7 @@ impl Spillway {
             check(i < self.cols.len() && self.depth[i] == 0 && d > 0 && d <= self.cols[i].room)?;
             self.active.push(i);
             self.depth[i] = d;
+            self.available[i] = d;
         }
         check(self.depth.iter().map(|&d| u64::from(d)).sum::<u64>() == self.film)?;
         for f in &mut self.inlets {

@@ -100,6 +100,8 @@ pub(super) struct Spillway {
     neighbors: Vec<u8>,
     faces: Vec<[Face; 2]>,
     depth: Vec<u16>,
+    // Between steps this equals depth. During transport only the old
+    // inventory may be sent. Every debit also records a dirty column.
     available: Vec<u16>,
     delta: Vec<i16>,
     dirty: Vec<usize>,
@@ -316,6 +318,7 @@ impl Spillway {
                     continue;
                 }
                 self.depth[j] = fill as u16;
+                self.available[j] = fill as u16;
                 self.backwater += fill as u64;
                 self.active.push(j);
                 frontier.push_back((j, stage));
@@ -394,6 +397,7 @@ impl Spillway {
             self.active.push(i);
         }
         self.depth[i] += 1;
+        self.available[i] = self.depth[i];
         self.film += 1;
         true
     }
@@ -470,6 +474,7 @@ impl Spillway {
         }
         self.landings = std::mem::take(&mut old.landings);
         self.depth.fill(0);
+        self.available.fill(0);
         self.active.clear();
         self.film = 0;
         let mut displaced = Vec::new();
@@ -481,6 +486,7 @@ impl Spillway {
                 .saturating_sub(blocked.min(i32::from(u16::MAX)) as u16)
                 .min(self.cols[i].room);
             self.depth[i] = count;
+            self.available[i] = count;
             if count != 0 {
                 self.active.push(i);
             }
@@ -519,6 +525,7 @@ impl Spillway {
                     self.active.push(j);
                 }
                 self.depth[j] += 1;
+                self.available[j] = self.depth[j];
                 self.film += 1;
             }
         }
@@ -612,9 +619,14 @@ impl Spillway {
                 self.film += units;
             }
         }
-        for &i in &self.active {
-            self.available[i] = self.depth[i];
+        let incremental=crate::physics::enabled();
+        if !incremental {
+            for &i in &self.active {
+                self.available[i] = self.depth[i];
+            }
         }
+        #[cfg(test)]
+        debug_assert!(self.active.iter().all(|&i|self.depth[i]==self.available[i]));
         for n in 0..self.active.len() {
             let i = self.active[n];
             for dir in 0..4 {
@@ -730,8 +742,11 @@ impl Spillway {
                 }
             }
         }
-        self.active
-            .retain(|&i| self.depth[i] as i16 + self.delta[i] > 0);
+        // Removing dry columns must preserve the exact iteration order.
+        // Most steps change only a fraction of the active set.
+        if !incremental || self.dirty.iter().any(|&i| self.depth[i]>0 && self.depth[i] as i16+self.delta[i]<=0) {
+            self.active.retain(|&i| self.depth[i] as i16 + self.delta[i] > 0);
+        }
         for i in self.dirty.drain(..) {
             let old = self.depth[i];
             let new = (old as i16 + self.delta[i]) as u16;
@@ -739,7 +754,7 @@ impl Spillway {
                 self.active.push(i);
             }
             self.depth[i] = new;
-            self.available[i] = 0;
+            self.available[i] = new;
             self.delta[i] = 0;
             self.dirty_mark[i] = false;
         }

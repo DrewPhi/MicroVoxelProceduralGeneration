@@ -345,6 +345,11 @@ fn run(period: usize) {
                 "single history mean ms hull, wake, rigid, waterfall {:?}",
                 costs.map(|n| n / period as f64)
             );
+            eprintln!(
+                "film, parcels, publication ms {:?}",
+                main.water.voxels.cost.map(|n| n * 1000. / period as f64)
+            );
+            main.water.voxels.cost = [0.; 3];
             costs = [0.; 4];
             durations.clear();
         }

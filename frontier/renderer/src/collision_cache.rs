@@ -17,6 +17,68 @@ impl Page {
     };
 }
 
+impl Page {
+    #[inline]
+    fn sample(
+        &mut self,
+        cell: Cell,
+        origin: [i64; 3],
+        load: impl FnOnce() -> Material,
+    ) -> Material {
+        if self.origin != origin {
+            self.known = 0;
+            self.origin = origin;
+        }
+        let bit = ((cell.x & 3) + 4 * (cell.z & 3) + 16 * (cell.y & 3)) as usize;
+        if self.known & (1 << bit) == 0 {
+            self.values[bit] = load();
+            self.known |= 1 << bit;
+        }
+        self.values[bit]
+    }
+}
+
+// Long airborne trajectories repeatedly cross the same small collection
+// of bed cells. A second way avoids thrashing between spatially separated
+// streams. 8192 pages use less space than 32768 full 64-bit cell tags.
+#[derive(Default)]
+pub(crate) struct BedPages {
+    sets: Vec<[Page; 2]>,
+    evict: Vec<u8>,
+}
+impl BedPages {
+    pub fn clear(&mut self) {
+        for pair in &mut self.sets {
+            for page in pair {
+                page.known = 0;
+            }
+        }
+    }
+    #[inline]
+    pub fn sample(&mut self, world: &World, cell: Cell) -> Material {
+        const N: usize = 4096;
+        if self.sets.is_empty() {
+            self.sets.resize(N, [Page::EMPTY; 2]);
+            self.evict.resize(N, 0);
+        }
+        let origin = [cell.x >> 2, cell.y >> 2, cell.z >> 2];
+        let key = (origin[0] as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (origin[1] as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+            ^ (origin[2] as u64).wrapping_mul(0x1656_67b1_9e37_79f9);
+        let index = (key >> 52) as usize;
+        let ways = &mut self.sets[index];
+        let way = if ways[0].origin == origin {
+            0
+        } else if ways[1].origin == origin {
+            1
+        } else {
+            usize::from(self.evict[index])
+        };
+        self.evict[index] = 1 - way as u8;
+        ways[way].sample(cell, origin, || world.material(cell))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CollisionCache {
     pages: Vec<Page>,
@@ -38,17 +100,8 @@ impl CollisionCache {
             let c = [cell.x, cell.y, cell.z];
             let origin = c.map(|v| v >> 2);
             let index = (origin[0] & 15) + 16 * (origin[2] & 15) + 256 * (origin[1] & 7);
-            let page = &mut self.pages[index as usize];
-            if page.origin != origin {
-                page.known = 0;
-                page.origin = origin;
-            }
-            let bit = ((cell.x & 3) + 4 * (cell.z & 3) + 16 * (cell.y & 3)) as usize;
-            if page.known & (1 << bit) == 0 {
-                page.values[bit] = world.blocking_material(cell);
-                page.known |= 1 << bit;
-            }
-            let m = page.values[bit];
+            let m =
+                self.pages[index as usize].sample(cell, origin, || world.blocking_material(cell));
             m.is_blocking().then_some(m)
         }
     }
@@ -57,6 +110,24 @@ impl CollisionCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wet_and_dry_cells_never_alias_across_pages_or_edits() {
+        let mut cache = BedPages::default();
+        let mut w = World::new(19);
+        let point = |i: i64| Cell {
+            x: -1 - i * 7,
+            y: 1200 + i % 4,
+            z: -7 + i % 193,
+        };
+        w.set_batch((0..24000).step_by(13).map(|i| (point(i), Material::Water)));
+        for i in (0..24000).chain((0..24000).rev()) {
+            assert_eq!(cache.sample(&w, point(i)), w.material(point(i)));
+        }
+        w.set(point(0), Material::Stone);
+        cache.clear();
+        assert_eq!(cache.sample(&w, point(0)), Material::Stone);
+    }
+
     #[test]
     fn negative_coordinates_tag_conflicts_edits_and_new_worlds() {
         let mut cache = CollisionCache::default();

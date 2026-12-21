@@ -24,15 +24,18 @@ const MAX_CACHE_CELLS: usize = 32768;
 
 #[derive(Default)]
 struct BedCells {
+    pages:crate::collision_cache::BedPages,
     entries: Vec<Option<(Cell, Material)>>,
 }
 
 impl BedCells {
     fn clear(&mut self) {
         self.entries.fill(None);
+        self.pages.clear();
     }
 
     fn material(&mut self, world: &World, cell: Cell) -> Material {
+        if crate::physics::enabled() {return self.pages.sample(world,cell);}
         if self.entries.is_empty() {
             self.entries.resize(MAX_CACHE_CELLS, None);
         }
@@ -101,6 +104,8 @@ pub(crate) struct WaterVoxels {
     landing_anchor: Option<DVec3>,
     landing_misses: u8,
     unique: HashSet<Cell>,
+    #[cfg(test)]
+    pub(crate) cost: [f64; 3],
     supplied: u64,
     returned: u64,
 }
@@ -323,6 +328,8 @@ impl WaterVoxels {
         self.runs.clear();
         self.flow_words.clear();
         self.flow_maps = Default::default();
+        #[cfg(test)]
+        let publication=std::time::Instant::now();
         self.flow_generation = self.flow_generation.wrapping_add(1);
         let mut slot = 0;
         for s in self.sources.iter().filter_map(|source| source.spillway.as_ref()) {
@@ -339,6 +346,8 @@ impl WaterVoxels {
                 self.render_cells.push(cell);
             }
         }
+        #[cfg(test)]
+        {self.cost[2]+=publication.elapsed().as_secs_f64();}
         debug_assert_eq!(self.supplied, self.returned + self.airborne.len() as u64);
     }
 
@@ -414,12 +423,14 @@ impl WaterVoxels {
         let physical = world
             .fbm_terrain()
             .is_some_and(|terrain| terrain.physical_waterfalls());
-        self.unique.clear();
-        self.unique.extend(
-            self.airborne
-                .iter()
-                .map(|parcel| Cell::from_meters(parcel.position.to_array())),
-        );
+        // Every move, emission and retirement below commits occupancy
+        // with the parcel. Rebuild only on restore, where no index exists.
+        #[cfg(test)]
+        let start=std::time::Instant::now();
+        if !crate::physics::enabled() || self.unique.len()!=self.airborne.len() {
+            self.unique.clear();
+            self.unique.extend(self.airborne.iter().map(|p| Cell::from_meters(p.position.to_array())));
+        }
 
         let supply_scale = if physical {
             let demand: f64 = self.sources.iter().map(|source| source.rate).sum();
@@ -506,6 +517,8 @@ impl WaterVoxels {
             }
         }
 
+        #[cfg(test)]
+        let film=std::time::Instant::now();
         let acceleration = DVec3::NEG_Y * 9.80665;
         let mut i = 0;
         while i < self.airborne.len() {
@@ -642,6 +655,11 @@ impl WaterVoxels {
                 }
                 i += 1;
             }
+        }
+        #[cfg(test)]
+        {
+            self.cost[0]+=(film-start).as_secs_f64();
+            self.cost[1]+=film.elapsed().as_secs_f64();
         }
     }
 }
