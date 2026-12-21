@@ -51,6 +51,7 @@ impl Inertia {
         tensor *= 1. / count as f64;
         (Self { tensor, inverse: tensor.inverse() }, Immersion {
             pockets: None,
+            hydro: Default::default(),
             cache: vec![(Cell::default(), false); n],
             revision: None,
             samples,
@@ -143,6 +144,7 @@ impl Inertia {
             },
             Immersion {
                 pockets: None,
+                hydro: Default::default(),
                 cache: vec![(Cell { x: 0, y: 0, z: 0 }, false); samples.len()],
                 revision: None,
                 samples,
@@ -231,14 +233,19 @@ impl FallingBody {
         (axis.dot(self.angular.as_dvec3()) / axis.dot(n)) as f32
     }
 
+    #[cfg(test)]
     pub(super) fn predicted_motion(&mut self) -> (Quat, DVec3) {
+        self.predict_for(STEP)
+    }
+
+    pub(super) fn predict_for(&mut self, step: f32) -> (Quat, DVec3) {
         let gravity = -DVec3::Y * f64::from(destruction::GRAVITY);
-        let dt = f64::from(STEP);
+        let dt = f64::from(step);
         if self.anchors.is_empty() && self.angular == Vec3::ZERO {
-            self.velocity += gravity.as_vec3() * STEP;
+            self.velocity += gravity.as_vec3() * step;
             return (
                 self.rotation,
-                self.center + (self.velocity * STEP).as_dvec3(),
+                self.center + (self.velocity * step).as_dvec3(),
             );
         }
         if let Some(pivot) = self.anchors.first() {
@@ -249,7 +256,7 @@ impl FallingBody {
             let momentum = pinned * omega + arm.cross(gravity) * dt;
             let spin = pinned_spin(pinned, momentum, &self.anchors);
             let rotation =
-                (Quat::from_scaled_axis(spin.as_vec3() * STEP) * self.rotation).normalize();
+                (Quat::from_scaled_axis(spin.as_vec3() * step) * self.rotation).normalize();
             let arm = -(rotation * pivot.local).as_dvec3();
             self.angular = pinned_spin(
                 self.inertia.world(rotation) + parallel_axis(arm),
@@ -260,10 +267,10 @@ impl FallingBody {
             self.velocity = self.angular.cross(arm.as_vec3());
             (rotation, pivot.world + arm)
         } else {
-            self.velocity += gravity.as_vec3() * STEP;
+            self.velocity += gravity.as_vec3() * step;
             let (rotation, angular) = self.inertia.free_step(self.rotation, self.angular, dt);
             self.angular = angular;
-            (rotation, self.center + (self.velocity * STEP).as_dvec3())
+            (rotation, self.center + (self.velocity * step).as_dvec3())
         }
     }
 

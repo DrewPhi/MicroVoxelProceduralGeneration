@@ -610,6 +610,7 @@ impl Scene {
         self.falling.iter().map(|&(index, before, after, seconds, step)| {
             let body = &self.bodies[index];
             crate::play_water::WaterSweep {
+                reaction: glam::Vec3::ZERO,
                 before, after, seconds, step, mass: body.shape.mass,
                 radius: body.shape.size.length(), probes: &body.shape.probes,
             }

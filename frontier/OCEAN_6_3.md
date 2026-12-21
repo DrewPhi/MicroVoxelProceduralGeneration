@@ -139,3 +139,77 @@ from individual runs. Hardware power and clock variation can affect them.
 The first wake renderer took 19.81 ms in calm water and 27.29 ms in the
 storm at the median. Deep-water rays now use the local maximum crest and
 trough in the clearance calculation. Storm performance remains below 60 FPS.
+
+## Skipping stones and free-surface impact
+
+From `frontier/`, build and run the fixed throws with recording disabled.
+
+```sh
+cargo build --release --locked --bin frontier
+mkdir -p output/skip63
+for mode in flat round steep slow nospin; do
+    tools/skip_63.sh "$mode" --report "output/skip63/$mode.json" \
+        2> "output/skip63/$mode.log"
+    grep 'Skip trial' "output/skip63/$mode.log"
+done
+```
+
+Each presentation advances 1/90 second. The camera follows the body over
+seed 7 at the open ocean site. The 270 frames cover three simulated seconds.
+The benchmark waits for pending local water columns at tick boundaries to
+make the wake response independent of recorder speed. Interactive play
+continues polling asynchronously. Set `FRONTIER_RECORD_FRAMES` to a fresh
+directory to capture a throw. Play the resulting PNGs at 30 fps for a
+one-third-speed replay.
+
+All modes use ordinary detached stone bodies. At native size the flat
+21-cell specimen weighs 13.59 kg and the round 19-cell specimen weighs
+12.29 kg. Both launch from 40 cm above mean sea level with a 21° tilt.
+The shallow launch velocity is (26, −1.55, 0) m/s and the spin is
+210 rad/s around the local up axis. The steep control uses (18, −18, 0)
+and the slow control uses (4, −1.55, 0). The no-spin control changes only
+the initial angular velocity. A counted skip requires an upward pressure
+impulse followed by a rising tick without that impulse, a centre rise
+exceeding one voxel, and bounding-box clearance over the water at the
+centre exceeding one voxel. The entry list can include a final failed
+skip. Reported distance is horizontal travel along the throw through
+three seconds or until the centre passes a metre below sea level.
+
+### Model and limits
+
+Fast, unanchored detached bodies near water split a 90 Hz tick into up to
+32 steps based on translation and rotation. Each step tests exposed voxel
+faces in the top two cells of water, including local waves and edited
+water layers. A face moving into water receives normal pressure from
+its approach speed. Flow along a downward-facing face adds planing
+pressure weighted by projected area and body volume. The resultant
+changes linear and angular momentum. An energy bound limits the impulse
+on light objects. The opposite impulse drives the existing wake solver.
+
+This is an approximate pressure model with finite sampling, empirical
+coefficients and a two-cell surface layer. Fine features or very fast
+crossings can still be missed. The solver uses the existing 96-cell
+buoyancy sampling budget for larger objects. The pressure model applies
+to the detached-body solver. Aircraft, the dedicated rowing integrator
+and separate chip simulations retain their own force models.
+
+### Measured throws
+
+Ryzen 5 7640U and Radeon 760M, 1280 × 720, native Vulkan renderer, seed 7,
+clear weather, no recording or warmup. Each row is a single release run.
+Rigid timings cover the detached-body step while the throw is active.
+Frame timings include presentation, water and camera motion across all
+270 frames, including time after a stone has sunk.
+
+| Mode | Skips | Travel (m) | Rigid median / p95 (ms) | Frame median / p95 / p99 (ms) |
+|---|---:|---:|---:|---:|
+| flat | 2 | 49.28 | 0.174 / 0.436 | 15.87 / 18.62 / 28.58 |
+| nospin | 2 | 28.74 | 0.142 / 0.286 | 14.84 / 17.98 / 28.19 |
+| round | 0 | 9.12 | 0.272 / 0.520 | 14.48 / 18.24 / 28.37 |
+| slow | 0 | 2.00 | 0.236 / 0.403 | 14.96 / 20.59 / 28.16 |
+| steep | 0 | 1.99 | 0.477 / 0.557 | 14.65 / 20.30 / 29.84 |
+
+The flat throw entered at 0.144, 1.378 and 2.000 seconds. The first two
+contacts led to clear skips. The last contact did not clear the threshold.
+The run missed the 16.67 ms frame budget 60 times in 269 measured intervals.
+These results describe one wave sequence and one object at a time.

@@ -14,6 +14,7 @@ const EDGE_TILE: i64 = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) struct WaterSweep<'a> {
+    pub reaction: Vec3,
     pub before: Pose,
     pub after: Pose,
     pub seconds: f32,
@@ -345,6 +346,20 @@ impl Detector {
             if self.dry_sweep(world, s, eye, overrides, motion.as_deref()) {
                 continue;
             }
+            if s.reaction != Vec3::ZERO {
+                if let Some(surface) = motion.as_deref_mut() {
+                    if budget > 0 {
+                        let p = s.before.center.lerp(s.after.center, 0.5);
+                        let c = Cell::from_meters(p.to_array());
+                        let stage = world.column(c.x, c.z).terrain_column()
+                            .filter(|h| h.visible_top > h.ground_top)
+                            .map_or(p.y, |h| h.visible_top as f64 * voxel_size());
+                        surface.push(world, p, stage, s.reaction, f64::from(s.radius.clamp(0.13, 0.4)));
+                        budget -= 1;
+                    }
+                    continue;
+                }
+            }
             // Sweeps can travel horizontally without ever crossing a
             // waterline. Use wet probe velocities including angular motion.
             if let Some(surface) = motion.as_deref_mut().filter(|_| budget > 0) {
@@ -500,6 +515,7 @@ mod tests {
 
     fn point(a: DVec3, b: DVec3, seconds: f32) -> WaterSweep<'static> {
         WaterSweep {
+            reaction: glam::Vec3::ZERO,
             before: Pose {
                 center: a,
                 orientation: Quat::IDENTITY,
@@ -728,6 +744,7 @@ mod tests {
                             );
                         let q = Quat::from_rotation_z(tick as f32 * 0.008 + i as f32 * 0.13);
                         WaterSweep {
+                            reaction: glam::Vec3::ZERO,
                             before: Pose {
                                 center: a,
                                 orientation: q,

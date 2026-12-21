@@ -78,7 +78,7 @@ pub(crate) struct SettledBodies {
     buckets: HashMap<[i64; 2], Vec<usize>>,
     ids: Vec<u64>,
     awake: Vec<moving::Travel>,
-    water_motion: Vec<(usize, Pose, Pose, usize)>,
+    water_motion: Vec<(usize, Pose, Pose, usize, Vec3)>,
     collisions: Vec<moving::Event>,
     pub(crate) impacts: Vec<impact::CollisionWork>,
     epoch: u64,
@@ -176,9 +176,10 @@ impl SettledBodies {
     ) -> impl Iterator<Item = crate::play_water::WaterSweep<'a>> {
         self.water_motion
             .iter()
-            .filter_map(|&(i, before, after, step)| {
+            .filter_map(|&(i, before, after, step, reaction)| {
                 let b = bodies.get(i)?;
                 Some(crate::play_water::WaterSweep {
+                    reaction,
                     before,
                     after,
                     seconds: STEP,
@@ -325,7 +326,7 @@ impl SettledBodies {
                     let from = t.before.pose();
                     let to = after.pose();
                     if crate::play_water::near_eye(from.center, to.center, body.radius, eye) {
-                        self.water_motion.push((t.index, from, to, step));
+                        self.water_motion.push((t.index, from, to, step, body.immersion.hydro.reaction));
                     }
                 }
             }

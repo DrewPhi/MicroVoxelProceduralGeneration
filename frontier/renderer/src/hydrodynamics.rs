@@ -1,0 +1,302 @@
+//! Free-surface pressure on the exposed faces of moving native cells.
+//! All quantities are in SI units. The force opposes water entry along
+//! each face normal, so glancing hits can redirect tangential travel.
+use glam::{DVec3, Quat, Vec3};
+
+#[derive(Clone, Copy)]
+pub(super) struct Face {
+    pub arm: Vec3,
+    pub normal: Vec3,
+    pub area: f32,
+    pub aspect: f32,
+}
+
+#[derive(Default)]
+pub(super) struct Load {
+    pub force: Vec3,
+    pub torque: Vec3,
+}
+
+pub(super) fn pressure(
+    faces: &[Face],
+    center: DVec3,
+    rotation: Quat,
+    velocity: Vec3,
+    spin: Vec3,
+    mut depth: impl FnMut(DVec3) -> f32,
+) -> Load {
+    let mut load = Load::default();
+    let speed_sq = velocity.length_squared();
+    for f in faces {
+        let n = rotation * f.normal;
+        let arm = rotation * f.arm;
+        let approach = (velocity + spin.cross(arm)).dot(n);
+        if approach <= 0. {
+            continue;
+        }
+        let d = depth(center + arm.as_dvec3());
+        if !(0.0..0.125).contains(&d) {
+            continue;
+        }
+        let wet = (1. - d * 8.).min(1.);
+        // Normal flow produces form drag, even against upright edges.
+        // Only flow across a downward-facing surface adds planing pressure.
+        // These are approximate game-scale pressure coefficients.
+        let along = (speed_sq - velocity.dot(n).powi(2)).max(0.).sqrt();
+        let dynamic = 0.4 * approach + 1.15 * along * (-n.y).max(0.) * f.aspect;
+        let force = -n * (1000. * f.area * wet * approach * dynamic);
+        load.force += force;
+        load.torque += arm.cross(force);
+    }
+    load
+}
+
+use super::{Cell, FallingBody, World, STEP};
+use crate::voxel_waves::Surface;
+use frontier_world::voxel_size;
+use glam::IVec3;
+
+#[derive(Default)]
+pub(super) struct Impact {
+    faces: Option<Vec<Face>>,
+    pub(super) reaction: Vec3,
+}
+
+// Resolve the instantaneous waterline at the moving face, including
+// native waves. Edited pools can have multiple stacked water layers.
+pub(super) struct DepthCache([Option<(Cell, i8)>; 256]);
+
+impl DepthCache {
+    pub(super) fn new() -> Self {
+        Self([None; 256])
+    }
+    fn depth(&mut self, world: &World, surface: Option<&Surface>, p: DVec3) -> f32 {
+        let c = Cell::from_meters(p.to_array());
+        let index = (c.x & 7) | ((c.z & 7) << 3) | ((c.y & 3) << 6);
+        let slot = &mut self.0[index as usize];
+        let n = match *slot {
+            Some((key, n)) if key == c => n,
+            _ => {
+                let n = water_cells(world, surface, c);
+                *slot = Some((c, n));
+                n
+            }
+        };
+        if n == 0 {
+            -1.
+        } else {
+            ((c.y + i64::from(n)) as f64 * voxel_size() - p.y) as f32
+        }
+    }
+}
+
+fn water_cells(world: &World, surface: Option<&Surface>, c: Cell) -> i8 {
+    let wet = |c| surface.map_or_else(|| world.contains_water(c), |s| s.is_water(world, c));
+    if !wet(c) {
+        return 0;
+    }
+    for j in 1..=2 {
+        let next = Cell { y: c.y + j, ..c };
+        if !wet(next) {
+            if world.blocking_material(next).is_blocking() {
+                return 0;
+            }
+            return j as i8;
+        }
+    }
+    0
+}
+
+impl FallingBody {
+    fn exposed_faces(&self) -> Vec<Face> {
+        let mut faces = Vec::new();
+        let edge = voxel_size() as f32;
+        // Same deterministic volume quadrature as buoyancy. Each sampled
+        // voxel represents its share of the volume, including on restore.
+        let area = self.immersion.volume / (self.immersion.samples.len() as f32 * edge);
+        for &arm in &self.immersion.samples {
+            let p = ((arm + self.center_local) / edge).round().as_ivec3();
+            for dir in [
+                IVec3::X,
+                -IVec3::X,
+                IVec3::Y,
+                -IVec3::Y,
+                IVec3::Z,
+                -IVec3::Z,
+            ] {
+                let c = p + dir;
+                if self
+                    .local_material(Cell {
+                        x: c.x as i64,
+                        y: c.y as i64,
+                        z: c.z as i64,
+                    })
+                    .is_some()
+                {
+                    continue;
+                }
+                let normal = dir.as_vec3();
+                faces.push(Face {
+                    arm: arm + normal * (edge * 0.5),
+                    normal,
+                    area,
+                    aspect: 0.,
+                });
+            }
+        }
+        // Span over mean thickness, using projected area in each body
+        // axis. Broad thin surfaces support a longer planing flow.
+        let projected = faces
+            .iter()
+            .fold(Vec3::ZERO, |sum, f| sum + f.normal.abs() * (0.5 * f.area));
+        for face in &mut faces {
+            let a = projected.dot(face.normal.abs());
+            face.aspect = (a.sqrt() * a / (4. * self.immersion.volume)).min(1.);
+        }
+        faces
+    }
+
+    // Slow displacement stays with the buoyancy solver. Split fast
+    // waterline crossings, including angular travel at the outer radius.
+    pub(super) fn water_steps(&self, world: &World, surface: Option<&Surface>) -> usize {
+        let speed = self.velocity.length() + self.angular.length() * self.radius;
+        if !self.anchors.is_empty() || speed < 2. {
+            return 0;
+        }
+        let end = self.center + (self.velocity * STEP).as_dvec3();
+        let r = self.radius as f64 + 0.125;
+        let lo = Cell::from_meters((self.center.min(end) - r).to_array());
+        let hi = Cell::from_meters((self.center.max(end) + r).to_array());
+        let mut near = surface.is_some_and(|s| s.touches(lo, hi));
+        if !near {
+            for point in [self.center, end] {
+                let c = Cell::from_meters(point.to_array());
+                let column = world.column(c.x, c.z);
+                if column.terrain_column().is_some_and(|h| {
+                    h.visible_top > h.ground_top && h.visible_top >= lo.y && h.visible_top <= hi.y
+                }) {
+                    near = true;
+                    break;
+                }
+                if world.fluid_edits().len() > 0 || world.terrain_edits().len() > 0 {
+                    if (lo.y..=hi.y.min(lo.y + 64)).any(|y| world.contains_water(Cell { y, ..c })) {
+                        near = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !near {
+            return 0;
+        }
+        let travel = speed * STEP;
+        ((travel / (voxel_size() as f32 * 0.5)).ceil() as usize).clamp(1, 32)
+    }
+
+    pub(super) fn apply_pressure(
+        &mut self,
+        world: &World,
+        surface: Option<&Surface>,
+        dt: f32,
+        cache: &mut DepthCache,
+    ) {
+        if self.immersion.hydro.faces.is_none() {
+            self.immersion.hydro.faces = Some(self.exposed_faces());
+        }
+        let load = pressure(
+            self.immersion.hydro.faces.as_ref().unwrap(),
+            self.center,
+            self.rotation,
+            self.velocity,
+            self.angular,
+            |p| cache.depth(world, surface, p),
+        );
+        if load.force == Vec3::ZERO {
+            return;
+        }
+        let dt = dt
+            * ((self.velocity.length() + self.angular.length() * self.radius - 2.) * 0.5)
+                .clamp(0., 1.);
+        let dv = load.force * (dt / self.mass);
+        let dw = self
+            .inertia
+            .inverse_world(self.rotation, load.torque * (dt / self.mass));
+        // Bound the impulse in the kinetic-energy metric. Light fragments
+        // cannot gain energy or reverse normal velocity on a long step.
+        let work = -(dv.dot(self.velocity) + load.torque.dot(self.angular) * (dt / self.mass));
+        let quadratic = dv.length_squared() + load.torque.dot(dw) * (dt / self.mass);
+        let scale = (work / quadratic.max(1e-20)).clamp(0., 1.);
+        self.velocity += dv * scale;
+        self.angular += dw * scale;
+        self.immersion.hydro.reaction -= load.force * (dt * scale);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::falling_body::skip_trial::Trial;
+    use frontier_world::Material;
+
+    #[test]
+    fn pressure_is_dissipative_and_acts_at_the_wet_face() {
+        let face = Face {
+            normal: -Vec3::Y,
+            arm: Vec3::X * 0.1,
+            area: 0.02,
+            aspect: 1.,
+        };
+        let sample = |v, d| pressure(&[face], DVec3::ZERO, Quat::IDENTITY, v, Vec3::ZERO, |_| d);
+        assert_eq!(sample(Vec3::Y, 0.01).force, Vec3::ZERO);
+        assert_eq!(sample(-Vec3::Y, -0.02).force, Vec3::ZERO);
+        assert_eq!(sample(-Vec3::Y, 0.5).force, Vec3::ZERO);
+        let wet = sample(-Vec3::Y, 0.02);
+        assert!(wet.force.y > 0. && wet.torque.z > 0.);
+        assert!(sample(Vec3::new(8., -1., 0.), 0.02).force.y > wet.force.y);
+    }
+
+    #[test]
+    fn pressure_never_adds_rigid_kinetic_energy_and_does_not_cross_a_lid() {
+        let mut world = World::new(7);
+        let mut trial = Trial::new("flat");
+        let b = &mut trial.models.detached[0];
+        let y = 900;
+        b.center = DVec3::Y * (y as f64 * voxel_size());
+        world.set_fluid_occupancy(
+            (-6..=6).flat_map(|x| (-6..=6).map(move |z| (Cell { x, y: y - 1, z }, true))),
+        );
+        assert_eq!(
+            water_cells(
+                &world,
+                None,
+                Cell {
+                    x: 0,
+                    y: y - 1,
+                    z: 0
+                }
+            ),
+            1
+        );
+        for angle in [0., 0.3, 0.6, 1.2] {
+            b.rotation = Quat::from_rotation_z(angle);
+            b.velocity = Vec3::new(30., -12., 1.);
+            b.angular = Vec3::Y * 80.;
+            let before = b.kinetic_energy();
+            b.apply_pressure(&world, None, STEP, &mut DepthCache::new());
+            assert!(b.kinetic_energy() < before);
+        }
+        world.set(Cell { x: 0, y, z: 0 }, Material::Stone);
+        assert_eq!(
+            water_cells(
+                &world,
+                None,
+                Cell {
+                    x: 0,
+                    y: y - 1,
+                    z: 0
+                }
+            ),
+            0
+        );
+    }
+}

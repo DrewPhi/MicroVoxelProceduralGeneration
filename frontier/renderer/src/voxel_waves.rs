@@ -404,6 +404,18 @@ impl Surface {
     }
 
     pub fn observe(&mut self, world: &World) {
+        self.observe_inner(world, false);
+    }
+
+    // A recorded physics comparison must not get a different reaction
+    // depending on which frame the background column builder finishes.
+    pub(crate) fn finish_replay_patch(&mut self, world: &World) {
+        if self.pending.is_some() {
+            self.observe_inner(world, true);
+        }
+    }
+
+    fn observe_inner(&mut self, world: &World, wait: bool) {
         if self
             .source
             .as_ref()
@@ -437,7 +449,12 @@ impl Surface {
         let Some(rx) = &self.pending else {
             return;
         };
-        match rx.try_recv() {
+        let ready = if wait {
+            rx.recv().map_err(|_| TryRecvError::Disconnected)
+        } else {
+            rx.try_recv()
+        };
+        match ready {
             Ok((snapshot, mut patch)) => {
                 self.pending = None;
                 let latest = self.impulses.last().copied();
@@ -1126,6 +1143,7 @@ mod tests {
                         &world,
                         q + DVec3::Y,
                         std::iter::once(WaterSweep {
+                            reaction: glam::Vec3::ZERO,
                             before: pose(p),
                             after: pose(q),
                             seconds: dt,

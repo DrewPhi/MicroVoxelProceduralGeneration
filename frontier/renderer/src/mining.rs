@@ -1113,6 +1113,7 @@ impl Mining {
             let before = chip.previous;
             (before.center != after.center || before.orientation != after.orientation).then_some(
                 crate::play_water::WaterSweep {
+                    reaction: glam::Vec3::ZERO,
                     before, after, seconds: dt, step: 0, mass: chip.body.shape.mass,
                     radius: chip.body.shape.size.length(), probes: &chip.body.shape.probes,
                 }

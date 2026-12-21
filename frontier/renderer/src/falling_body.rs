@@ -54,7 +54,13 @@ struct Support {
 #[path = "displacement.rs"]
 mod displacement;
 
+#[path = "hydrodynamics.rs"]
+mod hydrodynamics;
+#[path = "skip_trial.rs"]
+pub(crate) mod skip_trial;
+
 struct Immersion {
+    hydro: hydrodynamics::Impact,
     pockets: Option<displacement::Pockets>,
     samples: Vec<Vec3>,
     cache: Vec<(Cell, bool)>,
@@ -691,6 +697,7 @@ impl FallingBody {
         impacts: &mut Vec<impact::CollisionWork>,
         surface: Option<&crate::voxel_waves::Surface>,
     ) {
+        self.immersion.hydro.reaction = Vec3::ZERO;
         let wave = self.resting && self.touched_by_wave(surface);
         if self.revision != Some(world.revision()) || self.contacts_revision != epoch || wave {
             if self.revision.is_none() {
@@ -731,7 +738,20 @@ impl FallingBody {
         self.clock += dt;
         while self.clock >= STEP && !self.resting {
             self.clock -= STEP;
-            self.tick(world, nearby, cells, impacts, surface);
+            self.apply_water_forces(world, surface);
+            let n = self.water_steps(world, surface);
+            if n == 0 {
+                self.tick(world, nearby, cells, impacts, STEP);
+                continue;
+            }
+            // The input surface is immutable over this rigid tick only.
+            let mut cache = hydrodynamics::DepthCache::new();
+            let dt = STEP / n as f32;
+            for _ in 0..n {
+                self.apply_pressure(world, surface, dt, &mut cache);
+                self.tick(world, nearby, cells, impacts, dt);
+                if self.resting || !self.anchors.is_empty() { break; }
+            }
         }
     }
 
@@ -818,11 +838,10 @@ impl FallingBody {
         nearby: &[contacts::SolidBody<'_>],
         cells: &mut destruction::CollisionCells,
         impacts: &mut Vec<impact::CollisionWork>,
-        surface: Option<&crate::voxel_waves::Surface>,
+        dt: f32,
     ) {
         let rotation = self.rotation;
-        self.apply_water_forces(world, surface);
-        let (next_rotation, next_center) = self.predicted_motion();
+        let (next_rotation, next_center) = self.predict_for(dt);
         let before = Pose {
             orientation: rotation,
             center: self.center,

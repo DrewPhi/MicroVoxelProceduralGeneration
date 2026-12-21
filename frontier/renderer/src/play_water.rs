@@ -711,6 +711,7 @@ mod tests {
             &world,
             entry,
             std::iter::once(WaterSweep {
+                reaction: glam::Vec3::ZERO,
                 before: crate::destruction::Pose {center: entry + DVec3::Y * 0.2, orientation: glam::Quat::IDENTITY},
                 after: crate::destruction::Pose {center: entry, orientation: glam::Quat::IDENTITY},
                 mass: 0.8, radius: 0., seconds: 1. / 60., step: 0, probes: &[glam::Vec3::ZERO],

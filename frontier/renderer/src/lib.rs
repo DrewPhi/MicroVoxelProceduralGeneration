@@ -2180,6 +2180,7 @@ struct Viewer {
     player_edit: player_edit::PlayerEdit,
     mining: Option<mining::Mining>,
     rowing: Option<(rowboat::Boat, mining::Mining)>,
+    skipping: Option<falling_body::skip_trial::Trial>,
     queued_player_action: Option<(frontier_world::edit::EditTransaction, Instant, Camera)>,
     visual_settings: settings::VisualSettings,
     torch_check_revision: Option<u64>,
@@ -3007,7 +3008,7 @@ impl Viewer {
             && self.settings_ui.as_ref().is_none_or(|ui| !ui.owns_cursor());
         let piloting = !self.benchmark_input_lock
             && (self.grabbed || clicking_cockpit || watching_weather && self.aircraft.is_some());
-        if self.rowing.is_none() && (piloting || self.benchmark_flight) && self.pending_teleport.is_none()
+        if self.rowing.is_none() && self.skipping.is_none() && (piloting || self.benchmark_flight) && self.pending_teleport.is_none()
         {
             if let Some(plane) = &mut self.aircraft {
                 let axis = |positive, negative| {
@@ -3363,6 +3364,12 @@ impl Viewer {
             }
         }
         if let Some(water) = &mut self.play_water {
+            if let Some(trial) = &mut self.skipping {
+                trial.advance(&self.world, water, dt);
+                let mut focus = trial.position();
+                focus.y = 0.18 + (focus.y - 0.5).max(0.) * 0.8;
+                self.camera.position = focus - self.camera.direction().as_dvec3() * 3.25;
+            }
             water.flow(&mut self.world, self.camera.position, dt);
             water.waves.apply_edits(&self.world);
             water.waves.advance(dt);
@@ -3444,7 +3451,10 @@ impl Viewer {
                 gpu.update_airborne_water(&[], display_camera);
             }
 
-            gpu.update_mining(self.rowing.as_ref().map(|(_, models)| models).or(self.mining.as_ref()), display_camera, self.width as f32 / self.height as f32, mining_active, now);
+            let models = self.skipping.as_ref().map(|trial| &trial.models)
+                .or_else(|| self.rowing.as_ref().map(|(_, models)| models))
+                .or(self.mining.as_ref());
+            gpu.update_mining(models, display_camera, self.width as f32 / self.height as f32, mining_active, now);
             gpu.weather_fraction = weather_fraction;
             gpu.weather_frame = weather_frame;
             if let (Some(model), Some(weather)) = (&mut gpu.airframe, &self.world_weather) {
@@ -5384,6 +5394,7 @@ pub fn run() -> Result<()> {
         player_edit: player_edit::PlayerEdit::new(player_edit_enabled, hand),
         mining,
         rowing: None,
+        skipping: None,
         queued_player_action: None,
         visual_settings,
         torch_check_revision: None,
@@ -5582,7 +5593,18 @@ pub fn run() -> Result<()> {
         models.ingest_detached(pieces, Vec3::ZERO, viewer.world.seed());
         viewer.rowing = Some((boat, models));
     }
+    if let Ok(mode) = std::env::var("FRONTIER_SKIP_TRIAL") {
+        if !matches!(mode.as_str(), "flat" | "steep" | "round" | "slow" | "nospin")
+            || viewer.world.seed() != 7 || viewer.play_water.is_none() || !play_water::physical_surface(&viewer.world)
+            || viewer.rowing.is_some() || play_path.is_some() || water_path.is_some()
+            || viewer.mining.is_some() || viewer.aircraft.is_some()
+            || viewer.camera.position.distance(DVec3::new(0., 0., -5500.)) > 15. {
+            return Err("Use tools/skip_63.sh to launch the open ocean stone trial".into());
+        }
+        viewer.skipping = Some(falling_body::skip_trial::Trial::new(&mode));
+    }
     EventLoop::new()?.run_app(&mut viewer)?;
+    if let Some(trial) = &viewer.skipping { trial.report(); }
     if let Some((boat, _)) = &viewer.rowing { eprintln!("{}", boat.summary()); }
     if let Some(shore) = viewer.play_water.as_ref().and_then(|w| w.motion.shore.as_ref()) {
         shore.report();
