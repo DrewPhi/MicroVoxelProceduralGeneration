@@ -2,6 +2,9 @@
 use frontier_world::{voxel_size, Cell, Material, World};
 use std::collections::HashMap;
 
+#[path = "walking_save.rs"]
+pub(crate) mod save;
+
 pub const EYE_HEIGHT: f64 = 1.6875;
 const BODY_HEIGHT: f64 = 1.75;
 const HALF_WIDTH: f64 = 0.225;

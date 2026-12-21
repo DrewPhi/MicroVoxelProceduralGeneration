@@ -8,6 +8,7 @@ use crate::{
     play_water::Interactions,
     spillway::checkpoint::{fingerprint, word},
     water_voxels::WaterVoxels,
+    walking::save::{Player, PlayerView},
     Result,
 };
 use std::{
@@ -101,7 +102,12 @@ fn cell(out: &mut Vec<u8>, c: Cell) {
     }
 }
 
-pub(super) fn encode(world: &World, m: &Mining, water: &mut Interactions) -> Result<Vec<u8>> {
+#[cfg(test)]
+pub(crate) fn encode(world: &World, m: &Mining, water: &mut Interactions) -> Result<Vec<u8>> {
+    encode_player(world, m, water, None)
+}
+
+fn encode_player(world: &World, m: &Mining, water: &mut Interactions, player: Option<PlayerView<'_>>) -> Result<Vec<u8>> {
     let mut out = identity(world);
     out.extend(grid_checkpoint::header(
         MAGIC,
@@ -166,6 +172,9 @@ pub(super) fn encode(world: &World, m: &Mining, water: &mut Interactions) -> Res
     m.labels.write(&mut out, &m.detached);
     water.write_local(world, &mut out)?;
     water.write_motion(world, &mut out)?;
+    if let Some(player) = player {
+        player.write(&mut out)?;
+    }
     if water.rubble.enabled {
         if !water.rubble.selected.is_empty() {
             out.extend(SURVEY);
@@ -287,12 +296,19 @@ impl Reader<'_> {
     }
 }
 
-pub(super) fn load(
+#[cfg(test)]
+pub(crate) fn load(world: World, red: bool, anchors: Vec<DVec3>, file: Option<&[u8]>) -> Result<(World, Mining, Interactions)> {
+    let (world, mining, water, _) = load_player(world, red, anchors, file)?;
+    Ok((world, mining, water))
+}
+
+fn load_player(
     mut world: World,
     red: bool,
     mut anchors: Vec<DVec3>,
     file: Option<&[u8]>,
-) -> Result<(World, Mining, Interactions)> {
+) -> Result<(World, Mining, Interactions, Option<Player>)> {
+    let mut player = None;
     let mut m = Mining::new(red);
     let mut water = Interactions::default();
     let mut hydraulics = &[][..];
@@ -351,6 +367,7 @@ pub(super) fn load(
         m.labels = body_labels::Labels::read(&mut reader.0, &m.detached)?;
         water.read_local(&world, &mut reader.0)?;
         water.read_motion(&world, &mut reader.0)?;
+        player = Player::read(&mut reader.0)?;
         if let Some(rest) = reader.0.strip_prefix(SURVEY) {
             reader.0 = rest;
             let count = reader.count(24)?;
@@ -393,7 +410,7 @@ pub(super) fn load(
             water.voxels.resume(hydraulics, world.seed())?;
         }
     }
-    Ok((world, m, water))
+    Ok((world, m, water, player))
 }
 
 pub(crate) fn start(
@@ -401,11 +418,16 @@ pub(crate) fn start(
     world: &World,
     red: bool,
     spawn: DVec3,
+    require_save: bool,
     mut sky: crate::save_file::Atmosphere,
-) -> Result<(World, Mining, Interactions)> {
+) -> Result<(World, Mining, Interactions, Option<Player>)> {
+    let exists = path.try_exists()?;
+    if require_save && !exists {
+        return Err("No mining checkpoint yet".into());
+    }
     let setting = std::env::var("FRONTIER_WATER_ANCHORS").unwrap_or_default();
     let automatic = setting == "auto" || setting.starts_with("auto:");
-    let anchors = if automatic && !path.try_exists()? {
+    let anchors = if automatic && !exists {
         let limit = setting.strip_prefix("auto:").unwrap_or("1").parse()?;
         WaterVoxels::survey_anchors(world, spawn, limit)?
     } else if !automatic && std::env::var_os("FRONTIER_WATER_ANCHORS").is_some() {
@@ -413,7 +435,7 @@ pub(crate) fn start(
     } else {
         Vec::new()
     };
-    let file = if path.try_exists()? {
+    let file = if exists {
         if path.metadata()?.len() > MAX_BYTES + crate::save_file::EXTRA as u64 + 24 {
             return Err("Oversized native play save".into());
         }
@@ -430,7 +452,7 @@ pub(crate) fn start(
             (Some(data), climate)
         }
     };
-    let (world, m, mut water) = load(world.clone(), red, anchors, payload)?;
+    let (world, m, mut water, player) = load_player(world.clone(), red, anchors, payload)?;
     if let Some(selected) = selected {
         if file.is_none() {
             water.rubble.selected = selected;
@@ -440,27 +462,27 @@ pub(crate) fn start(
         eprintln!("Persistent waterfalls at {:?}", water.rubble.selected);
     }
     sky.restore(climate)?;
-    Ok((world, m, water))
+    Ok((world, m, water, player))
 }
 
 #[cfg(test)]
 pub(crate) fn save(
     path: &Path, world: &mut World, m: &mut Mining, water: &mut Interactions,
 ) -> Result<()> {
-    save_play(path, world, m, water, None)
+    save_play(path, world, m, water, None, None)
 }
 
 pub(crate) fn save_play(
-
     path: &Path,
     world: &mut World,
     m: &mut Mining,
     water: &mut Interactions,
     sky: Option<crate::save_file::Atmosphere>,
+    player: Option<PlayerView<'_>>,
 ) -> Result<()> {
     m.finish_pending(world)?;
     water.finish_local(world)?;
-    let bytes = encode(world, m, water)?;
+    let bytes = encode_player(world, m, water, player)?;
     if let Some(sky) = sky {
         sky.publish(path, &bytes)?;
     } else {

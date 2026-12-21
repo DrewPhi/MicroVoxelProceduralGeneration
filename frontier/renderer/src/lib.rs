@@ -2243,6 +2243,7 @@ struct Viewer {
     multisample: Option<wgpu::Texture>,
     camera: Camera,
     walking: walking::WalkingCamera,
+    mine_slot: Option<walking::save::Slot>,
     frame_trace: playability::FrameTrace,
     shadow_trace: playability::ShadowTrace,
     keys: HashSet<KeyCode>,
@@ -4316,6 +4317,16 @@ impl ApplicationHandler for Viewer {
                             }
                             return;
                         }
+                        if physics::enabled() && self.aircraft.is_none() && self.rowing.is_none()
+                            && self.mine_slot.is_some() && matches!(key, KeyCode::F5 | KeyCode::F9)
+                        {
+                            if !event.repeat {
+                                if let Err(e) = self.mine_checkpoint(key == KeyCode::F9) {
+                                    eprintln!("Mining checkpoint failed: {e}");
+                                }
+                            }
+                            return;
+                        }
                         self.keys.insert(key);
                         if key == KeyCode::KeyR && !event.repeat {
                             if let Some((boat, models)) = &mut self.rowing {
@@ -5577,6 +5588,7 @@ pub fn run() -> Result<()> {
         initial_camera: camera,
         camera,
         walking: Default::default(),
+        mine_slot: None,
         frame_trace: Default::default(),
         shadow_trace: Default::default(),
         terrain_data,
@@ -5673,15 +5685,17 @@ pub fn run() -> Result<()> {
         viewer.mining.get_or_insert_with(Default::default)
             .ingest_detached(vec![raft], Vec3::ZERO, viewer.world.seed());
     }
-    if let Some(path) = &play_path {
+    if play_path.is_some() || (physics::enabled() && viewer.mining.is_some()
+        && viewer.play_water.is_some() && water_path.is_none() && viewer.live_water.is_none()
+        && !viewer.fixed_replay)
+    {
         if water_path.is_some() || viewer.live_water.is_some() || viewer.play_water.is_none() || (viewer.mining.is_none() && !viewer.fixed_replay) {
             return Err("FRONTIER_WORLD_SAVE needs native play without separate water saves or the discrete driver".into());
         }
-        let (world, mining, water) = mining::session::start(path, &viewer.world, red_pickaxe, viewer.camera.position,
-            save_file::Atmosphere{session:viewer.world_weather.as_mut(),clock:&mut viewer.weather_clock,settings:&mut viewer.visual_settings})?;
-        viewer.world = world;
-        viewer.mining = Some(mining);
-        viewer.play_water = Some(water);
+        viewer.mine_slot = Some(walking::save::Slot::new(&viewer.world, viewer.camera, red_pickaxe, play_path.as_deref()));
+        if play_path.is_some() {
+            viewer.load_mine(false)?;
+        }
     }
     if let (Some(path), Some(water)) = (&water_path, &mut viewer.play_water) {
         water.voxels.start_session(&viewer.world, path)?;
@@ -5750,10 +5764,8 @@ pub fn run() -> Result<()> {
     if let Some(shore) = viewer.play_water.as_ref().and_then(|w| w.motion.shore.as_ref()) {
         shore.report();
     }
-    if let Some(path) = play_path.filter(|_| viewer.error.is_none()) {
-        mining::session::save_play(&path, &mut viewer.world, viewer.mining.as_mut().ok_or("No mining session")?,
-            viewer.play_water.as_mut().ok_or("No water session")?,
-            Some(save_file::Atmosphere{session:viewer.world_weather.as_mut(),clock:&mut viewer.weather_clock,settings:&mut viewer.visual_settings}))?;
+    if play_path.is_some() && viewer.error.is_none() {
+        viewer.save_mine(false)?;
     }
     if let (Some(path), Some(water)) = (&water_path, &viewer.play_water) {
         if viewer.error.is_none() { water.voxels.save_session(&viewer.world, path)?; }

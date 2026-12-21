@@ -1,0 +1,471 @@
+//! Optional controller record inside the native play checksum. Movement is
+//! resolved from the physical eye, while an ascending step may still be
+//! easing on screen. Input devices and per-tick cell lookups stay local.
+use super::*;
+use crate::{aircraft::checkpoint::Field, mining, save_file::Atmosphere, Camera, Result, Viewer};
+use frontier_runtime::routes::Route;
+use std::path::{Path, PathBuf};
+
+const MAGIC: &[u8; 8] = b"FVFEET01";
+
+pub(crate) struct PlayerView<'a> {
+    controller: &'a WalkingCamera,
+    camera: Camera,
+    walking: bool,
+    smoothing: bool,
+}
+
+pub(crate) struct Player {
+    controller: WalkingCamera,
+    camera: Camera,
+    walking: bool,
+    smoothing: bool,
+}
+
+impl PlayerView<'_> {
+    pub(crate) fn write(&self, out: &mut Vec<u8>) -> Result<()> {
+        let offset = out.len();
+        let c = self.controller;
+        out.extend(MAGIC);
+        self.camera.write_field(out);
+        self.walking.write_field(out);
+        self.smoothing.write_field(out);
+        c.vertical_velocity.write_field(out);
+        c.inherited.write_field(out);
+        c.velocity.write_field(out);
+        c.grounded.write_field(out);
+        c.jump_was_held.write_field(out);
+        c.last_eye.write_field(out);
+        c.presented_eye.write_field(out);
+        c.dive_held.write_field(out);
+        c.crouch.write_field(out);
+        c.water_height.write_field(out);
+        c.wet_fraction.write_field(out);
+        c.current.write_field(out);
+        // Reject invalid live motion before replacing a known good save.
+        let mut data = &out[offset..];
+        if Player::read(&mut data)?.is_none() || !data.is_empty() {
+            return Err("Invalid native player record".into());
+        }
+        Ok(())
+    }
+}
+
+impl Player {
+    fn view(&self) -> PlayerView<'_> {
+        PlayerView {
+            camera: self.camera,
+            controller: &self.controller,
+            walking: self.walking,
+            smoothing: self.smoothing,
+        }
+    }
+
+    pub(crate) fn read(input: &mut &[u8]) -> Result<Option<Self>> {
+        let Some(mut p) = input.strip_prefix(MAGIC) else {
+            return Ok(None);
+        };
+        if !crate::physics::enabled() {
+            return Err("Saved walking state requires FRONTIER_PHYSICS_64=1".into());
+        }
+        let camera = Camera::read_field(&mut p)?;
+        let walking = bool::read_field(&mut p)?;
+        let smoothing = bool::read_field(&mut p)?;
+        let controller = WalkingCamera {
+            vertical_velocity: Field::read_field(&mut p)?,
+            inherited: Field::read_field(&mut p)?,
+            velocity: Field::read_field(&mut p)?,
+            grounded: Field::read_field(&mut p)?,
+            jump_was_held: Field::read_field(&mut p)?,
+            last_eye: Field::read_field(&mut p)?,
+            presented_eye: Field::read_field(&mut p)?,
+            dive_held: Field::read_field(&mut p)?,
+            crouch: Field::read_field(&mut p)?,
+            water_height: Field::read_field(&mut p)?,
+            wet_fraction: Field::read_field(&mut p)?,
+            current: Field::read_field(&mut p)?,
+            samples: Default::default(),
+        };
+        let c = &controller;
+        if camera.position.abs().max_element() >= 1e10
+            || camera.far <= 0.
+            || camera.far > 1e9
+            || !(0. ..180.).contains(&camera.fov_y)
+            || camera.fov_y == 0.
+            || !(-EPS..=CROUCH_DEPTH + EPS).contains(&c.crouch)
+            || !(0. ..=1.).contains(&c.wet_fraction)
+            || c.last_eye
+                .into_iter()
+                .chain(c.presented_eye)
+                .flatten()
+                .chain(c.water_height)
+                .any(|v| v.abs() >= 1e10)
+            || c.inherited
+                .into_iter()
+                .chain(c.velocity)
+                .chain(c.current)
+                .chain([c.vertical_velocity])
+                .any(|v| v.abs() > 10000.)
+            || (c.grounded && c.vertical_velocity != 0.)
+        {
+            return Err("Invalid saved player position or motion".into());
+        }
+        *input = p;
+        Ok(Some(Self {
+            camera,
+            controller,
+            walking,
+            smoothing,
+        }))
+    }
+}
+
+// A load must start at the original authored terrain. Overlaying a file on
+// the current mine would retain every cut made after F5.
+pub(crate) struct Slot {
+    base: World,
+    spawn: Camera,
+    red: bool,
+    path: PathBuf,
+    // An input-locked benchmark owns its camera, never the player on disk.
+    deferred_player: Option<Player>,
+}
+
+impl Slot {
+    pub(crate) fn new(world: &World, spawn: Camera, red: bool, path: Option<&Path>) -> Self {
+        let path = path.map(Path::to_owned).unwrap_or_else(|| {
+            Path::new("output/play64").join(format!("mining-{}.bin", world.seed()))
+        });
+        Self {
+            base: world.clone(),
+            spawn,
+            red,
+            path,
+            deferred_player: None,
+        }
+    }
+}
+
+impl Viewer {
+    pub(crate) fn load_mine(&mut self, interactive: bool) -> Result<()> {
+        let slot = self.mine_slot.as_mut().ok_or("No native play slot")?;
+        let (world, mining, water, player) = mining::session::start(
+            &slot.path,
+            &slot.base,
+            slot.red,
+            slot.spawn.position,
+            interactive,
+            Atmosphere {
+                session: self.world_weather.as_mut(),
+                clock: &mut self.weather_clock,
+                settings: &mut self.visual_settings,
+            },
+        )?;
+        self.world = world;
+        self.mining = Some(mining);
+        self.play_water = Some(water);
+        if interactive {
+            // A scripted camera would overwrite the restored pose next tick.
+            self.route = Route::Stationary;
+        }
+        if self.aircraft.is_none() && !self.benchmark_input_lock && self.route == Route::Stationary
+        {
+            slot.deferred_player = None;
+            if let Some(player) = player {
+                self.camera = player.camera;
+                self.walking = player.controller;
+                self.visual_settings.walking = player.walking;
+                self.visual_settings.step_smoothing = player.smoothing;
+            } else if interactive {
+                self.walking.reset();
+                self.camera = slot.spawn;
+            }
+        } else {
+            slot.deferred_player = player;
+        }
+        if interactive {
+            self.player_edit.cancel();
+            self.queued_player_action = None;
+            self.pointer = None;
+            self.torch_check_revision = None;
+            eprintln!("Mining restored at {}", slot.path.display());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_mine(&mut self, interactive: bool) -> Result<()> {
+        let slot = self.mine_slot.as_ref().ok_or("No native play slot")?;
+        if let Some(dir) = slot.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let player = if self.benchmark_input_lock
+            || self.aircraft.is_some()
+            || (!interactive && self.route != Route::Stationary)
+        {
+            slot.deferred_player.as_ref().map(Player::view)
+        } else {
+            crate::physics::enabled().then_some(PlayerView {
+                camera: self.camera,
+                controller: &self.walking,
+                walking: self.visual_settings.walking,
+                smoothing: self.visual_settings.step_smoothing,
+            })
+        };
+        mining::session::save_play(
+            &slot.path,
+            &mut self.world,
+            self.mining.as_mut().ok_or("No mining session")?,
+            self.play_water.as_mut().ok_or("No water session")?,
+            Some(Atmosphere {
+                session: self.world_weather.as_mut(),
+                clock: &mut self.weather_clock,
+                settings: &mut self.visual_settings,
+            }),
+            player,
+        )?;
+        eprintln!("Mining saved at {}", slot.path.display());
+        Ok(())
+    }
+
+    pub(crate) fn mine_checkpoint(&mut self, restore: bool) -> Result<()> {
+        if self.pending_teleport.is_some()
+            || self.pending_edit.is_some()
+            || self.queued_player_action.is_some()
+        {
+            return Err("Finish the active terrain edit or teleport before a checkpoint".into());
+        }
+        let result = if restore {
+            self.load_mine(true)
+        } else {
+            self.save_mine(true)
+        };
+        if result.is_ok() && !restore && !self.benchmark_input_lock {
+            // Keep the new F5 pose authoritative on exit as well. Otherwise
+            // a scripted route could autosave the older deferred player.
+            self.route = Route::Stationary;
+        }
+        // Do not turn a blocking save into a long gravity or weather tick.
+        self.last_frame = std::time::Instant::now();
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{play_water::Interactions, settings::VisualSettings, world_weather::Clock};
+    use frontier_runtime::weather::SolarClock;
+    use glam::DVec3;
+
+    fn snapshot(camera: Camera, c: &WalkingCamera) -> PlayerView<'_> {
+        PlayerView {
+            camera,
+            controller: c,
+            walking: true,
+            smoothing: true,
+        }
+    }
+
+    fn record(camera: Camera, c: &WalkingCamera) -> Vec<u8> {
+        let mut b = Vec::new();
+        snapshot(camera, c).write(&mut b).unwrap();
+        b
+    }
+
+    #[test]
+    fn f9_restores_distinct_terrain_revision_and_visible_edit_diff() {
+        let source = World::new(19).with_vegetation();
+        let slot = Slot::new(&source, Camera::fixture(), false, None);
+        let a = Cell {
+            x: 1,
+            y: 100000,
+            z: 3,
+        };
+        let b = Cell { x: 2, ..a };
+        let mut live = source.clone();
+        let mut saved = source.clone();
+        live.set(a, Material::Stone);
+        saved.set(b, Material::Wood);
+        let mine = mining::Mining::new(false);
+        let mut water = Interactions::default();
+        let reload = |snapshot: &World, water: &mut Interactions| {
+            let bytes = mining::session::encode(snapshot, &mine, water).unwrap();
+            mining::session::load(slot.base.clone(), false, vec![], Some(&bytes))
+                .unwrap()
+                .0
+        };
+        let loaded = reload(&saved, &mut water);
+        // Renderer revision guards, native overlay patches and vegetation
+        // differencing use these three views of the same source lineage.
+        assert!(loaded.shares_terrain_source_lineage(&live));
+        assert!(loaded.revision() > live.revision() && loaded.revision() > saved.revision());
+        assert_eq!(live.changed_override_cells(&loaded), vec![a, b]);
+        assert_eq!(live.changed_edit_cells(&loaded), vec![a, b]);
+        let clean = reload(&source, &mut water);
+        assert_ne!(clean.revision(), loaded.revision());
+        assert_eq!(loaded.changed_edit_cells(&clean), vec![b]);
+        assert!(clean.changed_edit_cells(&source).is_empty());
+    }
+
+    #[test]
+    fn walking_record_rejects_invalid_positions_and_short_reads() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let camera = Camera::fixture();
+        let mut controller = WalkingCamera::default();
+        controller.leave_seat(camera.position.to_array(), [2., 0., -3.]);
+        controller.water_input(Some(12.), true, [0.25, 0.75]);
+        let mut bytes = record(camera, &controller);
+        for len in MAGIC.len()..bytes.len() {
+            assert!(Player::read(&mut &bytes[..len]).is_err());
+        }
+        bytes[8..16].copy_from_slice(&f64::NAN.to_le_bytes());
+        assert!(Player::read(&mut bytes.as_slice()).is_err());
+        controller.crouch = CROUCH_DEPTH + 0.25;
+        assert!(snapshot(camera, &controller).write(&mut vec![]).is_err());
+        assert!(Player::read(&mut &b"FVREACH1"[..]).unwrap().is_none());
+    }
+
+    #[test]
+    fn mine_file_restores_eased_step_and_continues_real_motion() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("frontier-feet-{}", std::process::id()));
+        let base = World::new(19);
+        let mut world = base.clone();
+        let floor = 1000.;
+        let mut walker = WalkingCamera::default();
+        let mut camera = Camera {
+            position: DVec3::new(0., floor + EYE_HEIGHT, 0.),
+            ..Camera::fixture()
+        };
+        let y = Cell::from_meters([0., floor, 0.]).y;
+        for x in -6..60 {
+            for z in -6..6 {
+                world.set(
+                    Cell {
+                        x,
+                        y: if x < 8 { y - 1 } else { y + 2 },
+                        z,
+                    },
+                    Material::Stone,
+                );
+            }
+        }
+        let dt = 1. / 60.;
+        for _ in 0..24 {
+            camera.position = DVec3::from_array(walker.advance_presented(
+                &world,
+                camera.position.to_array(),
+                [2., 0.],
+                false,
+                dt,
+                true,
+            ));
+            if walker.last_eye != walker.presented_eye {
+                break;
+            }
+        }
+        assert!(walker.grounded && walker.last_eye != walker.presented_eye);
+        let mut clock = Clock::new(45., SolarClock::new(45., 600.));
+        let mut settings = VisualSettings::default();
+        let mut mining = mining::Mining::new(true);
+        let mut water = Interactions::default();
+        let bytes = record(camera, &walker);
+        mining::session::save_play(
+            &path,
+            &mut world,
+            &mut mining,
+            &mut water,
+            Some(Atmosphere {
+                session: None,
+                clock: &mut clock,
+                settings: &mut settings,
+            }),
+            Some(snapshot(camera, &walker)),
+        )
+        .unwrap();
+        let cut = Cell {
+            x: 9,
+            y: y + 2,
+            z: 0,
+        };
+        world.set(cut, Material::Air);
+        clock.seconds = 65.;
+        let (restored, _, _, player) = mining::session::start(
+            &path,
+            &base,
+            true,
+            DVec3::ZERO,
+            true,
+            Atmosphere {
+                session: None,
+                clock: &mut clock,
+                settings: &mut settings,
+            },
+        )
+        .unwrap();
+        assert_eq!(clock.seconds, 45.);
+        assert_eq!(restored.material(cut), Material::Stone);
+        assert_eq!(world.material(cut), Material::Air);
+        world.set(cut, Material::Stone);
+        let mut copy = player.unwrap();
+        assert!(copy.walking && copy.smoothing && copy.controller.samples.is_empty());
+        assert_eq!(bytes, record(copy.camera, &copy.controller));
+        let mut jumped = false;
+        let mut crouched = false;
+        let mut wet = false;
+        for tick in 0..240 {
+            let step = |c: &mut WalkingCamera, pose: &mut Camera, w: &World| {
+                c.water_input(
+                    (tick >= 155).then_some(floor + 2.),
+                    (110..145).contains(&tick) || tick > 220,
+                    [0.2, 0.],
+                );
+                pose.position = DVec3::from_array(c.advance_presented(
+                    w,
+                    pose.position.to_array(),
+                    [0.4, 0.],
+                    (8..105).contains(&tick) || tick > 190,
+                    dt,
+                    true,
+                ));
+            };
+            step(&mut walker, &mut camera, &world);
+            step(&mut copy.controller, &mut copy.camera, &restored);
+            jumped |= walker.vertical_velocity > 4.;
+            crouched |= walker.crouch > 0.5;
+            wet |= walker.wet_fraction > 0.6;
+            let encoded = record(camera, &walker);
+            assert_eq!(
+                encoded,
+                record(copy.camera, &copy.controller),
+                "movement tick {tick}"
+            );
+            if matches!(tick, 22 | 91 | 130 | 185 | 229) {
+                copy = Player::read(&mut encoded.as_slice()).unwrap().unwrap();
+            }
+        }
+        assert!(jumped && crouched && wet);
+        // A world saved before player state was added retains its spawn behavior.
+        mining::session::save(&path, &mut world, &mut mining, &mut water).unwrap();
+        let (_, _, _, legacy) = mining::session::start(
+            &path,
+            &base,
+            true,
+            DVec3::ZERO,
+            true,
+            Atmosphere {
+                session: None,
+                clock: &mut clock,
+                settings: &mut settings,
+            },
+        )
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(legacy.is_none());
+        eprintln!("walking record {} bytes, 240 matching movement ticks after step, jump, crouch and swim saves",bytes.len());
+    }
+}
