@@ -144,6 +144,7 @@ fn water_column(p:WaterPatch,local:vec2i,world:vec2i,y:f32,dy:f32,t:f32,end:f32,
         head=lattice_interpolate(p.heads,local);
         if head>base {bed=min(bed,head-1);}
         head=select(max(head,bed),bed,lattice_fall_open(p.fall,world-lattice_view.origin.xy,head));
+        if head==0 && bed<0 && surf_owns(world-lattice_view.origin.xy,bed) {head=bed;}
         if head>bed {
             // A downward ray already under the lowest possible trough
             // cannot encounter the upper interface in this column.
@@ -338,7 +339,7 @@ fn trace_water_segment(origin:vec3f,d:vec3f,end:f32,wet:bool) -> WaterSegment {
             let y1=fma(unresolved,d.y,origin_y);
             let moved=voxel_water_slab(tile_start,tile_start+128,y0,y1);
             var advance=0.;
-            if !flow_relevant || !flow_overlap(tile_start,tile_start+128,y0,y1) {
+            if !surf_overlap(tile_start,tile_start+128) && (!flow_relevant || !flow_overlap(tile_start,tile_start+128,y0,y1)) {
                 // Deep refracted rays quickly descend faster than the
                 // steepest allowed wave. Check native sides until the
                 // entire remaining tile is provably submerged.
@@ -408,7 +409,7 @@ fn trace_water_segment(origin:vec3f,d:vec3f,end:f32,wet:bool) -> WaterSegment {
                 var flow_class=0u;
                 if flow_relevant {flow_class=flow_block_class(block,y0,y1);}
                 clear=(flow_class==2u && wet) || (flow_class==0u
-                    && water_block_clear(section,block&vec2i(127),min(y0,y1),max(y0,y1),wet,voxel_water_slab(block,block+8,y0,y1)));
+                    && !surf_overlap(block,block+8) && water_block_clear(section,block&vec2i(127),min(y0,y1),max(y0,y1),wet,voxel_water_slab(block,block+8,y0,y1)));
             }
             if clear {
                 if stop>=end {break;}

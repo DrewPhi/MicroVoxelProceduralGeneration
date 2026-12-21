@@ -55,6 +55,7 @@ mod water_voxels;
 mod spillway;
 mod voxel_waves;
 mod ocean;
+mod shore;
 mod water_voxel_gpu;
 mod naadf;
 mod native_fbm;
@@ -2970,6 +2971,9 @@ impl Viewer {
                         |frame| frame.interpolate_wind(point, weather_fraction));
                     glam::Vec2::new(v.x, v.z)
                 });
+                if let Some(shore) = &mut water.motion.shore {
+                    shore.advance(&water.motion.ocean.field, dt);
+                }
             }
         }
         self.update_visual_ui(
@@ -3387,7 +3391,8 @@ impl Viewer {
                 native.update_waves(&gpu.queue, self.play_water.as_ref().map(|water| &water.waves));
                 native.ocean.set(self.play_water.as_ref().map_or_else(Default::default, |w| w.motion.ocean.field));
                 native.update_voxel_water(&gpu.queue, self.play_water.as_ref().and_then(|water|water.motion.frame()));
-                native.update_flow_water(&gpu.queue, self.play_water.as_ref().map(|water| &water.voxels));
+                native.update_flow_water(&gpu.queue, self.play_water.as_ref().map(|water| &water.voxels),
+                    self.play_water.as_ref().and_then(|water| water.motion.shore.as_ref()));
             }
             if self.torch_check_revision != Some(self.world.revision()) {
                 for slot in &mut self.visual_settings.torches {
@@ -5519,7 +5524,21 @@ pub fn run() -> Result<()> {
     if let (Some(path), Some(water)) = (&water_path, &mut viewer.play_water) {
         water.voxels.start_session(&viewer.world, path)?;
     }
+    if let Ok(value) = std::env::var("FRONTIER_SURF") {
+        if value != "0" {
+            if play_path.is_some() || water_path.is_some() || viewer.mining.is_some()
+                || !play_water::physical_surface(&viewer.world)
+                || std::env::var("FRONTIER_OCEAN").as_deref() == Ok("0") {
+                return Err("Surf preview requires an unedited ocean without player saves".into());
+            }
+            let water = viewer.play_water.as_mut().ok_or("Surf requires the native renderer")?;
+            water.motion.shore = Some(shore::Shore::new(&viewer.world, &value)?);
+        }
+    }
     EventLoop::new()?.run_app(&mut viewer)?;
+    if let Some(shore) = viewer.play_water.as_ref().and_then(|w| w.motion.shore.as_ref()) {
+        shore.report();
+    }
     if let Some(path) = play_path.filter(|_| viewer.error.is_none()) {
         mining::session::save(&path, &mut viewer.world, viewer.mining.as_mut().ok_or("No mining session")?,
             viewer.play_water.as_mut().ok_or("No water session")?)?;

@@ -1262,6 +1262,7 @@ pub(crate) struct NativeLattice {
     view: wgpu::Buffer,
     wave_buffer: wgpu::Buffer,
     flow_buffer: wgpu::Buffer,
+    surf: std::cell::Cell<bool>,
     flow_frame: std::cell::Cell<Option<(u64, [crate::spillway::FlowMap; crate::water_voxels::MAX_SOURCES])>>,
     wave_frame: std::cell::Cell<Option<(u64, [f64; 2], f64, [f64; 2])>>,
     water_frame: std::cell::Cell<Option<(u64, crate::voxel_waves::Bounds)>>,
@@ -1521,6 +1522,7 @@ impl NativeLattice {
             ray_queue,
             wave_buffer,
             flow_buffer,
+            surf: Default::default(),
             flow_frame: Default::default(),
             wave_frame: Default::default(),
             water_frame: Default::default(),
@@ -2079,8 +2081,9 @@ impl NativeLattice {
         }
     }
 
-    pub(crate) fn update_flow_water(&self, queue: &wgpu::Queue, water: Option<&crate::water_voxels::WaterVoxels>) {
-        let frame = water.map(crate::water_voxels::WaterVoxels::flow_columns).filter(|(_, _, words)| !words.is_empty());
+    pub(crate) fn update_flow_water(&self, queue: &wgpu::Queue, water: Option<&crate::water_voxels::WaterVoxels>, shore: Option<&crate::shore::Shore>) {
+        self.surf.set(shore.is_some());
+        let frame = shore.map(crate::shore::Shore::flow_columns).or_else(|| water.map(crate::water_voxels::WaterVoxels::flow_columns)).filter(|(_, _, words)| !words.is_empty());
         let key = frame.map(|(version, maps, _)| (version, maps));
         if self.flow_frame.replace(key) != key {
             if let Some((_, _, words)) = frame {
@@ -2214,7 +2217,7 @@ impl NativeLattice {
             ]),
             visibility_rect: rect,
             visibility_water_min: (wave_min - VOXEL_SIZE).as_vec3().extend(f32::from(water_only)).to_array(),
-            visibility_water_max: (wave_max + VOXEL_SIZE).as_vec3().extend(0.).to_array(),
+            visibility_water_max: (wave_max + VOXEL_SIZE).as_vec3().extend(f32::from(self.surf.get())).to_array(),
             flowing_water: self.flow_frame.get().map_or([FlowView::zeroed(); crate::water_voxels::MAX_SOURCES], |(_, maps)| {
                 maps.map(|map| FlowView {
                     bounds: [(map.origin[0]-x) as i32, (map.origin[1]-z) as i32, map.vertical[0], map.vertical[1]],

@@ -75,6 +75,7 @@ struct Patch {
 
 #[derive(Default)]
 pub(crate) struct Surface {
+    pub(crate) shore: Option<crate::shore::Shore>,
     pub(crate) ocean: crate::ocean::Ocean,
     patch: Option<Patch>,
     pending: Option<Receiver<(World, Patch)>>,
@@ -110,6 +111,9 @@ impl Surface {
 
     pub fn stage(&self, point: DVec3, base: Option<f64>) -> Option<f64> {
         let cell = Cell::from_meters(point.to_array());
+        if let Some((bed, top)) = self.shore.as_ref().and_then(|s| s.column(cell)) {
+            return (top > bed).then_some(top as f64 * voxel_size());
+        }
         if base == Some(0.) || (base.is_none() && point.y >= 0. && point.y <=
             crate::walking::EYE_HEIGHT + 0.3 + f64::from(self.ocean.field.limit()+MAX_LIFT)*voxel_size()) {
             if let Some(offset) = self.sea_offset(cell) {
@@ -151,6 +155,9 @@ impl Surface {
     }
 
     pub fn occupancy(&self, cell: Cell) -> Option<bool> {
+        if let Some((bed, top)) = self.shore.as_ref().and_then(|s| s.column(cell)) {
+            return (cell.y >= bed).then_some(cell.y < top);
+        }
         if cell.y.unsigned_abs() <= (self.ocean.field.limit()+MAX_LIFT) as u64 {
             if let Some(top) = self.sea_offset(cell) {
                 let top=i64::from(top);
@@ -172,6 +179,7 @@ impl Surface {
     }
 
     pub fn touches(&self, low: Cell, high: Cell) -> bool {
+        if self.shore.is_some() { return true; }
         let extent = i64::from(self.ocean.field.limit());
         if extent > 0 && low.y <= extent && high.y >= -extent { return true; }
         self.bounds.is_some_and(|b| {

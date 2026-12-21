@@ -13,6 +13,19 @@ const DIRS: [[i64; 2]; 4] = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 pub(super) const FLOW_BLOCK: usize = 8;
 pub(super) const MAX_FLOW_WORDS: usize = 3_200_000;
 
+pub(super) fn write_span(words: &mut [u32], [offset, bounds]: [usize; 2], width: usize, x: usize, z: usize, bed: u32, depth: u32) {
+    let block_stride = width / FLOW_BLOCK;
+    let head = bed + depth;
+    words[offset + x + z * width] = (head << 16) | bed;
+    let block = bounds + 3 * (x / FLOW_BLOCK + (z / FLOW_BLOCK) * block_stride);
+    let [envelope, intersection, coverage] = <[u32; 3]>::try_from(&words[block..block + 3]).unwrap();
+    let lo = if coverage == 0 { bed } else { bed.min(envelope & 65535) };
+    let hi = if coverage == 0 { head } else { head.min(intersection >> 16) };
+    words[block] = (head.max(envelope >> 16) << 16) | lo;
+    words[block + 1] = (hi << 16) | bed.max(intersection & 65535);
+    words[block + 2] = coverage + 1;
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct FlowMap {
     pub origin: [i64; 2],
@@ -776,21 +789,12 @@ impl Spillway {
         words.resize(end, 0);
         let row_stride = self.size[0];
         let crop = [self.origin[0] - origin[0], self.origin[1] - origin[1]];
-        let block_stride = width / FLOW_BLOCK;
         for &i in &self.active {
             let x = ((i % row_stride) as i64 + crop[0]) as usize;
             let z = ((i / row_stride) as i64 + crop[1]) as usize;
             let bed = (self.cols[i].bottom - vertical[0]) as u32;
             let depth = u32::from(self.depth[i]);
-            let head = bed + depth;
-            words[offset + x + z * width] = (head << 16) | bed;
-            let block = bounds + 3 * (x / FLOW_BLOCK + (z / FLOW_BLOCK) * block_stride);
-            let [envelope, intersection, coverage] = <[u32; 3]>::try_from(&words[block..block + 3]).unwrap();
-            let lo = if coverage == 0 { bed } else { bed.min(envelope & 65535) };
-            let hi = if coverage == 0 { head } else { head.min(intersection >> 16) };
-            words[block] = (head.max(envelope >> 16) << 16) | lo;
-            words[block + 1] = (hi << 16) | bed.max(intersection & 65535);
-            words[block + 2] = coverage + 1;
+            write_span(words, [offset, bounds], width, x, z, bed, depth);
         }
         Some(FlowMap {
             origin,

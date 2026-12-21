@@ -84,6 +84,15 @@ fn ocean_delta(world:vec2i,depth:i32)->i32 {
     return clamp((ocean_fixed(world)+524288)>>20u,-cap,cap);
 }
 fn ocean_extent()->f32 {return f32(lattice_view.ocean_grid.z)*.0625;}
+// Preview map 0 owns shallow columns. Its lower bound is the open ocean.
+fn surf_overlap(lo:vec2i,hi:vec2i)->bool {
+    if lattice_view.visibility_water_max.w==0. {return false;}
+    let m=lattice_view.flowing_water[0];
+    return all(hi>m.bounds.xy) && all(lo<m.bounds.xy+vec2i(m.address.xy));
+}
+fn surf_owns(cell:vec2i,bed:i32)->bool {
+    return surf_overlap(cell,cell+1) && bed>lattice_view.flowing_water[0].bounds.z;
+}
 fn moved_water(cell:vec2i,head:i32,depth:i32)->i32 {
     var shift=voxel_water_delta(cell);
     if head==0 && lattice_view.ocean_grid.z>0 {
@@ -962,7 +971,7 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
     let first=vec2i(0);
     let last=vec2i(LATTICE_WIDTH-1);
     let base=p*LATTICE_WIDTH;
-    if sea && !local_wave && !edited && fall==0 && LATTICE_DETAIL && max_weight==0
+    if sea && !surf_overlap(base,base+128) && !local_wave && !edited && fall==0 && LATTICE_DETAIL && max_weight==0
         && all(heads==vec4i(0)) && all(heights<vec4i(0))
         && all(vec4f(heights)*.0625<vec4f(min(y,max(fma(hi,direction.y,lattice_view.eye.y),-ocean_extent()))-.005)) {
         return ocean_patch(native,base,t,hi,face,direction.y,heights,materials,subsurface);
@@ -1171,6 +1180,10 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
                             if !lattice_fall_open(fall,column_cell,head) {height=max(ground,f32(head)*.0625);}
                             water=height-ground;
                         }
+                    }
+                    if water>0. && height==0. && surf_owns(column_cell,i32(ground*16.)) {
+                        height=ground;
+                        water=0.;
                     }
                     if wave_patch && water>0. {
                         water=max(.0625,water+f32(moved_water(column_cell,i32(height*16.),i32(water*16.)))*.0625);
