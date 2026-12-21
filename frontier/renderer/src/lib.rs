@@ -3360,7 +3360,7 @@ impl Viewer {
                 .filter(|_| play_water::physical_surface(&self.world))
                 .and_then(|water| {
                     water.motion.observe(&self.world);
-                    (water.motion.ocean.field.limit()>0 || water.motion.frame().is_some()).then_some(&water.motion)
+                    (water.motion.ocean.field.limit()>0 || water.motion.regions().next().is_some()).then_some(&water.motion)
                 });
             mining.advance_with_surface(&mut self.world, self.camera, mining_active, dt, surface);
             if let Some(ui) = &mut self.settings_ui {
@@ -6041,7 +6041,7 @@ pub fn run() -> Result<()> {
         json.pop();
         if let Some(water) = &viewer.play_water {
             let [supplied, airborne, returned] = water.voxels.counts();
-            let active=water.motion.frame().map_or(0,|(_,_,cells)|cells.iter().filter(|&&v|v!=0).count());
+            let active:usize=water.motion.regions().filter_map(|s|s.frame()).map(|(_,_,cells)|cells.iter().filter(|&&v|v!=0).count()).sum();
             let transfers=water.motion.transfers;
             let cpu=water.motion.cpu_ms;
             json.push_str(&format!(",\"voxel_ripples\":{{\"transfers\":{transfers},\"active_columns\":{active},\"physics_total_ms\":{cpu:.3}}}"));

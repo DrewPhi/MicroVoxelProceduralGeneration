@@ -463,8 +463,15 @@ impl Detector {
             let Some((_,anchor))=local.first() else {return;};
             let anchor=*anchor;
             motion.contact(world,anchor.point,anchor.point.y,anchor.strength,anchor.radius);
+            // Permit a second independent survey on the same frame,
+            // including when neither async result is ready yet.
+            let mut opened=false;
             for (_,splash) in local.into_iter().skip(1).take(12) {
-                if motion.fits(splash.point) {
+                let fits=motion.fits(splash.point);
+                let far=(splash.point-anchor.point).abs();
+                let disjoint=far.x.max(far.z)>=crate::voxel_waves::SIDE as f64*voxel_size();
+                if fits || (crate::physics::enabled() && !opened && disjoint) {
+                    opened|= !fits;
                     motion.contact(world,splash.point,splash.point.y,splash.strength,splash.radius);
                 }
             }

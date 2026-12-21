@@ -36,7 +36,7 @@ case "${1:-check}" in
     ;;
   gpu)
     "${render[@]}" -- --ignored --nocapture --test-threads=1 \
-      displaced_voxels_match_both_gpu_interfaces ocean_gpu_matches_occupancy_and_six_km_phases \
+      displaced_voxels_match_both_gpu_interfaces two_separated_wakes_match_cpu_interfaces ocean_gpu_matches_occupancy_and_six_km_phases \
       river_and_excavated_water_interfaces_match_native_dda walk_from_bank_under_the_falling_water
     ;;
   *) echo "usage: $0 [check|scale|smoke|mixed|gpu]" >&2; exit 2 ;;

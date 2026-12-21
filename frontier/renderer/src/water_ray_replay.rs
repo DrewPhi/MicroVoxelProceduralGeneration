@@ -266,16 +266,23 @@ fn river_and_excavated_water_interfaces_match_native_dda() {
 #[test]
 #[ignore = "compares live displaced water against hardware primary and transmitted rays"]
 fn displaced_voxels_match_both_gpu_interfaces() {
-    compare_displaced(false);
+    compare_displaced(false,false);
 }
 
 #[test]
 #[ignore = "requires Vulkan hardware and a native terrain window"]
 fn ocean_gpu_matches_occupancy_and_six_km_phases() {
-    compare_displaced(true);
+    compare_displaced(true,false);
 }
 
-fn compare_displaced(ocean: bool) {
+#[test]
+#[ignore = "paired wake occupancy on the native GPU"]
+fn two_separated_wakes_match_cpu_interfaces() {
+    assert!(crate::physics::enabled());
+    compare_displaced(true,true);
+}
+
+fn compare_displaced(ocean: bool,two:bool) {
     use wgpu::util::DeviceExt;
 
     let terrain = FbmTerrain::new(
@@ -298,7 +305,7 @@ fn compare_displaced(ocean: bool) {
         .visible_top;
     let edge = frontier_world::voxel_size();
     let p = DVec3::new(x, head as f64 * edge, z);
-    let eye = p + DVec3::new(0.375, 2.5, 0.375);
+    let eye = p + DVec3::new(if two {10.375} else {0.375}, 2.5, 0.375);
     let mut camera = Camera {
         position: eye,
         far: 300.,
@@ -321,7 +328,13 @@ fn compare_displaced(ocean: bool) {
     for _ in 0..22 {
         water.advance(1. / 60.);
     }
-    let (_, bounds, offsets) = water.frame().expect("the impulse must move visible water");
+    if two {
+        water.contact(&world,p+DVec3::X*10.,p.y,0.85,0.22);
+        water.finish_replay_patch(&world);
+        for _ in 0..22 {water.advance(1./60.);}
+        assert_eq!(water.regions().count(),2);
+    }
+    let (_, bounds, offsets) = water.regions().last().unwrap().frame().expect("the impulse must move visible water");
     let mesh = mesh::Mesh {
         vertices: vec![],
         indices: vec![],
@@ -384,7 +397,7 @@ fn compare_displaced(ocean: bool) {
             } else if wet {
                 Vec3::new(0.11, 1., -0.14).normalize()
             } else {
-                (center - eye).as_vec3().normalize()
+                (center - start).as_vec3().normalize()
             };
             let relative = (start - eye).as_vec3();
             let start = eye + relative.as_dvec3();

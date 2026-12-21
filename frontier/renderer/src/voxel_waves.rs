@@ -35,6 +35,8 @@ pub(crate) fn sea_level(world:&World,field:&crate::ocean::Field,cell:Cell,local:
 }
 
 pub(crate) const SIDE: usize = 128;
+#[path="wave_regions.rs"]
+mod regions;
 const COUNT: usize = SIDE * SIDE;
 pub(crate) const MAX_LIFT: i32 = 8;
 const STEP: f32 = 1. / 120.;
@@ -106,6 +108,7 @@ pub(crate) struct Surface {
     pub(crate) shore: Option<crate::shore::Shore>,
     pub(crate) ocean: crate::ocean::Ocean,
     patch: Option<Patch>,
+    secondary:Option<Box<Surface>>,
     pending: Option<Receiver<(World, Patch)>>,
     impulses: Vec<Impulse>,
     last_wind: f32,
@@ -122,14 +125,12 @@ pub(crate) struct Surface {
 
 impl Surface {
     pub fn fits(&self, point: DVec3) -> bool {
-        self.patch
-            .as_ref()
+        self.patch_at(Cell::from_meters(point.to_array()))
             .is_some_and(|p| p.fits(point, point.y, 0))
     }
 
     pub(crate) fn fits_waterfall_contact(&self, point: DVec3) -> bool {
-        self.patch
-            .as_ref()
+        self.patch_at(Cell::from_meters(point.to_array()))
             .is_some_and(|p| p.fits(point, point.y, 7))
     }
 
@@ -161,8 +162,7 @@ impl Surface {
         }
         let base = base?;
         Some(
-            self.patch
-                .as_ref()
+            self.patch_at(cell)
                 .and_then(|patch| {
                     let i = patch.index([cell.x, cell.z])?;
                     let head = f64::from(patch.columns[i].head) * voxel_size();
@@ -177,7 +177,7 @@ impl Surface {
         let field = &self.ocean.field;
         if field.limit() == 0 { return None; }
         let world = self.source.as_ref()?;
-        let local = self.patch.as_ref().and_then(|p| {
+        let local = self.patch_at(cell).and_then(|p| {
             let i = p.index([cell.x,cell.z])?;
             Some(i32::from(p.occupied[i]))
         }).unwrap_or(0);
@@ -194,7 +194,7 @@ impl Surface {
                 return (top.min(rest)..top.max(rest)).contains(&cell.y).then_some(cell.y < top);
             }
         }
-        let patch = self.patch.as_ref()?;
+        let patch = self.patch_at(cell)?;
         let i = patch.index([cell.x, cell.z])?;
         let before = i64::from(patch.columns[i].head);
         let after = before + i64::from(patch.occupied[i]);
@@ -209,7 +209,7 @@ impl Surface {
     }
 
     pub fn touches(&self, low: Cell, high: Cell) -> bool {
-        if self.shore.is_some() { return true; }
+        if self.shore.is_some() || self.secondary.as_ref().is_some_and(|s|s.touches(low,high)) { return true; }
         let extent = i64::from(self.ocean.field.limit());
         if extent > 0 && low.y <= extent && high.y >= -extent { return true; }
         self.bounds.is_some_and(|b| {
@@ -273,6 +273,10 @@ impl Surface {
     fn deposit(&mut self, world: &World, event: Impulse) {
         self.observe(world);
         self.contacts += 1;
+        if !self.second_deposit(world,event) {self.deposit_here(world,event);}
+    }
+
+    fn deposit_here(&mut self,world:&World,event:Impulse) {
         let Impulse { point, stage, .. } = event;
         if let Some(patch) = self.patch.as_mut().filter(|p| p.fits(point, stage, 7)) {
             patch.kick(event);
@@ -409,14 +413,14 @@ impl Surface {
     }
 
     pub fn observe(&mut self, world: &World) {
-        self.observe_inner(world, false);
+        self.observe_regions(world, false);
     }
 
     // A recorded physics comparison must not get a different reaction
     // depending on which frame the background column builder finishes.
     pub(crate) fn finish_replay_patch(&mut self, world: &World) {
-        if self.pending.is_some() {
-            self.observe_inner(world, true);
+        if self.pending.is_some() || self.secondary.is_some() {
+            self.observe_regions(world, true);
         }
     }
 
@@ -493,6 +497,7 @@ impl Surface {
     }
 
     pub fn advance(&mut self, dt: f32) {
+        self.advance_secondary(dt);
         let start = Instant::now();
         let Some(p) = self.patch.as_mut() else {
             return;
@@ -769,6 +774,7 @@ impl Patch {
                 let e = &mut self.edges[i][axis];
                 if e.section > 0. {
                     e.speed = old.edges[j][axis].speed;
+                    if crate::physics::enabled(){e.credit=old.edges[j][axis].credit;}
                 }
             }
         }

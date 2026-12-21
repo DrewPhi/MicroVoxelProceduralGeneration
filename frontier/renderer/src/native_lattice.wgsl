@@ -38,9 +38,10 @@ struct LatticeView {
     ocean_amp:array<vec4i,256>,
     boat_rows:array<vec4f,3>,
     boat_sections:array<vec4u,14>,
+    second_wake:vec4i,
 }
 @group(0) @binding(32) var<uniform> lattice_view:LatticeView;
-@group(0) @binding(59) var<uniform> water_surface_cells: array<vec4u,1024>;
+@group(0) @binding(59) var<uniform> water_surface_cells: array<vec4u,2048>;
 
 fn voxel_water_overlap(lo:vec2i,hi:vec2i) -> bool {
     let b=lattice_view.water_bounds;
@@ -48,9 +49,15 @@ fn voxel_water_overlap(lo:vec2i,hi:vec2i) -> bool {
 }
 
 fn water_sample(cell:vec2i) -> i32 {
-    let xy=cell-lattice_view.water_origin.xy;
-    if any(vec2u(xy)>=vec2u(128u)) {return 0;}
-    let addr=u32(xy.x+128*xy.y);
+    var xy=cell-lattice_view.water_origin.xy;
+    var offset=0u;
+    if any(vec2u(xy)>=vec2u(128u)) {
+        if lattice_view.second_wake.z==0 {return 0;}
+        xy=cell-lattice_view.second_wake.xy;
+        if any(vec2u(xy)>=vec2u(128u)) {return 0;}
+        offset=16384u;
+    }
+    let addr=offset+u32(xy.x+128*xy.y);
     let leaf=water_surface_cells[addr>>4u][(addr>>2u)&3u];
     let shift=(addr&3u)*8u;
     return (i32(leaf<<(24u-shift)))>>24u;

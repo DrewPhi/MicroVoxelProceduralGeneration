@@ -315,7 +315,7 @@ impl WaterVoxels {
         self.time += f64::from(dt).clamp(0., 0.10);
         // A viewer-local wave patch must never alter pinned parcel paths.
         let surface = if self.pinned == 0 {
-            surface.frame().map(|_| surface)
+            surface.regions().next().map(|_| surface)
         } else {
             None
         };
