@@ -12,6 +12,10 @@ const KERNEL: &str = r#"
     if id.x>=arrayLength(&optical_first) {return;}
     let start=optical_samples[2u*id.x];
     let ray=optical_samples[2u*id.x+1u];
+    if start.w == -2. {
+        optical_first[id.x]=vec2u(select(7u,0u,dry_interior(start.xyz)),0u);
+        return;
+    }
     let hit=trace_water_segment(start.xyz,ray.xyz,ray.w,start.w!=0.);
     optical_first[id.x]=vec2u(hit.material,bitcast<u32>(hit.distance));
 }
@@ -94,7 +98,7 @@ fn river_and_excavated_water_interfaces_match_native_dda() {
     gpu.init_rolling(&world, camera).unwrap();
     let rolling = gpu.rolling.as_ref().unwrap();
     let lattice = rolling.lattice.as_ref().unwrap();
-    lattice.prepare(&gpu.queue, camera, [8, 8], false, false);
+
     let mut samples = Vec::<[f32; 4]>::new();
     let mut expected = Vec::<(u32, f64)>::new();
     let mut counts = [0u32; 4]; // Dry/wet crossed with natural/edited.
@@ -168,6 +172,12 @@ fn river_and_excavated_water_interfaces_match_native_dda() {
         }));
     }
     assert!(counts.iter().all(|&n| n > 8), "{counts:?}");
+    let rays = expected.len();
+    lattice
+        .boat
+        .set(crate::rowboat::mask_probe(eye, &mut samples, &mut expected));
+    lattice.prepare(&gpu.queue, camera, [8, 8], false, false);
+    eprintln!("{} rotated compartment probes", expected.len() - rays);
     let code=format!("const NATIVE_SHADING_FILTER:bool=false;\n{SOURCE}\nfn foreground_at(p:vec2u)->f32 {{return 1.;}}\n{}\n{}",
         native_lattice::SHADER,KERNEL);
     let shader = gpu
@@ -258,7 +268,7 @@ fn river_and_excavated_water_interfaces_match_native_dda() {
             }
             worst = worst.max(error);
         }
-        eprintln!("optical flags {flags}, cases {counts:?}, rays {}, mismatches {mismatches}, max {worst:.6} m",expected.len());
+        eprintln!("optical flags {flags}, cases {counts:?}, rays {}, mismatches {mismatches}, max {worst:.6} m",rays);
         assert_eq!(mismatches, 0);
     }
 }

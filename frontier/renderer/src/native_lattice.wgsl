@@ -38,6 +38,9 @@ struct LatticeView {
     ocean_amp:array<vec4i,256>,
     boat_rows:array<vec4f,3>,
     boat_sections:array<vec4u,14>,
+    hold_origin:vec4i,
+    hold_extent:vec4u,
+    hold_bits:array<vec4u,96>,
     second_wake:vec4i,
 }
 @group(0) @binding(32) var<uniform> lattice_view:LatticeView;
@@ -1707,10 +1710,18 @@ fn cut_exposure(voxel:vec3i,face:vec3f) -> vec2f {
 // Exclude the displaced ocean inside the hull. The voxel body pass draws
 // the floor and benches behind it. See rowboat::HullMask for the packing.
 fn dry_interior(relative:vec3f)->bool {
-    if lattice_view.boat_sections[0].x==0u {return false;}
+    let size=lattice_view.hold_extent;
+    if size.x==0u && lattice_view.boat_sections[0].x==0u {return false;}
     let p=vec4f(relative,1.);
-    let c=vec3i(floor(vec3f(dot(p,lattice_view.boat_rows[0]),
-        dot(p,lattice_view.boat_rows[1]),dot(p,lattice_view.boat_rows[2]))+.5));
+    let local=vec3f(dot(p,lattice_view.boat_rows[0]),
+        dot(p,lattice_view.boat_rows[1]),dot(p,lattice_view.boat_rows[2]));
+    let c=vec3i(floor(local+.5));
+    if size.x!=0u {
+        let d=vec3u(c-lattice_view.hold_origin.xyz);
+        if any(d>=size.xyz) || local.y<=bitcast<f32>(size.w) {return false;}
+        let j=d.x+size.x*(d.y+size.y*d.z);
+        return (lattice_view.hold_bits[j/128u][(j/32u)%4u] & (1u<<(j%32u)))!=0u;
+    }
     if abs(c.z)>=26 || abs(c.x)>10 || c.y<1 || c.y>9 {return false;}
     let i=u32(c.z+26);
     let word=lattice_view.boat_sections[i/4u][i%4u];

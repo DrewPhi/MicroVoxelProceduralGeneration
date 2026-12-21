@@ -10,6 +10,9 @@ mod boat_bank;
 mod boat_river;
 #[path = "boat_save.rs"]
 mod boat_save;
+#[path = "interior_mask.rs"]
+mod interior_mask;
+use interior_mask::Interior;
 const E: f32 = 1. / 16.;
 use crate::physics::{self, ROUNDED_GRAVITY as G, WATER as RHO};
 const START: DVec3 = DVec3::new(0., 0., -5500.);
@@ -41,6 +44,7 @@ type Sections = [[u32; 4]; 14];
 pub(crate) struct HullMask {
     rows: [[f32; 4]; 3],
     sections: Sections,
+    interior: Interior,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
@@ -54,6 +58,7 @@ struct Hull {
     dry: physics::Mass,
     hold: Option<physics::Hold>,
     sections: Sections,
+    interior: Interior,
     air_volume: f32,
     samples: Vec<Sample>,
     mass: f32,
@@ -157,17 +162,18 @@ fn hull(layout: Layout, trial: bool) -> (Hull, Vec<PlantVoxel>) {
     let moment = |r: Vec3| Vec3::splat(r.length_squared() + E * E / 6.) - r * r;
     let mut inertia = load * (moment(seat - com) + Vec3::new(0.08, 0.045, 0.06));
     let air_volume = (points.len() - voxels.len()) as f32 * E.powi(3);
-    let hold = if trial {
-        physics::Hold::build(
-            points
-                .iter()
-                .filter(|(_, solid, _)| !*solid)
-                .map(|(p, _, _)| p.as_dvec3()),
-            f64::from(E),
-            f64::from(RHO),
-        )
+    let voids = points
+        .iter()
+        .filter(|(_, solid, _)| !*solid)
+        .map(|(p, _, _)| *p);
+    let (hold, interior) = if trial {
+        let grid = Interior::build(voids.clone().map(|v| (v / E).as_ivec3()))
+            .expect("trial compartment fits the native mask");
+        let hold = physics::Hold::build(voids.map(|p| p.as_dvec3()), f64::from(E), f64::from(RHO))
+            .expect("trial compartment has volume");
+        (Some(hold), grid)
     } else {
-        None
+        (None, Interior::default())
     };
     let samples = points
         .into_iter()
@@ -197,6 +203,7 @@ fn hull(layout: Layout, trial: bool) -> (Hull, Vec<PlantVoxel>) {
                 inertia: tensor,
             }),
             sections,
+            interior,
             air_volume,
             samples,
             mass,
@@ -381,11 +388,27 @@ impl Boat {
             let d = (self.rot * axis) / E;
             d.extend(d.dot(offset)).to_array()
         });
+        if let Some(hold) = &self.hull.hold {
+            let height = if hold.fluid.water() == 0. {
+                f32::MIN
+            } else {
+                hold.payload().1 as f32 / E
+            };
+            return HullMask {
+                rows,
+                sections: Sections::default(),
+                interior: self.hull.interior.flooded_to(height),
+            };
+        }
         let mut sections = self.hull.sections;
         for word in sections.iter_mut().flatten() {
             *word |= ((self.flood * 7.).round() as u32) << 24;
         }
-        HullMask { rows, sections }
+        HullMask {
+            rows,
+            sections,
+            interior: Interior::default(),
+        }
     }
     pub fn poses(&self) -> [(DVec3, Quat); 3] {
         std::array::from_fn(|i| {
@@ -846,4 +869,42 @@ mod tests {
         }
         assert!(yaw[0] > 0.1 && yaw[1] < -0.1, "{yaw:?}");
     }
+}
+
+#[cfg(test)]
+pub(crate) fn mask_probe(
+    eye: DVec3,
+    samples: &mut Vec<[f32; 4]>,
+    expected: &mut Vec<(u32, f64)>,
+) -> HullMask {
+    let (mut boat, _) = Boat::configured(false, true);
+    let (hull, _) = hull(
+        Layout {
+            cargo: -1,
+            breach: true,
+        },
+        true,
+    );
+    boat.hull = hull;
+    boat.center = eye + DVec3::new(3., -2., 1.);
+    boat.rot = Quat::from_rotation_x(0.22) * Quat::from_rotation_z(-0.41);
+    let hold = boat.hull.hold.as_mut().unwrap();
+    hold.fluid.exchange(0.31);
+    let level = hold.payload().1 as f32;
+    let origin = (boat.poses()[0].0 - eye).as_vec3();
+    let dry = boat.hull.dry.center.as_vec3();
+    let mut count = 0;
+    for s in &boat.hull.samples {
+        let p = s.arm + dry;
+        for delta in [-0.33, 0.33] {
+            let local = p + Vec3::Y * (delta * E);
+            let air = !s.solid && local.y > level;
+            count += usize::from(air);
+            samples.push((origin + boat.rot * local).extend(-2.).to_array());
+            samples.push([0.; 4]);
+            expected.push((if air { 0 } else { 7 }, 0.));
+        }
+    }
+    assert!(count > 1000);
+    boat.mask(eye)
 }
