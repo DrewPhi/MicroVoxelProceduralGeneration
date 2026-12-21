@@ -1,0 +1,176 @@
+//! Standalone seed-7 boat trial. No player-world data lives in this file.
+//! Persist the load, hull edits and ocean. Camera, wakes and keys are transient.
+use super::*;
+use crate::{mining::Mining, ocean::Ocean, spillway::checkpoint::fingerprint, Result};
+use std::{
+    io::{Read, Write},
+    path::Path,
+};
+
+const MAGIC: &[u8; 8] = b"FVHULL01";
+
+impl Boat {
+    pub(super) fn encode(&self, ocean: &Ocean) -> Result<Vec<u8>> {
+        if !self.initialized || ocean.field.limit() == 0 {
+            return Err("Wait for the first ocean tick".into());
+        }
+        let hold = self.hull.hold.as_ref().ok_or("No trial hold")?;
+        let mut out = MAGIC.to_vec();
+        out.push((self.layout.cargo + 1) as u8);
+        out.push(self.layout.breach as u8);
+        out.push(((self.start_rot * Vec3::Z).x.abs() > 0.5) as u8);
+        out.extend(self.start.z.to_le_bytes());
+        for f in self
+            .center
+            .to_array()
+            .into_iter()
+            .chain([hold.fluid.water(), self.timeline.fraction])
+        {
+            out.extend(f.to_le_bytes());
+        }
+        out.extend(self.timeline.tick.to_le_bytes());
+        out.extend(self.timeline.debt.to_le_bytes());
+        for f in self
+            .rot
+            .to_array()
+            .into_iter()
+            .chain(self.vel.to_array())
+            .chain(self.omega.to_array())
+            .chain(self.stroke)
+            .chain([
+                self.phase,
+                self.elapsed,
+                self.peak_roll,
+                self.peak_pitch,
+                self.peak_tilt,
+                self.capsize.unwrap_or(-1.),
+            ])
+        {
+            out.extend(f.to_le_bytes());
+        }
+        ocean.write_state(&mut out);
+        out.extend(fingerprint(&out).to_le_bytes());
+        Ok(out)
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Result<(Self, Mining, Ocean)> {
+        let (payload, check) = bytes
+            .split_at_checked(bytes.len().saturating_sub(8))
+            .ok_or("Missing trial state")?;
+        if fingerprint(payload).to_le_bytes() != check {
+            return Err("Trial checksum mismatch".into());
+        }
+        let mut data = payload.strip_prefix(MAGIC).ok_or("Unknown trial version")?;
+        let mut flags = [0; 3];
+        data.read_exact(&mut flags)?;
+        if flags[0] > 2 || flags[1] > 1 || flags[2] > 1 {
+            return Err("Invalid boat layout".into());
+        }
+        let (mut boat, pieces) = Self::configured(flags[2] != 0, true);
+        let mut models = Mining::default();
+        models.ingest_detached(pieces, Vec3::ZERO, 7);
+        boat.refit(
+            Layout {
+                cargo: i32::from(flags[0]) - 1,
+                breach: flags[1] != 0,
+            },
+            &mut models,
+        );
+        let mut word = || -> std::io::Result<[u8; 8]> {
+            let mut b = [0; 8];
+            data.read_exact(&mut b)?;
+            Ok(b)
+        };
+        let start_z = f64::from_le_bytes(word()?);
+        if start_z != START.z {
+            if !(-1075. ..=-984.).contains(&start_z) || flags[2] != 0 {
+                return Err("Invalid launch site".into());
+            }
+            boat.set_launch(DVec3::new(-1051., 0., start_z), Quat::IDENTITY);
+        }
+        let p = DVec3::new(
+            f64::from_le_bytes(word()?),
+            f64::from_le_bytes(word()?),
+            f64::from_le_bytes(word()?),
+        );
+        let stored = f64::from_le_bytes(word()?);
+        let fraction = f64::from_le_bytes(word()?);
+        let tick = u64::from_le_bytes(word()?);
+        let debt = u64::from_le_bytes(word()?);
+        if !p.is_finite()
+            || p.abs().max_element() > 1e7
+            || !(0. ..1.).contains(&fraction)
+            || tick % physics::VEHICLE != 0
+            || stored < 0.
+            || !stored.is_finite()
+            || boat.hull.hold.as_mut().unwrap().fluid.exchange(stored) != stored
+        {
+            return Err("Invalid boat mass or time".into());
+        }
+        boat.timeline = physics::Clock {
+            tick,
+            debt,
+            fraction,
+        };
+        boat.update_payload(boat.hull.com);
+        boat.center = p;
+        let mut f = [0f32; 18];
+        for v in &mut f {
+            let mut buf = [0; 4];
+            data.read_exact(&mut buf)?;
+            *v = f32::from_le_bytes(buf);
+            if !v.is_finite() || v.abs() > 1e7 {
+                return Err("Invalid boat motion".into());
+            }
+        }
+        boat.rot = Quat::from_xyzw(f[0], f[1], f[2], f[3]);
+        if !boat.rot.is_normalized() {
+            return Err("Invalid boat frame".into());
+        }
+        boat.vel = Vec3::from_slice(&f[4..]);
+        boat.omega = Vec3::from_slice(&f[7..]);
+        boat.stroke = [f[10], f[11]];
+        boat.phase = f[12];
+        boat.elapsed = f[13];
+        boat.peak_roll = f[14];
+        boat.peak_pitch = f[15];
+        boat.peak_tilt = f[16];
+        boat.capsize = (f[17] >= 0.).then_some(f[17]);
+        boat.initialized = true;
+        let ocean = Ocean::read_state(&mut data, 7)?;
+        if !data.is_empty() {
+            return Err("Trailing trial bytes".into());
+        }
+        Ok((boat, models, ocean))
+    }
+
+    pub fn checkpoint(
+        &mut self,
+        models: &mut Mining,
+        surface: &mut crate::voxel_waves::Surface,
+        restore: bool,
+    ) -> Result<()> {
+        let path = Path::new("output/play64/hull.bin");
+        if restore {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take(16384)
+                .read_to_end(&mut bytes)?;
+            let (next, bodies, ocean) = Self::decode(&bytes)?;
+            *self = next;
+            *models = bodies;
+            *surface = Default::default();
+            surface.ocean = ocean;
+        } else {
+            let bytes = self.encode(&surface.ocean)?;
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+            let mut f = std::fs::File::create_new(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(tmp, path)?;
+        }
+        Ok(())
+    }
+}

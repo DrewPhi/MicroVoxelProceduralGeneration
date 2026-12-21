@@ -1,6 +1,8 @@
 //! Native play checkpoints. Dynamic occupancy is rebuilt from the saved rigid
 //! grids before validating the hydraulic bed. It never enters the edit map.
 use super::*;
+#[path = "mining_tool_save.rs"]
+mod tool_save;
 use crate::{
     grid_checkpoint,
     play_water::Interactions,
@@ -152,6 +154,7 @@ pub(super) fn encode(world: &World, m: &Mining, water: &mut Interactions) -> Res
             out.push(v.pinned as u8);
         }
     }
+    tool_save::write(&mut out, m);
     water.write_local(world, &mut out)?;
     if water.rubble.enabled {
         if !water.rubble.selected.is_empty() {
@@ -323,6 +326,7 @@ pub(super) fn load(
         for _ in 0..reader.count(89)? {
             m.fractures.push(reader.chip()?);
         }
+        reader.tool(&mut m, world.revision())?;
         water.read_local(&world, &mut reader.0)?;
         if let Some(rest) = reader.0.strip_prefix(SURVEY) {
             reader.0 = rest;

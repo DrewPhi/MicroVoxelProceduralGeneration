@@ -393,6 +393,7 @@ struct Loose {
     quiet: f32,
     support_cell: Option<Cell>,
     previous: destruction::Pose,
+    exchange: destruction::Exchange,
 }
 
 impl Loose {
@@ -418,6 +419,7 @@ impl Loose {
         let arm = rotation * local_center;
         let body = Fragment {
             shape: Arc::new(destruction::Shape {
+                wet: destruction::Samples::new(voxels.len(),edge,|i|voxels[i].cell.as_vec3()*edge-local_center),
                 vertices: Vec::new(),
                 probes,
                 center: Vec3::ZERO,
@@ -443,6 +445,7 @@ impl Loose {
             edge,
             quiet: 0.,
             support_cell: None,
+            exchange: Default::default(),
             previous: destruction::Pose{center:origin+arm.as_dvec3(),orientation:rotation},
         }
     }
@@ -453,10 +456,12 @@ impl Loose {
         dt: f32,
         clearance: &mut destruction::Clearance,
         cells: &mut destruction::CollisionCells,
+        surface: Option<&crate::voxel_waves::Surface>,
     ) {
         if self.quiet >= 0.4 {
             return;
         }
+        self.body.liquid_step(world,surface,dt,&mut self.exchange);
         let before = self.body.pose.center;
         let collision = self
             .body
@@ -1100,7 +1105,7 @@ impl Mining {
             self.support.request(world, cuts, Vec3::ZERO);
             self.aim_signature = None;
         }
-        self.debris.advance(&mut self.fractures, world, dt, &mut self.fracture_clearance, &mut self.fracture_cells);
+        self.debris.advance_with_surface(&mut self.fractures, world, dt, &mut self.fracture_clearance, &mut self.fracture_cells, surface);
         if active {
             self.aim_at(world, camera);
         }
@@ -1113,8 +1118,8 @@ impl Mining {
             let before = chip.previous;
             (before.center != after.center || before.orientation != after.orientation).then_some(
                 crate::play_water::WaterSweep {
-                    reaction: glam::Vec3::ZERO,
-                    contact: None,
+                    reaction: chip.exchange.impulse,
+                    contact: chip.exchange.contact(),
                     before, after, seconds: dt, step: 0, mass: chip.body.shape.mass,
                     radius: chip.body.shape.size.length(), probes: &chip.body.shape.probes,
                 }

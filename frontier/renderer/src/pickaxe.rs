@@ -112,6 +112,32 @@ pub struct Lattice {
 }
 
 impl Lattice {
+    pub(crate) fn damage(&self) -> Vec<u8> {
+        self.voxels.iter().map(|v| u8::from(v.is_some()))
+            .chain(self.bonds.iter().map(|b| u8::from(b.broken))).collect()
+    }
+
+    /// Restore against a fresh matching template. Keep sparse indices stable
+    /// so a resumed point of contact addresses the same native voxel.
+    pub(crate) fn restore_damage(&mut self, flags: &[u8]) -> bool {
+        if flags.len() != self.voxels.len() + self.bonds.len() || flags.iter().any(|&f| f > 1) {
+            return false;
+        }
+        let (cells, bonds) = flags.split_at(self.voxels.len());
+        for (v, &live) in self.voxels.iter_mut().zip(cells) {
+            if live == 0 {
+                let Some(removed) = v.take() else {return false};
+                if removed.pinned {return false;}
+                self.cells.remove(&removed.cell);
+            }
+        }
+        for (b, &broken) in self.bonds.iter_mut().zip(bonds) {
+            b.broken = broken != 0;
+        }
+        self.update_surface();
+        !self.cells.is_empty()
+    }
+
     pub(crate) fn new(voxels: Vec<Voxel>) -> Self {
         let cells: HashMap<_, _> = voxels
             .iter()

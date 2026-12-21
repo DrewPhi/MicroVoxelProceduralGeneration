@@ -66,6 +66,7 @@ mod page_terrain;
 pub mod physical_pressure_gpu;
 mod playability;
 mod physics;
+mod medium;
 mod pickaxe;
 mod pickaxe_demo;
 mod play_water;
@@ -2956,7 +2957,15 @@ impl Viewer {
                 ));
             }
         }
-        let weather_frame = self.world_weather.as_ref().map(|weather| weather.frame());
+        let forecast = self.fixed_replay && physics::enabled()
+            && self.visual_settings.time_speed > 0.
+            && self.world_weather.as_ref().is_some_and(|weather| weather.replay_allowed);
+        let weather_frame = if forecast {
+            Some(self.world_weather.as_mut().unwrap()
+                .replay_frame(&self.weather_clock, self.camera.position)?)
+        } else {
+            self.world_weather.as_ref().map(|weather| weather.frame())
+        };
         self.weather_clock.tick(
             if fixed_step { self.route_step } else { interval.as_secs_f64().min(0.25) },
             self.visual_settings.time_speed,
@@ -2991,7 +3000,7 @@ impl Viewer {
                 |frame| frame.sky_light(&self.weather_clock),
             )
         });
-        if let (Some(weather), Some(frame)) = (&mut self.world_weather, &weather_frame) {
+        if let (Some(weather), Some(frame)) = (self.world_weather.as_mut().filter(|_| !forecast), &weather_frame) {
             weather.request_step(
                 frame,
                 &self.weather_clock,
@@ -3034,13 +3043,14 @@ impl Viewer {
                 let flying = if let Some(frame) = &weather_frame {
                     let position = plane.exterior_pose().unwrap_or(self.camera).position;
                     let density = frame.density_ratio(position, weather_fraction);
-                    plane.advance_in_weather(
+                    plane.advance_coupled(
                         &mut self.camera,
                         &self.world,
                         controls,
                         dt,
                         |position| frame.interpolate_wind(position, weather_fraction),
                         density,
+                        self.play_water.as_mut().map(|water| &mut water.motion),
                     )
                 } else {
                     plane.advance(&mut self.camera, &self.world, controls, dt)
@@ -3202,11 +3212,11 @@ impl Viewer {
             self.destruction.receive(&mut self.world, damage);
         }
         self.destruction
-            .advance(&mut self.world, self.camera.position, dt, |p| {
+            .advance_with_surface(&mut self.world, self.camera.position, dt, |p| {
                 weather_frame.as_ref().map_or(self.flight_wind, |frame| {
                     frame.interpolate_wind(p, weather_fraction)
                 })
-            });
+            }, self.play_water.as_ref().map(|water| &water.motion));
         if let Some(cuts) = self.destruction.support_cuts.as_mut().filter(|c| !c.is_empty()) {
             self.mining.get_or_insert_with(Default::default).support.request(
                 &self.world, std::mem::take(cuts), Vec3::ZERO);
@@ -3403,7 +3413,21 @@ impl Viewer {
             });
             wind.y = 0.;
             let water = &mut self.play_water.as_mut().unwrap().motion;
-            boat.advance(&water.ocean.field, wind, dt, drive);
+            if boat.trial() {
+                if self.fixed_replay {
+                    let layout=rowboat::Layout {
+                        cargo: if boat.elapsed<1. {0} else if boat.elapsed<5. {1} else {-1},
+                        breach:(2.0..6.0).contains(&boat.elapsed),
+                    };
+                    boat.refit(layout,models);
+                    boat.bail=boat.elapsed>=7.;
+                } else {boat.bail=key(KeyCode::KeyB)>0.;}
+            }
+            if boat.trial() {
+                boat.advance_in(&water.ocean.field, wind, dt, drive, Some(&self.world));
+            } else {
+                boat.advance(&water.ocean.field, wind, dt, drive);
+            }
             water.track(&self.world, boat.position(), 0.);
             for (i, (point, momentum)) in boat.wake.into_iter().enumerate() {
                 let radius = match i { 0 => 0.24, 1 | 2 => 0.14, _ => 0.18 };
@@ -4231,7 +4255,26 @@ impl ApplicationHandler for Viewer {
                     if event.state == ElementState::Pressed {
                         self.keys.insert(key);
                         if key == KeyCode::KeyR && !event.repeat {
-                            if let Some((boat, _)) = &mut self.rowing { boat.reset(); }
+                            if let Some((boat, models)) = &mut self.rowing { boat.reset(models); }
+                        }
+                        if let Some((boat,models))=self.rowing.as_mut().filter(|(boat,_)|boat.trial() && !event.repeat) {
+                            if matches!(key, KeyCode::F5|KeyCode::F9) {
+                                if let Some(water)=self.play_water.as_mut() {
+                                    match boat.checkpoint(models,&mut water.motion,key==KeyCode::F9) {
+                                        Ok(())=>eprintln!("Hull trial checkpoint {key:?}: {}",boat.summary()),
+                                        Err(e)=>eprintln!("Hull trial checkpoint failed: {e}"),
+                                    }
+                                }
+                            }
+                            let mut layout=boat.layout;
+                            match key {
+                                KeyCode::KeyJ=>layout.cargo=-1,
+                                KeyCode::KeyK=>layout.cargo=0,
+                                KeyCode::KeyL=>layout.cargo=1,
+                                KeyCode::KeyH=>layout.breach=!layout.breach,
+                                _=>{}
+                            }
+                            boat.refit(layout,models);
                         }
                         if self.player_edit.enabled && !event.repeat {
                             let slot = match key {
@@ -5589,7 +5632,10 @@ pub fn run() -> Result<()> {
             || !ocean::coastal() || viewer.camera.position.distance(DVec3::new(0.,0.,-5500.))>15. {
             return Err("Rowing requires the open-ocean fixture in tools/rowboat_63.sh without player saves".into());
         }
-        let (boat, pieces) = rowboat::Boat::new(mode=="beam");
+        let (mut boat, pieces) = rowboat::Boat::new(mode=="beam");
+        if boat.trial() && woodland_volume::render_option("FRONTIER_HULL_BEACH", false) {
+            boat.launch_beach(&viewer.world)?;
+        }
         let mut models = mining::Mining::default();
         models.ingest_detached(pieces, Vec3::ZERO, viewer.world.seed());
         viewer.rowing = Some((boat, models));

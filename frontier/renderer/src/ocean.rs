@@ -97,12 +97,25 @@ impl Default for Ocean {
 }
 impl Ocean {
     pub fn advance(&mut self, eye: DVec3, seed: u64, dt: f32, wind: impl Fn(DVec3) -> Vec2) {
+        self.advance_inner(eye, seed, dt, wind, false);
+    }
+    fn rebuild(&mut self, eye: DVec3, seed: u64) {
+        self.advance_inner(eye, seed, 0., |_| Vec2::ZERO, true);
+    }
+    fn advance_inner(
+        &mut self,
+        eye: DVec3,
+        seed: u64,
+        dt: f32,
+        wind: impl Fn(DVec3) -> Vec2,
+        rebuild: bool,
+    ) {
         self.time += dt as f64;
         self.elapsed += dt;
         let base = [eye.x, eye.z].map(|c| ((c / 1024.).floor() as i32 - 7) * SPACING);
         let first = self.field.limit() == 0;
         let shift = [0, 1].map(|i| (base[i] - self.field.grid[i]) / SPACING);
-        if first || shift != [0, 0] || self.elapsed >= 0.25 {
+        if rebuild || first || shift != [0, 0] || self.elapsed >= 0.25 {
             let dt = std::mem::take(&mut self.elapsed);
             let old = self.energy;
             let mut peak = 0;
@@ -367,5 +380,57 @@ mod tests {
         world.set_batch([(at, Material::Stone)]);
         water.observe(&world);
         assert_eq!(water.occupancy(at), None);
+    }
+}
+
+// The generated field is a function of the energy grid, origin, seed and
+// clock. Store the independent values only. Restore the phase without
+// giving the wind another opportunity to change the stored energy.
+impl Ocean {
+    pub(crate) fn write_state(&self, out: &mut Vec<u8>) {
+        out.extend(self.time.to_le_bytes());
+        out.extend(self.elapsed.to_le_bytes());
+        out.extend(self.field.grid[0].to_le_bytes());
+        out.extend(self.field.grid[1].to_le_bytes());
+        for v in self.energy.iter().flatten() {
+            out.extend(v.to_le_bytes());
+        }
+    }
+
+    pub(crate) fn read_state(data: &mut &[u8], seed: u64) -> crate::Result<Self> {
+        use std::io::Read;
+        let mut b = [0; 8];
+        data.read_exact(&mut b)?;
+        let time = f64::from_le_bytes(b);
+        let mut next = || -> std::io::Result<[u8; 4]> {
+            let mut v = [0; 4];
+            data.read_exact(&mut v)?;
+            Ok(v)
+        };
+        let elapsed = f32::from_le_bytes(next()?);
+        let x = i32::from_le_bytes(next()?);
+        let z = i32::from_le_bytes(next()?);
+        if !(0. ..1e10).contains(&time)
+            || !(0. ..0.25).contains(&elapsed)
+            || [x, z]
+                .iter()
+                .any(|&n| n % SPACING != 0 || n.unsigned_abs() > 1_000_000_000)
+        {
+            return Err("Invalid ocean grid or time".into());
+        }
+        let mut ocean = Self::default();
+        for v in ocean.energy.iter_mut().flatten() {
+            *v = f32::from_le_bytes(next()?);
+            if !(0. ..=196.).contains(v) {
+                return Err("Invalid wave energy".into());
+            }
+        }
+        ocean.time = time;
+        ocean.field.grid = [x, z, 1, 0];
+        let eye = DVec3::new(f64::from(x / SPACING + 7), 0., f64::from(z / SPACING + 7)) * 1024.;
+        // Rebuild the field on demand without an energy update.
+        ocean.rebuild(eye, seed);
+        ocean.elapsed = elapsed;
+        Ok(ocean)
     }
 }

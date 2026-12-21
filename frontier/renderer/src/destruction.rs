@@ -110,7 +110,12 @@ pub struct Vertex {
     pub color: [f32; 3],
 }
 
+#[path = "fragment_water.rs"]
+mod fragment_water;
+pub(crate) use fragment_water::{Samples, Exchange};
+
 pub struct Shape {
+    pub(crate) wet: Samples,
     pub vertices: Vec<Vertex>,
     pub probes: Vec<Vec3>,
     pub center: Vec3,
@@ -433,6 +438,7 @@ impl Fragment {
             velocity,
             angular,
             shape: Arc::new(Shape {
+                wet: Samples::new(1,edge,|_|Vec3::ZERO),
                 vertices,
                 probes,
                 center: Vec3::ZERO,
@@ -453,6 +459,7 @@ impl Fragment {
         dt: f32,
         wind: &impl Fn(DVec3) -> Vec3,
     ) -> Option<Impact> {
+        self.liquid_step(world,None,dt,&mut Exchange::default());
         self.advance_sampled(world, dt, wind, &mut Clearance::default(), |c| {
             let material = world.material(c);
             material.is_blocking().then_some(material)
@@ -599,7 +606,7 @@ pub struct Scene {
     last_revision: Option<u64>,
     clearance: Clearance,
     collision_cells: CollisionCells,
-    falling: Vec<(usize, Pose, Pose, f32, usize)>,
+    falling: Vec<(usize, Pose, Pose, f32, usize, Exchange)>,
 }
 
 impl Scene {
@@ -607,11 +614,11 @@ impl Scene {
         Self { support_cuts: Some(Vec::new()), ..Default::default() }
     }
     pub fn falling_fragments(&self) -> impl Iterator<Item = crate::play_water::WaterSweep<'_>> {
-        self.falling.iter().map(|&(index, before, after, seconds, step)| {
+        self.falling.iter().map(|&(index, before, after, seconds, step, exchange)| {
             let body = &self.bodies[index];
             crate::play_water::WaterSweep {
-                reaction: glam::Vec3::ZERO,
-                contact: None,
+                reaction: exchange.impulse,
+                contact: exchange.contact(),
                 before, after, seconds, step, mass: body.shape.mass,
                 radius: body.shape.size.length(), probes: &body.shape.probes,
             }
@@ -659,6 +666,16 @@ impl Scene {
         dt: f32,
         wind: impl Fn(DVec3) -> Vec3,
     ) {
+        self.advance_with_surface(world,eye,dt,wind,None);
+    }
+    pub(crate) fn advance_with_surface(
+        &mut self,
+        world: &mut World,
+        eye: DVec3,
+        dt: f32,
+        wind: impl Fn(DVec3) -> Vec3,
+        surface: Option<&crate::voxel_waves::Surface>,
+    ) {
         self.falling.clear();
         self.collision_cells.invalidate();
         if self.last_revision != Some(world.revision()) {
@@ -695,6 +712,8 @@ impl Scene {
                 for _ in 0..substeps {
                     let before = body.pose;
                     let old_shape = Arc::as_ptr(&body.shape);
+                    let mut exchange = Exchange::default();
+                    body.liquid_step(world,surface,tick,&mut exchange);
                     let contact = body.advance_sampled(world, tick, &wind, &mut self.clearance, |cell| {
                         self.collision_cells.blocking(world, cell)
                     });
@@ -731,7 +750,7 @@ impl Scene {
                     } else if (before.center != body.pose.center || before.orientation != body.pose.orientation)
                         && crate::play_water::near_eye(before.center, body.pose.center, body.shape.size.length(), eye)
                     {
-                        self.falling.push((index, before, body.pose, tick, step_index));
+                        self.falling.push((index, before, body.pose, tick, step_index, exchange));
                     }
                     step_index += 1;
                 }

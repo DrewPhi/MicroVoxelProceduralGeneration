@@ -396,6 +396,7 @@ fn write_checkpoint(simulation: &Simulation, path: &Path) -> io::Result<()> {
 
 enum Command {
     Step(SolarClock, DVec3),
+    Forecast(SolarClock, DVec3, mpsc::Sender<Arc<Frame>>),
     Follow(DVec3),
     Instrument(radar::Request),
 }
@@ -407,6 +408,8 @@ pub(crate) struct Session {
     worker: Option<std::thread::JoinHandle<()>>,
     last_instrument: Instant,
     requested_step: Option<f64>,
+    forecast: Option<mpsc::Receiver<Arc<Frame>>>,
+    pub replay_allowed: bool,
 }
 
 impl Session {
@@ -418,6 +421,7 @@ impl Session {
     ) -> std::io::Result<Self> {
         let start = Instant::now();
         let age_seconds = config.age_seconds;
+        let replay_allowed = realtime && config.checkpoint.is_none();
         let mut worker = Worker::new(world, config, center)?;
         eprintln!(
             "Weather initialized at {:.0}s after {:.2}s: {:?}",
@@ -434,6 +438,8 @@ impl Session {
             worker: None,
             last_instrument: Instant::now() - Duration::from_secs(2),
             requested_step: None,
+            replay_allowed,
+            forecast: None,
         };
         if realtime {
             let (sender, receive) = mpsc::sync_channel(1);
@@ -451,6 +457,12 @@ impl Session {
                                     worker.follow(view);
                                     worker.advance(true);
                                     *frame.lock().unwrap() = Arc::new(worker.frame());
+                                }
+                                Command::Forecast(solar, view, reply) => {
+                                    worker.simulation.set_solar_clock(solar);
+                                    worker.follow(view);
+                                    worker.advance(true);
+                                    let _ = reply.send(Arc::new(worker.frame()));
                                 }
                                 Command::Follow(view) => {
                                     if worker.follow(view) {
@@ -479,6 +491,39 @@ impl Session {
 
     pub fn frame(&self) -> Arc<Frame> {
         self.frame.lock().unwrap().clone()
+    }
+
+    // Only frame-clock replays without mutable weather saves may speculate.
+    // Keep one forecast in flight. Publish at a simulation boundary even if
+    // the worker finishes early. A late result costs wall time, never ticks.
+    pub fn replay_frame(&mut self, clock: &Clock, view: DVec3) -> io::Result<Arc<Frame>> {
+        let mut current = self.frame();
+        if clock.seconds < current.current.time {
+            return Ok(current);
+        }
+        let forecast = || -> io::Result<_> {
+            let (tx, rx) = mpsc::channel();
+            self.sender
+                .as_ref()
+                .ok_or_else(|| io::Error::other("Missing forecast worker"))?
+                .send(Command::Forecast(clock.solar, view, tx))
+                .map_err(|_| io::Error::other("Forecast queue closed"))?;
+            Ok(rx)
+        };
+        let rx = match self.forecast.take() {
+            Some(rx) => rx,
+            None => forecast()?,
+        };
+        let next = rx
+            .recv()
+            .map_err(|_| io::Error::other("Missing forecast result"))?;
+        if next.previous.time != current.current.time || next.current.time <= current.current.time {
+            return Err(io::Error::other("Out of order weather epoch"));
+        }
+        current = next;
+        *self.frame.lock().unwrap() = current.clone();
+        self.forecast = Some(forecast()?);
+        Ok(current)
     }
 
     pub fn request_step(&mut self, frame: &Frame, clock: &Clock, speed: f32, view: DVec3) {
@@ -522,6 +567,49 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forecast_publishes_only_at_the_requested_tick() {
+        let world = frontier_world::World::new(7);
+        let config = Config {
+            regime: Regime::Rain,
+            age_seconds: 0.,
+            day: 0,
+            hour: 0.,
+            prevailing_wind: Vec3::new(-8.5, 0., 14.),
+            center: None,
+            day_length: 1200.,
+            latitude_deg: 45.,
+            checkpoint: None,
+        };
+        let mut session = Session::new(&world, config, DVec3::ZERO, true).unwrap();
+        let mut clock = Clock::new(0., SolarClock::new(0., 1200.));
+        let first = session.replay_frame(&clock, DVec3::ZERO).unwrap();
+        assert_eq!(first.current.time, 2.);
+        // Arrange for a fully completed worker before the next frame.
+        let ready = session
+            .forecast
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(ready.clone()).unwrap();
+        session.forecast = Some(rx);
+        clock.tick(1., 1., 1200., Some(first.current.time));
+        assert!(Arc::ptr_eq(
+            &session.replay_frame(&clock, DVec3::ZERO).unwrap(),
+            &first
+        ));
+        assert!(Arc::ptr_eq(&session.frame(), &first));
+        clock.tick(1., 1., 1200., Some(first.current.time));
+        let new = session.replay_frame(&clock, DVec3::ZERO).unwrap();
+        assert!(Arc::ptr_eq(&new, &ready));
+        assert_eq!(
+            first.interpolate_wind(DVec3::ZERO, 1.),
+            new.interpolate_wind(DVec3::ZERO, 0.)
+        );
+    }
 
     #[test]
     fn countdown_pauses_and_never_outruns_weather() {

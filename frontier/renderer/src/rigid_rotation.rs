@@ -1,7 +1,7 @@
 //! Native mass properties and unconstrained rigid-body rotation. The tensors
 //! are per unit mass in the body frame. World impulses use SI units.
 use super::*;
-use glam::{DMat3, DQuat, DVec2};
+use glam::{DMat3, DVec2};
 
 #[derive(Clone, Copy)]
 pub(super) struct Inertia {
@@ -155,46 +155,10 @@ impl Inertia {
         let q = rotation.as_dquat();
         (q * (self.inverse * (q.conjugate() * value.as_dvec3()))).as_vec3()
     }
-    // In the rotating body frame, dL/dt = L × I^-1 L. The implicit midpoint
-    // preserves both quadratic invariants, |L|² and L·I^-1 L. Its matching
-    // Cayley rotation keeps the world momentum fixed, even for a slender rod.
     fn free_step(self, rotation: Quat, angular: Vec3, dt: f64) -> (Quat, Vec3) {
-        let mut orientation = rotation.as_dquat().normalize();
-        let local = orientation.conjugate() * angular.as_dvec3();
-        let mut momentum = self.tensor * local;
-        let count = ((local.length() * dt / 0.35).ceil() as usize).clamp(1, 64);
-        let half = dt / (2. * count as f64);
-        for _ in 0..count {
-            let mut midpoint = momentum;
-            let tolerance = (1. + momentum.length_squared()) * 1e-26;
-            for _ in 0..8 {
-                let spin = self.inverse * midpoint;
-                let residual = midpoint - momentum - midpoint.cross(spin) * half;
-                if residual.length_squared() <= tolerance {
-                    break;
-                }
-                let jacobian = DMat3::IDENTITY
-                    + (cross_matrix(spin) - cross_matrix(midpoint) * self.inverse) * half;
-                midpoint -= jacobian.inverse() * residual;
-            }
-            let turn = (self.inverse * midpoint) * half;
-            let step = DQuat::from_xyzw(turn.x, turn.y, turn.z, 1.).normalize();
-            orientation = (orientation * step).normalize();
-            momentum = 2. * midpoint - momentum;
-        }
-        (
-            orientation.as_quat().normalize(),
-            (orientation * (self.inverse * momentum)).as_vec3(),
-        )
+        crate::physics::Rotation { tensor: self.tensor, inverse: self.inverse }
+            .free_step(rotation, angular, dt)
     }
-}
-
-fn cross_matrix(v: DVec3) -> DMat3 {
-    DMat3::from_cols(
-        DVec3::new(0., v.z, -v.y),
-        DVec3::new(-v.z, 0., v.x),
-        DVec3::new(v.y, -v.x, 0.),
-    )
 }
 
 fn pinned_spin(tensor: DMat3, momentum: DVec3, anchors: &[Support]) -> DVec3 {
@@ -303,7 +267,7 @@ pub(super) fn interpolate(before: Pose, after: Pose, fraction: f32) -> Pose {
     }
 }
 
-pub(super) fn sweep_arc(
+pub(crate) fn sweep_arc(
     before: Pose,
     after: Pose,
     segments: usize,

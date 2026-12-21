@@ -4,6 +4,10 @@ use frontier_world::{tree_felling::DetachedVoxelBody, vegetation::PlantVoxel, Ce
 use glam::{DVec3, IVec3, Quat, Vec3};
 use std::f32::consts::TAU;
 
+#[path = "boat_bank.rs"]
+mod boat_bank;
+#[path = "boat_save.rs"]
+mod boat_save;
 const E: f32 = 1. / 16.;
 use crate::physics::{self, ROUNDED_GRAVITY as G, WATER as RHO};
 const START: DVec3 = DVec3::new(0., 0., -5500.);
@@ -37,16 +41,26 @@ pub(crate) struct HullMask {
     sections: Sections,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Layout {
+    // -1 and +1 carry the same shipment on opposite sides.
+    pub cargo: i32,
+    pub breach: bool,
+}
+
 struct Hull {
+    dry: physics::Mass,
+    hold: Option<physics::Hold>,
     sections: Sections,
     air_volume: f32,
     samples: Vec<Sample>,
     mass: f32,
     com: Vec3,
     inertia: Vec3,
+    rigid: physics::Rotation,
 }
 
-fn hull() -> (Hull, Vec<PlantVoxel>) {
+fn hull(layout: Layout, trial: bool) -> (Hull, Vec<PlantVoxel>) {
     let mut sections = Sections::default();
     let mut voxels = Vec::new();
     let mut points = Vec::new();
@@ -72,7 +86,14 @@ fn hull() -> (Hull, Vec<PlantVoxel>) {
                 let rim = y == 7 + rise && (x.abs() == w || z.abs() == 26);
                 let shell = y == rise || x.abs() == w || z.abs() == 26;
                 let bench = y == 5 && matches!(z,-18..=-14|-2..=2|15..=19);
-                let solid = shell || bench;
+                let missing =
+                    layout.breach && y == rise && (-1..=1).contains(&x) && (-9..=-7).contains(&z);
+                let cargo = layout.cargo != 0
+                    && (1..=4).contains(&(x * layout.cargo))
+                    && (1..=3).contains(&y)
+                    && (4..=9).contains(&z)
+                    && !shell;
+                let solid = (shell && !missing) || bench || cargo;
                 let p = IVec3::new(x, y, z);
                 let v = p.as_vec3() * E;
                 if solid {
@@ -89,7 +110,12 @@ fn hull() -> (Hull, Vec<PlantVoxel>) {
                     } else {
                         [0.19, 0.068, 0.025]
                     };
-                    voxels.push(wood(p, color.map(|a| a * grain)));
+                    let mut voxel = wood(p, color.map(|a| a * grain));
+                    if cargo {
+                        voxel.material = Material::Stone;
+                        voxel.color = Material::Stone.color();
+                    }
+                    voxels.push(voxel);
                     mass += plank;
                     center += v * plank;
                 }
@@ -101,10 +127,46 @@ fn hull() -> (Hull, Vec<PlantVoxel>) {
     let load = 85.;
     let seat = Vec3::Y * 0.69;
     mass += load;
-    let com = (center + seat * load) / mass;
+    let mut com = (center + seat * load) / mass;
+    let exact = (physics::enabled() || trial).then(|| {
+        let passenger = physics::Mass {
+            kg: f64::from(load),
+            center: seat.as_dvec3(),
+            inertia: glam::DMat3::from_diagonal(glam::DVec3::new(0.08, 0.045, 0.06))
+                * f64::from(load),
+        };
+        voxels
+            .iter()
+            .map(|v| {
+                let density = if v.material == Material::Wood {
+                    f64::from(physics::PLANK_DENSITY)
+                } else {
+                    frontier_world::mechanics::density(v.material)
+                };
+                let p = DVec3::new(v.cell.x as f64, v.cell.y as f64, v.cell.z as f64);
+                physics::Mass::block(density, p * f64::from(E), DVec3::splat(f64::from(E)))
+            })
+            .fold(passenger, physics::Mass::join)
+    });
+    if let Some(m) = exact {
+        mass = m.kg as f32;
+        com = m.center.as_vec3();
+    }
     let moment = |r: Vec3| Vec3::splat(r.length_squared() + E * E / 6.) - r * r;
     let mut inertia = load * (moment(seat - com) + Vec3::new(0.08, 0.045, 0.06));
     let air_volume = (points.len() - voxels.len()) as f32 * E.powi(3);
+    let hold = if trial {
+        physics::Hold::build(
+            points
+                .iter()
+                .filter(|(_, solid, _)| !*solid)
+                .map(|(p, _, _)| p.as_dvec3()),
+            f64::from(E),
+            f64::from(RHO),
+        )
+    } else {
+        None
+    };
     let samples = points
         .into_iter()
         .map(|(v, solid, rim)| {
@@ -115,14 +177,30 @@ fn hull() -> (Hull, Vec<PlantVoxel>) {
             Sample { arm, solid, rim }
         })
         .collect();
+    let tensor = exact.map_or_else(
+        || glam::DMat3::from_diagonal(inertia.as_dvec3()),
+        |m| m.inertia,
+    );
+    inertia = Vec3::new(
+        tensor.x_axis.x as f32,
+        tensor.y_axis.y as f32,
+        tensor.z_axis.z as f32,
+    );
     (
         Hull {
+            hold,
+            dry: exact.unwrap_or(physics::Mass {
+                kg: f64::from(mass),
+                center: com.as_dvec3(),
+                inertia: tensor,
+            }),
             sections,
             air_volume,
             samples,
             mass,
             com,
             inertia,
+            rigid: physics::Rotation::new(tensor),
         },
         voxels,
     )
@@ -159,6 +237,8 @@ fn level(field: &Field, p: DVec3) -> f32 {
 
 pub(crate) struct Boat {
     hull: Hull,
+    pub layout: Layout,
+    pub bail: bool,
     center: DVec3,
     rot: Quat,
     vel: Vec3,
@@ -176,17 +256,28 @@ pub(crate) struct Boat {
     // Integrated reaction impulses for the hull and both blades.
     pub wake: [(DVec3, Vec3); 7],
     start_rot: Quat,
+    start: DVec3,
+    bank: boat_bank::Bank,
     initialized: bool,
 }
 
 impl Boat {
     pub fn new(broadside: bool) -> (Self, Vec<DetachedVoxelBody>) {
-        let (hull, wood) = hull();
+        Self::configured(
+            broadside,
+            physics::enabled()
+                && crate::woodland_volume::render_option("FRONTIER_HULL_TRIAL", false),
+        )
+    }
+    fn configured(broadside: bool, trial: bool) -> (Self, Vec<DetachedVoxelBody>) {
+        let (hull, wood) = hull(Layout::default(), trial);
         // Oppose the principal swell, or turn the identical boat a quarter turn.
         let rot = Quat::from_rotation_y(24f32.atan2(-84.) + if broadside { TAU / 4. } else { 0. });
         (
             Self {
                 hull,
+                layout: Layout::default(),
+                bail: false,
                 center: START,
                 rot,
                 vel: Vec3::ZERO,
@@ -203,6 +294,8 @@ impl Boat {
                 capsize: None,
                 wake: [(START, Vec3::ZERO); 7],
                 start_rot: rot,
+                start: START,
+                bank: Default::default(),
                 initialized: false,
             },
             vec![model(wood), model(oar(-1)), model(oar(1))],
@@ -222,8 +315,52 @@ impl Boat {
     pub fn position(&self) -> DVec3 {
         self.center
     }
-    pub fn reset(&mut self) {
-        *self = Self::new((self.start_rot * Vec3::Z).x.abs() > 0.5).0;
+    pub fn trial(&self) -> bool {
+        self.hull.hold.is_some()
+    }
+
+    pub fn reset(&mut self, models: &mut crate::mining::Mining) {
+        let side = (self.start_rot * Vec3::Z).x.abs() > 0.5;
+        let (mut boat, pieces) = Self::configured(side, self.trial());
+        boat.set_launch(self.start, self.start_rot);
+        *self = boat;
+        models.detached.clear();
+        models.ingest_detached(pieces, Vec3::ZERO, 7);
+    }
+
+    // Rebuild geometry only after a physical edit. Preserve the pivot
+    // and the velocity of that point when the centre of mass moves.
+    pub fn refit(&mut self, layout: Layout, models: &mut crate::mining::Mining) {
+        if !self.trial() || self.layout == layout {
+            return;
+        }
+        let (mut next, wood) = hull(layout, true);
+        let stored = self.hull.hold.as_ref().unwrap().fluid.water();
+        next.hold.as_mut().unwrap().fluid.exchange(stored);
+        self.layout = layout;
+        let old = self.hull.com;
+        self.hull = next;
+        self.update_payload(old);
+        models.detached[0] = crate::falling_body::FallingBody::new(model(wood), Vec3::ZERO, 7);
+    }
+
+    fn update_payload(&mut self, old: Vec3) {
+        let hold = self.hull.hold.as_ref().unwrap();
+        let payload = hold.payload().0;
+        let mass = self.hull.dry.join(payload);
+        let com = mass.center.as_vec3();
+        let shift = com - old;
+        self.center += (self.rot * shift).as_dvec3();
+        self.vel += self.rot * self.omega.cross(shift);
+        self.hull.com = com;
+        self.hull.mass = mass.kg as f32;
+        self.hull.rigid = physics::Rotation::new(mass.inertia);
+        self.hull.inertia = Vec3::new(
+            mass.inertia.x_axis.x as f32,
+            mass.inertia.y_axis.y as f32,
+            mass.inertia.z_axis.z as f32,
+        );
+        self.flood = hold.fluid.fraction() as f32;
     }
     pub fn mask(&self, eye: DVec3) -> HullMask {
         if self.flood >= 1. {
@@ -251,32 +388,67 @@ impl Boat {
         })
     }
     pub fn advance(&mut self, field: &Field, wind: Vec3, dt: f32, drive: [f32; 2]) {
+        self.advance_in(field, wind, dt, drive, None);
+    }
+    pub fn advance_in(
+        &mut self,
+        field: &Field,
+        wind: Vec3,
+        dt: f32,
+        drive: [f32; 2],
+        world: Option<&frontier_world::World>,
+    ) {
         if !self.initialized {
-            self.center.y = (level(field, START) + self.hull.com.y - 0.12) as f64;
+            self.center.y = (level(field, self.start) + self.hull.com.y - 0.12) as f64;
             self.initialized = true;
         }
         self.wake.fill((self.center, Vec3::ZERO));
-        let steps = crate::physics::steps(&mut self.timeline, dt, physics::VEHICLE, &mut self.clock, 0.1);
-        if steps == 0 { return; }
+        let steps = crate::physics::steps(
+            &mut self.timeline,
+            dt,
+            physics::VEHICLE,
+            &mut self.clock,
+            0.1,
+        );
+        if steps == 0 {
+            return;
+        }
         // The ocean field is immutable across these substeps. Cache exact
         // native column samples once, including for overlapping hull layers.
         let origin = Cell::from_meters(self.center.to_array());
         let mut heights = [i16::MIN; 64 * 64];
+        let height = |c: Cell| -> i16 {
+            if let Some(w) = world {
+                // Consult the canonical undisturbed coast. A boat cannot
+                // propel itself with the wave it emitted last frame.
+                return crate::voxel_waves::sea_level(w, field, c, 0)
+                    .filter(|(bed, top)| top > bed)
+                    .map_or(-512, |(_, top)| top as i16);
+            }
+            field.delta(c.x, c.z, 1000) as i16
+        };
         let mut sample = |p: DVec3| {
             let c = Cell::from_meters(p.to_array());
             let x = (c.x - origin.x + 32) as usize;
             let z = (c.z - origin.z + 32) as usize;
             if x >= 64 || z >= 64 {
-                return level(field, p);
+                return f32::from(height(c)) * E;
             }
             let h = &mut heights[x + 64 * z];
             if *h == i16::MIN {
-                *h = field.delta(c.x, c.z, 1000) as i16;
+                *h = height(c);
             }
             *h as f32 * E
         };
         for _ in 0..steps {
+            let before = crate::destruction::Pose {
+                center: self.center,
+                orientation: self.rot,
+            };
             self.step(field, wind, drive, &mut sample);
+            if let Some(w) = world {
+                self.bank_contact(w, before);
+            }
         }
     }
     fn step(
@@ -289,22 +461,34 @@ impl Boat {
         let inv = self.rot.conjugate();
         let up = inv * Vec3::Y;
         let velocity = inv * self.vel;
-        let mut loads = physics::Load { force: -up * G * self.hull.mass, moment: Vec3::ZERO };
+        let mut loads = physics::Load {
+            force: -up * G * self.hull.mass,
+            moment: Vec3::ZERO,
+        };
         let mut volume = 0.;
         let mut first = Vec3::ZERO;
         let mut ingress = 0.;
+        let shift = self.hull.dry.center.as_vec3() - self.hull.com;
+        let carried = self.trial();
         for s in &self.hull.samples {
-            let p = self.center + (self.rot * s.arm).as_dvec3();
+            let arm = s.arm + shift;
+            let p = self.center + (self.rot * arm).as_dvec3();
             let head = sample(p) - p.y as f32;
             if s.rim && head > 0. {
                 ingress += E * head * (2. * G * head).sqrt() * 0.58;
             }
-            let share = (head / E + 0.5).clamp(0., 1.) * if s.solid { 1. } else { 1. - self.flood };
+            let share = (head / E + 0.5).clamp(0., 1.)
+                * if s.solid || carried {
+                    1.
+                } else {
+                    1. - self.flood
+                };
             volume += share;
-            first += s.arm * share;
+            first += arm * share;
         }
-        // A submerged gunwale admits water. Only trapped air loses displacement.
-        self.flood = (self.flood + DT * ingress / self.hull.air_volume).min(1.);
+        if !carried {
+            self.flood = (self.flood + DT * ingress / self.hull.air_volume).min(1.);
+        }
         if volume > 0. {
             let cb = first / volume;
             let displaced = volume * E.powi(3) * RHO;
@@ -358,7 +542,7 @@ impl Boat {
             let tip = Vec3::X * if i == 0 { -21. * E } else { 21. * E };
             let arm = pin + r * tip;
             let p = self.center + (self.rot * arm).as_dvec3();
-            let wet = ((level(field, p) - p.y as f32) / (3. * E) + 0.5).clamp(0., 1.);
+            let wet = ((sample(p) - p.y as f32) / (3. * E) + 0.5).clamp(0., 1.);
             let speed = velocity + self.omega.cross(arm) + (r * tip - previous[i].1 * tip) / DT;
             let normal = r * Vec3::Z;
             let vn = speed.dot(normal);
@@ -370,9 +554,40 @@ impl Boat {
         }
         self.vel += self.rot * loads.force * (DT / self.hull.mass);
         self.center += (self.vel * DT).as_dvec3();
-        let inertia = self.hull.inertia;
-        self.omega += (loads.moment - self.omega.cross(inertia * self.omega)) * DT / inertia;
-        self.rot = (self.rot * Quat::from_scaled_axis(self.omega * DT)).normalize();
+        if physics::enabled() {
+            (self.rot, self.omega) = self
+                .hull
+                .rigid
+                .driven(self.rot, self.omega, loads.moment, DT);
+        } else {
+            let inertia = self.hull.inertia;
+            self.omega += (loads.moment - self.omega.cross(inertia * self.omega)) * DT / inertia;
+            self.rot = (self.rot * Quat::from_scaled_axis(self.omega * DT)).normalize();
+        }
+        // Exchange at the tick boundary. A filled hold adds carried mass.
+        // The alternative lost-buoyancy model above is disabled in this case.
+        if let Some(hold) = &mut self.hull.hold {
+            let previous = hold.fluid.water();
+            hold.fluid.exchange(f64::from(ingress * DT));
+            if self.layout.breach {
+                let hole = Vec3::new(0., 0., -8.) * E;
+                let p = self.center + (self.rot * (hole - self.hull.com)).as_dvec3();
+                let outside = (f64::from(sample(p)) - p.y).max(0.);
+                let inside = if hold.fluid.water() > 0. {
+                    hold.payload().1.max(0.)
+                } else {
+                    0.
+                };
+                hold.fluid
+                    .opening(9. * f64::from(E * E), outside - inside, f64::from(DT));
+            }
+            if self.bail {
+                hold.fluid.exchange(-0.018 * f64::from(DT));
+            }
+            if hold.fluid.water() != previous {
+                self.update_payload(self.hull.com);
+            }
+        }
         self.elapsed += DT;
         self.peak_roll = self.peak_roll.max(up.x.atan2(up.y).abs().to_degrees());
         self.peak_pitch = self
@@ -384,7 +599,7 @@ impl Boat {
         }
     }
     pub fn summary(&self) -> String {
-        let distance = (self.center - START)
+        let distance = (self.center - self.start)
             .as_vec3()
             .dot(self.start_rot * Vec3::Z);
         format!("Rowboat: {:.2}s, {:.2}m along starting course, peak roll {:.1} deg, peak pitch {:.1} deg, flooded {:.1}%, capsize {}",self.elapsed,distance,self.peak_roll,self.peak_pitch,100.*self.flood,self.capsize.map_or_else(||"none".to_owned(),|t|format!("{t:.2}s")))
@@ -397,6 +612,69 @@ mod tests {
     use crate::ocean::Ocean;
     use glam::Vec2;
 
+    #[test]
+    fn trial_ballast_breach_resume_and_bail() {
+        if !physics::enabled() {
+            return;
+        }
+        let (mut boat, pieces) = Boat::configured(false, true);
+        let mut models = crate::mining::Mining::default();
+        models.ingest_detached(pieces, Vec3::ZERO, 7);
+        let mut ocean = Ocean::default();
+        let advance = |b: &mut Boat, sea: &mut Ocean, frames: usize| {
+            for _ in 0..frames {
+                sea.advance(START, 7, 1. / 30., |_| Vec2::new(-1., 2.));
+                b.advance(&sea.field, Vec3::ZERO, 1. / 30., [0.; 2]);
+                assert!(b.center.is_finite() && b.rot.is_normalized());
+            }
+        };
+        advance(&mut boat, &mut ocean, 60);
+        let origin = boat.poses()[0].0;
+        let cells = models.detached[0].native_cells();
+        let dry = boat.hull.mass;
+        boat.refit(
+            Layout {
+                cargo: 1,
+                breach: false,
+            },
+            &mut models,
+        );
+        assert!(boat.poses()[0].0.distance(origin) < 1e-6);
+        assert!(boat.hull.mass > dry && boat.hull.com.x > 0.);
+        assert_eq!(models.detached[0].native_cells(), cells + 72);
+        boat.refit(
+            Layout {
+                cargo: 1,
+                breach: true,
+            },
+            &mut models,
+        );
+        assert_eq!(models.detached[0].native_cells(), cells + 72 - 9);
+        let empty = boat.hull.mass;
+        advance(&mut boat, &mut ocean, 45);
+        assert!(boat.hull.mass > empty && boat.flood > 0. && boat.flood < 1.);
+        let mut saved = boat.encode(&ocean).unwrap();
+        let (mut copy, other, mut sea) = Boat::decode(&saved).unwrap();
+        assert_eq!(
+            models.detached[0].native_cells(),
+            other.detached[0].native_cells()
+        );
+        assert!(ocean.field == sea.field);
+        assert!(copy.encode(&sea).unwrap() == saved);
+        saved[14] ^= 4;
+        assert!(Boat::decode(&saved).is_err());
+        assert!(Boat::decode(&saved[..18]).is_err());
+        advance(&mut boat, &mut ocean, 30);
+        advance(&mut copy, &mut sea, 30);
+        assert!(copy.encode(&sea).unwrap() == boat.encode(&ocean).unwrap());
+        boat.refit(Layout::default(), &mut models);
+        assert!(boat.flood > 0.);
+        boat.bail = true;
+        advance(&mut boat, &mut ocean, 400);
+        assert_eq!(boat.flood, 0.);
+        assert_eq!(boat.hull.mass, dry);
+        assert_eq!(models.detached[0].native_cells(), cells);
+    }
     fn trial(broadside: bool, wave_wind: f32, air: Vec3, input: [f32; 2]) -> Boat {
         trial_at(broadside, wave_wind, air, input, 0.)
     }

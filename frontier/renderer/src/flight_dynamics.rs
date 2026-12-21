@@ -54,8 +54,7 @@ impl Loading {
         let mut inertia = Mat3::from_diagonal(Vec3::new(1720., 2050., 990.));
         for (mass, point) in std::iter::once((EMPTY_MASS, empty_center)).chain(loads) {
             let r = point - center;
-            let outer = Mat3::from_cols(r * r.x, r * r.y, r * r.z);
-            inertia += (Mat3::from_diagonal(Vec3::splat(r.length_squared())) - outer) * mass;
+            inertia += crate::physics::point_inertia(r) * mass;
         }
         Self {
             mass,
@@ -680,6 +679,15 @@ impl Dynamics {
     pub fn integrate(&mut self, body: Mat3, loads: Forces, dt: f32) -> Mat3 {
         self.velocity += (body * loads.force / self.loading.mass - Vec3::Y * GRAVITY) * dt;
         let omega = self.angular_velocity;
+        if crate::physics::enabled() {
+            let rigid = crate::physics::Rotation {
+                tensor: self.loading.inertia.as_dmat3(),
+                inverse: self.loading.inverse_inertia.as_dmat3(),
+            };
+            let (rotation, next) = rigid.driven(Quat::from_mat3(&body), omega, loads.moment, dt);
+            self.angular_velocity = next;
+            return Mat3::from_quat(rotation);
+        }
         let angular_accel = self.loading.inverse_inertia
             * (loads.moment - omega.cross(self.loading.inertia * omega));
         let next = omega + angular_accel * dt;

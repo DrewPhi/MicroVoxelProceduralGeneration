@@ -34,7 +34,7 @@ pub(crate) mod impact;
 #[path = "falling_geometry.rs"]
 mod geometry;
 #[path = "rigid_rotation.rs"]
-mod rigid_rotation;
+pub(crate) mod rigid_rotation;
 #[path = "rock_runs.rs"]
 mod rock_runs;
 #[path = "stone_bricks.rs"]

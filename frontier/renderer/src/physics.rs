@@ -1,5 +1,5 @@
 //! 6.3 compatibility adapter and independent trial switch.
-pub(crate) use frontier_physics::*;
+pub use frontier_physics::*;
 use std::sync::OnceLock;
 
 pub(crate) fn enabled() -> bool {
@@ -25,3 +25,7 @@ pub fn steps(clock: &mut Clock, dt: f32, period: u64, legacy: &mut f32, cap: f32
         count
     }
 }
+
+#[cfg(test)]
+#[path = "physics_replay.rs"]
+mod replay;

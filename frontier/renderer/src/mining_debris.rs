@@ -133,6 +133,7 @@ impl Debris {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn advance(
         &mut self,
         pieces: &mut [Loose],
@@ -140,6 +141,17 @@ impl Debris {
         dt: f32,
         clearance: &mut destruction::Clearance,
         cells: &mut destruction::CollisionCells,
+    ) {
+        self.advance_with_surface(pieces,world,dt,clearance,cells,None);
+    }
+    pub(super) fn advance_with_surface(
+        &mut self,
+        pieces: &mut [Loose],
+        world: &World,
+        dt: f32,
+        clearance: &mut destruction::Clearance,
+        cells: &mut destruction::CollisionCells,
+        surface: Option<&crate::voxel_waves::Surface>,
     ) {
         // Index restored chips before checking supports. A cut can occur
         // after loading a save but before the first simulation step.
@@ -177,8 +189,9 @@ impl Debris {
         for &id in &self.stepped {
             let chip = &mut pieces[id];
             chip.previous = chip.body.pose;
+            chip.exchange = Default::default();
             for _ in 0..count {
-                chip.tick(world, dt / count as f32, clearance, cells);
+                chip.tick(world, dt / count as f32, clearance, cells, surface);
             }
             if let Some(c) = chip.support_cell.filter(|_| chip.quiet >= 0.4) {
                 self.wake_reach = self

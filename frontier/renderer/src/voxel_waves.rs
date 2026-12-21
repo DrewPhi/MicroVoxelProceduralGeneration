@@ -8,6 +8,32 @@ use std::{
     time::Instant,
 };
 
+
+pub(crate) fn sea_level(world:&World,field:&crate::ocean::Field,cell:Cell,local:i32)->Option<(i64,i64)> {
+        let column = world.column(cell.x,cell.z);
+        let base = column.terrain_column()?;
+        let bed = base.ground_top;
+        let coast = crate::ocean::coastal();
+        if base.visible_top != bed.max(0) || bed >= i64::from(field.limit())
+            || (bed >= 0 && !coast) || (bed < 0 && column.material(-1) != Material::Water) {
+            return None;
+        }
+        if (world.terrain_edits().len() != 0 || world.fluid_edits().len() != 0)
+            && !world.edit_boundaries_in_columns([cell.x,cell.z],[cell.x+1,cell.z+1]).is_empty() {
+            return None;
+        }
+        if coast && bed >= -3 * i64::from(field.limit()) {
+            let terrain = world.fbm_terrain()?;
+            let support = frontier_world::native_lattice::ocean_support(terrain,[cell.x,cell.z]);
+            if support > 0 {
+                let top = field.coast_head(cell.x,cell.z,bed as i32,support,local);
+                return Some((bed,i64::from(top)));
+            }
+            if bed >= 0 { return None; }
+        }
+        Some((bed, i64::from(local + field.delta(cell.x,cell.z,-bed)).max(bed+1)))
+}
+
 pub(crate) const SIDE: usize = 128;
 const COUNT: usize = SIDE * SIDE;
 pub(crate) const MAX_LIFT: i32 = 8;
@@ -151,32 +177,11 @@ impl Surface {
         let field = &self.ocean.field;
         if field.limit() == 0 { return None; }
         let world = self.source.as_ref()?;
-        let column = world.column(cell.x,cell.z);
-        let base = column.terrain_column()?;
-        let bed = base.ground_top;
-        let coast = crate::ocean::coastal();
-        if base.visible_top != bed.max(0) || bed >= i64::from(field.limit())
-            || (bed >= 0 && !coast) || (bed < 0 && column.material(-1) != Material::Water) {
-            return None;
-        }
-        if (world.terrain_edits().len() != 0 || world.fluid_edits().len() != 0)
-            && !world.edit_boundaries_in_columns([cell.x,cell.z],[cell.x+1,cell.z+1]).is_empty() {
-            return None;
-        }
         let local = self.patch.as_ref().and_then(|p| {
             let i = p.index([cell.x,cell.z])?;
             Some(i32::from(p.occupied[i]))
         }).unwrap_or(0);
-        if coast && bed >= -3 * i64::from(field.limit()) {
-            let terrain = world.fbm_terrain()?;
-            let support = frontier_world::native_lattice::ocean_support(terrain,[cell.x,cell.z]);
-            if support > 0 {
-                let top = field.coast_head(cell.x,cell.z,bed as i32,support,local);
-                return Some((bed,i64::from(top)));
-            }
-            if bed >= 0 { return None; }
-        }
-        Some((bed, i64::from(local + field.delta(cell.x,cell.z,-bed)).max(bed+1)))
+        sea_level(world,field,cell,local)
     }
 
     pub fn occupancy(&self, cell: Cell) -> Option<bool> {

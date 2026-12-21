@@ -28,7 +28,7 @@ pub const FIN_FIRST: usize = 26;
 pub const NOSE: usize = 30;
 pub const GEAR_FIRST: usize = 31;
 const DOOR_FIRST: usize = 34;
-const EDGE: f32 = 0.0625;
+pub(crate) const EDGE: f32 = 0.0625;
 
 pub fn live(mask: u64, node: usize) -> bool {
     mask & (1 << node) != 0
@@ -237,7 +237,7 @@ pub struct Asset {
     pub order: [usize; COUNT - 1],
     pub probes: [Vec<Vec3>; COUNT],
     pub inertia: [Mat3; COUNT],
-    cells: [Vec<(Part, IVec3, [f32; 3])>; COUNT],
+    pub(crate) cells: [Vec<(Part, IVec3, [f32; 3])>; COUNT],
     surface_cells: [Vec<usize>; COUNT],
     pub part_nodes: [u64; Part::COUNT],
 }
@@ -569,10 +569,7 @@ fn support_points(xs: &[Vec3]) -> Vec<Vec3> {
     probes
 }
 
-pub fn point_inertia(r: Vec3) -> Mat3 {
-    Mat3::from_diagonal(Vec3::splat(r.length_squared()))
-        - Mat3::from_cols(r * r.x, r * r.y, r * r.z)
-}
+pub use crate::physics::point_inertia;
 
 pub struct Damage {
     pub kind: ModelKind,
@@ -741,6 +738,7 @@ impl FragmentStructure {
         let width = (hi[axis] - lo[axis]).max(EDGE);
         let count = (width / 0.75).ceil().clamp(1., 12.) as usize;
         let mut groups = vec![Vec::new(); count];
+        let wet = destruction::Samples::new(positions.len(),EDGE,|i|positions[i]);
         for p in positions {
             let group = (((p[axis] - lo[axis]) / width * count as f32) as usize).min(count - 1);
             groups[group].push(p);
@@ -757,6 +755,7 @@ impl FragmentStructure {
             velocity: velocity + angular.cross((world_center - cg_world).as_vec3()),
             angular,
             shape: Arc::new(destruction::Shape {
+                wet,
                 pressure_centers: destruction::pressure_centers(&vertices),
                 vertices,
                 probes,
