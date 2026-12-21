@@ -403,7 +403,14 @@ pub fn cover_tiles(tiles: std::ops::Range<usize>) -> Vec<u32> {
 /// chooses its archetype and quarter turn at every viewing distance.
 pub fn templates() -> &'static [Arc<PlantModel>; TEMPLATE_COUNT] {
     static MODELS: OnceLock<[Arc<PlantModel>; TEMPLATE_COUNT]> = OnceLock::new();
-    MODELS.get_or_init(|| {
+    MODELS.get_or_init(|| std::array::from_fn(|i| Arc::clone(template(i))))
+}
+
+// A collision probe may touch a single rock long before any canopy is
+// visible. Keep each canonical model shared with the full render atlas.
+fn template(i: usize) -> &'static Arc<PlantModel> {
+    static SLOTS: [OnceLock<Arc<PlantModel>>; TEMPLATE_COUNT] = [const { OnceLock::new() }; TEMPLATE_COUNT];
+    SLOTS[i].get_or_init(|| {
         // Each slot combines the original canonical branch strokes and
         // foliage clusters at native resolution.
         let variants = [
@@ -424,46 +431,44 @@ pub fn templates() -> &'static [Arc<PlantModel>; TEMPLATE_COUNT] {
             living_flora::SHRUB + 3,
             living_flora::SHRUB + 5,
         ];
-        std::array::from_fn(|i| {
-            let seed = 0xad31_3282_5c16_65d7u64.wrapping_mul(i as u64 + 1);
-            if i < 11 {
-                return Arc::new(living_flora::mature_canopy(seed, variants[i]));
-            }
-            if matches!(i, BROADLEAF | WIND_PRUNED | GROVE_ELDER) {
-                use living_flora::CrownForm;
-                let form = match i {
-                    WIND_PRUNED => CrownForm::WindPruned,
-                    GROVE_ELDER => CrownForm::GroveElder,
-                    _ => CrownForm::Broadleaf,
-                };
-                return Arc::new(living_flora::habitat_tree(seed, form));
-            }
-            if is_rock(i) {
-                return Arc::new(living_flora::broken_stone(
-                    seed,
-                    i == 19 || i == 27,
-                    scale_cues_enabled() && (i == 26 || i == 27),
-                ));
-            }
-            if let Some(model) = understory_model(i, false) {
-                return Arc::new(model);
-            }
-            if i == 15 {
-                return Arc::new(living_flora::fallen_wood(0x6ec7b2b2));
-            }
-            let (species, variant) = match i {
-                12 => (Species::Grass, living_flora::FERN + 1),
-                14 => (Species::Grass, living_flora::MOSS + 2),
-                23 => (Species::Grass, living_flora::TUSSOCK + 3),
-                _ => (Species::Rowan, variants[i]),
+        let seed = 0xad31_3282_5c16_65d7u64.wrapping_mul(i as u64 + 1);
+        if i < 11 {
+            return Arc::new(living_flora::mature_canopy(seed, variants[i]));
+        }
+        if matches!(i, BROADLEAF | WIND_PRUNED | GROVE_ELDER) {
+            use living_flora::CrownForm;
+            let form = match i {
+                WIND_PRUNED => CrownForm::WindPruned,
+                GROVE_ELDER => CrownForm::GroveElder,
+                _ => CrownForm::Broadleaf,
             };
-            model_for(&PlantRecord {
-                species,
-                root: Cell { x: 0, y: 0, z: 0 },
+            return Arc::new(living_flora::habitat_tree(seed, form));
+        }
+        if is_rock(i) {
+            return Arc::new(living_flora::broken_stone(
                 seed,
-                variant,
-                rotation: 0,
-            })
+                i == 19 || i == 27,
+                scale_cues_enabled() && (i == 26 || i == 27),
+            ));
+        }
+        if let Some(model) = understory_model(i, false) {
+            return Arc::new(model);
+        }
+        if i == 15 {
+            return Arc::new(living_flora::fallen_wood(0x6ec7b2b2));
+        }
+        let (species, variant) = match i {
+            12 => (Species::Grass, living_flora::FERN + 1),
+            14 => (Species::Grass, living_flora::MOSS + 2),
+            23 => (Species::Grass, living_flora::TUSSOCK + 3),
+            _ => (Species::Rowan, variants[i]),
+        };
+        model_for(&PlantRecord {
+            species,
+            root: Cell { x: 0, y: 0, z: 0 },
+            seed,
+            variant,
+            rotation: 0,
         })
     })
 }
@@ -541,12 +546,21 @@ fn roots_for_site(terrain: &FbmTerrain, seed: u32, site: [i64; 2]) -> SiteRoots 
     })
 }
 
+// Conservative exclusive ceilings in native cells for both rock scales.
+// The model bounds test checks every generated voxel against these bands.
+fn template_ceiling(kind: usize) -> i64 {
+    if is_mature_tree(kind) { 416 } else if kind == 11 { 144 } else { 48 }
+}
+
 // Native physics queries test individual plant cells. The model is already
 // sorted by (x,y,z). Bound the search to one x slice and eight Y rows,
 // preserving the original voxel records, even where crowns interlock.
 pub(crate) fn template_voxel(kind: usize, cell: Cell) -> Option<PlantVoxel> {
     static ROWS: [OnceLock<Vec<u32>>; TEMPLATE_COUNT] = [const { OnceLock::new() }; TEMPLATE_COUNT];
-    let model = &templates()[kind];
+    if !(0..template_ceiling(kind)).contains(&cell.y) {
+        return None;
+    }
+    let model = template(kind);
     let min = model.min;
     let max = model.max;
     if cell.x < min.x || cell.x >= max.x || cell.y < min.y || cell.y >= max.y
@@ -790,10 +804,11 @@ mod tests {
     fn shared_models_and_grass_fit_their_conservative_bounds() {
         for (kind, model) in templates().iter().enumerate() {
             assert!(!model.voxels.is_empty());
+            assert!(Arc::ptr_eq(model, template(kind)));
             let radius = if !is_mature_tree(kind) { 64 } else { TREE_RADIUS };
             for v in &model.voxels {
                 assert!(v.cell.x.abs() <= radius && v.cell.z.abs() <= radius, "template {kind}, {:?}", v.cell);
-                assert!(v.cell.y >= 0);
+                assert!((0..template_ceiling(kind)).contains(&v.cell.y), "template {kind}");
             }
         }
         for x in -40..40 {
