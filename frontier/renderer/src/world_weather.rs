@@ -394,7 +394,13 @@ fn write_checkpoint(simulation: &Simulation, path: &Path) -> io::Result<()> {
     })
 }
 
+#[path = "weather_session.rs"]
+mod session;
+pub(crate) use session::{encode_weather, restore_weather, WEATHER_LIMIT};
+
 enum Command {
+    Save(Option<Arc<Frame>>, mpsc::Sender<io::Result<Vec<u8>>>),
+    Restore(Vec<u8>, f64, mpsc::Sender<io::Result<session::Resume>>),
     Step(SolarClock, DVec3),
     Forecast(SolarClock, DVec3, mpsc::Sender<Arc<Frame>>),
     Follow(DVec3),
@@ -452,6 +458,12 @@ impl Session {
                     .spawn(move || {
                         while let Ok(command) = receive.recv() {
                             match command {
+                                Command::Save(published, reply) => {
+                                    let _ = reply.send(worker.encode_for_save(published.as_deref()));
+                                }
+                                Command::Restore(bytes, seconds, reply) => {
+                                    let _ = reply.send(worker.restore_from_save(&bytes, seconds));
+                                }
                                 Command::Step(solar, view) => {
                                     worker.simulation.set_solar_clock(solar);
                                     worker.follow(view);

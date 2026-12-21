@@ -3,6 +3,7 @@
 use glam::{DVec3, IVec3, Vec3};
 use std::sync::Arc;
 mod checkpoint;
+mod session;
 pub mod radar;
 pub mod regional;
 
@@ -488,6 +489,7 @@ fn grid_neighbors(solid: &[bool]) -> Vec<[usize; 6]> {
         .collect()
 }
 
+#[derive(Clone)]
 pub struct Simulation {
     climate: Climate,
     solar: Option<SolarClock>,

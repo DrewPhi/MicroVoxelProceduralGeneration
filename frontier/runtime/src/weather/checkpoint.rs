@@ -76,21 +76,7 @@ impl Simulation {
                 [s.ground, s.warmth, s.moisture, s.water, s.roughness],
             )?;
         }
-        for c in &self.now {
-            write_floats(
-                &mut out,
-                [
-                    c.wind.x,
-                    c.wind.y,
-                    c.wind.z,
-                    c.theta,
-                    c.vapor,
-                    c.cloud,
-                    c.rain,
-                    c.turbulence,
-                ],
-            )?;
-        }
+        write_cells(&mut out, &self.now)?;
         for &p in &self.pressure {
             write_floats(&mut out, [p])?;
         }
@@ -134,21 +120,7 @@ impl Simulation {
                 roughness,
             });
         }
-        let mut now = Vec::with_capacity(COUNT);
-        for _ in 0..COUNT {
-            let [x, y, z, theta, vapor, cloud, rain, turbulence] = floats(&mut input)?;
-            if [vapor, cloud, rain, turbulence].iter().any(|v| *v < 0.) {
-                return Err(invalid("negative atmosphere quantity in checkpoint"));
-            }
-            now.push(CellState {
-                wind: Vec3::new(x, y, z),
-                theta,
-                vapor,
-                cloud,
-                rain,
-                turbulence,
-            });
-        }
+        let now = read_cells(&mut input)?;
         let mut pressure = Vec::with_capacity(COUNT);
         for _ in 0..COUNT {
             let [p] = floats(&mut input)?;
@@ -177,4 +149,42 @@ impl Simulation {
     pub fn solar_clock(&self) -> Option<SolarClock> {
         self.solar
     }
+}
+
+pub(super) fn write_cells(out: &mut impl Write, cells: &[CellState]) -> io::Result<()> {
+    for c in cells {
+        write_floats(
+            out,
+            [
+                c.wind.x,
+                c.wind.y,
+                c.wind.z,
+                c.theta,
+                c.vapor,
+                c.cloud,
+                c.rain,
+                c.turbulence,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn read_cells(input: &mut impl Read) -> io::Result<Vec<CellState>> {
+    let mut now = Vec::with_capacity(COUNT);
+    for _ in 0..COUNT {
+        let [x, y, z, theta, vapor, cloud, rain, turbulence] = floats(input)?;
+        if [vapor, cloud, rain, turbulence].iter().any(|v| *v < 0.) {
+            return Err(invalid("negative atmosphere quantity in checkpoint"));
+        }
+        now.push(CellState {
+            wind: Vec3::new(x, y, z),
+            theta,
+            vapor,
+            cloud,
+            rain,
+            turbulence,
+        });
+    }
+    Ok(now)
 }

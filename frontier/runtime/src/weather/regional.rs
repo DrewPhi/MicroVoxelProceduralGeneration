@@ -215,6 +215,7 @@ impl Frame {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Simulation {
     settings: Settings,
     origin: DVec3,
@@ -660,12 +661,16 @@ impl Simulation {
                 .collect(),
         }
     }
-    pub(super) fn write_checkpoint(&self, mut out: impl Write) -> io::Result<()> {
+    pub(super) fn write_checkpoint(&self, out: impl Write) -> io::Result<()> {
+        self.write_frame(&self.frame, out)
+    }
+
+    pub(super) fn write_frame(&self, frame: &Frame, mut out: impl Write) -> io::Result<()> {
         write_doubles(&mut out, [self.settings.initial_time])?;
         write_doubles(&mut out, self.origin.to_array())?;
         write_floats(&mut out, [self.settings.latitude_deg])?;
         write_floats(&mut out, self.settings.wind_offset.to_array())?;
-        for state in [&self.frame.previous, &self.frame.current] {
+        for state in [&frame.previous, &frame.current] {
             write_doubles(&mut out, [state.time])?;
             for a in state.layers.iter() {
                 write_floats(

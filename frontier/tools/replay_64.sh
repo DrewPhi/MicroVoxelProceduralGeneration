@@ -17,7 +17,7 @@ case "${1:-check}" in
     ;;
   scale)
     "${render[@]}" -- --ignored --nocapture --test-threads=1 \
-      da62_generated_river_entry loaded_oar_hinge_ten_minutes flight_tick_budget wreckage_replay_benchmark crash_crater_collapse_and_player_crossing \
+      da62_generated_river_entry flight_replays_through_weather loaded_oar_hinge_ten_minutes flight_tick_budget wreckage_replay_benchmark crash_crater_collapse_and_player_crossing \
       recutting_a_full_alder native_airframe_parts_rotate heading_sweep paired_flow_transport pressure_slab_preserves_each_projected_area pressure_cost_by_body_size dry_native_water_collision_cost \
       five_metre_river_impact five_pinned_spillways sixteen_pinned_sources many_falling_stones_close_the_inlet \
       quarry_release_with_a_running_river cut_the_river_ledge migrate_legacy_ledge_and_recover river_dam_stops_supply \

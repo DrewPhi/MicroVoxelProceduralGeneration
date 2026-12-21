@@ -39,19 +39,67 @@ pub(crate) fn publish_with(
 
 use crate::spillway::checkpoint::{check, fingerprint, word};
 
-const LIMIT: usize = crate::aircraft::Aircraft::FLIGHT_LIMIT + 2 * 1024 * 1024;
+const SCENE_LIMIT: usize = crate::aircraft::Aircraft::FLIGHT_LIMIT + 2 * 1024 * 1024;
+const LIMIT: usize = SCENE_LIMIT + crate::world_weather::WEATHER_LIMIT + 32;
+
+struct Climate<'a> {
+    speed: f32,
+    day_night: bool,
+    state: &'a [u8],
+}
+
+fn pack_session(scene: &[u8], climate: Climate<'_>) -> crate::Result<Vec<u8>> {
+    check(climate.state.len() <= crate::world_weather::WEATHER_LIMIT && !climate.state.is_empty())?;
+    check((0.0..=64.).contains(&climate.speed) && scene.len() <= SCENE_LIMIT)?;
+    let mut data = b"FVFLYW02".to_vec();
+    data.extend(climate.speed.to_le_bytes());
+    data.push(climate.day_night as u8);
+    data.extend((climate.state.len() as u64).to_le_bytes());
+    data.extend(climate.state);
+    data.extend(scene);
+    data.extend(fingerprint(&data).to_le_bytes());
+    Ok(data)
+}
+
+fn unpack_session(bytes: &[u8]) -> crate::Result<(&[u8], Option<Climate<'_>>)> {
+    if bytes.starts_with(b"FVFLYW01") {
+        return Ok((bytes, None));
+    }
+    check((30..=LIMIT).contains(&bytes.len()))?;
+    let (data, mut trailer) = bytes.split_at(bytes.len() - 8);
+    check(fingerprint(data) == word(&mut trailer)?)?;
+    let mut src = data
+        .strip_prefix(b"FVFLYW02")
+        .ok_or("Unknown atmosphere save")?;
+    let mut controls = [0; 5];
+    src.read_exact(&mut controls)?;
+    let speed = f32::from_le_bytes(controls[..4].try_into()?);
+    check((0.0..=64.).contains(&speed) && controls[4] <= 1)?;
+    let n = usize::try_from(word(&mut src)?)?;
+    check(n > 0 && n <= crate::world_weather::WEATHER_LIMIT && n <= src.len())?;
+    let (state, scene) = src.split_at(n);
+    Ok((
+        scene,
+        Some(Climate {
+            speed,
+            day_night: controls[4] != 0,
+            state,
+        }),
+    ))
+}
+
 fn pack(plane: &[u8], motion: &[u8]) -> crate::Result<Vec<u8>> {
     let mut out = b"FVFLYW01".to_vec();
     out.extend((plane.len() as u64).to_le_bytes());
     out.extend(plane);
     out.extend(motion);
     out.extend(fingerprint(&out).to_le_bytes());
-    check(out.len() <= LIMIT)?;
+    check(out.len() <= SCENE_LIMIT)?;
     Ok(out)
 }
 
 fn unpack(bytes: &[u8]) -> crate::Result<(&[u8], &[u8])> {
-    check((24..=LIMIT).contains(&bytes.len()))?;
+    check((24..=SCENE_LIMIT).contains(&bytes.len()))?;
     let (data, mut checksum) = bytes.split_at(bytes.len() - 8);
     check(fingerprint(data) == word(&mut checksum)?)?;
     let mut src = data
@@ -85,21 +133,37 @@ impl crate::Viewer {
             if bytes.len() > limit {
                 return Err("Oversized flight checkpoint".into());
             }
-            let (plane, mut motion) = unpack(&bytes)?;
+            let (flight, climate) = unpack_session(&bytes)?;
+            let (plane, mut motion) = unpack(flight)?;
             let (next, camera, scene) =
                 crate::aircraft::Aircraft::decode_flight(plane, &self.world)?;
             if next.kind() != current.kind() {
                 return Err("Aircraft model differs from this flight checkpoint".into());
             }
-            match self.play_water.as_mut() {
-                Some(water) => {
-                    let mut staged = crate::play_water::Interactions::default();
-                    let len = motion.len();
-                    staged.read_motion(&self.world, &mut motion)?;
-                    check(len > 0 && motion.is_empty())?;
-                    water.replace_motion(staged);
-                }
-                None => check(motion.is_empty())?,
+            let staged = if self.play_water.is_some() {
+                let mut staged = crate::play_water::Interactions::default();
+                let len = motion.len();
+                staged.read_motion(&self.world, &mut motion)?;
+                check(len > 0 && motion.is_empty())?;
+                Some(staged)
+            } else {
+                check(motion.is_empty())?;
+                None
+            };
+            // Weather is the last fallible step. Only exchange the live
+            // scene and surface once the worker accepts its checkpoint.
+            if let Some(climate) = climate {
+                let clock = crate::world_weather::restore_weather(
+                    self.world_weather.as_mut(),
+                    climate.state,
+                )?;
+                self.visual_settings.time_speed = climate.speed;
+                self.visual_settings.day_night = climate.day_night;
+                self.visual_settings.day_length = clock.solar.length_seconds();
+                self.weather_clock = clock;
+            }
+            if let Some((water, surface)) = self.play_water.as_mut().zip(staged) {
+                water.replace_motion(surface);
             }
             self.destruction = scene;
             self.aircraft = Some(next);
@@ -114,7 +178,19 @@ impl crate::Viewer {
             if let Some(water) = self.play_water.as_mut() {
                 water.write_motion(&self.world, &mut motion)?;
             }
-            publish(&path, &pack(&bytes, &motion)?)?;
+            let state = crate::world_weather::encode_weather(
+                self.world_weather.as_ref(),
+                &self.weather_clock,
+            )?;
+            let snapshot = pack_session(
+                &pack(&bytes, &motion)?,
+                Climate {
+                    state: &state,
+                    speed: self.visual_settings.time_speed,
+                    day_night: self.visual_settings.day_night,
+                },
+            )?;
+            publish(&path, &snapshot)?;
         }
         eprintln!(
             "Flight {} at {}",
@@ -140,6 +216,31 @@ mod tests {
         }
     }
     #[test]
+    fn combined_session_retains_old_reader_and_rejects_partial_controls() {
+        let scene = pack(b"plane", b"water").unwrap();
+        assert!(unpack_session(&scene).unwrap().1.is_none());
+        let mut data = pack_session(
+            &scene,
+            Climate {
+                state: b"weather",
+                speed: 2.5,
+                day_night: true,
+            },
+        )
+        .unwrap();
+        let (flight, climate) = unpack_session(&data).unwrap();
+        assert_eq!(flight, scene);
+        let c = climate.unwrap();
+        assert!(c.day_night && c.speed == 2.5 && c.state == b"weather");
+        for i in 0..data.len() {
+            assert!(unpack_session(&data[..i]).is_err());
+            data[i] ^= 1;
+            assert!(unpack_session(&data).is_err());
+            data[i] ^= 1;
+        }
+    }
+
+    #[test]
     fn failed_rename_releases_only_our_sibling() {
         let dir = std::env::temp_dir().join(format!("frontier-publication-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -153,4 +254,143 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "paired DA62 flight with a live forecasting worker"]
+fn flight_replays_through_weather_and_ocean_epochs() -> crate::Result<()> {
+    use crate::{
+        aircraft::{Aircraft, FlightInput},
+        aircraft_model::ModelKind,
+        play_water::Interactions,
+        world_weather::*,
+        Camera,
+    };
+    use frontier_runtime::weather::Regime;
+    use glam::{DVec3, Vec3};
+    use std::time::Instant;
+    assert!(crate::physics::enabled());
+    let world = frontier_world::World::new(7);
+    let mut camera = Camera::fixture();
+    camera.position = DVec3::new(0., 500., 0.);
+    let mut plane = Aircraft::enter_as(&world, &mut camera, ModelKind::Da62);
+    let mut water = Interactions::default();
+    let mut session = Session::new(
+        &world,
+        Config {
+            regime: Regime::Rain,
+            age_seconds: 60.,
+            day: 7,
+            hour: 15.,
+            prevailing_wind: Vec3::new(-8.5, 0., 14.),
+            center: None,
+            day_length: 1200.,
+            latitude_deg: 43.,
+            checkpoint: None,
+        },
+        DVec3::ZERO,
+        true,
+    )?;
+    let frame = session.frame();
+    let mut clock = Clock::new(frame.current.time, frame.solar);
+    let advance = |plane: &mut Aircraft,
+                   camera: &mut Camera,
+                   session: &mut Session,
+                   clock: &mut Clock,
+                   water: &mut Interactions|
+     -> crate::Result<()> {
+        let frame = session.replay_frame(clock, camera.position)?;
+        clock.tick(1. / 30., 1., 1200., Some(frame.current.time));
+        let f = frame.fraction(clock.seconds);
+        let wind = |p| frame.interpolate_wind(p, f);
+        water
+            .motion
+            .ocean
+            .advance(camera.position, world.seed(), 1. / 30., |p| {
+                let v = wind(p);
+                glam::Vec2::new(v.x, v.z)
+            });
+        let density = frame.density_ratio(camera.position, f);
+        assert!(plane.advance_coupled(
+            camera,
+            &world,
+            FlightInput {
+                roll: 0.04,
+                ..Default::default()
+            },
+            1. / 30.,
+            wind,
+            density,
+            Some(&mut water.motion)
+        ));
+        Ok(())
+    };
+    for _ in 0..31 {
+        advance(
+            &mut plane,
+            &mut camera,
+            &mut session,
+            &mut clock,
+            &mut water,
+        )?;
+    }
+    let scene = crate::destruction::Scene::default();
+    let encode = |plane: &Aircraft,
+                  camera: Camera,
+                  scene: &crate::destruction::Scene,
+                  water: &mut Interactions|
+     -> crate::Result<Vec<u8>> {
+        let mut motion = Vec::new();
+        water.write_motion(&world, &mut motion)?;
+        pack(&plane.encode_flight(camera, &world, scene)?, &motion)
+    };
+    let t = Instant::now();
+    let epoch = encode_weather(Some(&session), &clock)?;
+    let bytes = pack_session(
+        &encode(&plane, camera, &scene, &mut water)?,
+        Climate {
+            speed: 1.,
+            day_night: true,
+            state: &epoch,
+        },
+    )?;
+    let encode_time = t.elapsed();
+    let mut history = Vec::new();
+    for _ in 0..180 {
+        advance(
+            &mut plane,
+            &mut camera,
+            &mut session,
+            &mut clock,
+            &mut water,
+        )?;
+        history.push(encode(&plane, camera, &scene, &mut water)?);
+    }
+    let final_weather = encode_weather(Some(&session), &clock)?;
+    let t = Instant::now();
+    let (data, climate) = unpack_session(&bytes)?;
+    let (flight, mut motion) = unpack(data)?;
+    let (mut plane, mut camera, scene) = Aircraft::decode_flight(flight, &world)?;
+    let mut water = Interactions::default();
+    water.read_motion(&world, &mut motion)?;
+    assert!(motion.is_empty());
+    let mut clock = restore_weather(Some(&mut session), climate.unwrap().state)?;
+    let restore_time = t.elapsed();
+    for (i, expected) in history.into_iter().enumerate() {
+        advance(
+            &mut plane,
+            &mut camera,
+            &mut session,
+            &mut clock,
+            &mut water,
+        )?;
+        assert!(
+            expected == encode(&plane, camera, &scene, &mut water)?,
+            "flight or ocean diverged at {i}"
+        );
+    }
+    assert!(final_weather == encode_weather(Some(&session), &clock)?);
+    eprintln!("DA62 rain and ocean 180 matching frames, {} bytes, encode {encode_time:?}, restore {restore_time:?}",bytes.len());
+    Ok(())
 }

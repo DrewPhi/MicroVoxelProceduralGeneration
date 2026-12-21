@@ -502,3 +502,36 @@ mod tests {
         assert!(span > 1000.);
     }
 }
+
+impl Datalink {
+    pub fn write_session(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        use super::checkpoint::{write_doubles, write_floats};
+        write_doubles(out, [self.scan_time])?;
+        write_doubles(out, self.origin.to_array())?;
+        for &bin in &self.bins {
+            out.push(bin.is_some() as u8);
+            if let Some(v) = bin {
+                write_floats(out, [v])?;
+            }
+        }
+        Ok(())
+    }
+    pub fn read_session(input: &mut &[u8]) -> std::io::Result<Self> {
+        use super::checkpoint::{bytes, doubles, floats, invalid};
+        let [scan_time] = doubles(input)?;
+        let origin = DVec3::from_array(doubles(input)?);
+        let mut bins = Vec::with_capacity(SIZE[0] * SIZE[2]);
+        for _ in 0..SIZE[0] * SIZE[2] {
+            bins.push(match bytes::<1>(input)? {
+                [0] => None,
+                [1] => Some(floats::<1>(input)?[0]),
+                _ => return Err(invalid("invalid radar bin")),
+            });
+        }
+        Ok(Self {
+            scan_time,
+            origin,
+            bins,
+        })
+    }
+}
