@@ -20,7 +20,7 @@ def record(binary, folder, scene, candidate):
     cmd, count, fps = command("calm" if hull else "flight" if aircraft else trial, folder, 720)
     if aircraft:
         cmd.extend(["--aircraft", "da62", "--flight-view", scene.removeprefix("da62-"),
-                    "--benchmark-flight", "--weather", "off"])
+                    "--benchmark-flight"])
     if hull:
         cmd[:2] = ["tools/hull_64.sh", trial]
         count = 330

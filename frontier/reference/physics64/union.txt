@@ -1,0 +1,68 @@
+963f045, Linux x86_64, renderer diagnostic profile for tests.
+Workspace8 runs both modes. Scale8 runs the 6.4 switch. Central7 targeted diagnostics preceded the last walking fixture change and ran both oar modes.
+workspace8
+Ran 7 tests in 0.011s
+Ran 4 tests in 0.223s
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 812 passed; 0 failed; 98 ignored; 0 measured; 0 filtered out; finished in 25.61s
+test result: ok. 44 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.95s
+test result: ok. 269 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 15.29s
+test result: ok. 812 passed; 0 failed; 98 ignored; 0 measured; 0 filtered out; finished in 23.42s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+scale8
+test aircraft::aircraft_water::river::da62_generated_river_entry ... DA62 river wreckage 49757 bytes, 71 restored bodies
+DA62 seed 19 first wet Some(10) first separation Some(10) airborne false peak station load sum 2350038.25 N terrain impact 409404.84 J impulses 3384 retained 0.0000 kg detached 1998.9998 kg in 71 bodies, initial 1999.0000 kg
+DA62 river wreckage 49757 bytes, 71 restored bodies
+DA62 124 identical post-restore ticks, airframe terrain impulse Vec3(-1313.2423, 19507.42, -3732.6812) N s, debris water reaction Vec3(869.84454, -48824.95, 15059.175) N s, final spin residual 0.001765 kg m²/s
+sleep ramp bodies=10000 build_ms=5.444 settle_ticks=11 cold_p95_ms=20.1394 cold_max_ms=20.1394 residual_ms=0.000 idle_p95_ms=0.0422 one_edit_ms=3.7042 exact_queries=10000 inline_bytes=1008 process_rss_kib=275980
+96 swings into untouched stone at [1875.03125, 1162.09375, -249.96875]: 3571 voxels, 160 frames changed cells, 189 loose pieces (112 peak awake), 0 structural bodies; frame median/p95/p99/max ms [0.42017299999999996, 0.9921920000000001, 1.3545950000000002, 2.5403729999999998], excavating frames [1.140893, 1.661154, 1.935311, 2.5403729999999998], worker support/preparation total ms [568.2083539999995, 0.04035199999999997]
+9000 swings into untouched stone at [1875.03125, 1162.09375, -249.96875]: 207537 voxels, 11102 frames changed cells, 12976 loose pieces (185 peak awake), 14 structural bodies; frame median/p95/p99/max ms [0.280769, 1.3161530000000001, 1.755963, 10.871970999999998], excavating frames [1.275126, 2.319906, 2.736493, 10.871970999999998], worker support/preparation total ms [39096.21130500002, 2.747703999999989]
+tunnel 3900 swings, 160237 cells, depth 254, 152 dry, tool 89/89, 8896 chips, 25 awake, wall 54.7s
+strike ledger StrikeLedger { contacts: 16628, target_faces: 234324, tool_faces: 0, terrain_cells: 163957, tool_cells: 0, target_bonds_j: 386634.4444795847, tool_bonds_j: 0.0, ejection_j: 71165.21891301125, body_motion_j: 0.0, grip_loss_j: 475162.8281441498, dissipated_j: 17363.16915302159, peak_excess_j: 3.600120544433594e-5 } joules_per_target_bond=1.649999
+rubble walk target_m=16.0240 control_m=16.0250 rubble_m=0.7750 occupied=79695 contact_queries=457 complete=false
+Final 3990 swings, 155 dry, 163957 excavated, 260 clear cells, 9108 pieces
+pushing rubble walk target_m=16.0240 walked_m=0.9000 ticks=365 impulses=80 supplied_j=13.6685 complete=false
+salvage assisted rubble walk target_m=16.0240 walked_m=0.9000 ticks=845 gathered=0 dropped=0 impulses=80 supplied_j=13.6685 complete=false
+strike ledger StrikeLedger { contacts: 1119, target_faces: 17700, tool_faces: 0, terrain_cells: 12475, tool_cells: 0, target_bonds_j: 29204.986263751984, tool_bonds_j: 0.0, ejection_j: 5575.707941569388, body_motion_j: 0.0, grip_loss_j: 35848.15694136452, dissipated_j: 1067.4630870623514, peak_excess_j: 1.621246337890625e-5 } joules_per_target_bond=1.649999
+rubble walk target_m=1.0865 control_m=1.0875 rubble_m=0.2125 occupied=6999 contact_queries=430 complete=false
+Final 272 swings, 5 dry, 12475 excavated, 21 clear cells, 650 pieces
+pushing rubble walk target_m=1.0865 walked_m=0.7750 ticks=349 impulses=48 supplied_j=9.0655 complete=false
+salvage assisted rubble walk target_m=1.0865 walked_m=0.7750 ticks=829 gathered=7 dropped=7 impulses=48 supplied_j=9.0655 complete=false
+pinned=1 ticks=360 p50_ms=1.2556 p95_ms=2.2986 max_ms=3.1261 peak=1796 maps=1 bytes=1328744 runs=0 checkpoint=640282
+pinned=2 ticks=360 p50_ms=3.2048 p95_ms=7.8134 max_ms=8.9216 peak=3072 maps=2 bytes=1972212 runs=0 checkpoint=1458924
+pinned=5 ticks=360 p50_ms=9.0923 p95_ms=16.0165 max_ms=16.5534 peak=3072 maps=5 bytes=4865808 runs=0 checkpoint=3406228
+pinned=16 ticks=360 p50_ms=9.2462 p95_ms=16.5570 max_ms=17.8966 peak=3070 maps=16 bytes=4484032 runs=0 checkpoint=13424744
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 881 filtered out; finished in 328.96s
+409600000 cells, 3 bodies, 0 cracks, 192 ground edits, fall 9.562 m, mass 264999992.64697266, update median 311.378µs p95 632.824µs max 2.059485ms, workers 107.998153ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 909 filtered out; finished in 0.34s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 277 filtered out; finished in 1.59s
+
+central7
+Mid-breach checkpoint 3463156+4288 bytes, encode 16.946087ms, restore 489.873601ms
+test rowboat::oar_hinge::live_sweeps_drive_both_directions_and_limit_input ... hinges=false command=1 Rowboat: 8.00s, 5.00m along starting course, peak roll 0.0 deg, peak pitch 1.7 deg, flooded 0.0%, capsize none wake=475.42194
+hinges=true command=1 Rowboat: 8.00s, 4.00m along starting course, peak roll 0.0 deg, peak pitch 0.9 deg, flooded 0.0%, capsize none, oar input 768.53 J wake=449.09305
+hinges=false command=-1 Rowboat: 8.00s, -4.99m along starting course, peak roll 0.0 deg, peak pitch 1.5 deg, flooded 0.0%, capsize none wake=474.87842
+hinges=true command=-1 Rowboat: 8.00s, -4.00m along starting course, peak roll 0.0 deg, peak pitch 0.9 deg, flooded 0.0%, capsize none, oar input 768.88 J wake=449.02322
+test rowboat::oar_hinge::live_sweeps_resume_mid_stroke_and_reject_invalid_motion ... ok
+test rowboat::oar_hinge::loaded_oar_hinge_ten_minutes ... oar hinge drift=0e0 m peak=0.249 rad input=9201.003 J braking=233.320 J drag=8967.111 J
+test rowboat::tests::heading_sweep ... wave wind 19 beam=false capsizes 0/12, peak rolls [23, 17, 17, 16, 16, 25, 25, 19, 18, 24, 16, 23]
+wave wind 19 beam=true capsizes 4/12, peak rolls [180, 180, 46, 45, 51, 47, 60, 62, 52, 65, 99, 180]
+wave wind 0 beam=true capsizes 0/12, peak rolls [15, 12, 12, 13, 10, 11, 11, 12, 11, 11, 11, 10]
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 876 filtered out; finished in 158.27s
+test rowboat::oar_hinge::live_sweeps_drive_both_directions_and_limit_input ... hinges=false command=1 Rowboat: 8.00s, 5.00m along starting course, peak roll 0.0 deg, peak pitch 1.7 deg, flooded 0.0%, capsize none wake=475.42194
+hinges=true command=1 Rowboat: 8.00s, 4.00m along starting course, peak roll 0.0 deg, peak pitch 0.9 deg, flooded 0.0%, capsize none, oar input 768.53 J wake=449.09305
+hinges=false command=-1 Rowboat: 8.00s, -4.99m along starting course, peak roll 0.0 deg, peak pitch 1.5 deg, flooded 0.0%, capsize none wake=474.87842
+hinges=true command=-1 Rowboat: 8.00s, -4.00m along starting course, peak roll 0.0 deg, peak pitch 0.9 deg, flooded 0.0%, capsize none, oar input 768.88 J wake=449.02322
+test rowboat::oar_hinge::live_sweeps_resume_mid_stroke_and_reject_invalid_motion ... ok
+test rowboat::oar_hinge::loaded_oar_hinge_ten_minutes ... oar hinge drift=0e0 m peak=0.249 rad input=9201.003 J braking=233.320 J drag=8967.111 J
+test rowboat::tests::heading_sweep ... wave wind 19 beam=false capsizes 0/12, peak rolls [28, 24, 18, 15, 13, 18, 22, 30, 25, 27, 17, 14]
+wave wind 19 beam=true capsizes 7/12, peak rolls [180, 180, 180, 46, 36, 43, 71, 180, 180, 180, 179, 57]
+wave wind 0 beam=true capsizes 0/12, peak rolls [17, 12, 11, 14, 11, 11, 11, 12, 11, 11, 11, 11]
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 897 filtered out; finished in 10.72s
+
+uniongpu
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 905 filtered out; finished in 8.38s

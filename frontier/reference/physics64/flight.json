@@ -1,0 +1,53 @@
+{
+  "builds": {
+    "63": "95e6e33ef0c11e9cdb3ffe21525f24f001fe1891bc70840635d3e9fe3ecf8b9a",
+    "64": "6bc1b35e22e0065b0a298adf48f1447c0654565998ebc82af559950d7091ecd1"
+  },
+  "end_states": {
+    "63-da62-pilot": {
+      "position_m": [
+        2150.6746543496847,
+        24.827218174934387,
+        -2498.7086711525917
+      ],
+      "speed_mps": 96.887825,
+      "pitch_degrees": -20.764036,
+      "roll_degrees": -7.1389723,
+      "chase_view": false
+    },
+    "64-da62-pilot": {
+      "position_m": [
+        2150.674855545163,
+        24.826192870736122,
+        -2498.7085290551186
+      ],
+      "speed_mps": 96.887955,
+      "pitch_degrees": -20.764154,
+      "roll_degrees": -7.139258,
+      "chase_view": false
+    },
+    "63-da62-chase": {
+      "position_m": [
+        2150.6747230291367,
+        24.826829373836517,
+        -2498.708747923374
+      ],
+      "speed_mps": 96.88789,
+      "pitch_degrees": -20.764185,
+      "roll_degrees": -7.1392875,
+      "chase_view": true
+    },
+    "64-da62-chase": {
+      "position_m": [
+        2150.674855545163,
+        24.826192870736122,
+        -2498.7085290551186
+      ],
+      "speed_mps": 96.887955,
+      "pitch_degrees": -20.764154,
+      "roll_degrees": -7.139258,
+      "chase_view": true
+    }
+  },
+  "sha256": "2b9d0d2315bf7a2d2c274464f5b14525894981603894c89650da88b00068cc7f"
+}
