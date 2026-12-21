@@ -8,7 +8,7 @@ case "${1:-flat}" in
 esac
 if (( $# )); then shift; fi
 export FRONTIER_FIXED_REPLAY=1 FRONTIER_OCEAN=1 FRONTIER_SURF=1
-exec ./run.sh --preset eroded --seed 7 --module-flora \
+exec "${PHYSICS_BENCH_BIN:-./run.sh}" --preset eroded --seed 7 --module-flora \
     --eye -1.5,1.48,-5497.4 --target 0,0.18,-5500 \
     --weather clear --weather-wind 0,0 --weather-hour 14 \
     --width 1280 --height 720 --msaa 1 --naadf off --capture-far 6000 \

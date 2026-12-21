@@ -11,7 +11,7 @@ case "${1:-calm}" in
 esac
 if (( $# )); then shift; fi
 export FRONTIER_ROWBOAT="$heading" FRONTIER_SURF=1 FRONTIER_OCEAN=1
-exec ./run.sh --preset eroded --seed 7 --module-flora \
+exec "${PHYSICS_BENCH_BIN:-./run.sh}" --preset eroded --seed 7 --module-flora \
     --eye 2.9,2.5,-5496.5 --target 0,0.45,-5500 \
     --weather "$weather" --weather-wind "$wind" --weather-hour 14 \
     --width 1280 --height 720 --msaa 1 --naadf off --capture-far 6000 \

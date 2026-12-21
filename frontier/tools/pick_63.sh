@@ -18,9 +18,9 @@ if [[ ${1:-} == replay ]]; then
         mkdir -- "$out/frames"
         export FRONTIER_RECORD_FRAMES="$out/frames"
     fi
-    exec ./run.sh "${args[@]}" --benchmark-input-lock --uncapped --warmup 0 \
+    exec "${PHYSICS_BENCH_BIN:-./run.sh}" "${args[@]}" --benchmark-input-lock --uncapped --warmup 0 \
         --route static --route-clock frame --route-step 0.03333333333333333 \
         --frames 210 --report "$out/run.json" "$@"
 fi
 printf '%s\n' 'Click to capture. Hold and release left to swing, or hold middle to mine continuously.'
-exec ./run.sh "${args[@]}" --red-pickaxe "$@"
+exec "${PHYSICS_BENCH_BIN:-./run.sh}" "${args[@]}" --red-pickaxe "$@"
