@@ -1,5 +1,6 @@
 // Supported flow uses the same water interface and optical rays as resting
 // columns. Only the search for the first occupied span has a local index.
+override FLOW_LIMIT:u32=16u;
 @group(0) @binding(73) var<storage,read> flowing_columns:array<u32>;
 
 fn decoded_flow_span(word:u32,base:i32) -> vec2i {
@@ -8,7 +9,7 @@ fn decoded_flow_span(word:u32,base:i32) -> vec2i {
 }
 
 fn flow_word(map:FlowView, local:vec2u) -> u32 {
-    if map.address.z == 0xffffffffu {
+    if FLOW_LIMIT>5u && map.address.z == 0xffffffffu {
         let q=local>>vec2u(3u);
         let entry=map.address.w+3u*(q.x+q.y*(map.address.x>>3u));
         let base=flowing_columns[entry+2u]>>7u;
@@ -20,7 +21,7 @@ fn flow_word(map:FlowView, local:vec2u) -> u32 {
 
 fn flow_column(cell:vec2i) -> vec2i {
     var result=vec2i(0);
-    for(var i=0u;i<16u;i+=1u) {
+    for(var i=0u;i<FLOW_LIMIT;i+=1u) {
         let map=lattice_view.flowing_water[i];
         if map.address.x==0u {break;}
         let local=cell-map.bounds.xy;
@@ -34,7 +35,7 @@ fn flow_column(cell:vec2i) -> vec2i {
 }
 
 fn flow_overlap(lo:vec2i,hi:vec2i,y0:f32,y1:f32) -> bool {
-    for(var i=0u;i<16u;i+=1u) {
+    for(var i=0u;i<FLOW_LIMIT;i+=1u) {
         let map=lattice_view.flowing_water[i];
         if map.address.x==0u {break;}
         if all(lo<map.bounds.xy+vec2i(map.address.xy)) && all(hi>map.bounds.xy)
@@ -49,7 +50,7 @@ fn flow_overlap(lo:vec2i,hi:vec2i,y0:f32,y1:f32) -> bool {
 // while wet only if every column contains its entire height interval.
 fn flow_block_class(block:vec2i,y0:f32,y1:f32) -> u32 {
     var classification=0u;
-    for(var i=0u;i<16u;i+=1u) {
+    for(var i=0u;i<FLOW_LIMIT;i+=1u) {
         let map=lattice_view.flowing_water[i];
         if map.address.x==0u {break;}
         let local=block-map.bounds.xy;
@@ -155,7 +156,7 @@ fn trace_flow_map(map:FlowView,ray:vec3f,near:f32,far:f32) -> LatticeHit {
 fn trace_supported_flow(ray:vec3f,near:f32,far:f32) -> LatticeHit {
     var limit=far;
     var best=lattice_miss(-1.);
-    for(var i=0u;i<16u;i+=1u) {
+    for(var i=0u;i<FLOW_LIMIT;i+=1u) {
         let map=lattice_view.flowing_water[i];
         if map.address.x==0u {break;}
         let candidate=trace_flow_map(map,ray,near,limit);

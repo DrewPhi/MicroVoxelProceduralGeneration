@@ -4,6 +4,10 @@
 
 [Watch the 26-second gameplay preview](reference/physics64/preview.mp4) · 720p at 30 fps. Clips from the recorded trial at `fa630b5` show the pickaxe, flat throw, calm rowing, river, beach and broadside storm. To rebuild it, run `python3 -B tools/preview_64.py output/movies output/preview.mp4` after recording.
 
+## Local shader follow-up
+
+[160 further short launches](reference/physics64/local-routes.json) use the same cae5af8 reference and specialize the shader for unsaved sessions without explicit anchors. These launches cannot request more than five sources. Launches with world saves, water saves or anchor settings keep the full shader. All paired cameras and outcomes matched. Median paired frame p95 changes were +0.01%, −0.02%, −0.15% and −0.21% at 720p for ocean, shore, pickaxe and flat throw. At 1080p they were −0.36%, +0.25%, +0.63% and +0.61%. The largest positive median was smaller in this batch. The strict equal-or-faster criterion still fails. The full workspace, long replay, 36 locked views and hardware interface checks below precede this specialization. Only the release build and these gameplay routes were repeated after it.
+
 ## Persistent reaches at c2a0466
 
 [Capacity and restart records](reference/physics64/pinned.txt) cover four seconds at 90 ticks per simulated second. The benchmark builds distinct physical reaches across seed 19, flies a second observer 6 km out and back, restores that history on tick 180 and compares water totals and published buffers each tick. End saves must match byte for byte. The observer with the restart uses the serial scheduler. A separate 54,000-tick mixed replay also passed. Its checkpoint took 483 ms to restore.

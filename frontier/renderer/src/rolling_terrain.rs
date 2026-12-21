@@ -837,6 +837,14 @@ impl RollingTerrain {
         } else {
             HashMap::new()
         };
+        // A saved world can carry its own anchors even when the current
+        // launch has none. Only unpinned transient discovery is bounded
+        // by LOCAL_SOURCES and always uses dense native columns.
+        if use_lattice && ["FRONTIER_WORLD_SAVE", "FRONTIER_WATER_SAVE", "FRONTIER_WATER_ANCHORS"]
+            .iter().all(|key| std::env::var_os(key).is_none())
+        {
+            lattice_constants.insert("FLOW_LIMIT".into(), crate::water_voxels::LOCAL_SOURCES as f64);
+        }
         if crate::woodland_volume::render_option("FRONTIER_WATER_SPECIALIZE", use_lattice) {
             let flags = i32::from(water_transmission) | (i32::from(water_intervals) << 1)
                 | (i32::from(water_wave_packets) << 2)

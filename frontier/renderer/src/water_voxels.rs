@@ -22,7 +22,7 @@ const STEP: f64 = 1. / 90.;
 const PARCEL_LIFETIME: f64 = 5.;
 // Pinning is explicit. Keep ordinary camera discovery at its original budget.
 pub(super) const MAX_SOURCES: usize = 16;
-const LOCAL_SOURCES: usize = 5;
+pub(super) const LOCAL_SOURCES: usize = 5;
 pub(super) const MAX_AIRBORNE: usize = 3072;
 const MAX_CACHE_CELLS: usize = 32768;
 
