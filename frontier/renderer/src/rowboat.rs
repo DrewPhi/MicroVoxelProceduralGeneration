@@ -6,6 +6,8 @@ use std::f32::consts::TAU;
 
 #[path = "boat_bank.rs"]
 mod boat_bank;
+#[path = "boat_river.rs"]
+mod boat_river;
 #[path = "boat_save.rs"]
 mod boat_save;
 const E: f32 = 1. / 16.;
@@ -239,6 +241,7 @@ pub(crate) struct Boat {
     hull: Hull,
     pub layout: Layout,
     pub bail: bool,
+    pub moored: bool,
     center: DVec3,
     rot: Quat,
     vel: Vec3,
@@ -258,6 +261,7 @@ pub(crate) struct Boat {
     start_rot: Quat,
     start: DVec3,
     bank: boat_bank::Bank,
+    channel: boat_river::Channel,
     initialized: bool,
 }
 
@@ -278,6 +282,7 @@ impl Boat {
                 hull,
                 layout: Layout::default(),
                 bail: false,
+                moored: false,
                 center: START,
                 rot,
                 vel: Vec3::ZERO,
@@ -296,6 +301,7 @@ impl Boat {
                 start_rot: rot,
                 start: START,
                 bank: Default::default(),
+                channel: Default::default(),
                 initialized: false,
             },
             vec![model(wood), model(oar(-1)), model(oar(1))],
@@ -325,7 +331,7 @@ impl Boat {
         boat.set_launch(self.start, self.start_rot);
         *self = boat;
         models.detached.clear();
-        models.ingest_detached(pieces, Vec3::ZERO, 7);
+        models.ingest_detached(pieces, Vec3::ZERO, if self.stage() > 0. { 19 } else { 7 });
     }
 
     // Rebuild geometry only after a physical edit. Preserve the pivot
@@ -341,7 +347,11 @@ impl Boat {
         let old = self.hull.com;
         self.hull = next;
         self.update_payload(old);
-        models.detached[0] = crate::falling_body::FallingBody::new(model(wood), Vec3::ZERO, 7);
+        models.detached[0] = crate::falling_body::FallingBody::new(
+            model(wood),
+            Vec3::ZERO,
+            if self.stage() > 0. { 19 } else { 7 },
+        );
     }
 
     fn update_payload(&mut self, old: Vec3) {
@@ -399,7 +409,12 @@ impl Boat {
         world: Option<&frontier_world::World>,
     ) {
         if !self.initialized {
-            self.center.y = (level(field, self.start) + self.hull.com.y - 0.12) as f64;
+            let wave = if self.stage() > 0. {
+                0.
+            } else {
+                level(field, self.start)
+            };
+            self.center.y = self.stage() + (wave + self.hull.com.y - 0.12) as f64;
             self.initialized = true;
         }
         self.wake.fill((self.center, Vec3::ZERO));
@@ -416,8 +431,23 @@ impl Boat {
         // The ocean field is immutable across these substeps. Cache exact
         // native column samples once, including for overlapping hull layers.
         let origin = Cell::from_meters(self.center.to_array());
+        let stage = self.stage();
+        let river = world.filter(|_| stage > 0.);
+        let current = river.map_or(Vec3::ZERO, |world| {
+            crate::medium::Water {
+                world,
+                surface: None,
+            }
+            .current(self.center, stage)
+        });
+        let mut channel = std::mem::take(&mut self.channel);
         let mut heights = [i16::MIN; 64 * 64];
-        let height = |c: Cell| -> i16 {
+        let mut height = |c: Cell| -> i16 {
+            if let Some(w) = river {
+                return channel
+                    .head(w, c, (stage / f64::from(E)).round() as i64)
+                    .map_or(-512, |h| h as i16);
+            }
             if let Some(w) = world {
                 // Consult the canonical undisturbed coast. A boat cannot
                 // propel itself with the wave it emitted last frame.
@@ -445,22 +475,25 @@ impl Boat {
                 center: self.center,
                 orientation: self.rot,
             };
-            self.step(field, wind, drive, &mut sample);
+            self.step(field, wind, drive, current, stage > 0., &mut sample);
             if let Some(w) = world {
                 self.bank_contact(w, before);
             }
         }
+        self.channel = channel;
     }
     fn step(
         &mut self,
         field: &Field,
         wind: Vec3,
         drive: [f32; 2],
+        current: Vec3,
+        inland: bool,
         sample: &mut impl FnMut(DVec3) -> f32,
     ) {
         let inv = self.rot.conjugate();
         let up = inv * Vec3::Y;
-        let velocity = inv * self.vel;
+        let velocity = inv * (self.vel - current);
         let mut loads = physics::Load {
             force: -up * G * self.hull.mass,
             moment: Vec3::ZERO,
@@ -497,7 +530,11 @@ impl Boat {
                 (level(field, self.center + r) - level(field, self.center - r)) / (2. * a.length())
             };
             let pressure = up * G * displaced;
-            let gradient = Vec3::new(slope(Vec3::X * 0.55), 0., slope(Vec3::Z * 1.25));
+            let gradient = if inland {
+                Vec3::ZERO
+            } else {
+                Vec3::new(slope(Vec3::X * 0.55), 0., slope(Vec3::Z * 1.25))
+            };
             let flow = velocity + self.omega.cross(cb);
             let drag = -flow
                 * (Vec3::new(1.7, 2.3, 0.17) + flow.abs() * Vec3::new(1.8, 1.3, 0.13))
@@ -553,6 +590,9 @@ impl Boat {
             loads.apply(thrust, arm);
         }
         self.vel += self.rot * loads.force * (DT / self.hull.mass);
+        if self.moored {
+            self.mooring_step();
+        }
         self.center += (self.vel * DT).as_dvec3();
         if physics::enabled() {
             (self.rot, self.omega) = self
@@ -598,6 +638,45 @@ impl Boat {
             self.capsize = Some(self.elapsed);
         }
     }
+    // Unilateral 4 m painter from the bow to a fixed launch buoy. Apply
+    // tension only when the predicted extension is positive. A small
+    // position bias recovers accumulated error without snapping to anchor.
+    fn mooring_step(&mut self) {
+        use physics::contact::{constrain, Site};
+        let arm = Vec3::new(0., 7. * E, 25. * E) - self.hull.com;
+        let r = glam::DMat3::from_quat(self.rot.as_dquat());
+        let world_arm = r * arm.as_dvec3();
+        let delta = self.start - (self.center + world_arm);
+        let n = delta.normalize_or_zero();
+        let point = Site {
+            arm: world_arm,
+            velocity: self.vel.as_dvec3() + r * self.omega.cross(arm).as_dvec3(),
+            inverse_mass: 1. / f64::from(self.hull.mass),
+            inverse_inertia: r * self.hull.rigid.inverse * r.transpose(),
+        };
+        let extension = delta.length() - 4.;
+        let goal = if extension > 0. {
+            (extension * 12.).min(2.)
+        } else {
+            extension / f64::from(DT)
+        };
+        if point.velocity.dot(n) >= goal {
+            return;
+        }
+        let impulse = constrain(point, Site::FIXED, n, goal, 2600. * f64::from(DT));
+        self.vel += (impulse * point.inverse_mass).as_vec3();
+        self.omega +=
+            (self.hull.rigid.inverse * arm.as_dvec3().cross(r.transpose() * impulse)).as_vec3();
+    }
+    pub fn toggle_mooring(&mut self) {
+        if self.moored || self.position().distance(self.start) <= 3. {
+            self.moored = !self.moored;
+        }
+    }
+    pub fn carried_water(&self) -> f64 {
+        self.hull.hold.as_ref().map_or(0., |h| h.fluid.water())
+    }
+
     pub fn summary(&self) -> String {
         let distance = (self.center - self.start)
             .as_vec3()

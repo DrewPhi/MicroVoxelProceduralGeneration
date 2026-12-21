@@ -55,6 +55,7 @@ mod water_voxels;
 mod spillway;
 mod voxel_waves;
 mod ocean;
+mod collision_cache;
 mod rowboat;
 mod shore;
 mod water_voxel_gpu;
@@ -3428,10 +3429,10 @@ impl Viewer {
             } else {
                 boat.advance(&water.ocean.field, wind, dt, drive);
             }
-            water.track(&self.world, boat.position(), 0.);
+            water.track(&self.world, boat.position(), boat.stage());
             for (i, (point, momentum)) in boat.wake.into_iter().enumerate() {
                 let radius = match i { 0 => 0.24, 1 | 2 => 0.14, _ => 0.18 };
-                water.push(&self.world, point, 0., momentum, radius);
+                water.push(&self.world, point, boat.stage(), momentum, radius);
             }
             for (body, (pivot, rotation)) in models.detached.iter_mut().zip(boat.poses()) {
                 body.set_model_pose(pivot, rotation);
@@ -4272,6 +4273,7 @@ impl ApplicationHandler for Viewer {
                                 KeyCode::KeyK=>layout.cargo=0,
                                 KeyCode::KeyL=>layout.cargo=1,
                                 KeyCode::KeyH=>layout.breach=!layout.breach,
+                                KeyCode::KeyM=>boat.toggle_mooring(),
                                 _=>{}
                             }
                             boat.refit(layout,models);
@@ -5625,15 +5627,18 @@ pub fn run() -> Result<()> {
         }
     }
     if let Ok(mode) = std::env::var("FRONTIER_ROWBOAT") {
-        if !matches!(mode.as_str(), "head" | "beam") || viewer.world.seed()!=7
+        let river = mode=="river" && viewer.world.seed()==19;
+        if !(river || (matches!(mode.as_str(), "head" | "beam") && viewer.world.seed()==7))
             || viewer.play_water.is_none() || !play_water::physical_surface(&viewer.world)
             || play_path.is_some() || water_path.is_some() || viewer.mining.is_some()
             || viewer.aircraft.is_some() || std::env::var("FRONTIER_OCEAN").as_deref()==Ok("0")
-            || !ocean::coastal() || viewer.camera.position.distance(DVec3::new(0.,0.,-5500.))>15. {
-            return Err("Rowing requires the open-ocean fixture in tools/rowboat_63.sh without player saves".into());
+            || !ocean::coastal() || (!river && viewer.camera.position.distance(DVec3::new(0.,0.,-5500.))>15.) {
+            return Err("Use tools/rowboat_63.sh or tools/hull_64.sh without player saves".into());
         }
         let (mut boat, pieces) = rowboat::Boat::new(mode=="beam");
-        if boat.trial() && woodland_volume::render_option("FRONTIER_HULL_BEACH", false) {
+        if river {
+            boat.launch_river(&viewer.world)?;
+        } else if boat.trial() && woodland_volume::render_option("FRONTIER_HULL_BEACH", false) {
             boat.launch_beach(&viewer.world)?;
         }
         let mut models = mining::Mining::default();

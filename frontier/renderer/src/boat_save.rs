@@ -1,4 +1,4 @@
-//! Standalone seed-7 boat trial. No player-world data lives in this file.
+//! Standalone ocean and river trials. No player-world data lives in this file.
 //! Persist the load, hull edits and ocean. Camera, wakes and keys are transient.
 use super::*;
 use crate::{mining::Mining, ocean::Ocean, spillway::checkpoint::fingerprint, Result};
@@ -7,10 +7,10 @@ use std::{
     path::Path,
 };
 
-const MAGIC: &[u8; 8] = b"FVHULL01";
+const MAGIC: &[u8; 8] = b"FVHULL03";
 
 impl Boat {
-    pub(super) fn encode(&self, ocean: &Ocean) -> Result<Vec<u8>> {
+    pub(crate) fn encode(&self, ocean: &Ocean) -> Result<Vec<u8>> {
         if !self.initialized || ocean.field.limit() == 0 {
             return Err("Wait for the first ocean tick".into());
         }
@@ -19,7 +19,10 @@ impl Boat {
         out.push((self.layout.cargo + 1) as u8);
         out.push(self.layout.breach as u8);
         out.push(((self.start_rot * Vec3::Z).x.abs() > 0.5) as u8);
-        out.extend(self.start.z.to_le_bytes());
+        out.push(self.moored as u8);
+        for d in self.start.to_array() {
+            out.extend(d.to_le_bytes());
+        }
         for f in self
             .center
             .to_array()
@@ -53,7 +56,7 @@ impl Boat {
         Ok(out)
     }
 
-    pub(super) fn decode(bytes: &[u8]) -> Result<(Self, Mining, Ocean)> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<(Self, Mining, Ocean)> {
         let (payload, check) = bytes
             .split_at_checked(bytes.len().saturating_sub(8))
             .ok_or("Missing trial state")?;
@@ -61,14 +64,32 @@ impl Boat {
             return Err("Trial checksum mismatch".into());
         }
         let mut data = payload.strip_prefix(MAGIC).ok_or("Unknown trial version")?;
-        let mut flags = [0; 3];
+        let mut flags = [0; 4];
         data.read_exact(&mut flags)?;
-        if flags[0] > 2 || flags[1] > 1 || flags[2] > 1 {
+        if flags[0] > 2 || flags[1] > 1 || flags[2] > 1 || flags[3] > 1 {
             return Err("Invalid boat layout".into());
         }
         let (mut boat, pieces) = Self::configured(flags[2] != 0, true);
+        boat.moored = flags[3] != 0;
+        let mut start = [0f64; 3];
+        for d in &mut start {
+            let mut bytes = [0; 8];
+            data.read_exact(&mut bytes)?;
+            *d = f64::from_le_bytes(bytes);
+        }
+        let start = DVec3::from_array(start);
+        let seed = if start.y > 0. { 19 } else { 7 };
+        if start != START {
+            let river =
+                seed == 19 && (start - DVec3::new(1844., 159., 3640.)).abs().max_element() < 90.;
+            let beach = start.y == 0. && start.x == -1051. && (-1075. ..=-984.).contains(&start.z);
+            if !start.is_finite() || !(river || beach) || flags[2] != 0 {
+                return Err("Invalid launch".into());
+            }
+            boat.set_launch(start, Quat::IDENTITY);
+        }
         let mut models = Mining::default();
-        models.ingest_detached(pieces, Vec3::ZERO, 7);
+        models.ingest_detached(pieces, Vec3::ZERO, seed);
         boat.refit(
             Layout {
                 cargo: i32::from(flags[0]) - 1,
@@ -81,13 +102,6 @@ impl Boat {
             data.read_exact(&mut b)?;
             Ok(b)
         };
-        let start_z = f64::from_le_bytes(word()?);
-        if start_z != START.z {
-            if !(-1075. ..=-984.).contains(&start_z) || flags[2] != 0 {
-                return Err("Invalid launch site".into());
-            }
-            boat.set_launch(DVec3::new(-1051., 0., start_z), Quat::IDENTITY);
-        }
         let p = DVec3::new(
             f64::from_le_bytes(word()?),
             f64::from_le_bytes(word()?),
@@ -137,7 +151,7 @@ impl Boat {
         boat.peak_tilt = f[16];
         boat.capsize = (f[17] >= 0.).then_some(f[17]);
         boat.initialized = true;
-        let ocean = Ocean::read_state(&mut data, 7)?;
+        let ocean = Ocean::read_state(&mut data, seed)?;
         if !data.is_empty() {
             return Err("Trailing trial bytes".into());
         }
@@ -150,13 +164,20 @@ impl Boat {
         surface: &mut crate::voxel_waves::Surface,
         restore: bool,
     ) -> Result<()> {
-        let path = Path::new("output/play64/hull.bin");
+        let path = Path::new(if self.stage() > 0. {
+            "output/play64/channel.bin"
+        } else {
+            "output/play64/hull.bin"
+        });
         if restore {
             let mut bytes = Vec::new();
             std::fs::File::open(path)?
                 .take(16384)
                 .read_to_end(&mut bytes)?;
             let (next, bodies, ocean) = Self::decode(&bytes)?;
+            if (next.stage() > 0.) != (self.stage() > 0.) {
+                return Err("Wrong trial seed".into());
+            }
             *self = next;
             *models = bodies;
             *surface = Default::default();

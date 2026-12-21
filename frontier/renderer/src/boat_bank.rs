@@ -1,18 +1,14 @@
 //! Bank contact in the editable-hull trial. Use the same native ray traversal,
 //! angular chord bound and terrain material policy as detached rigid bodies.
 use super::*;
-use crate::{
-    destruction::{CollisionCells, Pose},
-    falling_body::rigid_rotation,
-};
+use crate::{destruction::Pose, falling_body::rigid_rotation};
 use frontier_world::World;
 use glam::DMat3;
 use physics::contact::{Exchange, Site};
 
 #[derive(Default)]
 pub(super) struct Bank {
-    cells: CollisionCells,
-    revision: Option<u64>,
+    cells: crate::collision_cache::CollisionCache,
     pub(super) contacts: u64,
 }
 
@@ -50,10 +46,6 @@ impl Boat {
     }
 
     pub(super) fn bank_contact(&mut self, world: &World, before: Pose) {
-        if self.bank.revision != Some(world.revision()) {
-            self.bank.cells.invalidate();
-            self.bank.revision = Some(world.revision());
-        }
         let after = Pose {
             center: self.center,
             orientation: self.rot,
@@ -66,11 +58,13 @@ impl Boat {
             .iter()
             .filter(|s| s.solid)
             .map(|s| (0, s.arm + shift));
-        let Some(hit) = rigid_rotation::sweep_arc(before, after, segments, probes, |c| {
-            self.bank
-                .cells
-                .blocking_with(c, |p| world.blocking_material(p))
-        }) else {
+        let Some(hit) = rigid_rotation::sweep_arc(
+            before,
+            after,
+            segments,
+            probes,
+            self.bank.cells.begin(world),
+        ) else {
             return;
         };
         self.bank.contacts += 1;

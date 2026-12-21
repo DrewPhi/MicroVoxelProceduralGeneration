@@ -431,6 +431,7 @@ pub(crate) fn save(
 
 #[cfg(test)]
 mod tests {
+    mod mixed_replay { include!("mixed_replay.rs"); }
     mod release_replay {
         include!("release_replay.rs");
     }

@@ -1,0 +1,96 @@
+//! Seed 19 river launch. Resolve the real connected column at the hull
+//! height, so a cave below a shelf cannot support the boat above it.
+use super::*;
+use frontier_world::World;
+
+#[derive(Default)]
+pub(super) struct Channel {
+    source: Option<World>,
+    columns: Vec<Option<(i64, i64, i64)>>,
+}
+
+impl Channel {
+    pub(super) fn head(&mut self, w: &World, c: Cell, stage: i64) -> Option<i64> {
+        if self.source.as_ref().is_none_or(|old| {
+            old.revision() != w.revision() || !w.shares_terrain_source_lineage(old)
+        }) {
+            self.source = Some(w.clone());
+            self.columns.resize(128 * 128, None);
+            self.columns.fill(None);
+        }
+        let slot = &mut self.columns[(c.x as usize & 127) + 128 * (c.z as usize & 127)];
+        if let Some((x, z, value)) = *slot {
+            if x == c.x && z == c.z {
+                return (value != i64::MIN).then_some(value);
+            }
+        }
+        let col = w.column(c.x, c.z);
+        let top = col.terrain_column().and_then(|base| {
+            // Start near the original channel, never sample a disconnected
+            // layer across a roof. Restrict this adapter to the launch reach.
+            if base.visible_top.abs_diff(stage) > 16 || base.visible_top <= base.ground_top {
+                return None;
+            }
+            let top = col.water_top(base.visible_top - 1)?;
+            (!col.material(top).is_blocking()).then_some(top)
+        });
+        *slot = Some((c.x, c.z, top.unwrap_or(i64::MIN)));
+        top
+    }
+}
+
+impl Boat {
+    pub fn stage(&self) -> f64 {
+        self.start.y
+    }
+
+    pub fn launch_river(&mut self, world: &World) -> crate::Result<()> {
+        if !self.trial() || world.seed() != 19 {
+            return Err("River trial requires the seed 19 channel".into());
+        }
+        // Search around the surveyed pool below the waterfall. Confirm clearance
+        // over the footprint, including the propulsive blades.
+        let lip = Cell::from_meters([1862.4, 140.625, 3665.84]);
+        for radius in 0_i64..=12 {
+            for dx in -radius..=radius {
+                for dz in -radius..=radius {
+                    if dx.abs().max(dz.abs()) != radius {
+                        continue;
+                    }
+                    let (x, z) = (lip.x + dx * 32, lip.z + dz * 32);
+                    let Some(base) = world.column(x, z).terrain_column() else {
+                        continue;
+                    };
+                    let head = base.visible_top;
+                    if head.abs_diff(lip.y) > 160 || head - base.ground_top < 9 {
+                        continue;
+                    }
+                    if !(-29..=29).all(|k| {
+                        (-16..=16).all(|j| {
+                            let col = world.column(x + j, z + k);
+                            col.terrain_column().is_some_and(|b| {
+                                b.visible_top.abs_diff(head) <= 1 && head - b.ground_top >= 8
+                            }) && col.material(head - 2) == Material::Water
+                                && !col.material(head + 1).is_blocking()
+                        })
+                    }) {
+                        continue;
+                    }
+                    let p = DVec3::new(x as f64 + 0.5, head as f64, z as f64 + 0.5) * f64::from(E);
+                    self.set_launch(p, Quat::IDENTITY);
+                    return Ok(());
+                }
+            }
+        }
+        Err("No clear river reach".into())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn river_trial(world: &World) -> (Self, crate::mining::Mining) {
+        let (mut boat, pieces) = Self::configured(false, true);
+        boat.launch_river(world).unwrap();
+        let mut models = crate::mining::Mining::default();
+        models.ingest_detached(pieces, Vec3::ZERO, world.seed());
+        (boat, models)
+    }
+}

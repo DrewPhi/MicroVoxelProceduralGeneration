@@ -20,14 +20,18 @@ impl Interactions {
         Ok(())
     }
 
-    pub(crate) fn write_local(&self, world: &World, out: &mut Vec<u8>) -> Result<()> {
+    pub(crate) fn write_local(&mut self, world: &World, out: &mut Vec<u8>) -> Result<()> {
         if self.busy {
             return Err("Pending water tick at checkpoint".into());
         }
-        let mut pending = self.deferred.clone();
+        // Commit the exact same observation frontier on the writer and
+        // reader. Otherwise undoing an edit before the next local tick
+        // cancels it only on the uninterrupted side of a checkpoint.
+        let pending=&mut self.deferred;
         if let Some(old) = &self.observed {
             pending.extend(world.changed_terrain_overrides(old));
         }
+        self.observed=Some(world.clone());
         pending.sort_unstable();
         pending.dedup();
         if self.local.is_none() && pending.is_empty() {
@@ -45,7 +49,7 @@ impl Interactions {
                 }
             }
         };
-        cells(&pending);
+        cells(pending);
         if let Some(local) = &self.local {
             cells(&local.activation.iter().map(|r| r.min).collect::<Vec<_>>());
             let payload = local.fluid.persist_bytes();
@@ -138,6 +142,25 @@ mod tests {
         assert_eq!(water.deferred,vec![c]);
         assert!(water.awake && !water.busy);
         assert_eq!(water.clock,FLOW_TICK);
+    }
+
+    #[test]
+    fn undoing_gate_before_hydraulic_step_keeps_identical_pending_cells() {
+        let mut world=World::new(19);
+        let c=Cell{x:102,y:1200,z:80};
+        let mut live=Interactions::default();
+        live.observed=Some(world.clone());
+        world.set(c,Material::Stone);
+        let mut bytes=Vec::new();
+        live.write_local(&world,&mut bytes).unwrap();
+        let mut copy=Interactions::default();
+        copy.read_local(&world,&mut &bytes[..]).unwrap();
+        world.set(c,Material::Air);
+        let (mut a,mut b)=(Vec::new(),Vec::new());
+        live.write_local(&world,&mut a).unwrap();
+        copy.write_local(&world,&mut b).unwrap();
+        assert_eq!(a,b);
+        assert_eq!(live.deferred,vec![c]);
     }
 
     #[test]
