@@ -193,3 +193,26 @@ fn pressure_cost_by_body_size() {
         }
     }
 }
+
+#[test]
+fn a_fast_rock_cannot_jump_an_isolated_sheet_between_steps() {
+    if !crate::physics::enabled() {
+        return;
+    }
+    let mut world = World::new(7);
+    let c = Cell {
+        x: -8,
+        y: 1532,
+        z: 29,
+    };
+    world.set_fluid_occupancy([(c, true)]);
+    let (mut stone, _) = prism(IVec3::ONE, Material::Stone);
+    let edge = voxel_size();
+    stone.center = DVec3::from_array(c.center_m()) - DVec3::X * edge * 3.5;
+    stone.velocity = Vec3::X * (edge as f32 * 64. / STEP);
+    assert_eq!(stone.water_steps(&world, None), 32);
+    let before = stone.kinetic_energy();
+    stone.advance(&world, STEP);
+    assert!(stone.immersion.hydro.reaction.x > 0.);
+    assert!(stone.kinetic_energy() < before);
+}

@@ -151,6 +151,9 @@ fn water_cells(world: &World, surface: Option<&Surface>, c: Cell) -> i8 {
         .map_or(0, |top| (top - c.y).min(i8::MAX as i64) as i8)
 }
 
+#[path = "pressure_sweep.rs"]
+mod sweep;
+
 #[path = "pressure_boundary.rs"]
 mod boundary;
 
@@ -271,10 +274,20 @@ impl FallingBody {
                 }
             }
         }
-        if !near {
-            return 0;
-        }
         let travel = speed * STEP;
+        if !near {
+            // Endpoints alone can miss a thin edited pool or a generated
+            // channel. Keep the swept path for motion beyond the step cap.
+            let fast = travel > voxel_size() as f32 * 16.;
+            if !fast
+                || !crate::physics::enabled()
+                || (world.fbm_terrain().is_none()
+                    && world.fluid_edits().len() == 0
+                    && world.terrain_edits().len() == 0)
+            {
+                return 0;
+            }
+        }
         ((travel / (voxel_size() as f32 * 0.5)).ceil() as usize).clamp(1, 32)
     }
 
@@ -305,13 +318,24 @@ impl FallingBody {
         if faces.len() > 256 && cache.wide.is_empty() && crate::physics::enabled() {
             cache.wide.resize(4096, None);
         }
+        let sweep = (self.velocity.length() + self.angular.length() * self.radius) * dt
+            > voxel_size() as f32 * 0.50001
+            && crate::physics::enabled();
         let response = pressure(
             faces,
             self.center,
             self.rotation,
             relative,
             self.angular,
-            |p| cache.depth(world, surface, p),
+            |p| {
+                if sweep {
+                    let arm = (p - self.center).as_vec3();
+                    let delta = (self.velocity + self.angular.cross(arm)) * dt;
+                    sweep::swept_depth(world, surface, p, delta.as_dvec3())
+                } else {
+                    cache.depth(world, surface, p)
+                }
+            },
         );
         let load = response.load;
         if load.force == Vec3::ZERO && load.moment == Vec3::ZERO {
