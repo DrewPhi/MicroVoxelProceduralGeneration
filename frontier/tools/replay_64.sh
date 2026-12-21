@@ -21,7 +21,7 @@ case "${1:-check}" in
       recutting_a_full_alder native_airframe_parts_rotate heading_sweep paired_flow_transport pressure_slab_preserves_each_projected_area pressure_cost_by_body_size dry_native_water_collision_cost \
       five_metre_river_impact five_pinned_spillways many_falling_stones_close_the_inlet \
       quarry_release_with_a_running_river cut_the_river_ledge migrate_legacy_ledge_and_recover river_dam_stops_supply \
-      split_a_hundred_metre_stone_slab settled_and_moving_voxel_groups_with_a_walker sleeper_capacity_and_recovery \
+      split_a_hundred_metre_stone_slab settled_and_moving_voxel_groups_with_a_walker sleeper_capacity_and_recovery ten_minute_stack_drift \
       detached_alder_dropped_from_a_ledge sleeping_native_bodies_skip_water_probes \
       repeated_swings_on_uncut_mountain walk_a_metre_into_stone \
       one_hour_of_tunnelling two_hours_of_mountain_mining

@@ -171,3 +171,107 @@ fn sleeper_capacity_and_recovery() {
             std::mem::size_of::<FallingBody>(), rss_kib());
     }
 }
+
+#[test]
+#[ignore = "ten simulated minutes of stacked supports and ground removal"]
+fn ten_minute_stack_drift() {
+    for reverse in [false, true] {
+        let mut world = World::new(7);
+        let mut scene = SettledBodies::default();
+        let floors: Vec<_> = (0..16)
+            .map(|i| Cell {
+                x: (i % 4 - 2) * 8,
+                z: (i / 4 - 2) * 8,
+                y: 1000,
+            })
+            .collect();
+        for &floor in &floors {
+            world.set(floor, Material::Wood);
+            world.set(
+                Cell {
+                    y: floor.y - 10,
+                    ..floor
+                },
+                Material::Stone,
+            );
+        }
+        let mut bodies = Vec::new();
+        // Build each course on the settled course below it.
+        for layer in 0..4 {
+            for &floor in &floors {
+                bodies.push(piece(
+                    Cell {
+                        y: floor.y + layer + 2,
+                        ..floor
+                    },
+                    1,
+                ));
+            }
+            for _ in 0..240 {
+                scene.advance(&mut bodies, &world, STEP);
+            }
+            assert!(bodies.iter().all(|b| b.resting), "layer {layer}");
+        }
+        if reverse {
+            bodies.reverse();
+            scene = SettledBodies::default();
+        }
+        scene.advance(&mut bodies, &world, STEP);
+        let initial: Vec<_> = bodies.iter().map(State::from_body).collect();
+        let mut times = Vec::new();
+        let mut worst = (0, 0.);
+        let ticks = (600. / STEP).round() as usize;
+        for i in 0..ticks {
+            let start = Instant::now();
+            scene.advance(&mut bodies, &world, STEP);
+            let us = start.elapsed().as_secs_f64() * 1e6;
+            if us > worst.1 {
+                worst = (i, us);
+            }
+            times.push(us);
+            for (b, p) in bodies.iter().zip(&initial) {
+                assert!(b.resting && State::from_body(b) == *p, "drift at tick {i}");
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        world.set(floors[0], Material::Air);
+        let mut release = [None; 4];
+        for i in 0..360 {
+            scene.advance(&mut bodies, &world, STEP);
+            for (j, (b, p)) in bodies.iter().zip(&initial).enumerate() {
+                let k = if reverse { bodies.len() - 1 - j } else { j };
+                if k % 16 != 0 {
+                    assert!(
+                        b.resting && State::from_body(b) == *p,
+                        "unrelated motion at {i} body {k}"
+                    );
+                } else if !b.resting {
+                    release[k / 16].get_or_insert(i);
+                }
+            }
+        }
+        eprintln!("stack drift ticks={ticks} bodies=64 reverse={reverse} drift=0 p95_us={:.3} worst_tick_us={worst:?} release={release:?}",times[ticks*95/100]);
+        assert!(release.iter().all(Option::is_some));
+        if crate::physics::enabled() {
+            assert_eq!(release, [Some(0); 4]);
+        }
+        assert!(bodies.iter().all(|b| b.resting));
+        let mut support_top = (floors[0].y as f64 - 9.) * voxel_size();
+        for layer in 0..4 {
+            let k = layer * 16;
+            let i = if reverse { bodies.len() - 1 - k } else { k };
+            let b = &bodies[i];
+            let drop = initial[i].center.y - b.center.y;
+            let gap = b.center.y - 0.5 * voxel_size() - support_top;
+            eprintln!(
+                "course={layer} gap_mm={:.4} drop_mm={:.4}",
+                gap * 1000.,
+                drop * 1000.
+            );
+            // The contact solver offsets each landing by a 1 mm skin.
+            assert!((-1e-6..=0.00101).contains(&gap));
+            assert!((drop - 10. * voxel_size()).abs() < 0.003);
+            support_top = b.center.y + 0.5 * voxel_size();
+        }
+    }
+}

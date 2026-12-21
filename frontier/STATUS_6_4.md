@@ -4,6 +4,12 @@
 
 [Watch the 26-second gameplay preview](reference/physics64/preview.mp4) · 720p at 30 fps. Clips from the recorded trial at `fa630b5` show the pickaxe, flat throw, calm rowing, river, beach and broadside storm. To rebuild it, run `python3 -B tools/preview_64.py output/movies output/preview.mp4` after recording.
 
+## Stack support and storage order
+
+[Ten-minute replay and scale checks](reference/physics64/stacks.txt) cover 16 four-body columns, two storage orders and both switch settings. No pose changed over 54,000 idle ticks. Removing one foundation in the reversed legacy list took three extra ticks to release the top. In 6.4 all four blocks fell on the first tick in both orders. Each dropped 625 mm and settled with 0.875 mm gaps. The other 60 bodies stayed fixed. The test measures axis-aligned stacks. Elevation order does not establish the support graph for overhangs or cyclic contacts.
+
+The 10,000-body probe took 0.0401 ms idle p95, 3.74 ms for one edit and 20.93 ms cold p95 in the diagnostic profile. The 9,000-swing run removed 207,537 cells compared with 207,526 in the earlier run. The workloads differ slightly. The slab stress case still took 813 ms at worst.
+
 ## Editable hull at 04b8b06
 
 [160 hardware runs](reference/physics64/hulls.json) compare e8dd3b5 to 04b8b06 with ten alternating pairs at each resolution. Each scripted eight-second trial loads ballast, removes nine floor cells, shifts cargo, patches the hull and starts bailing. The new hold samples exterior head at each opening before exchanging water. All 80 paired follow cameras diverged. Frame timings include changes in visible workload.
@@ -39,7 +45,7 @@ python3 -B tools/report_routes_64.py output/hulls.json output/hulls
 | 02 · Time and units | Integer 720 Hz clock with 8, 6 and 3 unit intervals for 90, 120 and 240 Hz. Presentation debt survives a 250 ms stall. Boat elapsed time reaches 1,800.00 s at 54,000 presentations. | The viewer and specialist loops still admit time separately. Complete the downstream debt audit and controller calibration. |
 | 03 · Mass | Shared mass moments, parallel-axis and rigid rotation calculations. Preserve compact stone spans. Test shifted cargo and carried liquid. | Generational identity, shape and material revisions and one inspection API across every representation. |
 | 04 · Queries | Compare the moving index against 3,840 exhaustive pairs, including fast rotation. All 349 contact pairs and fractions match. Real supports retain collision for 10,000 sleepers. A 6 km observation jump wakes none. | This tests rejection against the native narrow phase. Independent exact sweeps and an index shared by every actor remain open. |
-| 05 · Rigid contacts | Shared force, work, torque, rotation, point constraints and bank response. Support removal drops stacks. Tested pile and airframe behavior. | General joint graph, ten-minute pile drift, island scheduling and complete energy accounting for chips and split bodies. |
+| 05 · Rigid contacts | Shared force, work, torque, rotation, point constraints and bank response. Support removal drops stacks. Tested pile and airframe behavior. | General joint graph, irregular pile drift, island scheduling and complete energy accounting for chips and split bodies. |
 | 06 · Medium | Water lookup distinguishes free surfaces, stacked layers and lids. GPU checks cover moving water, optical rays, the ocean and a walk under a waterfall. | One revisioned interface for every experimental fluid mode and all editing paths. |
 | 07 · Flotation | Sparse trapped-air search beyond the previous dense limit. The trial hull accepts off-axis cargo, a nine-cell breach, patching, water mass, bailing and save/restore. | Generic user-built compartments, composited interior checks, sloshing, arbitrary hull exchange and complete measurements at the size boundary. |
 | 08 · Impacts | Pressure centroid and reaction, current-relative approach, separate effect of spin. Five throws, 672 pressure cases and a contact-cost probe. | Above 4,096 cells the face quadrature remains bounded. Swept pressure at the 32-step limit approximates rotational motion. Full 3D reaction accounting and general slam loads are incomplete. |

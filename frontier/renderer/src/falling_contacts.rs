@@ -78,6 +78,7 @@ pub(crate) struct SettledBodies {
     buckets: HashMap<[i64; 2], Vec<usize>>,
     ids: Vec<u64>,
     awake: Vec<moving::Travel>,
+    work: Vec<usize>,
     water_motion: Vec<(usize, Pose, Pose, usize, Vec3, Option<DVec3>)>,
     collisions: Vec<moving::Event>,
     pub(crate) impacts: Vec<impact::CollisionWork>,
@@ -261,16 +262,39 @@ impl SettledBodies {
         self.awake.clear();
         let mut candidates = Vec::new();
         let bodies_count = bodies.len();
-        for i in 0..bodies_count {
-            let (left, tail) = bodies.split_at_mut(i);
-            let (body, right) = tail.split_first_mut().unwrap();
-            if body.resting
-                && body.revision == Some(world.revision())
-                && body.contacts_revision == self.epoch
+        // Resolve a falling stack from the bottom up. A lower body may
+        // lose support or land this tick. The next course needs that new
+        // state regardless of the storage order of the bodies. Leave the
+        // slots intact because collision events reference their indices.
+        let ordered = crate::physics::enabled() && bodies_count > 1;
+        let revision = Some(world.revision());
+        let idle = |body: &FallingBody, epoch| {
+            body.resting && body.revision == revision && body.contacts_revision == epoch
                 && !body.touched_by_wave(surface)
-            {
+        };
+        let mut work = std::mem::take(&mut self.work);
+        work.clear();
+        if ordered {
+            for (i, body) in bodies.iter().enumerate() {
+                if !idle(body, self.epoch) {
+                    work.push(i);
+                }
+            }
+            // Equal-height load ramps already have a valid order. Tie
+            // breaks use stable IDs for reproducible impact sequences.
+            work.sort_unstable_by(|&a, &b| {
+                bodies[a].center.y.total_cmp(&bodies[b].center.y)
+                    .then_with(|| bodies[a].id.cmp(&bodies[b].id))
+            });
+        }
+        let count = if ordered { work.len() } else { bodies_count };
+        for slot in 0..count {
+            let i = if ordered { work[slot] } else { slot };
+            if !ordered && idle(&bodies[i], self.epoch) {
                 continue;
             }
+            let (left, tail) = bodies.split_at_mut(i);
+            let (body, right) = tail.split_first_mut().unwrap();
             let center = body.center;
             let was_resting = body.resting;
             let reach = body.radius + body.velocity.length() * dt + 0.1;
@@ -318,6 +342,7 @@ impl SettledBodies {
                 );
             }
         }
+        self.work = work;
         moving::collide(bodies, &mut self.awake, &mut self.collisions, &mut self.impacts);
         if let Some(eye) = eye {
             for t in &self.awake {
