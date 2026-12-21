@@ -104,12 +104,17 @@ impl Compartment {
     /// Vented opening. Head is exterior minus interior water depth at the
     /// opening. Below the free surface, outflow is limited by stored volume.
     pub fn opening(&mut self, area: f64, head: f64, dt: f64) -> f64 {
-        if !(area > 0. && dt > 0.) {
+        if dt <= 0. {
             return 0.;
         }
-        self.exchange(
-            head.signum() * 0.58 * area * (2. * f64::from(crate::GRAVITY) * head.abs()).sqrt() * dt,
-        )
+        self.exchange(Self::opening_flux(area, head) * dt)
+    }
+
+    pub(crate) fn opening_flux(area: f64, head: f64) -> f64 {
+        if !(area > 0. && area.is_finite() && head.is_finite()) {
+            return 0.;
+        }
+        head.signum() * 0.58 * area * (2. * f64::from(crate::GRAVITY) * head.abs()).sqrt()
     }
 }
 

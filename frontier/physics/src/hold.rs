@@ -40,6 +40,36 @@ impl Hold {
         })
     }
 
+    /// Each opening contributes one native face. The iterator supplies
+    /// local elevation and exterior head in metres at the same instant.
+    /// Resolve opposing flows against one waterline and clamp only the net
+    /// volume. The return value is the actual debit from the reservoir.
+    pub fn exchange_faces(
+        &mut self,
+        dt: f64,
+        openings: impl IntoIterator<Item = (f64, f64)>,
+    ) -> f64 {
+        if !dt.is_finite() || dt <= 0. {
+            return 0.;
+        }
+        let level = if self.fluid.water() > 0. {
+            self.payload().1
+        } else {
+            f64::NEG_INFINITY
+        };
+        let rate = openings
+            .into_iter()
+            .map(|(y, outside)| {
+                if !y.is_finite() || !outside.is_finite() {
+                    return 0.;
+                }
+                let head = outside.max(0.) - (level - y).max(0.);
+                Compartment::opening_flux(self.edge * self.edge, head)
+            })
+            .sum::<f64>();
+        self.fluid.exchange(rate * dt)
+    }
+
     /// Return water mass, centre and inertia, plus height of the liquid
     /// relative to the design origin. A partially filled layer occupies
     /// the lower part of every cell, including its reduced intrinsic moment.
@@ -70,6 +100,25 @@ impl Hold {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_breach_and_independent_reservoirs() {
+        let build = || Hold::build([DVec3::ZERO, DVec3::Y].into_iter(), 1., 1000.).unwrap();
+        let mut a = build();
+        let mut b = build();
+        let dt = 1. / 120.;
+        let debit = a.exchange_faces(dt, [(0., 0.4), (0., -0.1), (0., 0.4)]);
+        let single = b.exchange_faces(dt, [(0., 0.4)]);
+        assert_eq!(debit, 2. * single);
+        assert_eq!(a.fluid.water(), debit);
+        assert_eq!(a.exchange_faces(dt, []), 0.);
+        assert_eq!(a.exchange_faces(dt, [(1., 0.)]), 0.);
+        a.fluid.exchange(1. - debit);
+        assert_eq!(a.exchange_faces(dt, [(0., 0.), (0., 1.)]), 0.);
+        assert_eq!(a.exchange_faces(50., [(0., 3.)]), 1.);
+        assert_eq!(a.exchange_faces(50., [(-0.5, 0.)]), -2.);
+        assert_eq!(b.fluid.water(), single);
+    }
+
     #[test]
     fn half_layer_and_uneven_sides() {
         let cells = [DVec3::ZERO, DVec3::X, DVec3::Y];

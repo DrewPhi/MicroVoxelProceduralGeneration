@@ -57,6 +57,7 @@ pub(crate) struct Layout {
 struct Hull {
     dry: physics::Mass,
     hold: Option<physics::Hold>,
+    openings: Vec<Vec3>,
     sections: Sections,
     interior: Interior,
     air_volume: f32,
@@ -71,6 +72,7 @@ fn hull(layout: Layout, trial: bool) -> (Hull, Vec<PlantVoxel>) {
     let mut sections = Sections::default();
     let mut voxels = Vec::new();
     let mut points = Vec::new();
+    let mut openings = Vec::new();
     let mut center = Vec3::ZERO;
     let mut mass = 0.;
     let plank = E.powi(3) * physics::PLANK_DENSITY;
@@ -103,6 +105,9 @@ fn hull(layout: Layout, trial: bool) -> (Hull, Vec<PlantVoxel>) {
                 let solid = (shell && !missing) || bench || cargo;
                 let p = IVec3::new(x, y, z);
                 let v = p.as_vec3() * E;
+                if missing {
+                    openings.push(v);
+                }
                 if solid {
                     let grain =
                         0.88 + 0.035 * ((z.div_euclid(4) + y * 7 + x * 13).rem_euclid(7) as f32);
@@ -197,6 +202,7 @@ fn hull(layout: Layout, trial: bool) -> (Hull, Vec<PlantVoxel>) {
     (
         Hull {
             hold,
+            openings,
             dry: exact.unwrap_or(physics::Mass {
                 kg: f64::from(mass),
                 center: com.as_dvec3(),
@@ -638,17 +644,12 @@ impl Boat {
         if let Some(hold) = &mut self.hull.hold {
             let previous = hold.fluid.water();
             hold.fluid.exchange(f64::from(ingress * DT));
-            if self.layout.breach {
-                let hole = Vec3::new(0., 0., -8.) * E;
-                let p = self.center + (self.rot * (hole - self.hull.com)).as_dvec3();
-                let outside = (f64::from(sample(p)) - p.y).max(0.);
-                let inside = if hold.fluid.water() > 0. {
-                    hold.payload().1.max(0.)
-                } else {
-                    0.
-                };
-                hold.fluid
-                    .opening(9. * f64::from(E * E), outside - inside, f64::from(DT));
+            if !self.hull.openings.is_empty() {
+                let apertures = self.hull.openings.iter().map(|&hole| {
+                    let p = self.center + (self.rot * (hole - self.hull.com)).as_dvec3();
+                    (f64::from(hole.y), f64::from(sample(p)) - p.y)
+                });
+                hold.exchange_faces(f64::from(DT), apertures);
             }
             if self.bail {
                 hold.fluid.exchange(-0.018 * f64::from(DT));
