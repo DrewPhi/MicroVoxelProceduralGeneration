@@ -1,0 +1,65 @@
+{
+  "63-beam": {
+    "binary": "95e6e33ef0c11e9cdb3ffe21525f24f001fe1891bc70840635d3e9fe3ecf8b9a",
+    "frames": 240,
+    "matched": 240,
+    "movie": "d70be3f45596dc81038955ceecf0b266c17022fa842be42a5054104168e9d335",
+    "frame_sequence_sha256": "8cc3dbcbc6749e7dfedace18ad0553782ee8b66fdbdc9de1bc264d66c44bfb8f"
+  },
+  "63-flat": {
+    "binary": "95e6e33ef0c11e9cdb3ffe21525f24f001fe1891bc70840635d3e9fe3ecf8b9a",
+    "frames": 270,
+    "matched": 270,
+    "movie": "56e282a618fddd150dd4036d6991001887f840773357477bd47133a9442d8136",
+    "frame_sequence_sha256": "1836381b6224375e4cbebc5962a69be7b07e70cef9009015c52b69793e0e3c2f"
+  },
+  "63-pick": {
+    "binary": "95e6e33ef0c11e9cdb3ffe21525f24f001fe1891bc70840635d3e9fe3ecf8b9a",
+    "frames": 210,
+    "matched": 210,
+    "movie": "1746c70ddb5eaf5397ab720f83e3ca91e6a1947812202058bb797b0f11fa3f87",
+    "frame_sequence_sha256": "93d992fece44bdc5d0fc869108ee666ef9a51d1096dec8014e236d0a327ab6f1"
+  },
+  "64-beam": {
+    "binary": "502dcdef53377584d4379b5730b3765001e7274132219581ed8875bbe6ff176d",
+    "frames": 240,
+    "matched": 240,
+    "movie": "efb3458c98099e268aef73e85d29cbdd0f2e81d3980b8a3e3277dde6c6a6d22a",
+    "frame_sequence_sha256": "5936ef7c4d18d654d8ac18210005af27628c9e524fe887f68c9cd569942f15c1"
+  },
+  "64-flat": {
+    "binary": "502dcdef53377584d4379b5730b3765001e7274132219581ed8875bbe6ff176d",
+    "frames": 270,
+    "matched": 270,
+    "movie": "f2e926b4966b5ed9457c9303acf18b52f9f55a76128903ff177a2f15cadd64ea",
+    "frame_sequence_sha256": "3a71ec79b3da55fe1f213506c1687c6d361b2634677d18e83cc456216b22e788"
+  },
+  "64-hull-beach": {
+    "binary": "502dcdef53377584d4379b5730b3765001e7274132219581ed8875bbe6ff176d",
+    "frames": 330,
+    "matched": 330,
+    "movie": "6aea1da8e1a4341d32b133c6b7bddee56472721d55e4e50fd2b2738774904fe8",
+    "frame_sequence_sha256": "779f9a555ed937a36a16a01cf198c5d014c070e49015d006b298f903965ebfb6"
+  },
+  "64-hull-calm": {
+    "binary": "502dcdef53377584d4379b5730b3765001e7274132219581ed8875bbe6ff176d",
+    "frames": 330,
+    "matched": 330,
+    "movie": "c71f441c6339d6c57994ab3fc94ab5b857d752ab6bdab7901e83ad24497ee213",
+    "frame_sequence_sha256": "a8e7e285bda3d6fd143de94ab4196d2f12d646d698cd0f2cf686eedadbc2ce19"
+  },
+  "64-hull-river": {
+    "binary": "502dcdef53377584d4379b5730b3765001e7274132219581ed8875bbe6ff176d",
+    "frames": 330,
+    "matched": 330,
+    "movie": "b0195daa40ddfa7692fddd3f3d3e90b2a81cda0422a9b55472a35440103a750b",
+    "frame_sequence_sha256": "242dbbf0071b8b27cbc9c1fc96555a01f8571381351062928f9b3c3ba9051701"
+  },
+  "64-pick": {
+    "binary": "502dcdef53377584d4379b5730b3765001e7274132219581ed8875bbe6ff176d",
+    "frames": 210,
+    "matched": 210,
+    "movie": "1746c70ddb5eaf5397ab720f83e3ca91e6a1947812202058bb797b0f11fa3f87",
+    "frame_sequence_sha256": "93d992fece44bdc5d0fc869108ee666ef9a51d1096dec8014e236d0a327ab6f1"
+  }
+}

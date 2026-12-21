@@ -81,3 +81,5 @@ The final release executable at `4078bd6` has SHA-256 `502dcdef53377584d4379b573
 Mining timing varies between batches. The throw slowdown repeated, even though its p50 decreased. Prioritize wet rendering during water entry and the finite film update before expanding the active body count or switching defaults.
 
 [Five additional 720p walking pairs](reference/physics64/final-walk.json) on the rebuilt executable used the same 3,600-frame runs and 560-frame warmup. Paired p50, p95 and p99 changed by +0.149%, +0.028% and +0.243%, with no additional hitches over 50 ms. The p95 upper bound reached +3.229%. Five pairs are below the ten-pair minimum. Keep this result separate from the earlier sustained launch set.
+
+**Final video verification.** Re-recorded all nine clips using the rebuilt trial and the frozen 6.3 control. [All 2,430 frame hashes](reference/physics64/final-media.json) matched their own earlier recordings, including all 1,710 trial frames used as sources for the preview. This checks repeatability within each version. The stone and boat differ between versions.
