@@ -648,13 +648,13 @@ impl Spillway {
             if FAST {
                 // Keep the old donor order. Specializing by direction removes
                 // per-face axis selection, parity and neighbor-offset branches.
-                self.face_step(i,0,seconds,cfl_speed,edge,&mut slots,drops);
-                self.face_step(i,1,seconds,cfl_speed,edge,&mut slots,drops);
-                self.face_step(i,2,seconds,cfl_speed,edge,&mut slots,drops);
-                self.face_step(i,3,seconds,cfl_speed,edge,&mut slots,drops);
+                self.face_step::<FAST>(i,0,seconds,cfl_speed,edge,&mut slots,drops);
+                self.face_step::<FAST>(i,1,seconds,cfl_speed,edge,&mut slots,drops);
+                self.face_step::<FAST>(i,2,seconds,cfl_speed,edge,&mut slots,drops);
+                self.face_step::<FAST>(i,3,seconds,cfl_speed,edge,&mut slots,drops);
             } else {
                 for dir in 0..4 {
-                    self.face_step(i,dir,seconds,cfl_speed,edge,&mut slots,drops);
+                    self.face_step::<FAST>(i,dir,seconds,cfl_speed,edge,&mut slots,drops);
                 }
             }
         }
@@ -678,7 +678,7 @@ impl Spillway {
     }
 
     #[inline(always)]
-    fn face_step(&mut self,i:usize,dir:usize,seconds:f32,cfl_speed:f32,edge:f32,
+    fn face_step<const FAST: bool>(&mut self,i:usize,dir:usize,seconds:f32,cfl_speed:f32,edge:f32,
                  slots:&mut usize,drops:&mut Vec<Drop>) {
         let j = self.neighbor(i,dir);
         if j == OUTSIDE || (dir & 1 != 0 && self.depth[j] != 0) {
@@ -723,11 +723,25 @@ impl Spillway {
         }
         let depth = i32::from(self.depth[from]).min(head - receiver.bottom) as f32;
         let total = face.credit + depth * speed.abs() * seconds / edge;
-        let units = (total as u16).min(self.available[from]);
-        face.credit = total.fract();
-        if units == 0 {
-            return;
-        }
+        // Sub-cell transfers accumulate without modifying either column.
+        // The Courant limit caps total at 0.8 * MAX_DEPTH + one cell of
+        // credit, so the unclipped integer part is exactly representable.
+        let units = if FAST {
+            if total < 1. {
+                face.credit = total;
+                return;
+            }
+            let whole = total as u16;
+            face.credit = total - f32::from(whole);
+            whole.min(self.available[from])
+        } else {
+            face.credit = total.fract();
+            let units = (total as u16).min(self.available[from]);
+            if units == 0 {
+                return;
+            }
+            units
+        };
         if sender.bottom - tail_head > i32::from(self.depth[from]).max(20)
             && !receiver.reservoir
         {
