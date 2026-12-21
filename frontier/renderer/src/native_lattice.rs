@@ -154,6 +154,7 @@ struct View {
     visibility_water_min: [f32; 4],
     visibility_water_max: [f32; 4],
     flowing_water: [FlowView; crate::water_voxels::MAX_SOURCES],
+    ocean: crate::ocean::Field,
 }
 
 #[repr(C)]
@@ -1264,6 +1265,8 @@ pub(crate) struct NativeLattice {
     flow_frame: std::cell::Cell<Option<(u64, [crate::spillway::FlowMap; crate::water_voxels::MAX_SOURCES])>>,
     wave_frame: std::cell::Cell<Option<(u64, [f64; 2], f64, [f64; 2])>>,
     water_frame: std::cell::Cell<Option<(u64, crate::voxel_waves::Bounds)>>,
+    pub(crate) ocean: std::cell::Cell<crate::ocean::Field>,
+    encoded_ocean_limit: std::cell::Cell<i32>,
     encoded_water: std::cell::Cell<Option<(u64, crate::voxel_waves::Bounds)>>,
     visibility_rect: std::cell::Cell<[u32; 4]>,
     water_local_repair: bool,
@@ -1521,6 +1524,8 @@ impl NativeLattice {
             flow_frame: Default::default(),
             wave_frame: Default::default(),
             water_frame: Default::default(),
+            ocean: Default::default(),
+            encoded_ocean_limit: Default::default(),
             encoded_water: Default::default(),
             visibility_rect: Default::default(),
             water_local_repair: std::env::var_os("FRONTIER_WATER_LOCAL_REPAIR")
@@ -2097,11 +2102,15 @@ impl NativeLattice {
         let water = self.water_frame.get();
         let [width, height] = size;
         let bounds = [previous_water.map(|v| v.1), water.map(|v| v.1)];
+        let ocean = self.ocean.get();
+        // Include old crests in the repair bounds during wind decay.
+        let sea_limit = ocean.limit().max(self.encoded_ocean_limit.get());
+        let moving_sea = sea_limit > 0;
         let water_only = self.water_local_repair && self.frame_reuse && self.ray_queue.is_none()
             && !self.encoded_with_airframe.get() && Some(frame) == self.encoded.get()
-            && previous_water != water && !self.audit_hits
+            && (moving_sea || previous_water != water) && !self.audit_hits
             && width.saturating_mul(height) <= self.compute_pixels;
-        let rect = if water_only {
+        let rect = if water_only && !moving_sea {
             let widths = [self.config.tile_width, self.config.far_tile_width];
             water_visibility_rect(
                 camera, size, bounds,
@@ -2113,6 +2122,16 @@ impl NativeLattice {
         self.visibility_rect.set(rect);
         let (mut wave_min, mut wave_max) = (glam::DVec3::splat(f64::INFINITY), glam::DVec3::splat(f64::NEG_INFINITY));
         if water_only {
+            if moving_sea {
+                // A local splash rides on the crest, so its reach adds to
+                // the ocean envelope in both the old and new frames.
+                let local = bounds.into_iter().flatten()
+                    .filter(|b| b.min[1] <= 0 && b.max[1] >= 0)
+                    .map(|b| b.rise.max(b.fall)).max().unwrap_or(0);
+                let r = f64::from(sea_limit + local) * VOXEL_SIZE;
+                wave_min = glam::DVec3::new(-1e8, -r-camera.position.y, -1e8);
+                wave_max = glam::DVec3::new(1e8, r-camera.position.y, 1e8);
+            }
             for b in bounds.into_iter().flatten() {
                 let origin = glam::DVec3::new(b.origin[0] as f64, 0., b.origin[1] as f64);
                 let world_delta = origin * VOXEL_SIZE - camera.position;
@@ -2159,6 +2178,7 @@ impl NativeLattice {
                 p.map(|v| v * 128 - self.local_side as i32 / 2)
             });
         let data = View {
+            ocean,
             eye: [
                 (camera.position.x - x as f64 * VOXEL_SIZE) as f32,
                 camera.position.y as f32,
@@ -2285,9 +2305,10 @@ impl NativeLattice {
 
     pub fn encode_frame(&self, encoder: &mut wgpu::CommandEncoder, width: u32, height: u32, timing: Option<&crate::gpu_probe::VegetationTiming>) {
         let frame = self.frame.get();
+        let old_limit = self.encoded_ocean_limit.replace(self.ocean.get().limit());
         let same_water = self.encoded_water.replace(self.water_frame.get()) == self.water_frame.get();
         let [x, y, end_x, end_y] = self.visibility_rect.get();
-        if !self.encoded_with_airframe.replace(self.airframe_active.get()) && frame.is_some() && self.frame_reuse && frame == self.encoded.get() && (same_water || x == end_x || y == end_y) {
+        if !self.encoded_with_airframe.replace(self.airframe_active.get()) && frame.is_some() && self.frame_reuse && frame == self.encoded.get() && ((same_water && old_limit == 0 && self.ocean.get().limit() == 0) || x == end_x || y == end_y) {
             self.reused_frames.set(self.reused_frames.get() + 1);
             return;
         }

@@ -266,10 +266,20 @@ fn river_and_excavated_water_interfaces_match_native_dda() {
 #[test]
 #[ignore = "compares live displaced water against hardware primary and transmitted rays"]
 fn displaced_voxels_match_both_gpu_interfaces() {
+    compare_displaced(false);
+}
+
+#[test]
+#[ignore = "requires Vulkan hardware and a native terrain window"]
+fn ocean_gpu_matches_occupancy_and_six_km_phases() {
+    compare_displaced(true);
+}
+
+fn compare_displaced(ocean: bool) {
     use wgpu::util::DeviceExt;
 
     let terrain = FbmTerrain::new(
-        83,
+        if ocean { 7 } else { 83 },
         FbmParams {
             recipe: FbmRecipe::Eroded,
             ..Default::default()
@@ -278,8 +288,8 @@ fn displaced_voxels_match_both_gpu_interfaces() {
     .unwrap()
     .with_native_detail();
     let world = World::from_fbm_terrain(terrain);
-    let x = -11004.;
-    let z = -28155.93;
+    let x = if ocean { 0. } else { -11004. };
+    let z = if ocean { -5500. } else { -28155.93 };
     let cell = Cell::from_meters([x, 0., z]);
     let head = world
         .column(cell.x, cell.z)
@@ -296,6 +306,10 @@ fn displaced_voxels_match_both_gpu_interfaces() {
     };
     camera.set_explicit_pose(Some(eye.to_array()), Some(p.to_array()));
     let mut water = crate::voxel_waves::Surface::default();
+    if ocean {
+        water.observe(&world);
+        water.ocean.advance(eye, 7, 3., |_| glam::Vec2::new(17., 8.));
+    }
     water.contact(&world, p, p.y, 0.85, 0.22);
     for _ in 0..300 {
         water.observe(&world);
@@ -328,6 +342,7 @@ fn displaced_voxels_match_both_gpu_interfaces() {
     gpu.init_rolling(&world, camera).unwrap();
     let rolling = gpu.rolling.as_ref().unwrap();
     let lattice = rolling.lattice.as_ref().unwrap();
+    lattice.ocean.set(water.ocean.field);
     lattice.update_voxel_water(&gpu.queue, Some((generation, bounds, offsets)));
     lattice.prepare(&gpu.queue, camera, [8, 8], false, false);
     gpu.queue.write_buffer(
@@ -346,6 +361,7 @@ fn displaced_voxels_match_both_gpu_interfaces() {
         let cz = bounds.origin[1] + (i / crate::voxel_waves::SIDE) as i64;
         let col = world.column(cx, cz);
         let top = col.terrain_column().unwrap().visible_top;
+        let delta = i32::from(delta) + water.ocean.field.delta(cx, cz, top - col.ground_height_cells());
         let center = DVec3::new(
             (cx as f64 + 0.5) * edge,
             (top + i64::from(delta)) as f64 * edge,
@@ -377,6 +393,28 @@ fn displaced_voxels_match_both_gpu_interfaces() {
         }
     }
     assert!(expected.len() >= 16);
+    if ocean {
+        // Travel well beyond the local interaction volume. These hit the
+        // unedited deep ocean from above at a variety of grazing angles.
+        for i in 0..96 {
+            let angle = i as f32 * 2.399963;
+            let d = Vec3::new(angle.cos(), -0.015-0.002*(i%37) as f32, angle.sin()).normalize();
+            rays.push([0.;4]);
+            rays.push(d.extend(240.).to_array());
+            let hit = raycast_cells(eye.to_array(), d.as_dvec3().to_array(), 240., |cell| {
+                if cell.y > i64::from(water.ocean.field.limit())+8 {return None;}
+                water.is_water(&world,cell).then_some(Material::Water)
+            }).unwrap();
+            expected.push((hit.material as u32,hit.distance));
+        }
+        for i in -6000..=6000 {
+            let x = i * 16;
+            let z = cell.z;
+            rays.push([x as f32, z as f32, 0., 2.]);
+            rays.push([0.; 4]);
+            expected.push((water.ocean.field.delta(x,z,1000) as u32, 0.));
+        }
+    }
     let shader=gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor{
         label:Some("live water primary and secondary ray comparison"),
         source:wgpu::ShaderSource::Wgsl(format!(
@@ -388,7 +426,9 @@ fn displaced_voxels_match_both_gpu_interfaces() {
     if id.x>=arrayLength(&results) {return;}
     let p=inputs[2u*id.x];
     let ray=inputs[2u*id.x+1u];
-    if p.w!=0. {
+    if p.w==2. {
+        results[id.x]=vec2u(u32(ocean_delta(vec2i(p.xy),1000)),0u);
+    } else if p.w!=0. {
         let hit=trace_water_segment(p.xyz,ray.xyz,ray.w,true);
         results[id.x]=vec2u(hit.material,bitcast<u32>(hit.distance));
     } else {
@@ -465,7 +505,7 @@ fn displaced_voxels_match_both_gpu_interfaces() {
         assert!(error < 0.002, "ray {i} native depth error {error}m");
     }
     eprintln!(
-        "{} primary and secondary rays through live water, maximum error {:.3} mm",
+        "{} water comparisons (rays and any direct height samples), maximum ray error {:.3} mm",
         expected.len(),
         maximum * 1000.
     );

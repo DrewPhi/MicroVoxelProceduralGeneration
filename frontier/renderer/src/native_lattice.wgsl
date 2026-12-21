@@ -31,6 +31,11 @@ struct LatticeView {
     visibility_water_min:vec4f,
     visibility_water_max:vec4f,
     flowing_water:array<FlowView,5>,
+    ocean_grid:vec4i,
+    ocean_phase:array<vec4i,2>,
+    ocean_dx:array<vec4i,2>,
+    ocean_dz:array<vec4i,2>,
+    ocean_amp:array<vec4i,256>,
 }
 @group(0) @binding(32) var<uniform> lattice_view:LatticeView;
 @group(0) @binding(59) var<uniform> water_surface_cells: array<vec4u,1024>;
@@ -50,10 +55,48 @@ fn voxel_water_delta(cell:vec2i) -> i32 {
     return (i32(leaf<<(24u-shift)))>>24u;
 }
 
+// Matching fixed-point sampler in ocean.rs. The unwrapped phase is only
+// used modulo 65536, including across negative world coordinates.
+fn ocean_mix(a:vec4i,b:vec4i,t:i32)->vec4i {
+    return a+(((b-a)*t)>>vec4u(14u));
+}
+fn ocean_band(cell:vec2i,band:u32)->vec4i {
+    let p=cell.x*lattice_view.ocean_dx[band]+cell.y*lattice_view.ocean_dz[band]+lattice_view.ocean_phase[band];
+    let s=((p&vec4i(65535))>>vec4u(4u))-vec4i(2048);
+    return (s*(vec4i(2048)-abs(s)))>>vec4u(8u);
+}
+fn ocean_amplitude(world:vec2i)->vec4i {
+    let grid=lattice_view.ocean_grid;
+    let uv=clamp(world-grid.xy,vec2i(0),vec2i(245759));
+    let j=(uv.x>>14u)+16*(uv.y>>14u);
+    let u=uv.x&16383;
+    let a=ocean_mix(lattice_view.ocean_amp[j],lattice_view.ocean_amp[j+1],u);
+    let b=ocean_mix(lattice_view.ocean_amp[j+16],lattice_view.ocean_amp[j+17],u);
+    return ocean_mix(a,b,uv.y&16383);
+}
+fn ocean_fixed(world:vec2i)->i32 {
+    let amp=ocean_amplitude(world);
+    let h=amp*(ocean_band(world,0u)+(ocean_band(world,1u)>>vec4u(2u)));
+    return h.x+h.y+h.z+h.w;
+}
+fn ocean_delta(world:vec2i,depth:i32)->i32 {
+    let cap=min((depth-1)/3,lattice_view.ocean_grid.z);
+    return clamp((ocean_fixed(world)+524288)>>20u,-cap,cap);
+}
+fn ocean_extent()->f32 {return f32(lattice_view.ocean_grid.z)*.0625;}
+fn moved_water(cell:vec2i,head:i32,depth:i32)->i32 {
+    var shift=voxel_water_delta(cell);
+    if head==0 && lattice_view.ocean_grid.z>0 {
+        shift+=ocean_delta(cell+lattice_view.origin.xy,depth);
+    }
+    return shift;
+}
 fn voxel_water_roof(old:f32,lo:vec2i,hi:vec2i) -> f32 {
     let water=f32(lattice_view.water_origin.w)*.0625;
-    if water>old && voxel_water_overlap(lo,hi) {return water;}
-    return old;
+    var upper=old;
+    if old>=0. {upper=max(old,ocean_extent());}
+    if water>old && voxel_water_overlap(lo,hi) {upper=max(upper,water+ocean_extent());}
+    return upper;
 }
 
 @group(0) @binding(33) var<storage,read> lattice_controls:array<vec2i>;
@@ -763,6 +806,62 @@ fn lattice_patch_bed(heights: vec4i, coefficients: vec3i, local: vec2i, fits: bo
     let linear = (coefficients.x * p.x + coefficients.y * p.y) * 256;
     return heights.x + ((linear + coefficients.z * p.x * p.y) >> 16u);
 }
+// All four controls are sea. Bound shoal clipping by the highest bed.
+// March in native cells, bounding every skipped column with the
+// maximum wave slope. Resolve the bed and its pigment once, at first hit.
+fn ocean_patch(ray:LatticeRay,base:vec2i,start:f32,stop:f32,entry:u32,dy:f32,
+    heights:vec4i,materials:vec4u,subsurface:vec4u)->LatticeHit {
+    var t=start;
+    var face=entry;
+    var cell=clamp(lattice_cell_at(ray,t),vec2i(0),vec2i(127));
+    let slope=f32(lattice_view.ocean_grid.w)/65536.;
+    let closing=max(0.,-dy)*16.+slope*max(ray.velocity.x,ray.velocity.y);
+    let min_depth=-max(max(heights.x,heights.y),max(heights.z,heights.w));
+    let min_cap=(min_depth-1)/3;
+    for(var i=0;i<260;i++) {
+        let local=lattice_real_cell(ray,cell);
+        let world=base+local+lattice_view.origin.xy;
+        let h=ocean_fixed(world);
+        let y=fma(t,dy,lattice_view.eye.y);
+        var level=(h+524288)>>20u;
+        if abs(level)>min_cap {
+            let cap=(-lattice_interpolate(heights,local)-1)/3;
+            level=clamp(level,-cap,cap);
+        }
+        let height=f32(level)*.0625;
+        let exits=lattice_crossings(ray,cell+1);
+        let end=min(stop,min(exits.x,exits.y));
+        if end>t && min(y,fma(end,dy,lattice_view.eye.y))<=height+.002 {
+            let cross_t=(height-lattice_view.eye.y)/min(dy,-1e-16);
+            if (dy<0. && cross_t<end) || (dy>=0. && y<height) {
+                let top=dy<0. && cross_t>=t;
+                let corner=lattice_material_corner(local,world,materials);
+                let bed=lattice_bed_surface(world,materials[corner],subsurface[corner],true);
+                let floor_y=f32(lattice_interpolate(heights,local))*.0625;
+                return LatticeHit(select(t,cross_t,top),select(face,0u,top),7u,bed,max(0.,select(y,height,top)-floor_y));
+            }
+        }
+        if end>=stop {break;}
+        // Account for one cell of horizontal phase uncertainty, half a
+        // cell of vertical rounding, and the fixed-point sampler error.
+        let gap=y*16.-max(f32(h)*(1./1048576.),-f32(min_cap))-.85-slope;
+        if gap>closing*(end-t+.002) {
+            let safe=t+gap/max(closing,1e-8)-.001;
+            if safe>=stop {break;}
+            if safe>end {
+                cell=clamp(lattice_cell_at(ray,safe),cell,vec2i(127));
+                t=safe;
+                face=0u;
+                continue;
+            }
+        }
+        cell=lattice_increment(cell,exits,end);
+        if any(cell>vec2i(127)) {break;}
+        face=lattice_face_at(ray,exits);
+        t=end;
+    }
+    return lattice_miss(-1.);
+}
 fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:f32,entry:u32,patch_flags:i32,dry_only:bool) -> LatticeHit {
     if (LATTICE_DRY_TUNING&DRY_PACKED_CLASS)!=0u && dry_only {
         if (patch_flags&(WET_ROOF|(1<<30u)))!=0 {
@@ -802,10 +901,12 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
        (!flora_active() || (materials.x!=1u && materials.x!=2u) || single_habitat) {return lattice_dry_patch(direction,broad,tile_cell,lo,hi,entry,patch_flags);}
     let wet=!dry_only && source_wet;
     let fall=lattice_fall_slot(p,patch_flags);
-    let wave_patch=wet && voxel_water_overlap(p*LATTICE_WIDTH,(p+1)*LATTICE_WIDTH);
+    let local_wave=wet && voxel_water_overlap(p*LATTICE_WIDTH,(p+1)*LATTICE_WIDTH);
     let edited=!dry_only && source_edited;
     let relief=a.y<0;
     let heads=lattice_heads(tags,heights);
+    let sea=wet && lattice_view.ocean_grid.z>0 && any(heads<=vec4i(0)) && any(heads>=vec4i(0));
+    let wave_patch=local_wave || sea;
     let h=vec4f(heights)*.0625;
     let relative_origin=broad.origin+vec2f(broad.base-tile_cell);
     let mirror=clamp(fma(vec2f(lo),broad.velocity,relative_origin),vec2f(0.),vec2f(1.));
@@ -824,7 +925,7 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
     var head_margin=0.;
     if wet {
         head=lattice_curve(head_heights,uv,dh);
-        head_margin=lattice_margin(head_heights)+select(0.,lattice_view.wave_grade.z,wave_patch);
+        head_margin=lattice_margin(head_heights)+select(0.,lattice_view.wave_grade.z,local_wave)+select(0.,ocean_extent(),sea);
     }
     let detailed=LATTICE_DETAIL && relief;
     let wet_controls=(tags&vec4i(1<<30))!=vec4i(0);
@@ -861,6 +962,11 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
     let first=vec2i(0);
     let last=vec2i(LATTICE_WIDTH-1);
     let base=p*LATTICE_WIDTH;
+    if sea && !local_wave && !edited && fall==0 && LATTICE_DETAIL && max_weight==0
+        && all(heads==vec4i(0)) && all(heights<vec4i(0))
+        && all(vec4f(heights)*.0625<vec4f(min(y,max(fma(hi,direction.y,lattice_view.eye.y),-ocean_extent()))-.005)) {
+        return ocean_patch(native,base,t,hi,face,direction.y,heights,materials,subsurface);
+    }
     var cell=clamp(lattice_cell_at(native,t),first,last);
     var last_block=vec2i(-1);
     // Try the flat exact DDA for very short candidate intervals. Its
@@ -1067,7 +1173,7 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
                         }
                     }
                     if wave_patch && water>0. {
-                        water=max(.0625,water+f32(voxel_water_delta(column_cell))*.0625);
+                        water=max(.0625,water+f32(moved_water(column_cell,i32(height*16.),i32(water*16.)))*.0625);
                         height=ground+water;
                     }
                     if water>0. {grass_code=0u;}

@@ -54,6 +54,7 @@ mod moving_water_live;
 mod water_voxels;
 mod spillway;
 mod voxel_waves;
+mod ocean;
 mod water_voxel_gpu;
 mod naadf;
 mod native_fbm;
@@ -2960,6 +2961,17 @@ impl Viewer {
         let weather_fraction = weather_frame
             .as_ref()
             .map_or(0., |frame| frame.fraction(self.weather_clock.seconds));
+        if let Some(water) = self.play_water.as_mut().filter(|_| play_water::physical_surface(&self.world)) {
+            static OCEAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *OCEAN.get_or_init(|| std::env::var_os("FRONTIER_OCEAN").is_none_or(|v| v != "0")) {
+                water.motion.observe(&self.world);
+                water.motion.ocean.advance(self.camera.position, self.world.seed(), dt, |point| {
+                    let v = weather_frame.as_ref().map_or(Vec3::new(2.7,0.,1.2),
+                        |frame| frame.interpolate_wind(point, weather_fraction));
+                    glam::Vec2::new(v.x, v.z)
+                });
+            }
+        }
         self.update_visual_ui(
             interval.as_secs_f64() * 1000.,
             weather_frame.as_deref(),
@@ -3318,7 +3330,7 @@ impl Viewer {
                 .filter(|_| play_water::physical_surface(&self.world))
                 .and_then(|water| {
                     water.motion.observe(&self.world);
-                    water.motion.frame().map(|_| &water.motion)
+                    (water.motion.ocean.field.limit()>0 || water.motion.frame().is_some()).then_some(&water.motion)
                 });
             mining.advance_with_surface(&mut self.world, self.camera, mining_active, dt, surface);
             if let Some(ui) = &mut self.settings_ui {
@@ -3373,6 +3385,7 @@ impl Viewer {
         if let Some(gpu) = &mut self.gpu {
             if let Some(native) = gpu.rolling.as_ref().and_then(|rolling| rolling.lattice.as_ref()) {
                 native.update_waves(&gpu.queue, self.play_water.as_ref().map(|water| &water.waves));
+                native.ocean.set(self.play_water.as_ref().map_or_else(Default::default, |w| w.motion.ocean.field));
                 native.update_voxel_water(&gpu.queue, self.play_water.as_ref().and_then(|water|water.motion.frame()));
                 native.update_flow_water(&gpu.queue, self.play_water.as_ref().map(|water| &water.voxels));
             }
@@ -5474,18 +5487,22 @@ pub fn run() -> Result<()> {
     }
     if std::env::var("FRONTIER_WAVE_RAFT").as_deref() == Ok("1") {
         if play_path.is_some() || water_path.is_some() || viewer.play_water.is_none()
-            || viewer.world.seed() != 83 || !play_water::physical_surface(&viewer.world)
+            || !matches!(viewer.world.seed(), 7 | 83) || !play_water::physical_surface(&viewer.world)
         {
             return Err("The raft fixture needs tools/waves_63.sh without a save".into());
         }
-        let pivot = Cell::from_meters([-11004., 101.75, -28156.]);
+        let pivot = Cell::from_meters(if viewer.world.seed() == 7 {
+            [0., 0., -1346.]
+        } else {
+            [-11004., 101.75, -28156.]
+        });
         let raft = voxel_waves::raft(pivot);
         if !raft.voxels.iter().all(|v| {
             let c = v.cell;
             viewer.world.material(c) == Material::Air
                 && viewer.world.contains_water(Cell { y: c.y - 1, ..c })
         }) {
-            return Err("The raft fixture needs open water at the seed 83 pond".into());
+            return Err("The raft fixture needs open water at the selected spawn".into());
         }
         viewer.mining.get_or_insert_with(Default::default)
             .ingest_detached(vec![raft], Vec3::ZERO, viewer.world.seed());

@@ -75,6 +75,7 @@ struct Patch {
 
 #[derive(Default)]
 pub(crate) struct Surface {
+    pub(crate) ocean: crate::ocean::Ocean,
     patch: Option<Patch>,
     pending: Option<Receiver<(World, Patch)>>,
     impulses: Vec<Impulse>,
@@ -108,8 +109,14 @@ impl Surface {
     }
 
     pub fn stage(&self, point: DVec3, base: Option<f64>) -> Option<f64> {
-        let base = base?;
         let cell = Cell::from_meters(point.to_array());
+        if base == Some(0.) || (base.is_none() && point.y >= 0. && point.y <=
+            crate::walking::EYE_HEIGHT + 0.3 + f64::from(self.ocean.field.limit()+MAX_LIFT)*voxel_size()) {
+            if let Some(offset) = self.sea_offset(cell) {
+                return Some(f64::from(offset) * voxel_size());
+            }
+        }
+        let base = base?;
         Some(
             self.patch
                 .as_ref()
@@ -123,7 +130,33 @@ impl Surface {
         )
     }
 
+    fn sea_offset(&self, cell: Cell) -> Option<i32> {
+        let field = &self.ocean.field;
+        if field.limit() == 0 { return None; }
+        let world = self.source.as_ref()?;
+        let column = world.column(cell.x,cell.z);
+        let base = column.terrain_column()?;
+        if base.visible_top != 0 || base.ground_top >= 0 || column.material(-1) != Material::Water {
+            return None;
+        }
+        if (world.terrain_edits().len() != 0 || world.fluid_edits().len() != 0)
+            && !world.edit_boundaries_in_columns([cell.x,cell.z],[cell.x+1,cell.z+1]).is_empty() {
+            return None;
+        }
+        let local = self.patch.as_ref().and_then(|p| {
+            let i = p.index([cell.x,cell.z])?;
+            Some(i32::from(p.occupied[i]))
+        }).unwrap_or(0);
+        Some((local + field.delta(cell.x,cell.z,-base.ground_top)).max((base.ground_top+1) as i32))
+    }
+
     pub fn occupancy(&self, cell: Cell) -> Option<bool> {
+        if cell.y.unsigned_abs() <= (self.ocean.field.limit()+MAX_LIFT) as u64 {
+            if let Some(top) = self.sea_offset(cell) {
+                let top=i64::from(top);
+                return (top.min(0)..top.max(0)).contains(&cell.y).then_some(cell.y < top);
+            }
+        }
         let patch = self.patch.as_ref()?;
         let i = patch.index([cell.x, cell.z])?;
         let before = i64::from(patch.columns[i].head);
@@ -139,13 +172,15 @@ impl Surface {
     }
 
     pub fn touches(&self, low: Cell, high: Cell) -> bool {
+        let extent = i64::from(self.ocean.field.limit());
+        if extent > 0 && low.y <= extent && high.y >= -extent { return true; }
         self.bounds.is_some_and(|b| {
             low.x < b.origin[0] + i64::from(b.max[0])
                 && high.x >= b.origin[0] + i64::from(b.min[0])
                 && low.z < b.origin[1] + i64::from(b.max[2])
                 && high.z >= b.origin[1] + i64::from(b.min[2])
-                && low.y <= i64::from(b.max[1])
-                && high.y >= i64::from(b.min[1])
+                && low.y <= i64::from(b.max[1]) + extent
+                && high.y >= i64::from(b.min[1]) - extent
         })
     }
 
@@ -227,6 +262,9 @@ impl Surface {
             {
                 continue;
             }
+            // The world field already supplies wind at sea level. Reserve
+            // the local layer there for impulses from bodies and the player.
+            if stage == 0. && self.ocean.field.limit() > 0 { return; }
             point.y = stage;
             if weather {
                 if let Some(p) = self.patch.as_mut().filter(|p| p.fits(point, stage, 7)) {
@@ -813,6 +851,21 @@ mod tests {
             vec![0.4; COUNT],
             [0.; 2],
         )
+    }
+
+    #[test]
+    fn moving_splash_can_reach_above_the_ocean_envelope() {
+        let mut water = Surface::default();
+        water.ocean.advance(DVec3::ZERO, 7, 1., |_| Vec2::new(12., 4.));
+        let y = i64::from(water.ocean.field.limit()) + 2;
+        let probe = Cell { x: 1, y, z: 1 };
+        assert!(!water.touches(probe, probe));
+        water.bounds = Some(Bounds {
+            origin: [0, 0], min: [0, 0, 0], max: [2, 4, 2], rise: 4, fall: 0,
+        });
+        assert!(water.touches(probe, probe));
+        let outside = Cell { x: 3, ..probe };
+        assert!(!water.touches(outside, outside));
     }
 
     #[test]

@@ -144,7 +144,14 @@ fn water_column(p:WaterPatch,local:vec2i,world:vec2i,y:f32,dy:f32,t:f32,end:f32,
         head=lattice_interpolate(p.heads,local);
         if head>base {bed=min(bed,head-1);}
         head=select(max(head,bed),bed,lattice_fall_open(p.fall,world-lattice_view.origin.xy,head));
-        if head>bed { head=max(bed+1,head+voxel_water_delta(world-lattice_view.origin.xy)); }
+        if head>bed {
+            // A downward ray already under the lowest possible trough
+            // cannot encounter the upper interface in this column.
+            let lower=f32(head)*.0625-ocean_extent()-lattice_view.wave_grade.w;
+            if !wet || dy>0. || y>=lower-.002 {
+                head=max(bed+1,head+moved_water(world-lattice_view.origin.xy,head,head-bed));
+            }
+        }
     }
     if flow.y>flow.x {head=max(head,flow.y);}
     let ground=f32(bed)*.0625;
@@ -173,7 +180,7 @@ fn water_column(p:WaterPatch,local:vec2i,world:vec2i,y:f32,dy:f32,t:f32,end:f32,
 
 fn water_block_clear(section:WaterPatch, local:vec2i, low:f32, high:f32, wet:bool, moved:bool) -> bool {
     if wet && section.fall!=0 {return false;}
-    let margin=select(0.,select(lattice_view.wave_grade.z,lattice_view.wave_grade.w,wet),moved);
+    let margin=select(0.,select(lattice_view.wave_grade.z,lattice_view.wave_grade.w,wet)+ocean_extent(),moved);
     if section.edit.z!=0 {
         if !water_intervals() || section.edit.w<=0 || LATTICE_EDIT_BLOCK_SHIFT<3u {return false;}
         let block=local>>vec2u(LATTICE_EDIT_BLOCK_SHIFT);
@@ -218,7 +225,7 @@ fn water_block_clear(section:WaterPatch, local:vec2i, low:f32, high:f32, wet:boo
 
 fn water_interval_start(section:WaterPatch, uv:vec2f, delta:vec2f, y:f32, dy:f32, span:f32, wet:bool, moved:bool) -> f32 {
     if wet && section.fall!=0 {return 0.;}
-    let displacement=select(0.,select(lattice_view.wave_grade.z,lattice_view.wave_grade.w,wet),moved);
+    let displacement=select(0.,select(lattice_view.wave_grade.z,lattice_view.wave_grade.w,wet)+ocean_extent(),moved);
     if section.edit.z!=0 || span<.22 {return 0.;}
     if !water_intervals() && !wet && long_water_transmission() && section.wet {return 0.;}
     let head=section.heads;
@@ -256,7 +263,9 @@ fn water_interval_start(section:WaterPatch, uv:vec2f, delta:vec2f, y:f32, dy:f32
 }
 
 fn voxel_water_slab(lo:vec2i,hi:vec2i,y0:f32,y1:f32) -> bool {
-    let levels=vec2f(lattice_view.water_origin.zw)*.0625;
+    let r=ocean_extent();
+    if r>0. && min(y0,y1)<r+.004 && max(y0,y1)>-r-.004 {return true;}
+    let levels=vec2f(lattice_view.water_origin.zw)*.0625+vec2f(-r,r);
     return min(y0,y1)<levels.y+.004 && max(y0,y1)>levels.x-.004 && voxel_water_overlap(lo,hi);
 }
 
@@ -330,7 +339,44 @@ fn trace_water_segment(origin:vec3f,d:vec3f,end:f32,wet:bool) -> WaterSegment {
             let moved=voxel_water_slab(tile_start,tile_start+128,y0,y1);
             var advance=0.;
             if !flow_relevant || !flow_overlap(tile_start,tile_start+128,y0,y1) {
-                advance=water_interval_start(section,uv,d.xz*(dur/8.),y0,d.y,dur,wet,moved);
+                // Deep refracted rays quickly descend faster than the
+                // steepest allowed wave. Check native sides until the
+                // entire remaining tile is provably submerged.
+                let slope=f32(lattice_view.ocean_grid.w)/65536.;
+                let deep=wet && LATTICE_DETAIL && lattice_view.ocean_grid.z>0
+                    && -d.y>slope*max(abs(d.x),abs(d.z))
+                    && section.wet && section.fall==0 && section.edit.z==0
+                    && all(section.heads==vec4i(0)) && all(section.weights==vec4i(0))
+                    && all(section.h<vec4i(-3*lattice_view.ocean_grid.z))
+                    && all(vec4f(section.h)*.0625<vec4f(y1-.005))
+                    && !voxel_water_overlap(tile_start,tile_start+128);
+                if deep {
+                    var next=cell;
+                    var at=t;
+                    var exits=crossing;
+                    var normal=side;
+                    for(var probe=0;probe<6;probe++) {
+                        let y=fma(at,d.y,origin_y);
+                        if y < -ocean_extent()-.002 {advance=dur;break;}
+                        let h=ocean_fixed(next+lattice_view.origin.xy);
+                        if y>=f32((h+524288)>>20u)*.0625 {
+                            return WaterSegment(at,-normal,WATER_CLEAR);
+                        }
+                        let stop=min(exits.x,exits.y);
+                        if stop>=unresolved || y*16.<f32(h)*(1./1048576.)-.85-slope {
+                            advance=dur;
+                            break;
+                        }
+                        let crossed=exits<=vec2f(stop);
+                        next+=select(vec2i(0),step,crossed);
+                        exits+=select(vec2f(0.),stride,crossed);
+                        normal=select(vec3f(0.,0.,-f32(step.y)),vec3f(-f32(step.x),0.,0.),crossed.x);
+                        at=stop;
+                    }
+                }
+                if advance==0. {
+                    advance=water_interval_start(section,uv,d.xz*(dur/8.),y0,d.y,dur,wet,moved);
+                }
             }
             if advance>.19 {
                 let stop=min(unresolved,t+advance);
@@ -540,6 +586,18 @@ fn record_water_interface(n:vec3f,transmission:f32) {
     }
 }
 
+// Directional derivative of the same parabolic bands used for occupancy.
+// Light catches the travelling slopes on top faces. The silhouettes,
+// vertical walls, entry points and transmission rays remain voxel exact.
+fn ocean_slope(world:vec2i,band:u32,amp:vec4f)->vec2f {
+    let dx=lattice_view.ocean_dx[band];
+    let dz=lattice_view.ocean_dz[band];
+    let p=world.x*dx+world.y*dz+lattice_view.ocean_phase[band];
+    let s=vec4f((p&vec4i(65535))-vec4i(32768))*(1./32768.);
+    let gradient=amp*(vec4f(1.)-2.*abs(s))*(1./(256.*8192.));
+    return vec2f(dot(gradient,vec4f(dx)),dot(gradient,vec4f(dz)));
+}
+
 fn native_water_color(ray:vec3f,position:vec3f,center:vec3f,face:vec3f,hit:LatticeHit,cell:vec2i) -> vec3f {
     let channel=channel_gradient(cell);
     let flow=channel.xy;
@@ -630,14 +688,23 @@ fn native_water_color(ray:vec3f,position:vec3f,center:vec3f,face:vec3f,hit:Latti
     }
     // The transmitted direction is already available. Use both interface
     // angles for the two Fresnel polarizations instead of the grazing fit.
-    let incident=max(0.,-dot(ray,normal));
+    var light_normal=normal;
+    if geometric && face.y>.5 && lattice_view.ocean_grid.z>0 &&
+        abs(position.y+lattice_view.eye.y)<=ocean_extent()+.003 {
+        let world=cell+lattice_view.origin.xy;
+        let amp=vec4f(ocean_amplitude(world));
+        let slope=ocean_slope(world,0u,amp)+.25*ocean_slope(world,1u,amp);
+        let depth_weight=clamp(hit.water_depth/(3.*ocean_extent()),0.,1.);
+        light_normal=normalize(normal-vec3f(slope.x,0.,slope.y)*depth_weight);
+    }
+    let incident=max(0.,-dot(ray,light_normal));
     let transmitted=max(0.,-dot(path,normal));
     let s=(incident-1.333*transmitted)/max(.001,incident+1.333*transmitted);
     let p=(1.333*incident-transmitted)/max(.001,1.333*incident+transmitted);
     let reflection=select(1.,.5*(s*s+p*p),dot(path,path)>.5);
-    let sky=water_sky(reflect(ray,normal),native_view.sun.xyz,native_view.sky.x);
+    let sky=water_sky(reflect(ray,light_normal),native_view.sun.xyz,native_view.sky.x);
     let lit=mix(below,sky,reflection)
-        + water_glint(ray,normal,native_view.sun.xyz,native_view.sky.x)*min(1.,3.*reflection)*incident_light.x;
+        + water_glint(ray,light_normal,native_view.sun.xyz,native_view.sky.x)*min(1.,3.*reflection)*incident_light.x;
     let cascade=smoothstep(.14,.88,grade);
     let pool=smoothstep(.22,1.2,channel.z)*(1.-smoothstep(.16,.62,grade));
     if geometric {

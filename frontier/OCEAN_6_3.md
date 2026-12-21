@@ -1,0 +1,58 @@
+# Analytical ocean · MicroVoxel 6.3
+
+Run from `frontier` after rebuilding with `cargo build --release --locked --bin frontier`.
+
+```sh
+tools/ocean_63.sh bay
+tools/ocean_63.sh raft
+tools/ocean_63.sh islands --weather regional
+tools/ocean_63.sh beach --weather convective --weather-wind 23,9
+tools/ocean_63.sh flight
+```
+
+These start in flight with a 6 km viewing distance and native 6.25 cm voxels. The preset adds a 15,6 m/s background wind to give the sea immediate energy. The raft is a passive single-plank buoyancy probe. Keep the raft session separate from saves. The ordinary DA62 runway launch also uses the new ocean. Set `FRONTIER_OCEAN=0` for the old local surface behavior.
+
+## Where waves exist
+
+The analytical field applies to generated wet columns with a resting head at sea level. This includes disconnected depressions filled to sea level. Dry terrain, edited columns and explicitly owned flows retain their own representation. The [local interaction solver](WIND_WAVES.md) still handles impacts and elevated lakes. Ocean wind no longer kicks the small interaction patch. A local impact adds its signed displacement to the background sea.
+
+The field uses four directional swells and four shorter crossing waves. Each has a fixed world-space phase gradient, a seed offset and a deep-water gravity-wave frequency. The wave profile is a periodic piecewise parabola. Integer evaluation on both CPU and GPU rounds the sum once per column. The short waves have a quarter of the paired swell's amplitude. Excursions are limited to one third of available depth above the last wet cell. A shallow shelf can therefore look calmer than the sea beyond it.
+
+Wind is sampled at 10 m elevation on a world-aligned 16 × 16 grid spaced 1,024 m apart. The grid covers the entire view, including the native renderer's 7 km maximum radius. Each node stores four energy values. Upwind neighbors contribute at approximate group speed and energy relaxes toward wind forcing over 18 seconds or decays over 120 seconds. The nodes update about four times per second. Amplitudes are interpolated spatially. Phase advances every simulation frame. With weather disabled there is a steady background breeze. The grid carries its overlapping history across camera moves. New nodes start at local wind equilibrium. Leaving the region and returning, or reloading a save, can lose storm history.
+
+## Rendering and physics
+
+The shader expands traversal bounds for possible crests and troughs. An open-sea ray can skip columns only while the wave slope bound and vertical rounding allowance keep them below it. Refracted rays can skip a fully submerged interval when the bed, slope and absence of edits and local disturbances certify it. Mixed shore tiles retain the general traversal. No wave mesh or distance-dependent wave spectrum is used. Reflected lighting uses the directional slopes on top faces. Side faces and intersections keep the stepped geometry.
+
+Walking, submerged camera detection, water contacts and rigid-body buoyancy query the same displaced water cells. The field describes elevations, with no full parcel velocities, global volume ledger, breaking surf, inundation of dry land, tides or hydrodynamic shelter behind islands. Waves cannot transport a persistent wake between interaction patches. Thin objects can be washed over. A boat with controls and a walkable passenger deck remains separate work.
+
+## Verification
+
+Run the regular renderer tests, then use the hardware check to compare the native shader against a CPU voxel walk. The hardware check requires a Vulkan-capable device.
+
+```sh
+cargo test --release --locked -p frontier-renderer --lib
+cargo test --release --locked -p frontier-renderer --lib -- --ignored --nocapture --test-threads=1 ocean_gpu_matches displaced_voxels_match
+tools/benchmark_ocean_63.sh output/ocean-benchmark
+```
+
+An optional second argument to the benchmark script specifies a previous executable for the baseline. With no second argument it uses the runtime switch in the same executable. The previous build can reuse an unchanged static surface in fixed views. The moving route also exercises a changing camera. Reports include the presentation interval, GPU pass timings and a frame budget counter. Capture and timing runs must be separate.
+
+The hardware test evaluates a 12 km line through deep water at one-metre intervals, with negative and positive coordinates. It checks all 12,001 sampled native column displacements against the CPU. It also traces through combined analytical waves and an actual local impulse, including 96 shallow-angle primary rays beyond the impact area. The direct height comparisons at 6 km do not test every possible ray from a camera 6 km away.
+
+To record the 25-second comparison use `tools/preview_ocean_63.sh output/ocean-film` with FFmpeg, libx264 and drawtext available. The script keeps the raw frames and run data. It crops the two halves of the opening comparison equally and adds shot labels. The remaining clips are full frame. The preview uses fixed simulation time and cannot establish live frame rate.
+
+## Laptop benchmark · 20 December 2026
+
+Radeon 760M integrated graphics, Vulkan RADV, Mesa 25.2.8. Compared the release executable from `6d87a7a` with the analytical ocean. Both runs used 1280 × 720, seed 7, 6 km, native resolution, one sample and the shading filter off. Recording was disabled. Each run requested 120 frames and discarded 15 warmup frames, leaving 104 presentation intervals. The elevated view is stationary. The low flight uses the regional weather model with a 35 m/s camera route.
+
+| View | Old median (ms) | Ocean median (ms) | Ocean p95 (ms) | Ocean p99 (ms) |
+|---|---:|---:|---:|---:|
+| Shore | 8.23 | 25.29 | 27.26 | 27.42 |
+| Elevated | 10.51 | 22.47 | 22.80 | 22.93 |
+| Open water | 8.31 | 21.35 | 22.07 | 22.22 |
+| Low flight | 13.62 | 25.48 | 27.04 | 27.47 |
+
+Every measured analytical ocean frame exceeded the 16.67 ms budget. This remains the main performance limitation. The stationary cameras favor the old renderer's reuse of unmoving water. These small tests do not bound the cost of rough seas, cockpit rendering or dense debris.
+
+All 746 active renderer tests passed. Two additional hardware tests passed. The ocean comparison comprised 12,001 direct samples and 162 primary or underwater ray queries. The maximum measured ocean ray error was 0.022 mm.

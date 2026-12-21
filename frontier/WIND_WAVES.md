@@ -1,5 +1,7 @@
 # 6.3 • Wind and floating wood
 
+See the [analytical ocean](OCEAN_6_3.md) for sea-level waves. The patch limits below apply to local interactions and the elevated pond.
+
 Build the current game from the `frontier` directory with `cargo build --release --locked --bin frontier`. The launcher uses the existing release binary. Run these separate, disposable sessions without a world or water save.
 
 ```sh
