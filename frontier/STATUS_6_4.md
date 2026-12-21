@@ -4,6 +4,10 @@
 
 [Watch the 26-second gameplay preview](reference/physics64/preview.mp4) · 720p at 30 fps. Clips from the recorded trial at `fa630b5` show the pickaxe, flat throw, calm rowing, river, beach and broadside storm. To rebuild it, run `python3 -B tools/preview_64.py output/movies output/preview.mp4` after recording.
 
+## Tunnel clearance
+
+[Two excavation and traversal runs](reference/physics64/crouch.txt) used the walking controller with live collisions after the scripted cut. The 16.025 m tunnel required crouching after upright pushing stalled at 0.9 m. The walker made 131 contacts that supplied 27.61 J without gathering any rubble. In the separate 1.0875 m tunnel, crouching reached 0.9625 m. Gathering and dropping ten fragments behind the walker completed the crossing. Both tests now require reaching the end while conserving chips. These runs exercise traversal after excavation. They do not time a player manually clearing the face during each swing. The workspace passed with 813 active renderer tests in each mode.
+
 ## Water, flight and excavation at 963f045
 
 [Side-by-side DA62 footage](reference/physics64/flight.mp4) shows eight seconds in the cockpit and the same eight seconds in chase view. Seed 7, neutral controls, weather clear, 1280×720 native rendering and 6 km range. Both 6.4 cameras ended at exactly the same position, speed, pitch and roll. The 6.3 endpoints differed by less than 1.1 mm from 6.4. [Full-precision endpoints](reference/physics64/flight.json) include binary hashes. These recordings include readback. Exclude their timings. Use the corrected recording script with `--scenes da62-pilot da62-chase`, then `tools/preview_flight_64.py` with the recording directory and output MP4.

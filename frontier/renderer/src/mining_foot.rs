@@ -21,7 +21,13 @@ impl Mining {
             .or_else(|| self.foot.cells.contains(&cell).then_some(Material::Stone))
     }
 
-    pub(crate) fn prepare_foot_contact(&mut self, eye: DVec3, velocity: [f64; 2], dt: f32) {
+    pub(crate) fn prepare_foot_contact(
+        &mut self,
+        eye: DVec3,
+        velocity: [f64; 2],
+        dt: f32,
+        crouch: f64,
+    ) {
         let foot = &mut self.foot;
         foot.cells.clear();
         if self.fractures.is_empty()
@@ -34,6 +40,7 @@ impl Mining {
         }
         let feet = eye - DVec3::Y * crate::walking::EYE_HEIGHT;
         let dt = dt.clamp(0., 0.1);
+        let velocity = crate::walking::stride(velocity, crouch);
         let drive = Vec3::new(velocity[0] as f32, 0., velocity[1] as f32).clamp_length_max(6.);
         let speed = drive.length();
         let forward = drive.normalize_or_zero();
@@ -68,7 +75,10 @@ impl Mining {
                 // support upward can wedge the walker under a low roof.
                 let d = (center(cell) - feet).as_vec3();
                 let height = voxel_size() as f32 * 0.5;
-                if d.y <= -height + 1e-5 || d.y >= 1.75 + height || d.dot(forward) < 0. {
+                if d.y <= -height + 1e-5
+                    || d.y >= 1.75 - crouch as f32 + height
+                    || d.dot(forward) < 0.
+                {
                     continue;
                 }
                 let end = d - drive * dt;

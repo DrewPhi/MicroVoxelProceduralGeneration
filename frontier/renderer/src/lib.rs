@@ -3177,7 +3177,7 @@ impl Viewer {
                             m.salvage(&self.world, self.camera, self.keys.contains(&KeyCode::BracketLeft),
                                 self.keys.contains(&KeyCode::BracketRight), dt);
                         }
-                        m.prepare_foot_contact(before, [horizontal.x as f64, horizontal.z as f64], dt);
+                        m.prepare_foot_contact(before, [horizontal.x as f64, horizontal.z as f64], dt, self.walking.crouch_offset());
                     }
                     let mining = self.mining.as_ref();
                     let collider = self
@@ -3295,7 +3295,7 @@ impl Viewer {
                 });
                 self.walking.water_input(wet_stage, false, play_water::surface_flow(&self.world, before, stage).velocity_mps);
                 if let Some(m) = &mut self.mining {
-                    m.prepare_foot_contact(before, velocity, dt);
+                    m.prepare_foot_contact(before, velocity, dt, self.walking.crouch_offset());
                 }
                 let mining = self.mining.as_ref();
                 self.camera.position = DVec3::from_array(self.walking.advance_presented_sampled(

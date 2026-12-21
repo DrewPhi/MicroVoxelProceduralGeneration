@@ -1,0 +1,24 @@
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 813 passed; 0 failed; 98 ignored; 0 measured; 0 filtered out; finished in 23.26s
+test result: ok. 44 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.82s
+test result: ok. 269 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 14.15s
+test result: ok. 813 passed; 0 failed; 98 ignored; 0 measured; 0 filtered out; finished in 22.47s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+strike ledger StrikeLedger { contacts: 16628, target_faces: 234324, tool_faces: 0, terrain_cells: 163957, tool_cells: 0, target_bonds_j: 386634.4444795847, tool_bonds_j: 0.0, ejection_j: 71165.21891301125, body_motion_j: 0.0, grip_loss_j: 475162.8281441498, dissipated_j: 17363.16915302159, peak_excess_j: 3.600120544433594e-5 } joules_per_target_bond=1.649999
+rubble walk target_m=16.0240 control_m=16.0250 rubble_m=0.7750 occupied=79695 contact_queries=457 complete=false
+3600.7 simulated seconds, 16.024999999999437m past entrance
+Final 3990 swings, 155 dry, 163957 excavated, 260 clear cells, 9108 pieces
+pushing rubble walk target_m=16.0240 walked_m=0.9000 ticks=365 impulses=80 supplied_j=13.6685 complete=false
+crouching rubble walk target_m=16.0240 walked_m=16.0250 ticks=994 gathered=0 dropped=0 impulses=131 supplied_j=27.6057 complete=true
+strike ledger StrikeLedger { contacts: 1119, target_faces: 17700, tool_faces: 0, terrain_cells: 12475, tool_cells: 0, target_bonds_j: 29204.986263751984, tool_bonds_j: 0.0, ejection_j: 5575.707941569388, body_motion_j: 0.0, grip_loss_j: 35848.15694136452, dissipated_j: 1067.4630870623514, peak_excess_j: 1.621246337890625e-5 } joules_per_target_bond=1.649999
+rubble walk target_m=1.0865 control_m=1.0875 rubble_m=0.2125 occupied=6999 contact_queries=430 complete=false
+248.88333333333333 simulated seconds, 1.0874999899999978m past entrance
+Final 272 swings, 5 dry, 12475 excavated, 21 clear cells, 650 pieces
+pushing rubble walk target_m=1.0865 walked_m=0.7750 ticks=349 impulses=48 supplied_j=9.0655 complete=false
+crouching rubble walk target_m=1.0865 walked_m=0.9625 ticks=598 impulses=487 supplied_j=133.5819 complete=false
+salvage assisted rubble walk target_m=1.0865 walked_m=1.0875 ticks=846 gathered=10 dropped=10 impulses=1124 supplied_j=333.5829 complete=true
+test mining::tunnel::walking_moves_sleeping_chips_without_removing_them ... pushing rubble walk target_m=0.9000 walked_m=0.9125 ticks=90 gathered=0 dropped=0 impulses=4 supplied_j=0.0673 complete=true
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 898 filtered out; finished in 61.24s

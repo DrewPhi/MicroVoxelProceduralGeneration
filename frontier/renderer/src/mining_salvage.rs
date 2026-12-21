@@ -221,7 +221,7 @@ mod tests {
         let (mut w, mut m, _) = session::load(World::new(17), true, vec![], Some(&bytes)).unwrap();
         assert_eq!(m.bag.pieces.len(), 1);
         assert!(m.fractures.is_empty());
-        m.prepare_foot_contact(center(c) + DVec3::Y, [0., 1.], 0.05);
+        m.prepare_foot_contact(center(c) + DVec3::Y, [0., 1.], 0.05, 0.);
         assert_eq!(m.walking_material(c), None);
         assert_eq!(m.foot.impulses, 0);
         w.set(wall, Material::Stone);

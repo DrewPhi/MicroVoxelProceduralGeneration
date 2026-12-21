@@ -9,6 +9,20 @@ const EPS: f64 = 1e-8;
 use crate::physics::CHARACTER_GRAVITY as GRAVITY;
 const JUMP_SPEED: f64 = 5.5;
 const STEP_HEIGHT_M: f64 = 0.1875;
+// Keep the feet fixed while bending the knees. The camera and swept
+// head move together. Ctrl is still the dive stroke in swimming depth.
+const CROUCH_DEPTH: f64 = 0.625;
+const CROUCH_SPEED: f64 = 2.;
+
+pub(crate) fn stride(velocity: [f64; 2], crouch: f64) -> [f64; 2] {
+    if crouch > 0. {
+        let speed = velocity[0].hypot(velocity[1]);
+        if speed > 2. {
+            return velocity.map(|v| v * (2. / speed));
+        }
+    }
+    velocity
+}
 
 #[derive(Default)]
 pub struct WalkingCamera {
@@ -19,9 +33,10 @@ pub struct WalkingCamera {
     samples: HashMap<Cell, bool>,
     presented_eye: Option<[f64; 3]>,
     dive_held: bool,
+    crouch: f64,
     water_height: Option<f64>,
     wet_fraction: f64,
-    current: [f64;2],
+    current: [f64; 2],
 }
 impl WalkingCamera {
     pub fn reset(&mut self) {
@@ -32,12 +47,13 @@ impl WalkingCamera {
         self.samples.clear();
         self.presented_eye = None;
         self.dive_held = false;
+        self.crouch = 0.;
         self.water_height = None;
         self.wet_fraction = 0.;
-        self.current = [0.;2];
+        self.current = [0.; 2];
     }
 
-    pub fn water_input(&mut self, height: Option<f64>, dive: bool, current: [f64;2]) {
+    pub fn water_input(&mut self, height: Option<f64>, dive: bool, current: [f64; 2]) {
         self.current = current;
         self.water_height = height;
         self.dive_held = dive;
@@ -88,8 +104,17 @@ impl WalkingCamera {
         self.presented_eye = Some(shown);
         shown
     }
+    /// Standing-height reference over the physical feet. Water displacement,
+    /// edits and chip contacts use this point even while the camera ducks.
     pub fn physical_eye(&self) -> Option<[f64; 3]> {
-        self.last_eye
+        self.last_eye.map(|mut eye| {
+            eye[1] += self.crouch;
+            eye
+        })
+    }
+
+    pub(crate) fn crouch_offset(&self) -> f64 {
+        self.crouch
     }
     pub fn advance(
         &mut self,
@@ -133,6 +158,7 @@ impl WalkingCamera {
             .last_eye
             .is_none_or(|last| last.into_iter().zip(eye).any(|(a, b)| (a - b).abs() > 2.));
         if relocated {
+            self.crouch = 0.;
             self.vertical_velocity = 0.;
             self.grounded = false;
             if overlaps(eye, &mut solid) {
@@ -149,7 +175,22 @@ impl WalkingCamera {
                 }
             }
         }
-        let probe = sweep(eye, 1, -0.002, &mut solid);
+        // Convert from the physical camera to the fixed-height reference
+        // used for foot sweeps. Only the top of the AABB changes.
+        eye[1] += self.crouch;
+        let elapsed = dt.min(0.25);
+        if self.dive_held
+            && crate::physics::enabled()
+            && immersion(self.water_height, eye[1]) < 0.37
+        {
+            self.crouch = (self.crouch + CROUCH_SPEED * elapsed).min(CROUCH_DEPTH);
+        } else if self.crouch > 0. {
+            let rise = self.crouch.min(CROUCH_SPEED * elapsed);
+            // Standing back up sweeps all newly exposed head cells. Keep
+            // enough knee bend to clear a beam until we leave its footprint.
+            self.crouch -= sweep(eye, self.crouch, 1, rise, &mut solid);
+        }
+        let probe = sweep(eye, self.crouch, 1, -0.002, &mut solid);
         self.grounded = self.vertical_velocity <= 0. && probe > -0.002 + EPS;
         self.wet_fraction = immersion(self.water_height, eye[1]);
         if self.grounded && jump_held && !self.jump_was_held && self.wet_fraction < 0.55 {
@@ -157,12 +198,12 @@ impl WalkingCamera {
             self.grounded = false;
         }
         self.jump_was_held = jump_held;
-        let elapsed = dt.min(0.25);
+        let horizontal = stride(horizontal, self.crouch);
         let speed = horizontal[0]
             .abs()
             .max(horizontal[1].abs())
-            .max(self.current[0].abs()+horizontal[0].abs())
-            .max(self.current[1].abs()+horizontal[1].abs())
+            .max(self.current[0].abs() + horizontal[0].abs())
+            .max(self.current[1].abs() + horizontal[1].abs())
             .max(self.vertical_velocity.abs() + GRAVITY * elapsed);
         let steps = (elapsed * 120.)
             .ceil()
@@ -176,19 +217,21 @@ impl WalkingCamera {
             for (axis, velocity) in [(0, horizontal[0]), (2, horizontal[1])] {
                 // A wader keeps footing in shallow water. At full immersion
                 // sustained flow carries a swimmer through the same solid sweeps.
-                let drift = self.current[axis/2] * wet * wet;
+                let drift = self.current[axis / 2] * wet * wet;
                 let delta = (velocity / resistance + drift) * sub_dt;
-                let allowed = sweep(eye, axis, delta, &mut solid);
+                let allowed = sweep(eye, self.crouch, axis, delta, &mut solid);
                 if (allowed - delta).abs() > EPS && self.grounded {
                     let mut stepped = false;
                     for cells in 1..=step_cells {
                         let rise = cells as f64 * voxel_size();
-                        if (sweep(eye, 1, rise, &mut solid) - rise).abs() > EPS {
+                        if (sweep(eye, self.crouch, 1, rise, &mut solid) - rise).abs() > EPS {
                             break;
                         }
                         let mut raised = eye;
                         raised[1] += rise;
-                        if (sweep(raised, axis, delta, &mut solid) - delta).abs() <= EPS {
+                        if (sweep(raised, self.crouch, axis, delta, &mut solid) - delta).abs()
+                            <= EPS
+                        {
                             raised[axis] += delta;
                             eye = raised;
                             self.vertical_velocity = 0.;
@@ -208,7 +251,7 @@ impl WalkingCamera {
             self.vertical_velocity =
                 (self.vertical_velocity + acceleration * sub_dt) / (1. + 5.2 * wet * sub_dt);
             let vertical = self.vertical_velocity * sub_dt;
-            let allowed = sweep(eye, 1, vertical, &mut solid);
+            let allowed = sweep(eye, self.crouch, 1, vertical, &mut solid);
             eye[1] += allowed;
             self.grounded = vertical < 0. && (allowed - vertical).abs() > EPS;
             if (allowed - vertical).abs() > EPS {
@@ -216,6 +259,7 @@ impl WalkingCamera {
             }
         }
         self.wet_fraction = immersion(self.water_height, eye[1]);
+        eye[1] -= self.crouch;
         self.last_eye = Some(eye);
         eye
     }
@@ -286,11 +330,18 @@ fn overlaps(eye: [f64; 3], solid: &mut impl FnMut(Cell) -> bool) -> bool {
 pub(crate) fn aabb_blocked(eye: [f64; 3], mut material: impl FnMut(Cell) -> Material) -> bool {
     overlaps(eye, &mut |c| material(c).is_blocking())
 }
-fn sweep(eye: [f64; 3], axis: usize, delta: f64, solid: &mut impl FnMut(Cell) -> bool) -> f64 {
+fn sweep(
+    eye: [f64; 3],
+    crouch: f64,
+    axis: usize,
+    delta: f64,
+    solid: &mut impl FnMut(Cell) -> bool,
+) -> f64 {
     if delta == 0. {
         return 0.;
     }
-    let (min, max) = bounds(eye);
+    let (min, mut max) = bounds(eye);
+    max[1] -= crouch;
     let (lo, hi) = indices(min, max);
     let a = (axis + 1) % 3;
     let b = (axis + 2) % 3;
@@ -340,6 +391,48 @@ mod tests {
             Material::Air
         }
     }
+    #[test]
+    fn dry_ctrl_preserves_feet_and_requires_headroom_to_stand() {
+        let room = |c: Cell| {
+            if c.y < 0 || (c.y == 20 && (0..16).contains(&c.z)) {
+                Material::Stone
+            } else {
+                Material::Air
+            }
+        };
+        let mut walk = WalkingCamera::default();
+        let mut eye = [0., EYE_HEIGHT, -0.5];
+        for _ in 0..30 {
+            eye = walk.advance_presented_sampled(eye, [0., 1.5], false, 1. / 60., false, room);
+        }
+        assert!((eye[2] + HALF_WIDTH).abs() < 1e-6);
+        walk.water_input(None, true, [0.; 2]);
+        for _ in 0..44 {
+            let prior = eye;
+            eye = walk.advance_presented_sampled(eye, [0., 1.5], false, 1. / 60., false, room);
+            assert!((eye[1] - prior[1]).abs() < CROUCH_SPEED / 60. + 1e-6);
+            assert!((walk.physical_eye().unwrap()[1] - EYE_HEIGHT).abs() < 1e-6);
+        }
+        if !crate::physics::enabled() {
+            assert_eq!(walk.crouch_offset(), 0.);
+            assert!((eye[2] + HALF_WIDTH).abs() < 1e-6);
+            return;
+        }
+        assert!(eye[2] > 0. && eye[2] < 1.);
+        assert_eq!(walk.crouch_offset(), CROUCH_DEPTH);
+        walk.water_input(None, false, [0.; 2]);
+        for _ in 0..30 {
+            eye = walk.advance_presented_sampled(eye, [0.; 2], false, 1. / 60., false, room);
+            assert!(eye[1] + BODY_HEIGHT - EYE_HEIGHT <= 20. * voxel_size() + EPS);
+        }
+        for _ in 0..75 {
+            eye = walk.advance_presented_sampled(eye, [0., 1.5], false, 1. / 60., false, room);
+        }
+        assert!(eye[2] > 1.5);
+        assert_eq!(walk.crouch_offset(), 0.);
+        assert!((eye[1] - EYE_HEIGHT).abs() < 1e-6);
+    }
+
     #[test]
     fn eased_camera_uses_exact_physical_path_and_resets_on_external_motion() {
         let solid = |c: Cell| {
@@ -473,9 +566,9 @@ mod tests {
             }
         };
         let eye = [0., EYE_HEIGHT, 0.];
-        let rise = sweep(eye, 1, 4., &mut |c| sample(c).is_blocking());
+        let rise = sweep(eye, 0., 1, 4., &mut |c| sample(c).is_blocking());
         assert!((rise - (30. * voxel_size() - BODY_HEIGHT)).abs() < 1e-6);
-        let left = sweep(eye, 0, -5., &mut |c| sample(c).is_blocking());
+        let left = sweep(eye, 0., 0, -5., &mut |c| sample(c).is_blocking());
         assert!(left >= -7. * voxel_size() + HALF_WIDTH);
     }
 }

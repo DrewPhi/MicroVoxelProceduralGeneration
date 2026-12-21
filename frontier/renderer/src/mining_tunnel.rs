@@ -254,7 +254,12 @@ fn drive_tunnel(limit: i32, budget: usize) -> (f64, usize) {
         mining.fractures.len()
     );
     if crate::physics::enabled() {
-        push_through(&mut mining, &mut world, foot, depth as f64 * edge - 0.226);
+        let goal = depth as f64 * edge - 0.226;
+        let through_rubble = push_through(&mut mining, &mut world, foot, goal);
+        assert!(
+            through_rubble >= goal,
+            "debris stopped the walking hull at {through_rubble:.4} m of {goal:.4} m"
+        );
     }
     (camera.position.z - foot.z, frames)
 }
@@ -325,6 +330,7 @@ fn push_through(mining: &mut Mining, world: &mut World, foot: DVec3, goal: f64) 
     let mut stall = 0;
     let mut best = -1.28;
     let mut ticks = 0;
+    let mut crouching = false;
     let mut assisted = false;
     let mut gathered = 0;
     let mut dropped = 0;
@@ -355,7 +361,9 @@ fn push_through(mining: &mut Mining, world: &mut World, foot: DVec3, goal: f64) 
             gathered += usize::from(mining.bag.pieces.len() > count);
             dropped += usize::from(mining.bag.pieces.len() < count);
         }
-        mining.prepare_foot_contact(old, input, 1. / 60.);
+        walk.water_input(None, crouching, [0.; 2]);
+        let body = walk.physical_eye().map_or(old, DVec3::from_array);
+        mining.prepare_foot_contact(body, input, 1. / 60., walk.crouch_offset());
         camera.position = DVec3::from_array(walk.advance_presented_sampled(
             old.to_array(),
             input,
@@ -378,8 +386,12 @@ fn push_through(mining: &mut Mining, world: &mut World, foot: DVec3, goal: f64) 
         } else {
             stall += 1;
         }
-        if !assisted && stall >= 240 {
+        if !crouching && stall >= 240 {
             eprintln!("pushing rubble walk target_m={goal:.4} walked_m={best:.4} ticks={ticks} impulses={} supplied_j={:.4} complete=false",mining.foot.impulses,mining.foot.supplied_j);
+            crouching = true;
+            stall = 0;
+        } else if !assisted && stall >= 240 {
+            eprintln!("crouching rubble walk target_m={goal:.4} walked_m={best:.4} ticks={ticks} impulses={} supplied_j={:.4} complete=false",mining.foot.impulses,mining.foot.supplied_j);
             assisted = true;
             stall = 0;
         }
@@ -399,7 +411,7 @@ fn push_through(mining: &mut Mining, world: &mut World, foot: DVec3, goal: f64) 
             .sum::<usize>()
     );
     if best < goal {
-        let toes = camera.position - DVec3::Y * EYE_HEIGHT;
+        let toes = DVec3::from_array(walk.physical_eye().unwrap()) - DVec3::Y * EYE_HEIGHT;
         let mut chips = 0;
         let mut fixed = 0;
         for x in -4..=4 {
@@ -408,7 +420,7 @@ fn push_through(mining: &mut Mining, world: &mut World, foot: DVec3, goal: f64) 
                     (toes
                         + DVec3::new(
                             x as f64 * 0.055,
-                            (y as f64 * voxel_size() + 0.001).min(1.74999),
+                            (y as f64 * voxel_size() + 0.001).min(1.74999 - walk.crouch_offset()),
                             0.25,
                         ))
                     .to_array(),
@@ -429,6 +441,8 @@ fn push_through(mining: &mut Mining, world: &mut World, foot: DVec3, goal: f64) 
     }
     let trial = if assisted {
         "salvage assisted"
+    } else if crouching {
+        "crouching"
     } else {
         "pushing"
     };
@@ -474,7 +488,7 @@ fn walking_moves_sleeping_chips_without_removing_them() {
     assert!(m.debris.active.is_empty());
     let pos = m.fractures[0].body.pose.center;
     let eye = foot + DVec3::Y * EYE_HEIGHT - DVec3::Z * 0.23;
-    m.prepare_foot_contact(eye, [0., 0.], 1. / 60.);
+    m.prepare_foot_contact(eye, [0., 0.], 1. / 60., 0.);
     assert!(m.walking_material(anchor).is_some());
     assert_eq!(m.foot.impulses, 0);
     let distance = push_through(&mut m, &mut w, foot, 0.9);
