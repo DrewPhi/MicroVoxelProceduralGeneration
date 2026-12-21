@@ -11,11 +11,7 @@ pub(super) struct Face {
     pub aspect: f32,
 }
 
-#[derive(Default)]
-pub(super) struct Load {
-    pub force: Vec3,
-    pub torque: Vec3,
-}
+use crate::physics::Load;
 
 pub(super) fn pressure(
     faces: &[Face],
@@ -44,9 +40,8 @@ pub(super) fn pressure(
         // These are approximate game-scale pressure coefficients.
         let along = (speed_sq - velocity.dot(n).powi(2)).max(0.).sqrt();
         let dynamic = 0.4 * approach + 1.15 * along * (-n.y).max(0.) * f.aspect;
-        let force = -n * (1000. * f.area * wet * approach * dynamic);
-        load.force += force;
-        load.torque += arm.cross(force);
+        let force = -n * (crate::physics::WATER * f.area * wet * approach * dynamic);
+        load.apply(arm, force);
     }
     load
 }

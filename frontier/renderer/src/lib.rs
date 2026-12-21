@@ -65,6 +65,7 @@ mod options;
 mod page_terrain;
 pub mod physical_pressure_gpu;
 mod playability;
+mod physics;
 mod pickaxe;
 mod pickaxe_demo;
 mod play_water;

@@ -7,6 +7,7 @@ use glam::{DVec3, IVec3, Quat, Vec3};
 use std::collections::HashMap;
 
 const MAGIC: &[u8; 8] = b"FVFALL01";
+const TIMED: &[u8; 8] = b"FVFALL06";
 const ORDERED: &[u8; 8] = b"FVFALL05";
 const RUNS: &[u8; 8] = b"FVFALL04";
 const RIGID: &[u8; 8] = b"FVFALL03";
@@ -45,9 +46,12 @@ pub(crate) fn write(
     // Replacing a parent in place and appending its siblings leaves the
     // array out of birth order. Relative IDs break simultaneous sweep ties.
     // Record the permutation only. Absolute counters belong to the process.
-    let reordered = bodies.windows(2).any(|w| w[0].id > w[1].id);
+    let timed = bodies.iter().any(|b| b.timeline.tick != 0 || b.timeline.pending_seconds() > 0.);
+    let reordered = timed || bodies.windows(2).any(|w| w[0].id > w[1].id);
     let with_runs = reordered || bodies.iter().any(|b| b.stone.is_some());
-    out.extend(if reordered {
+    out.extend(if timed {
+        TIMED
+    } else if reordered {
         ORDERED
     } else if with_runs {
         RUNS
@@ -73,6 +77,11 @@ pub(crate) fn write(
         }
         out.extend(b.radius.to_le_bytes());
         out.extend(b.clock.to_le_bytes());
+        if timed {
+            out.extend(b.timeline.tick.to_le_bytes());
+            out.extend(b.timeline.debt.to_le_bytes());
+            out.extend(b.timeline.fraction.to_le_bytes());
+        }
         for n in b.rotation.to_array() {
             out.extend(n.to_le_bytes());
         }
@@ -198,8 +207,21 @@ impl<'a> Reader<'a> {
         let direction = self.vec()?;
         let velocity = self.vec()?;
         let radius = self.float()?;
+        let mut timeline = crate::physics::Clock::default();
         let (rotation, angular, clock, resting, mut anchors, old_second) = if version >= 3 {
             let clock = self.float()?;
+            if version >= 6 {
+                if !crate::physics::enabled() {
+                    return Err("timed body requires FRONTIER_PHYSICS_64=1");
+                }
+                timeline.tick = u64::from_le_bytes(self.bytes()?);
+                timeline.debt = u64::from_le_bytes(self.bytes()?);
+                timeline.fraction = f64::from_le_bytes(self.bytes()?);
+                if timeline.tick % crate::physics::BODY != 0 || !(0.0..1.0).contains(&timeline.fraction)
+                    || clock != 0. {
+                    return Err("invalid body timeline");
+                }
+            }
             let rotation =
                 Quat::from_xyzw(self.float()?, self.float()?, self.float()?, self.float()?);
             let angular = self.vec()?;
@@ -403,7 +425,15 @@ impl<'a> Reader<'a> {
             anchors.push(Support { world, local, cell });
         }
         let local_box = super::local_box(&grids, center_local);
+        let clock = if crate::physics::enabled() && version < 6 {
+            // A legacy residual is strictly below the next deadline.
+            let ticks = clock as f64 * crate::physics::HZ as f64;
+            timeline.debt = ticks as u64;
+            timeline.fraction = ticks.fract();
+            0.
+        } else { clock };
         Ok(FallingBody {
+            timeline,
             stone,
             pair_probes,
             local_box,
@@ -446,6 +476,8 @@ pub(crate) fn read(bytes: &[u8]) -> Result<(Saved, &[u8])> {
         (payload, 3)
     } else if let Some(payload) = bytes.strip_prefix(RUNS) {
         (payload, 4)
+    } else if let Some(payload) = bytes.strip_prefix(TIMED) {
+        (payload, 6)
     } else if let Some(payload) = bytes.strip_prefix(ORDERED) {
         (payload, 5)
     } else {

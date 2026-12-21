@@ -609,6 +609,7 @@ impl Fractures {
             piece.angular = parent.angular;
             piece.velocity = parent.velocity + parent.angular.cross(arm);
             piece.clock = parent.clock;
+            piece.timeline = parent.timeline;
         }
         if let Some(joint) = joint {
             if crate::woodland_volume::render_option("FRONTIER_JOINT_RECOIL", false) {

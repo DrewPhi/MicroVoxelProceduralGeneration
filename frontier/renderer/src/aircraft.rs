@@ -341,6 +341,7 @@ pub(crate) struct Aircraft {
     right_power: f32,
     right_engine_running: bool,
     right_prop_angle: f32,
+    timeline: crate::physics::Clock,
     time_pending: f32,
     throttle: f32,
     mixture: f32,
@@ -386,6 +387,7 @@ impl Default for Aircraft {
             right_power: CRUISE_POWER,
             right_engine_running: true,
             right_prop_angle: 0.58,
+            timeline: Default::default(),
             time_pending: 0.,
             throttle: CRUISE_POWER,
             mixture: 1.,
@@ -1393,10 +1395,9 @@ impl Aircraft {
         } else {
             self.engine_running &= aircraft_damage::live(self.attached(), aircraft_damage::NOSE);
         }
-        self.time_pending += dt;
         self.sampled_wind = wind(camera.position);
-        while self.time_pending >= STEP {
-            self.time_pending -= STEP;
+        let steps = self.timeline.steps(dt, crate::physics::VEHICLE, &mut self.time_pending, f32::INFINITY);
+        for _ in 0..steps {
             if !self.step_in_air(camera, world, input, &wind, density_ratio) {
                 return false;
             }

@@ -2,7 +2,7 @@ use glam::{IVec3, Mat3, Quat, Vec3};
 use std::{collections::HashMap, ops::RangeInclusive};
 
 pub const EDGE: f32 = 0.0625;
-pub const STEP: f32 = 1. / 240.;
+pub const STEP: f32 = crate::physics::seconds(crate::physics::TOOL);
 pub const DEFAULT_HANDLE_VOXELS: i32 = 11;
 pub const HANDLE_VOXELS: RangeInclusive<i32> = 6..=18;
 pub const PLAYER_STRENGTH: RangeInclusive<f32> = 0.25..=3.;
@@ -852,7 +852,7 @@ impl Loose {
         if self.still >= 56 {
             return;
         }
-        self.linear.y -= 9.81 * STEP;
+        self.linear.y -= crate::physics::ROUNDED_GRAVITY * STEP;
         let start = self.pose;
         let mut remaining = STEP;
         let mut touching = false;

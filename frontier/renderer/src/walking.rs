@@ -6,7 +6,7 @@ pub const EYE_HEIGHT: f64 = 1.6875;
 const BODY_HEIGHT: f64 = 1.75;
 const HALF_WIDTH: f64 = 0.225;
 const EPS: f64 = 1e-8;
-const GRAVITY: f64 = 20.;
+use crate::physics::CHARACTER_GRAVITY as GRAVITY;
 const JUMP_SPEED: f64 = 5.5;
 const STEP_HEIGHT_M: f64 = 0.1875;
 

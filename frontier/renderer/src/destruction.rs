@@ -5,7 +5,7 @@ use frontier_world::{Cell, Material, RayHit, World};
 use glam::{DVec3, Mat3, Quat, Vec3};
 use std::{collections::{BTreeSet, HashMap}, sync::Arc};
 
-pub const GRAVITY: f32 = 9.80665;
+pub use crate::physics::GRAVITY;
 const CONTACT_SKIN: f64 = 0.002;
 
 #[derive(Default)]

@@ -129,6 +129,52 @@ impl Trial {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Hold the incident field fixed. Compare every byte of canonical body
+    // state on the first wet tick and through the remaining rebound.
+    #[test]
+    fn restore_during_skip_matches_every_tick() {
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+        let terrain = FbmTerrain::new(
+            7,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail();
+        let world = World::from_fbm_terrain(terrain);
+        let save = |b: &FallingBody| {
+            let mut data = Vec::new();
+            checkpoint::write(&mut data, std::slice::from_ref(b), std::iter::empty());
+            data
+        };
+        let mut original = Trial::new("flat").models.detached.remove(0);
+        original.advance(&world, STEP * 0.375);
+        for _ in 0..12 {
+            original.advance(&world, STEP);
+        }
+        let bytes = save(&original);
+        let (mut saved, rest) = checkpoint::read(&bytes).unwrap();
+        assert!(rest.is_empty());
+        let mut copy = saved.bodies.remove(0);
+        copy.restored(&world);
+        let mut impact = false;
+        for tick in 12..180 {
+            original.advance(&world, STEP);
+            copy.advance(&world, STEP);
+            impact |= original.immersion.hydro.reaction.length_squared() > 0.;
+            let (a, b) = (save(&original), save(&copy));
+            if a != b {
+                panic!(
+                    "tick {tick}, first divergent checkpoint byte {:?}",
+                    a.iter().zip(&b).position(|(a, b)| a != b)
+                );
+            }
+        }
+        assert!(impact);
+    }
+
     #[test]
     fn level_water_controls() {
         use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};

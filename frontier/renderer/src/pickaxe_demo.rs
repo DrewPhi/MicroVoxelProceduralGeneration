@@ -1,6 +1,6 @@
 use crate::pickaxe::{
     Lab, Pose, Rgb, Setup, Target, Voxel, DEFAULT_HANDLE_VOXELS, EDGE, HANDLE_VOXELS,
-    PLAYER_STRENGTH, STEP,
+    PLAYER_STRENGTH,
 };
 use crate::Result;
 use bytemuck::{Pod, Zeroable};
@@ -494,6 +494,7 @@ struct WindowState {
     input: egui_winit::State,
     painter: egui_wgpu::Renderer,
     last: Instant,
+    timeline: crate::physics::Clock,
     accumulator: f32,
     angle: f32,
 }
@@ -537,6 +538,7 @@ impl WindowState {
             input,
             painter,
             last: Instant::now(),
+            timeline: Default::default(),
             accumulator: 0.,
             angle: 0.93,
         })
@@ -544,11 +546,10 @@ impl WindowState {
 
     fn draw(&mut self, lab: &mut Lab) -> Result<()> {
         let now = Instant::now();
-        self.accumulator += now.duration_since(self.last).as_secs_f32().min(0.10);
+        let dt = now.duration_since(self.last).as_secs_f32();
         self.last = now;
-        while self.accumulator >= STEP {
+        for _ in 0..self.timeline.steps(dt, crate::physics::TOOL, &mut self.accumulator, 0.1) {
             lab.tick();
-            self.accumulator -= STEP;
         }
 
         let mut setup = lab.setup;

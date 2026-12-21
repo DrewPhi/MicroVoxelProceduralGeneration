@@ -5,10 +5,9 @@ use glam::{DVec3, IVec3, Quat, Vec3};
 use std::f32::consts::TAU;
 
 const E: f32 = 1. / 16.;
-const G: f32 = 9.81;
-const RHO: f32 = 1000.;
+use crate::physics::{self, ROUNDED_GRAVITY as G, WATER as RHO};
 const START: DVec3 = DVec3::new(0., 0., -5500.);
-const DT: f32 = 1. / 120.;
+const DT: f32 = physics::seconds(physics::VEHICLE);
 
 fn wood(p: IVec3, color: [f32; 3]) -> PlantVoxel {
     PlantVoxel {
@@ -53,7 +52,7 @@ fn hull() -> (Hull, Vec<PlantVoxel>) {
     let mut points = Vec::new();
     let mut center = Vec3::ZERO;
     let mut mass = 0.;
-    let plank = E.powi(3) * 355.;
+    let plank = E.powi(3) * physics::PLANK_DENSITY;
     for z in -26i32..=26 {
         let t = z as f32 / 26.;
         let rise = (t * t * 2.).round() as i32;
@@ -167,6 +166,7 @@ pub(crate) struct Boat {
     phase: f32,
     stroke: [f32; 2],
     flood: f32,
+    timeline: physics::Clock,
     clock: f32,
     pub elapsed: f32,
     pub peak_roll: f32,
@@ -194,6 +194,7 @@ impl Boat {
                 phase: 0.,
                 stroke: [0.; 2],
                 flood: 0.,
+                timeline: physics::Clock::default(),
                 clock: 0.,
                 elapsed: 0.,
                 peak_roll: 0.,
@@ -255,7 +256,8 @@ impl Boat {
             self.initialized = true;
         }
         self.wake.fill((self.center, Vec3::ZERO));
-        self.clock += dt.min(0.1);
+        let steps = self.timeline.steps(dt, physics::VEHICLE, &mut self.clock, 0.1);
+        if steps == 0 { return; }
         // The ocean field is immutable across these substeps. Cache exact
         // native column samples once, including for overlapping hull layers.
         let origin = Cell::from_meters(self.center.to_array());
@@ -273,9 +275,8 @@ impl Boat {
             }
             *h as f32 * E
         };
-        while self.clock >= DT {
+        for _ in 0..steps {
             self.step(field, wind, drive, &mut sample);
-            self.clock -= DT;
         }
     }
     fn step(

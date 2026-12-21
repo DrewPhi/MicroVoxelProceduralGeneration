@@ -42,7 +42,7 @@ mod stone_bricks;
 pub(crate) use rigid_rotation::arc_segments;
 use rigid_rotation::Inertia;
 
-const STEP: f32 = 1. / 90.;
+const STEP: f32 = crate::physics::seconds(crate::physics::BODY);
 
 #[derive(Clone, Copy, Debug)]
 struct Support {
@@ -96,6 +96,7 @@ pub(crate) struct FallingBody {
     contact_axes: Option<ColliderAxes>,
     #[cfg(test)]
     isolated_cells: destruction::CollisionCells,
+    timeline: crate::physics::Clock,
     clock: f32,
 }
 
@@ -587,6 +588,7 @@ impl FallingBody {
             contact_axes: None,
             #[cfg(test)]
             isolated_cells: Default::default(),
+            timeline: Default::default(),
             clock: 0.,
         }
     }
@@ -735,9 +737,9 @@ impl FallingBody {
         if self.resting {
             return;
         }
-        self.clock += dt;
-        while self.clock >= STEP && !self.resting {
-            self.clock -= STEP;
+        let steps = self.timeline.steps(dt, crate::physics::BODY, &mut self.clock, f32::INFINITY);
+        for _ in 0..steps {
+            if self.resting { break; }
             self.apply_water_forces(world, surface);
             let n = self.water_steps(world, surface);
             if n == 0 {
@@ -987,6 +989,7 @@ impl FallingBody {
                 self.refresh_axes();
                 self.velocity = Vec3::ZERO;
                 self.angular = Vec3::ZERO;
+                self.timeline = Default::default();
                 self.clock = 0.;
             }
         } else {

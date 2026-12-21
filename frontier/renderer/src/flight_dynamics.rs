@@ -6,8 +6,8 @@ use crate::aircraft_model::{da62, scout, ModelKind};
 use glam::{DVec3, Mat3, Quat, Vec3};
 use std::sync::OnceLock;
 
-pub(super) const STEP: f32 = 1. / 120.;
-pub(super) const GRAVITY: f32 = 9.80665;
+pub(super) const STEP: f32 = crate::physics::seconds(crate::physics::VEHICLE);
+pub(super) use crate::physics::GRAVITY;
 pub(super) const EMPTY_MASS: f32 = 754.;
 pub(super) const SEA_LEVEL_DENSITY: f32 = 1.225;
 const SECTIONS_PER_SIDE: usize = 8;

@@ -1,7 +1,7 @@
 //! Shared native material properties. Distances in metres and masses in kg.
 use crate::Material;
 
-pub fn density(material: Material) -> f64 {
+pub const fn density(material: Material) -> f64 {
     match material {
         Material::Stone => 2650.,
         Material::Sand => 1600.,

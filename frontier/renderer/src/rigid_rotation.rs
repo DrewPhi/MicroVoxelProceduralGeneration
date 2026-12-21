@@ -9,10 +9,7 @@ pub(super) struct Inertia {
     inverse: DMat3,
 }
 
-fn parallel_axis(r: DVec3) -> DMat3 {
-    DMat3::from_diagonal(DVec3::splat(r.length_squared()))
-        - DMat3::from_cols(r * r.x, r * r.y, r * r.z)
-}
+use crate::physics::parallel_axis;
 
 impl Inertia {
     /// Each disjoint uniform column is a cuboid. Accumulate its intrinsic
@@ -90,9 +87,7 @@ impl Inertia {
                 }
                 let dims = DVec3::new(sx as f64, sy as f64, sz as f64);
                 let center = (lo.as_dvec3() + (dims - 1.) * 0.5) * edge - center_local.as_dvec3();
-                let square = dims * dims * edge * edge;
-                let intrinsic =
-                    DMat3::from_diagonal((DVec3::splat(square.element_sum()) - square) / 12.);
+                let intrinsic = DMat3::from_diagonal(crate::physics::cuboid(dims * edge));
                 let weight = density(Material::ALL[(words[0] >> 24) as usize]) * len as f64;
                 tensor += (intrinsic + parallel_axis(center)) * weight;
                 mass += weight;
