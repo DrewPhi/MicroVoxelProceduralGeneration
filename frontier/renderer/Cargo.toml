@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+frontier-physics = { path = "../physics" }
 frontier-world = { path = "../world" }
 frontier-runtime = { path = "../runtime" }
 wgpu = "=24.0.5"

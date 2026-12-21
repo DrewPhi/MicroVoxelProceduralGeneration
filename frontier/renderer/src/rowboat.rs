@@ -256,7 +256,7 @@ impl Boat {
             self.initialized = true;
         }
         self.wake.fill((self.center, Vec3::ZERO));
-        let steps = self.timeline.steps(dt, physics::VEHICLE, &mut self.clock, 0.1);
+        let steps = crate::physics::steps(&mut self.timeline, dt, physics::VEHICLE, &mut self.clock, 0.1);
         if steps == 0 { return; }
         // The ocean field is immutable across these substeps. Cache exact
         // native column samples once, including for overlapping hull layers.
@@ -289,8 +289,7 @@ impl Boat {
         let inv = self.rot.conjugate();
         let up = inv * Vec3::Y;
         let velocity = inv * self.vel;
-        let mut force = -up * G * self.hull.mass;
-        let mut torque = Vec3::ZERO;
+        let mut loads = physics::Load { force: -up * G * self.hull.mass, moment: Vec3::ZERO };
         let mut volume = 0.;
         let mut first = Vec3::ZERO;
         let mut ingress = 0.;
@@ -340,17 +339,15 @@ impl Boat {
                 }
             }
             let water = pressure + drag - gradient * G * displaced * 0.5;
-            force += water;
-            torque += cb.cross(water);
-            torque -= self.omega
+            loads.apply(water, cb);
+            loads.moment -= self.omega
                 * Vec3::new(1.5, 1.2, 0.85)
                 * self.hull.inertia
                 * (displaced / self.hull.mass).min(2.);
         }
         let air = inv * (wind - self.vel);
         let gust = 0.5 * 1.225 * air * air.abs() * Vec3::new(1.05, 0.1, 0.38);
-        force += gust;
-        torque += (Vec3::Y * 0.61 - self.hull.com).cross(gust);
+        loads.apply(gust, Vec3::Y * 0.61 - self.hull.com);
         // The same articulated oar transform drives the blade velocity and display.
         let previous = [self.blade(0), self.blade(1)];
         self.phase = (self.phase + DT * TAU * 0.59) % TAU;
@@ -369,13 +366,12 @@ impl Boat {
                 -normal * (0.5 * RHO * 1.15 * 0.08 * wet * vn * vn.abs()).clamp(-200., 200.);
             self.wake[i + 1].0 = p;
             self.wake[i + 1].1 -= self.rot * thrust * DT;
-            force += thrust;
-            torque += arm.cross(thrust);
+            loads.apply(thrust, arm);
         }
-        self.vel += self.rot * force * (DT / self.hull.mass);
+        self.vel += self.rot * loads.force * (DT / self.hull.mass);
         self.center += (self.vel * DT).as_dvec3();
         let inertia = self.hull.inertia;
-        self.omega += (torque - self.omega.cross(inertia * self.omega)) * DT / inertia;
+        self.omega += (loads.moment - self.omega.cross(inertia * self.omega)) * DT / inertia;
         self.rot = (self.rot * Quat::from_scaled_axis(self.omega * DT)).normalize();
         self.elapsed += DT;
         self.peak_roll = self.peak_roll.max(up.x.atan2(up.y).abs().to_degrees());

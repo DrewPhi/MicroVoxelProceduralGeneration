@@ -49,23 +49,7 @@ struct Hit {
 
 // Clip against the target's own grid-aligned bounds before asking the
 // native DDA. This rejects probes on distant limbs of interleaved bodies.
-fn meets_box(start: DVec3, end: DVec3, min: DVec3, max: DVec3) -> bool {
-    if start.max(end).cmplt(min).any() || start.min(end).cmpgt(max).any() {
-        return false;
-    }
-    let delta = end - start;
-    let mut near: f64 = 0.;
-    let mut far: f64 = 1.;
-    for axis in 0..3 {
-        if delta[axis] == 0. {
-            continue;
-        }
-        let (a, b) = ((min[axis] - start[axis]) / delta[axis], (max[axis] - start[axis]) / delta[axis]);
-        near = near.max(a.min(b));
-        far = far.min(a.max(b));
-    }
-    near <= far
-}
+use crate::physics::meets_box;
 
 fn sweep(mover: &FallingBody, from: State, shape: &FallingBody, previous: State) -> Option<Hit> {
     let origin = shape.center_local.as_dvec3() + DVec3::splat(voxel_size() / 2.);

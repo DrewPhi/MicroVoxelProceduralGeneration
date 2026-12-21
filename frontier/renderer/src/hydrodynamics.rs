@@ -13,15 +13,31 @@ pub(super) struct Face {
 
 use crate::physics::Load;
 
-pub(super) fn pressure(
+#[derive(Default)]
+struct Pressure {
+    load: Load,
+    first: Vec3,
+    weight: f32,
+}
+
+impl Pressure {
+    fn apply(&mut self, force: Vec3, arm: Vec3, magnitude: f32) {
+        self.load.apply(force, arm);
+        self.first += arm * magnitude;
+        self.weight += magnitude;
+    }
+}
+
+
+fn pressure(
     faces: &[Face],
     center: DVec3,
     rotation: Quat,
     velocity: Vec3,
     spin: Vec3,
     mut depth: impl FnMut(DVec3) -> f32,
-) -> Load {
-    let mut load = Load::default();
+) -> Pressure {
+    let mut result = Pressure::default();
     let speed_sq = velocity.length_squared();
     for f in faces {
         let n = rotation * f.normal;
@@ -40,10 +56,10 @@ pub(super) fn pressure(
         // These are approximate game-scale pressure coefficients.
         let along = (speed_sq - velocity.dot(n).powi(2)).max(0.).sqrt();
         let dynamic = 0.4 * approach + 1.15 * along * (-n.y).max(0.) * f.aspect;
-        let force = -n * (crate::physics::WATER * f.area * wet * approach * dynamic);
-        load.apply(arm, force);
+        let magnitude = crate::physics::WATER * f.area * wet * approach * dynamic;
+        result.apply(-n * magnitude, arm, magnitude);
     }
-    load
+    result
 }
 
 use super::{Cell, FallingBody, World, STEP};
@@ -55,6 +71,32 @@ use glam::IVec3;
 pub(super) struct Impact {
     faces: Option<Vec<Face>>,
     pub(super) reaction: Vec3,
+    center: DVec3,
+    weight: f32,
+}
+
+impl Impact {
+    pub(super) fn clear(&mut self) {
+        self.reaction = Vec3::ZERO;
+        self.weight = 0.;
+        self.center = DVec3::ZERO;
+    }
+
+    pub(super) fn contact(&self) -> Option<DVec3> {
+        (self.weight > 0.).then_some(self.center)
+    }
+
+    // Combine pressure centroids across substeps by impulse magnitude.
+    // Interpolate in f64 to preserve detail at distant world coordinates.
+    fn record(&mut self, center: DVec3, pressure: Pressure, dt: f32) {
+        self.reaction -= pressure.load.force * dt;
+        let weight = pressure.weight * dt;
+        if weight > 0. && crate::physics::enabled() {
+            let p = center + (pressure.first / pressure.weight).as_dvec3();
+            self.weight += weight;
+            self.center = self.center.lerp(p, f64::from(weight) / f64::from(self.weight));
+        }
+    }
 }
 
 // Resolve the instantaneous waterline at the moving face, including
@@ -198,7 +240,7 @@ impl FallingBody {
         if self.immersion.hydro.faces.is_none() {
             self.immersion.hydro.faces = Some(self.exposed_faces());
         }
-        let load = pressure(
+        let response = pressure(
             self.immersion.hydro.faces.as_ref().unwrap(),
             self.center,
             self.rotation,
@@ -206,7 +248,8 @@ impl FallingBody {
             self.angular,
             |p| cache.depth(world, surface, p),
         );
-        if load.force == Vec3::ZERO {
+        let load = response.load;
+        if load.force == Vec3::ZERO && load.moment == Vec3::ZERO {
             return;
         }
         let dt = dt
@@ -215,15 +258,15 @@ impl FallingBody {
         let dv = load.force * (dt / self.mass);
         let dw = self
             .inertia
-            .inverse_world(self.rotation, load.torque * (dt / self.mass));
+            .inverse_world(self.rotation, load.moment * (dt / self.mass));
         // Bound the impulse in the kinetic-energy metric. Light fragments
         // cannot gain energy or reverse normal velocity on a long step.
-        let work = -(dv.dot(self.velocity) + load.torque.dot(self.angular) * (dt / self.mass));
-        let quadratic = dv.length_squared() + load.torque.dot(dw) * (dt / self.mass);
+        let work = -(dv.dot(self.velocity) + load.moment.dot(self.angular) * (dt / self.mass));
+        let quadratic = dv.length_squared() + load.moment.dot(dw) * (dt / self.mass);
         let scale = (work / quadratic.max(1e-20)).clamp(0., 1.);
         self.velocity += dv * scale;
         self.angular += dw * scale;
-        self.immersion.hydro.reaction -= load.force * (dt * scale);
+        self.immersion.hydro.record(self.center, response, dt * scale);
     }
 }
 
@@ -241,12 +284,12 @@ mod tests {
             area: 0.02,
             aspect: 1.,
         };
-        let sample = |v, d| pressure(&[face], DVec3::ZERO, Quat::IDENTITY, v, Vec3::ZERO, |_| d);
+        let sample = |v, d| pressure(&[face], DVec3::ZERO, Quat::IDENTITY, v, Vec3::ZERO, |_| d).load;
         assert_eq!(sample(Vec3::Y, 0.01).force, Vec3::ZERO);
         assert_eq!(sample(-Vec3::Y, -0.02).force, Vec3::ZERO);
         assert_eq!(sample(-Vec3::Y, 0.5).force, Vec3::ZERO);
         let wet = sample(-Vec3::Y, 0.02);
-        assert!(wet.force.y > 0. && wet.torque.z > 0.);
+        assert!(wet.force.y > 0. && wet.moment.z > 0.);
         assert!(sample(Vec3::new(8., -1., 0.), 0.02).force.y > wet.force.y);
     }
 

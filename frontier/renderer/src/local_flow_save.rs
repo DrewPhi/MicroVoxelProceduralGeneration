@@ -15,11 +15,7 @@ impl Interactions {
                 .ok_or("Missing active water worker")?
                 .1
                 .recv()?;
-            self.local = Some(value.state);
-            self.awake = value.awake;
-            self.flow_transfers += value.transfers;
-            world.set_fluid_occupancy(value.changed);
-            self.busy = false;
+            self.publish_flow(world, value);
         }
         Ok(())
     }
@@ -120,6 +116,29 @@ impl Interactions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_tile_result_cannot_publish_at_checkpoint() {
+        let c = Cell { x: -42, y: 900, z: 100 };
+        let mut world = World::new(7);
+        let mut water = Interactions::default();
+        water.observed = Some(world.clone());
+        water.busy = true;
+        let (request,_) = mpsc::sync_channel(1);
+        let (send,done) = mpsc::sync_channel(1);
+        water.worker = Some((request,done));
+        send.send(FlowResult {
+            state: Default::default(), changed: vec![(c,true)], awake: false, transfers: 12,
+            retry: Some(Retry { state: Default::default(), pending: vec![c] }),
+        }).unwrap();
+        world.set(Cell { y: 899, ..c },Material::Stone);
+        water.finish_local(&mut world).unwrap();
+        assert_eq!(water.flow_transfers,0);
+        assert!(!world.contains_water(c));
+        assert_eq!(water.deferred,vec![c]);
+        assert!(water.awake && !water.busy);
+        assert_eq!(water.clock,FLOW_TICK);
+    }
 
     #[test]
     fn local_water_worker_preserves_fractional_mass_and_pending_cuts() {

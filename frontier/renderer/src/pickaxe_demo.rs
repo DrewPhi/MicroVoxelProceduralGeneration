@@ -548,7 +548,7 @@ impl WindowState {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32();
         self.last = now;
-        for _ in 0..self.timeline.steps(dt, crate::physics::TOOL, &mut self.accumulator, 0.1) {
+        for _ in 0..crate::physics::steps(&mut self.timeline, dt, crate::physics::TOOL, &mut self.accumulator, 0.1) {
             lab.tick();
         }
 

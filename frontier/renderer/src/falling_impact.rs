@@ -45,7 +45,7 @@ impl CollisionWork {
         // The contact solver also reports small support corrections. Their
         // velocities do not describe an impact across a native cell.
         closing_speed >= (2. * destruction::GRAVITY * voxel_size() as f32).sqrt()
-            && 0.5 * closing_speed * impulse >= 1.
+            && crate::physics::stopping_work(closing_speed, impulse) >= 1.
     }
 
     pub(super) fn new(
@@ -60,7 +60,7 @@ impl CollisionWork {
             surface,
             impulse,
             duration: (voxel_size() as f32 * 0.18 / closing_speed).clamp(0.0012, 0.018),
-            joules: 0.5 * closing_speed * impulse.length(),
+            joules: crate::physics::stopping_work(closing_speed, impulse.length()),
             span,
         }
     }

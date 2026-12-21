@@ -1144,6 +1144,7 @@ mod tests {
                         q + DVec3::Y,
                         std::iter::once(WaterSweep {
                             reaction: glam::Vec3::ZERO,
+                            contact: None,
                             before: pose(p),
                             after: pose(q),
                             seconds: dt,

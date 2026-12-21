@@ -705,7 +705,7 @@ impl Mining {
                 direction * speed - body.map_or(Vec3::ZERO, |b| b.world_velocity(aim.point));
             let closing = (-relative.dot(normal)).max(0.);
             let impulse = -normal * (mass * closing);
-            let mut work = 0.5 * mass * closing * closing;
+            let mut work = crate::physics::stopping_work(closing, mass * closing);
             let point = (aim.point - center(aim.hit.cell)).as_vec3();
             self.impacts += 1;
             if let Some(id) = aim.body {
@@ -1114,6 +1114,7 @@ impl Mining {
             (before.center != after.center || before.orientation != after.orientation).then_some(
                 crate::play_water::WaterSweep {
                     reaction: glam::Vec3::ZERO,
+                    contact: None,
                     before, after, seconds: dt, step: 0, mass: chip.body.shape.mass,
                     radius: chip.body.shape.size.length(), probes: &chip.body.shape.probes,
                 }

@@ -611,6 +611,7 @@ impl Scene {
             let body = &self.bodies[index];
             crate::play_water::WaterSweep {
                 reaction: glam::Vec3::ZERO,
+                contact: None,
                 before, after, seconds, step, mass: body.shape.mass,
                 radius: body.shape.size.length(), probes: &body.shape.probes,
             }

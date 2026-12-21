@@ -130,18 +130,7 @@ pub(super) struct Deflection {
     pub gear: f32,
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct Forces {
-    pub force: Vec3,
-    pub moment: Vec3,
-}
-
-impl Forces {
-    pub fn apply(&mut self, force: Vec3, arm: Vec3) {
-        self.force += force;
-        self.moment += arm.cross(force);
-    }
-}
+pub(super) use crate::physics::Load as Forces;
 
 #[derive(Clone, Copy)]
 enum Surface {

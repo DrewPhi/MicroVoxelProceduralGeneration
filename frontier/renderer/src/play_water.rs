@@ -348,6 +348,7 @@ fn wave_index(x: i64, z: i64) -> Option<usize> {
     (limit.contains(&x) && limit.contains(&z)).then(|| z as usize * WAVE_SIDE + x as usize)
 }
 
+#[derive(Clone)]
 struct LocalFlow {
     fluid: FluidWorld,
     activation: BTreeSet<FluidRegion>,
@@ -375,7 +376,16 @@ struct FlowRequest {
     previous: World,
     eye: DVec3,
 }
+// Only the worker copies transient fluid state. Keep a pre-step image until
+// the owning world accepts the transaction. Replaying a stale step from
+// post-step mass would move water twice.
+struct Retry {
+    state: Box<LocalFlow>,
+    pending: Vec<Cell>,
+}
+
 struct FlowResult {
+    retry: Option<Retry>,
     state: Box<LocalFlow>,
     changed: Vec<(Cell, bool)>,
     awake: bool,
@@ -455,6 +465,28 @@ impl Interactions {
         self.impact.impacts(&mut self.waves, motion, world, eye, sweeps);
     }
 
+    fn publish_flow(&mut self, world: &mut World, result: FlowResult) {
+        self.busy = false;
+        if let Some(retry) = result.retry {
+            let Some(source) = self.observed.as_ref() else { return };
+            if !world.shares_terrain_source_lineage(source) {
+                *self = Self { observed: Some(world.clone()), ..Default::default() };
+                return;
+            }
+            if !world.shares_terrain_edits(source) {
+                self.local = Some(retry.state);
+                self.deferred.extend(retry.pending);
+                self.awake = true;
+                self.clock = FLOW_TICK;
+                return;
+            }
+        }
+        self.local = Some(result.state);
+        world.set_fluid_occupancy(result.changed);
+        self.awake = result.awake;
+        self.flow_transfers += result.transfers;
+    }
+
     pub fn flow(&mut self, world: &mut World, eye: DVec3, dt: f32) {
         let previous = self.observed.get_or_insert_with(|| world.clone());
         if !world.shares_terrain_source_lineage(previous) {
@@ -463,12 +495,9 @@ impl Interactions {
             return;
         }
         if let Some(value) = self.worker.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
-            self.local = Some(value.state);
-            world.set_fluid_occupancy(value.changed);
-            self.busy = false;
-            self.awake = value.awake;
-            self.flow_transfers += value.transfers;
+            self.publish_flow(world, value);
         }
+        let previous = self.observed.as_ref().unwrap();
         // Crash excavations can be thousands of cells. Both the exact edit
         // diff and neighboring wet/solid queries belong on the fluid worker.
         if !self.awake && self.deferred.is_empty() && world.shares_terrain_edits(previous) {
@@ -487,7 +516,7 @@ impl Interactions {
         };
         match tx.try_send(job) {
             Ok(()) => {
-                *previous = world.clone();
+                self.observed = Some(world.clone());
                 self.busy = true;
             }
             Err(mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job)) => {
@@ -517,6 +546,12 @@ fn flow_worker() -> (SyncSender<FlowRequest>, Receiver<FlowResult>) {
     let (result, complete) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         while let Ok(FlowRequest { world, previous, eye, mut state, mut deferred }) = rx.recv() {
+            deferred.extend(world.changed_terrain_overrides(&previous));
+            deferred.sort_unstable();
+            deferred.dedup();
+            let retry = crate::physics::enabled().then(|| Retry {
+                state: state.clone(), pending: deferred.clone(),
+            });
             let LocalFlow { fluid, activation } = &mut *state;
             let loaded: Vec<_> = fluid.loaded_regions().collect();
             for region in loaded {
@@ -524,9 +559,6 @@ fn flow_worker() -> (SyncSender<FlowRequest>, Receiver<FlowResult>) {
                     fluid.unload_region(region);
                 }
             }
-            deferred.extend(world.changed_terrain_overrides(&previous));
-            deferred.sort_unstable();
-            deferred.dedup();
             for c in deferred {
                 if DVec3::from_array(c.center_m()).distance_squared(eye) >= 144. { continue; }
                 let neighbors = NEIGHBORS.map(|d| offset(c, d));
@@ -582,7 +614,9 @@ fn flow_worker() -> (SyncSender<FlowRequest>, Receiver<FlowResult>) {
                     ((col.material(c.y) == Material::Water) != wet).then_some((c, wet))
                 })
                 .collect();
+            debug_assert!(fluid.diagnostics().conserved());
             let answer = FlowResult {
+                retry,
                 changed,
                 awake: fluid.diagnostics().awake_cells > 0 || !activation.is_empty(),
                 transfers: step.transfers,
@@ -712,6 +746,7 @@ mod tests {
             entry,
             std::iter::once(WaterSweep {
                 reaction: glam::Vec3::ZERO,
+                contact: None,
                 before: crate::destruction::Pose {center: entry + DVec3::Y * 0.2, orientation: glam::Quat::IDENTITY},
                 after: crate::destruction::Pose {center: entry, orientation: glam::Quat::IDENTITY},
                 mass: 0.8, radius: 0., seconds: 1. / 60., step: 0, probes: &[glam::Vec3::ZERO],

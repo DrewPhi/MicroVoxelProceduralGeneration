@@ -699,7 +699,7 @@ impl FallingBody {
         impacts: &mut Vec<impact::CollisionWork>,
         surface: Option<&crate::voxel_waves::Surface>,
     ) {
-        self.immersion.hydro.reaction = Vec3::ZERO;
+        self.immersion.hydro.clear();
         let wave = self.resting && self.touched_by_wave(surface);
         if self.revision != Some(world.revision()) || self.contacts_revision != epoch || wave {
             if self.revision.is_none() {
@@ -737,7 +737,7 @@ impl FallingBody {
         if self.resting {
             return;
         }
-        let steps = self.timeline.steps(dt, crate::physics::BODY, &mut self.clock, f32::INFINITY);
+        let steps = crate::physics::steps(&mut self.timeline, dt, crate::physics::BODY, &mut self.clock, f32::INFINITY);
         for _ in 0..steps {
             if self.resting { break; }
             self.apply_water_forces(world, surface);
