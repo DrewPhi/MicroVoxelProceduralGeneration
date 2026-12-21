@@ -132,12 +132,15 @@ def run(args):
     out.mkdir(parents=True, exist_ok=False)
     exe = args.binary.resolve()
     env = {k: v for k, v in os.environ.items() if not k.startswith("FRONTIER_")}
+    if getattr(args, "physics64", False):
+        env["FRONTIER_PHYSICS_64"] = "1"
     capture = args.mode == "capture"
     if capture:
         env["FRONTIER_CAPTURE_HITS"] = "1"
     else:
         env["FRONTIER_FIXED_REPLAY"] = "1"
     summary = {"executable": str(exe), "sha256": digest(exe), "runs": {}}
+    summary["physics64"] = env.get("FRONTIER_PHYSICS_64", "0")
     for key, command in (("checkout", ["rev-parse", "HEAD"]), ("status", ["status", "--short"])):
         summary[key] = subprocess.check_output(["git", *command], cwd=ROOT, text=True).strip()
     summary["driver_cache"] = ("new Mesa cache then reused per pair" if args.paired
@@ -207,6 +210,7 @@ if __name__ == "__main__":
     p.add_argument("--lock", type=Path, help="compare stills against a committed GPU fingerprint file")
     p.add_argument("--paired", action="store_true", help="cold and warm Mesa shader caches per repeat")
     p.add_argument("--pan", action="store_true")
+    p.add_argument("--physics64", action="store_true", help="Enable experimental physics on this executable")
     p.add_argument("--frames", type=int, default=160)
     p.add_argument("--warmup", type=int, default=36)
     args = p.parse_args()

@@ -38,11 +38,11 @@ def evaluate(pairs):
     return result
 
 
-def trial(args, binary, expected, directory, scene, height):
+def trial(args, binary, expected, directory, scene, height, candidate):
     if shutil.disk_usage(directory.parent).free < 2 * 1024**3:
         raise RuntimeError("Less than 2 GiB free, stopping before next run")
     run(argparse.Namespace(mode="bench", output=directory, binary=binary,
-        scenes=[scene], heights=[height], repeats=1, paired=False, reference=None,
+        physics64=args.physics64 and candidate, scenes=[scene], heights=[height], repeats=1, paired=False, reference=None,
         lock=None, pan=False, frames=args.frames, warmup=args.warmup))
     data = json.loads((directory / "results.json").read_text())
     if data["sha256"] != expected or digest(binary) != expected:
@@ -70,6 +70,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--frames", type=int, default=160)
     parser.add_argument("--warmup", type=int, default=36)
+    parser.add_argument("--physics64", action="store_true", help="Enable the planned candidate treatment")
     parser.add_argument("--require-sustained", action="store_true")
     args = parser.parse_args()
     if not 0 <= args.warmup < args.frames - 1 <= 3599 or args.repeats < 1:
@@ -77,7 +78,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     binaries = (args.baseline, args.candidate)
     hashes = list(map(digest, binaries))
-    report = dict(sha256=hashes, routes={})
+    report = dict(sha256=hashes, candidate_physics64=args.physics64, routes={})
     failed = False
     for scene in args.scenes:
         for height in args.heights:
@@ -87,7 +88,7 @@ def main():
                 pair = [None, None]
                 for j in ([1, 0] if i % 2 else [0, 1]):
                     pair[j] = trial(args, binaries[j], hashes[j], args.output / f"{name}-{i}-{j}",
-                                    scene, height)
+                                    scene, height, j == 1)
                 pairs.append(pair)
                 result = evaluate(pairs)
                 report["routes"][name] = dict(pairs=pairs, results=result)
