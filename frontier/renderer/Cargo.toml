@@ -3,6 +3,9 @@ name = "frontier-renderer"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+skip-camera-replay = []
+
 [dependencies]
 frontier-physics = { path = "../physics" }
 frontier-world = { path = "../world" }

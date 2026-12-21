@@ -2184,6 +2184,8 @@ struct Viewer {
     mining: Option<mining::Mining>,
     rowing: Option<(rowboat::Boat, mining::Mining)>,
     skipping: Option<falling_body::skip_trial::Trial>,
+    #[cfg(feature = "skip-camera-replay")]
+    skip_eyes: Vec<DVec3>,
     queued_player_action: Option<(frontier_world::edit::EditTransaction, Instant, Camera)>,
     visual_settings: settings::VisualSettings,
     torch_check_revision: Option<u64>,
@@ -2336,6 +2338,12 @@ impl Viewer {
         }
     }
     fn display_camera(&self) -> Camera {
+        // Only the displayed eye moves. The stone, simulation interest and
+        // water queries retain their live follow camera in this diagnostic.
+        #[cfg(feature = "skip-camera-replay")]
+        if let Some(&position) = self.skip_eyes.get(self.total_frames as usize) {
+            return Camera { position, ..self.camera };
+        }
         self.aircraft
             .as_ref()
             .map_or(self.camera, |plane| plane.display_camera(self.camera))
@@ -3908,6 +3916,9 @@ impl Viewer {
             terrain_ms,
             vegetation_ms,
             yaw: self.camera.yaw,
+            #[cfg(feature = "skip-camera-replay")]
+            eye: if self.skip_eyes.is_empty() { self.camera.position } else { display.position }.to_array(),
+            #[cfg(not(feature = "skip-camera-replay"))]
             eye: self.camera.position.to_array(),
             physical_eye: if self.visual_settings.walking {
                 self.walking.physical_eye()
@@ -5457,6 +5468,8 @@ pub fn run() -> Result<()> {
         mining,
         rowing: None,
         skipping: None,
+        #[cfg(feature = "skip-camera-replay")]
+        skip_eyes: Vec::new(),
         queued_player_action: None,
         visual_settings,
         torch_check_revision: None,
@@ -5671,6 +5684,24 @@ pub fn run() -> Result<()> {
             return Err("Use tools/skip_63.sh to launch the open ocean stone trial".into());
         }
         viewer.skipping = Some(falling_body::skip_trial::Trial::new(&mode));
+        #[cfg(feature = "skip-camera-replay")]
+        if let Some(path) = std::env::var_os("FRONTIER_SKIP_EYES") {
+            if !viewer.fixed_replay || viewer.warmup != 0 {
+                return Err("Eye replay requires a locked throw with no warmup".into());
+            }
+            for row in std::fs::read_to_string(path)?.lines() {
+                let mut cols = row.split_whitespace();
+                let mut next = || -> Result<f64> { Ok(cols.next().ok_or("missing eye value")?.parse()?) };
+                let eye = DVec3::new(next()?, next()?, next()?);
+                if !eye.is_finite() || cols.next().is_some() {
+                    return Err("expected three finite eye coordinates".into());
+                }
+                viewer.skip_eyes.push(eye);
+            }
+            if viewer.skip_eyes.len() != 270 {
+                return Err("Expected 270 eyes for the fixed stone throw".into());
+            }
+        }
     }
     EventLoop::new()?.run_app(&mut viewer)?;
     if let Some(trial) = &viewer.skipping { trial.report(); }
