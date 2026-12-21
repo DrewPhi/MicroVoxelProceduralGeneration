@@ -52,13 +52,13 @@ fn local_build(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation
             if a.y<0 {height+=lattice_relief_scale((i32(sample)<<24u)>>24u,lattice_small(lattice_relief_weights(tags),q));}
             let below=u32((tags[corner]>>26u)&15);
             if wet {
-                let head=lattice_interpolate(lattice_heads(tags,heights),q);
+                let heads=lattice_heads(tags,heights);
+                let head=lattice_interpolate(heads,q);
                 if head>carrier {height=min(height,head-1);}
-                let rest=head-height;
-                if rest>0 && !(head==0 && surf_owns(position,height)) {
+                let depth=water_top(position,height,head,q,heads,tags)-height;
+                if depth>0 {
                     // The dry material field doubles as the water tag. Use
                     // the low 19 bits for signed head and positive depth.
-                    let depth=max(1,rest+moved_water(position,head,rest));
                     height+=depth;
                     let pigments=(7u<<19u)|(mat<<23u)|(below<<27u);
                     if depth<=255 && height>=-1024 && height<1024 {

@@ -5525,7 +5525,7 @@ pub fn run() -> Result<()> {
         water.voxels.start_session(&viewer.world, path)?;
     }
     if let Ok(value) = std::env::var("FRONTIER_SURF") {
-        if value != "0" {
+        if value != "0" && value != "1" {
             if play_path.is_some() || water_path.is_some() || viewer.mining.is_some()
                 || !play_water::physical_surface(&viewer.world)
                 || std::env::var("FRONTIER_OCEAN").as_deref() == Ok("0") {

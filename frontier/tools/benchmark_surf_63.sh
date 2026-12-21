@@ -23,6 +23,11 @@ for scene in sand low moving open flight; do
             moving) camera=(tools/surf_63.sh sand); route=(--route fly --route-speed 2) ;;
             open|flight) camera=(tools/ocean_63.sh "$scene") ;;
         esac
+        # The baseline release accepts a fixed beach centre. Global mode
+        # is now the default, including in ordinary ocean views.
+        if [[ $mode == before && $scene != open && $scene != flight ]]; then
+            export FRONTIER_SURF=-1051,-978.375
+        fi
         stem="$out/$scene-$mode"
         "${camera[@]}" --benchmark-input-lock --uncapped --warmup 30 \
             "${route[@]}" --route-clock frame --route-step 0.03333333333333333 \

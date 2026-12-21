@@ -26,14 +26,38 @@ impl Default for Field {
     }
 }
 
+/// Global run-up is the normal ocean mode. Explicit coordinates still
+/// select the isolated finite-volume experiment for A/B comparisons.
+pub(crate) fn coastal() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("FRONTIER_SURF").map_or(true, |v| v == "1"))
+}
+
 impl Field {
     pub fn limit(&self) -> i32 {
         self.grid[2]
     }
     pub fn delta(&self, x: i64, z: i64, depth: i64) -> i32 {
-        if self.limit() == 0 || depth <= 1 {
+        if self.limit() == 0 || depth < 4 {
             return 0;
         }
+        let cap = ((depth - 1) / 3).min(self.limit() as i64) as i32;
+        self.displacement(x, z).clamp(-cap, cap)
+    }
+
+    // Transmit half the excursion beyond the shoal breaking limit.
+    // This lets a crest cross the zero-depth contour and a trough
+    // expose the bed. Match coast_head's integer rounding exactly.
+    pub fn coast_head(&self, x: i64, z: i64, bed: i32, support: i32, local: i32) -> i32 {
+        let raw = self.displacement(x, z);
+        let cap = ((-bed - 1) / 3).max(0);
+        let offshore = raw.clamp(-cap, cap);
+        let height = (raw - offshore) * support;
+        let level = offshore + (height + height.signum() * 256) / 512;
+        bed.max(level + if bed < 0 { local } else { 0 })
+    }
+
+    fn displacement(&self, x: i64, z: i64) -> i32 {
         let x = x as i32;
         let z = z as i32;
         let mut sum = 0;
@@ -54,10 +78,7 @@ impl Field {
             };
             sum += amp * (wave(0) + (wave(1) >> 2));
         }
-        let cells = (sum + 524288) >> 20;
-        // Limit run-up and drawdown in shoal water. Preserve a wet bed.
-        let cap = ((depth - 1) / 3).min(self.limit() as i64) as i32;
-        cells.clamp(-cap, cap)
+        (sum + 524288) >> 20
     }
 }
 
@@ -167,6 +188,95 @@ impl Ocean {
 mod tests {
     use super::*;
     use frontier_world::{Cell, FbmParams, FbmRecipe, FbmTerrain, Material, World};
+
+    #[test]
+    fn runup_reaches_both_sides_of_the_old_beach_and_drains() {
+        let terrain = FbmTerrain::new(
+            7,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail();
+        let world = World::from_fbm_terrain(terrain.clone());
+        let mut water = crate::voxel_waves::Surface::default();
+        water.observe(&world);
+        let mut sites = Vec::new();
+        // Includes formerly closed edges, a patch boundary and another bay.
+        for (x, z) in [
+            (-16976, -15654),
+            (-16928, -15654),
+            (-16896, -15654),
+            (-16816, -15654),
+            (-16704, -15654),
+            (-16656, -15654),
+            (-26592, -14025),
+        ] {
+            let (z, bed) = (z - 100..=z + 100)
+                .find_map(|z| {
+                    let bed = world.column(x, z).ground_height_cells();
+                    (bed >= 0
+                        && bed <= 1
+                        && frontier_world::native_lattice::ocean_support(&terrain, [x, z]) > 0)
+                        .then_some((z, bed))
+                })
+                .expect("coastal test column");
+            sites.push((Cell { x, y: bed, z }, false, false));
+        }
+        for _ in 0..240 {
+            water
+                .ocean
+                .advance(DVec3::ZERO, 7, 0.05, |_| Vec2::new(4., 22.));
+            for (cell, wet, drained) in &mut sites {
+                let stage = water.stage(DVec3::from_array(cell.center_m()), None);
+                assert_eq!(water.is_water(&world, *cell), stage.is_some());
+                if let Some(h) = stage {
+                    let top = (h * 16.) as i64;
+                    assert!(top > cell.y);
+                    assert!(water.is_water(
+                        &world,
+                        Cell {
+                            y: top - 1,
+                            ..*cell
+                        }
+                    ));
+                    assert!(!water.is_water(&world, Cell { y: top, ..*cell }));
+                    assert!(!water.is_water(
+                        &world,
+                        Cell {
+                            y: cell.y - 1,
+                            ..*cell
+                        }
+                    ));
+                    *wet = true;
+                } else if *wet {
+                    *drained = true;
+                }
+            }
+        }
+        assert!(sites.iter().all(|s| s.2), "{sites:?}");
+    }
+
+    #[test]
+    fn swash_preserves_deep_waves_and_camera_independence() {
+        let mut ocean = Ocean::default();
+        let wind = |_: DVec3| Vec2::new(4., 22.);
+        ocean.advance(DVec3::ZERO, 7, 3., wind);
+        let first = ocean.field;
+        ocean.advance(DVec3::new(-6500., 30., -978.), 7, 0., wind);
+        for x in -17000..-16600 {
+            let z = -15654;
+            for bed in -16..=8 {
+                let h = first.coast_head(x, z, bed, 256, 0);
+                assert!(h >= bed);
+                assert_eq!(ocean.field.coast_head(x, z, bed, 256, 0), h);
+            }
+            assert_eq!(first.coast_head(x, z, -512, 256, 0), first.delta(x, z, 512));
+            assert_eq!(first.coast_head(x, z, 0, 0, 0), 0);
+        }
+    }
 
     #[test]
     fn ocean_phase_survives_recentring_and_negative_coordinates() {

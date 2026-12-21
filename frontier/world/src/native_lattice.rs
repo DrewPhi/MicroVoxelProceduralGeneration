@@ -176,6 +176,22 @@ pub(crate) fn cached_control(terrain: &FbmTerrain, point: [i64;2]) -> TerrainCol
     control_stencil(terrain, terrain.lattice_identity(), point, [[0,0]])[0].column
 }
 
+/// Sea-level support in a native column, in 1/256 units. A patch with
+/// no sea controls cannot supply swash, even in a low inland depression.
+/// Adjacent patches interpolate the same values along their shared edge.
+pub fn ocean_support(terrain: &FbmTerrain, cell: [i64; 2]) -> i32 {
+    let n = PITCH_CELLS;
+    let local = cell.map(|p| p.rem_euclid(n));
+    let origin = [cell[0] - local[0], cell[1] - local[1]];
+    let corners = control_stencil(terrain, terrain.lattice_identity(), origin,
+        [[0, 0], [n, 0], [0, n], [n, n]]).map(|c| c.column);
+    let weights = corners.map(|c| if c.visible_top == 0 && c.ground_top < 0 { 256 } else { 0 });
+    if weights == [0; 4] || interpolate(water_heads(corners), local, n) != 0 {
+        return 0;
+    }
+    (interpolate(weights, local, n) * 4).min(256) as i32
+}
+
 // The surface renderer uses this same centered derivative at each wet
 // control. A dry bank contributes no fictitious hydraulic head.
 pub(crate) fn channel_gradient(terrain: &FbmTerrain, identity: u64, cell: [i64;2]) -> [f64;2] {

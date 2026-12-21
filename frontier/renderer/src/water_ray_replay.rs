@@ -208,7 +208,7 @@ fn river_and_excavated_water_interfaces_match_native_dda() {
     let mut bindings: Vec<_> = lattice
         .bindings()
         .into_iter()
-        .filter(|b| matches!(b.binding, 32 | 33 | 34 | 35 | 40 | 59 | 73))
+        .filter(|b| matches!(b.binding, 32 | 33 | 34 | 35 | 40 | 50 | 59 | 73))
         .collect();
     for (binding, buf) in [(9, &rolling.native_view), (71, &input), (72, &output)] {
         bindings.push(wgpu::BindGroupEntry {
@@ -407,6 +407,20 @@ fn compare_displaced(ocean: bool) {
             }).unwrap();
             expected.push((hit.material as u32,hit.distance));
         }
+        // Exercise shallows, exposed sand and a dry edge over the same
+        // phase range, far enough from the impulse to exclude its offsets.
+        if crate::ocean::coastal() {
+            for i in -6000i64..=6000 {
+                let (x, z) = (i * 16, cell.z + 512);
+                let bed = (i.rem_euclid(44) - 30) as i32;
+                let u = i.rem_euclid(128) as i32;
+                let support = (4 * (255 - 2 * u)).min(256);
+                rays.push([x as f32, z as f32, bed as f32, 3.]);
+                rays.push([u as f32, 0., 0., 0.]);
+                let top = water.ocean.field.coast_head(x, z, bed, support, 0);
+                expected.push((top as u32, 0.));
+            }
+        }
         for i in -6000..=6000 {
             let x = i * 16;
             let z = cell.z;
@@ -426,7 +440,12 @@ fn compare_displaced(ocean: bool) {
     if id.x>=arrayLength(&results) {return;}
     let p=inputs[2u*id.x];
     let ray=inputs[2u*id.x+1u];
-    if p.w==2. {
+    if p.w==3. {
+        let tags=vec4i(1<<30,0,1<<30,0);
+        let cell=vec2i(p.xy)-lattice_view.origin.xy;
+        let h=water_top(cell,i32(p.z),0,vec2i(ray.xy),vec4i(0),tags);
+        results[id.x]=vec2u(u32(h),0u);
+    } else if p.w==2. {
         results[id.x]=vec2u(u32(ocean_delta(vec2i(p.xy),1000)),0u);
     } else if p.w!=0. {
         let hit=trace_water_segment(p.xyz,ray.xyz,ray.w,true);
@@ -470,7 +489,7 @@ fn compare_displaced(ocean: bool) {
     let mut bindings: Vec<_> = lattice
         .bindings()
         .into_iter()
-        .filter(|b| matches!(b.binding, 32 | 33 | 34 | 35 | 40 | 59 | 73))
+        .filter(|b| matches!(b.binding, 32 | 33 | 34 | 35 | 40 | 50 | 59 | 73))
         .collect();
     for (binding, buffer) in [(9, &rolling.native_view), (71, &input), (72, &output)] {
         bindings.push(wgpu::BindGroupEntry {

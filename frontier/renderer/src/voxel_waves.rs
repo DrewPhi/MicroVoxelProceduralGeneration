@@ -116,8 +116,8 @@ impl Surface {
         }
         if base == Some(0.) || (base.is_none() && point.y >= 0. && point.y <=
             crate::walking::EYE_HEIGHT + 0.3 + f64::from(self.ocean.field.limit()+MAX_LIFT)*voxel_size()) {
-            if let Some(offset) = self.sea_offset(cell) {
-                return Some(f64::from(offset) * voxel_size());
+            if let Some((bed, top)) = self.sea_column(cell) {
+                return (top > bed).then_some(top as f64 * voxel_size());
             }
         }
         let base = base?;
@@ -134,13 +134,16 @@ impl Surface {
         )
     }
 
-    fn sea_offset(&self, cell: Cell) -> Option<i32> {
+    fn sea_column(&self, cell: Cell) -> Option<(i64,i64)> {
         let field = &self.ocean.field;
         if field.limit() == 0 { return None; }
         let world = self.source.as_ref()?;
         let column = world.column(cell.x,cell.z);
         let base = column.terrain_column()?;
-        if base.visible_top != 0 || base.ground_top >= 0 || column.material(-1) != Material::Water {
+        let bed = base.ground_top;
+        let coast = crate::ocean::coastal();
+        if base.visible_top != bed.max(0) || bed >= i64::from(field.limit())
+            || (bed >= 0 && !coast) || (bed < 0 && column.material(-1) != Material::Water) {
             return None;
         }
         if (world.terrain_edits().len() != 0 || world.fluid_edits().len() != 0)
@@ -151,7 +154,16 @@ impl Surface {
             let i = p.index([cell.x,cell.z])?;
             Some(i32::from(p.occupied[i]))
         }).unwrap_or(0);
-        Some((local + field.delta(cell.x,cell.z,-base.ground_top)).max((base.ground_top+1) as i32))
+        if coast && bed >= -3 * i64::from(field.limit()) {
+            let terrain = world.fbm_terrain()?;
+            let support = frontier_world::native_lattice::ocean_support(terrain,[cell.x,cell.z]);
+            if support > 0 {
+                let top = field.coast_head(cell.x,cell.z,bed as i32,support,local);
+                return Some((bed,i64::from(top)));
+            }
+            if bed >= 0 { return None; }
+        }
+        Some((bed, i64::from(local + field.delta(cell.x,cell.z,-bed)).max(bed+1)))
     }
 
     pub fn occupancy(&self, cell: Cell) -> Option<bool> {
@@ -159,9 +171,9 @@ impl Surface {
             return (cell.y >= bed).then_some(cell.y < top);
         }
         if cell.y.unsigned_abs() <= (self.ocean.field.limit()+MAX_LIFT) as u64 {
-            if let Some(top) = self.sea_offset(cell) {
-                let top=i64::from(top);
-                return (top.min(0)..top.max(0)).contains(&cell.y).then_some(cell.y < top);
+            if let Some((bed,top)) = self.sea_column(cell) {
+                let rest = bed.max(0);
+                return (top.min(rest)..top.max(rest)).contains(&cell.y).then_some(cell.y < top);
             }
         }
         let patch = self.patch.as_ref()?;

@@ -124,6 +124,28 @@ fn water_column(p:WaterPatch,local:vec2i,world:vec2i,y:f32,dy:f32,t:f32,end:f32,
             if dy>0. {return WaterSegment(t+(span.y-y)/dy,vec3f(0.,1.,0.),WATER_CLEAR);}
         }
     }
+    // The primary cache has already resolved the displaced bed and head
+    // for this frame. Only a tagged wet column proves a liquid span.
+    // A bed contact still needs the ordinary material and face calculation.
+    let cache_side=i32(lattice_view.config.w>>1u);
+    if wet && cache_side>0 && flow.x==flow.y {
+        let at=world-lattice_view.origin.xy;
+        let origin=(lattice_view.eye_cell.xy & vec2i(-128))-cache_side/2;
+        if all(at>=origin) && all(at<origin+cache_side) {
+            let slot=at & vec2i(cache_side-1);
+            let word=local_columns[slot.x+slot.y*cache_side];
+            if ((word>>19u)&15u)==7u {
+                let bits=select(11u,7u,(word&0x80000000u)!=0u);
+                let shift=32u-bits;
+                let top=(i32(word)<<shift)>>shift;
+                let bed=top-i32((word&0x7ffffu)>>bits);
+                let stop=fma(end-t,dy,y);
+                if min(y,stop)>=f32(bed)*.0625 && max(y,stop)<f32(top)*.0625 {
+                    return WaterSegment(end,face,WATER_LIMIT);
+                }
+            }
+        }
+    }
     if p.edit.z>0 {
         let edit=lattice_edit_column(p.edit,local.x+local.y*LATTICE_WIDTH);
         // A fully cleared edited column still has a table entry.
@@ -143,15 +165,16 @@ fn water_column(p:WaterPatch,local:vec2i,world:vec2i,y:f32,dy:f32,t:f32,end:f32,
     if p.wet {
         head=lattice_interpolate(p.heads,local);
         if head>base {bed=min(bed,head-1);}
-        head=select(max(head,bed),bed,lattice_fall_open(p.fall,world-lattice_view.origin.xy,head));
-        if head==0 && bed<0 && surf_owns(world-lattice_view.origin.xy,bed) {head=bed;}
-        if head>bed {
-            // A downward ray already under the lowest possible trough
-            // cannot encounter the upper interface in this column.
+        let cell=world-lattice_view.origin.xy;
+        if lattice_fall_open(p.fall,cell,head) || (head==0 && surf_owns(cell,bed)) {
+            head=bed;
+        } else {
+            // Below the lowest possible trough the upper interface cannot
+            // affect a descending ray. Keep checking the actual bed.
             let lower=f32(head)*.0625-ocean_extent()-lattice_view.wave_grade.w;
             if !wet || dy>0. || y>=lower-.002 {
-                head=max(bed+1,head+moved_water(world-lattice_view.origin.xy,head,head-bed));
-            }
+                head=water_top(cell,bed,head,local,p.heads,p.tags);
+            } else {head=max(bed,head);}
         }
     }
     if flow.y>flow.x {head=max(head,flow.y);}

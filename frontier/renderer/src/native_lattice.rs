@@ -2219,7 +2219,12 @@ impl NativeLattice {
                 camera.far,
             ],
             origin: [x as i32, z as i32, self.seed as i32, self.wind_strike],
-            config: [SIDE as u32, ROOT, u32::from(vegetation), u32::from(self.audit_hits)],
+            // Low bit requests the audit. Remaining bits give optical rays
+            // the side of the exact cache built for this frame, or zero.
+            config: [SIDE as u32, ROOT, u32::from(vegetation), u32::from(self.audit_hits) |
+                if key.is_some() && self.wet_cache && width.saturating_mul(height) <= self.compute_pixels {
+                    self.local_side << 1
+                } else { 0 }],
             eye_cell: [
                 cell[0] as i32,
                 cell[1] as i32,
@@ -2247,7 +2252,9 @@ impl NativeLattice {
             ]),
             visibility_rect: rect,
             visibility_water_min: (wave_min - VOXEL_SIZE).as_vec3().extend(f32::from(water_only)).to_array(),
-            visibility_water_max: (wave_max + VOXEL_SIZE).as_vec3().extend(f32::from(self.surf.get())).to_array(),
+            visibility_water_max: (wave_max + VOXEL_SIZE).as_vec3().extend(
+                if self.surf.get() { 1. } else if crate::ocean::coastal() && ocean.limit() > 0 { 2. } else { 0. }
+            ).to_array(),
             flowing_water: self.flow_frame.get().map_or([FlowView::zeroed(); crate::water_voxels::MAX_SOURCES], |(_, maps)| {
                 maps.map(|map| FlowView {
                     bounds: [(map.origin[0]-x) as i32, (map.origin[1]-z) as i32, map.vertical[0], map.vertical[1]],
@@ -2262,8 +2269,8 @@ impl NativeLattice {
         queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&data));
     }
 
-    pub fn layout() -> [wgpu::BindGroupLayoutEntry; 9] {
-        [32, 33, 34, 35, 36, 38, 40, 59, 73].map(|binding| wgpu::BindGroupLayoutEntry {
+    pub fn layout() -> [wgpu::BindGroupLayoutEntry; 10] {
+        [32, 33, 34, 35, 36, 38, 40, 59, 73, 50].map(|binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: if binding == 40 {
@@ -2283,7 +2290,7 @@ impl NativeLattice {
         })
     }
 
-    pub fn bindings(&self) -> [wgpu::BindGroupEntry<'_>; 9] {
+    pub fn bindings(&self) -> [wgpu::BindGroupEntry<'_>; 10] {
         let [controls, roofs, edits] = self.buffers.as_ref().unwrap();
         let buffers = [
             &self.view,
@@ -2294,13 +2301,15 @@ impl NativeLattice {
             &self.results,
         ];
         std::array::from_fn(|i| wgpu::BindGroupEntry {
-            binding: [32, 33, 34, 35, 36, 38, 40, 59, 73][i],
+            binding: [32, 33, 34, 35, 36, 38, 40, 59, 73, 50][i],
             resource: if i == 6 {
                 wgpu::BindingResource::TextureView(&self.detail)
             } else if i == 7 {
                 self.wave_buffer.as_entire_binding()
             } else if i == 8 {
                 self.flow_buffer.as_entire_binding()
+            } else if i == 9 {
+                self.local_columns.as_ref().unwrap_or(&self.flow_buffer).as_entire_binding()
             } else {
                 buffers[i].as_entire_binding()
             },

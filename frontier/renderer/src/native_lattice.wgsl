@@ -86,19 +86,46 @@ fn ocean_delta(world:vec2i,depth:i32)->i32 {
 fn ocean_extent()->f32 {return f32(lattice_view.ocean_grid.z)*.0625;}
 // Preview map 0 owns shallow columns. Its lower bound is the open ocean.
 fn surf_overlap(lo:vec2i,hi:vec2i)->bool {
-    if lattice_view.visibility_water_max.w==0. {return false;}
+    if lattice_view.visibility_water_max.w!=1. {return false;}
     let m=lattice_view.flowing_water[0];
     return all(hi>m.bounds.xy) && all(lo<m.bounds.xy+vec2i(m.address.xy));
 }
 fn surf_owns(cell:vec2i,bed:i32)->bool {
     return surf_overlap(cell,cell+1) && bed>lattice_view.flowing_water[0].bounds.z;
 }
-fn moved_water(cell:vec2i,head:i32,depth:i32)->i32 {
-    var shift=voxel_water_delta(cell);
-    if head==0 && lattice_view.ocean_grid.z>0 {
-        shift+=ocean_delta(cell+lattice_view.origin.xy,depth);
+fn coastal()->bool {return lattice_view.visibility_water_max.w==2.;}
+
+// The limiting height and the extra half-excursion have the same sign.
+// Match Field::coast_head including ties on a negative trough.
+fn shoal_level(raw:i32,cap:i32,support:i32)->i32 {
+    let offshore=clamp(raw,-cap,cap);
+    let height=(raw-offshore)*support;
+    return offshore+(height+sign(height)*256)/512;
+}
+
+// One displacement sample per column, shared by primary hits, near-cache
+// publication and transmitted rays. The caller excludes open fall columns.
+fn water_top(cell:vec2i,bed:i32,head:i32,local:vec2i,heads:vec4i,tags:vec4i)->i32 {
+    let limit=lattice_view.ocean_grid.z;
+    if head!=0 || limit==0 {
+        if head<=bed || (head==0 && surf_owns(cell,bed)) {return bed;}
+        return max(bed+1,head+voxel_water_delta(cell));
     }
-    return shift;
+    if bed>=limit || surf_owns(cell,bed) {return bed;}
+    let swash=coastal() && bed>=-3*limit;
+    if bed>=0 && !swash {return bed;}
+    let raw=(ocean_fixed(cell+lattice_view.origin.xy)+524288)>>20u;
+    let cap=max(0,(-bed-1)/3);
+    let ripple=voxel_water_delta(cell);
+    if swash {
+        let sea=((tags&vec4i(1<<30))!=vec4i(0)) & (heads==vec4i(0));
+        let support=min(256,4*lattice_small(select(vec4i(0),vec4i(256),sea),local));
+        if support>0 {
+            return max(bed,shoal_level(raw,cap,support)+select(0,ripple,bed<0));
+        }
+    }
+    if bed>=0 {return bed;}
+    return max(bed+1,clamp(raw,-cap,cap)+ripple);
 }
 fn voxel_water_roof(old:f32,lo:vec2i,hi:vec2i) -> f32 {
     let water=f32(lattice_view.water_origin.w)*.0625;
@@ -835,7 +862,7 @@ fn ocean_patch(ray:LatticeRay,base:vec2i,start:f32,stop:f32,entry:u32,dy:f32,
         var level=(h+524288)>>20u;
         if abs(level)>min_cap {
             let cap=(-lattice_interpolate(heights,local)-1)/3;
-            level=clamp(level,-cap,cap);
+            level=select(clamp(level,-cap,cap),shoal_level(level,cap,256),coastal());
         }
         let height=f32(level)*.0625;
         let exits=lattice_crossings(ray,cell+1);
@@ -1134,6 +1161,8 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
                     var height=0.;
                     var water=0.;
                     var grass_code=0u;
+                    var rest_head=0;
+                    var open_fall=false;
                     if LATTICE_DETAIL {
                         var bed_carrier=known_base;
                         if !dry_only {bed_carrier=lattice_patch_bed(heights,coef,local,fast_bed);}
@@ -1165,29 +1194,27 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
                         if wet {
                             let head=lattice_interpolate(heads,local);
                             if head>bed_carrier {bed=min(bed,head-1);}
-                            if !lattice_fall_open(fall,column_cell,head) {
-                                water=f32(max(0,head-bed))*.0625;
-                            }
+                            rest_head=head;
+                            open_fall=lattice_fall_open(fall,column_cell,head);
                         }
                         ground=f32(bed)*.0625;
-                        height=ground+water;
+                        height=ground;
                     } else {
                         ground=lattice_exact_height(heights,local,world,y,min(y,end_y),relief);
                         height=ground;
                         if wet {
                             ground=lattice_exact_height(heights,local,world,INF,-INF,relief);
-                            let head=lattice_interpolate(heads,local);
-                            if !lattice_fall_open(fall,column_cell,head) {height=max(ground,f32(head)*.0625);}
-                            water=height-ground;
+                            rest_head=lattice_interpolate(heads,local);
+                            open_fall=lattice_fall_open(fall,column_cell,rest_head);
                         }
                     }
-                    if water>0. && height==0. && surf_owns(column_cell,i32(ground*16.)) {
-                        height=ground;
-                        water=0.;
-                    }
-                    if wave_patch && water>0. {
-                        water=max(.0625,water+f32(moved_water(column_cell,i32(height*16.),i32(water*16.)))*.0625);
-                        height=ground+water;
+                    if wet && !open_fall {
+                        var top=max(i32(ground*16.),rest_head);
+                        if wave_patch || (rest_head==0 && surf_owns(column_cell,i32(ground*16.))) {
+                            top=water_top(column_cell,i32(ground*16.),rest_head,local,heads,tags);
+                        }
+                        height=f32(top)*.0625;
+                        water=height-ground;
                     }
                     if water>0. {grass_code=0u;}
                     height+=f32(grass_code&15u)*.0625;

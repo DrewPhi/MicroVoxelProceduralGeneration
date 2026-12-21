@@ -1,58 +1,56 @@
-# 6.3 shoreline experiment
+# 6.3 coastal waves
 
-Build the release launcher and run these commands from `frontier/`. Both use
-the same seed, view, wind and native rendering settings.
+Native ocean scenes now use the same analytical run-up at every distance.
+The camera only selects which columns need evaluating. Run these from
+`frontier/` after building the release launcher.
 
 ```sh
-FRONTIER_SURF=0 tools/surf_63.sh sand
 tools/surf_63.sh sand
+tools/surf_63.sh low
+tools/surf_63.sh point
+tools/surf_63.sh dune
+FRONTIER_FIXED_REPLAY=1 tools/surf_63.sh traverse --benchmark-input-lock --uncapped --route fly --route-speed 2.7 --route-clock frame --route-step 0.03333333333333333 --frames 240
 ```
 
-The optional first argument selects `sand`, `low`, `point` or `dune`. The
-launcher sets `FRONTIER_SURF=x,z` in metres. Without that setting the
-ordinary ocean path stays active. Keep the experiment separate from saves,
-mining and spillway scenes. It takes over the supported-flow rendering buffer.
+The last command crosses the former fixed beach in eight simulated seconds.
+The ocean clock and weather still control the phase. No coastal state is
+initialized as a beach enters the field of view.
 
-The test area is a fixed 14 × 14 m square of 224 × 224 native columns.
-The analytic sea drives the one-metre-deep boundary. At 120 steps per
-simulated second, the solver accelerates flow across each shared face
-according to head difference and available flow depth. The higher bed
-acts as a sill. Each face debits one column and credits its neighbor.
-The open sea can supply or receive water. The other edges are closed.
+## Water heights
 
-Depth remains fractional internally. The camera sees the same rounded
-whole-cell heights used by surface and occupancy queries. A column under
-half a voxel deep appears dry and retains its remaining volume. Run-up
-statistics use these visible heights. Peak coverage counts simultaneous
-wet columns on initially dry ground. Drainage counts unique columns that
-became wet and subsequently dry at least once over the entire replay.
+The CPU and shaders sample the same world-space wave and terrain controls.
+Only corners with water at sea level contribute to coastal run-up.
+Interpolation tapers the extra excursion to zero near the landward edge.
+The original deep-water displacement survives unchanged. In shallows, half
+the excursion beyond the previous depth cap reaches the beach at full
+coastal support. This coefficient is a tuning choice. A trough can expose
+the original seabed. The final height is clipped to the actual native bed.
 
-This experiment assumes a fixed bed and a single surface per column.
-Side boundaries can reflect waves and leave a visible seam. There is no
-overturning surf, spray, erosion or two-way feedback into the offshore
-field. Extending it along a coastline requires connected domains and
-support for edits and other water sources.
+This models wetting and drying analytically. It does not transport a
+conserved volume along the coast, track a stranded pool, solve wave
+reflection, or flood arbitrary inland channels. Low pockets within the
+coastal footprint can appear wet even when a small ridge separates them
+from the incoming wave. Edited columns and waterfall openings retain
+their existing paths. There is no distance-based transition to a different
+shoreline model.
 
-## Performance checks
+## Comparisons
 
-Run `tools/benchmark_surf_63.sh output/surf-ab /path/to/previous/frontier`
-from the same directory. Use a fresh output directory and a baseline that
-supports the shoreline preview. This runs both binaries with identical
-simulation steps, skipping the first 30 frames for timing. The open ocean
-and flight cameras use the normal ocean without the experimental beach.
-The reports separate presentation intervals from GPU stage timestamps.
+* `FRONTIER_SURF=0 tools/surf_63.sh sand` restores the depth-limited ocean.
+* `FRONTIER_SURF=1` selects coastwide run-up, the default.
+* `FRONTIER_SURF=-1051,-978.375 tools/surf_63.sh sand` enables the old
+  finite-volume test at the specified world coordinates in metres. Its
+  224 × 224 columns cover 14 × 14 m and exchange water at 120 Hz. That
+  mode takes over the supported-flow buffer and requires an unedited
+  preview without mining or saves. Its side boundaries can reflect waves.
 
-The near terrain cache stores one native column per cell. For shallow water
-the word holds a signed 11-bit displaced head, 8-bit depth and two material
-IDs. A second layout trades four head bits for four extra depth bits near
-sea level, storing up to 4,095 cells of water at the same precision.
-Wet tiles refresh before tracing and their roofs use the current
-displaced heights. Edits, waterfall masks, values outside the packed range
-and rays leaving the cache use the general tracer. The cache adds no new
-geometry representation or distance-based detail selection. Set
-`FRONTIER_NATIVE_WET_CACHE=0` to compare the original wet tracing path.
-It is independent of `FRONTIER_SURF=0`, which disables run-up.
+Run `tools/benchmark_surf_63.sh output/coast-ab /path/to/previous/frontier`
+with a baseline supporting the fixed test. The script uses the old test
+for the three beach routes before the change and global waves afterwards.
+Both binaries use their default ocean on the open and flight routes.
+The five comparisons use matched camera paths, weather and simulation
+times. Each discards 30 warm-up frames with recording disabled.
 
-The solver groups contiguous open faces by direction. Closed faces retain
-zero flux. Cells accumulate flux in the original north, west, east, south
-order so floating-point summation stays consistent across the two paths.
+The local cache stores exact heights and depths in one 32-bit word per
+native column. Values outside its ranges use the general tracer.
+`FRONTIER_NATIVE_COLUMN_CACHE=0` forces that tracer for comparison.
