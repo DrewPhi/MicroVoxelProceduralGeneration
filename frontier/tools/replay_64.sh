@@ -24,7 +24,7 @@ case "${1:-check}" in
       split_a_hundred_metre_stone_slab settled_and_moving_voxel_groups_with_a_walker sleeper_capacity_and_recovery ten_minute_stack_drift \
       detached_alder_dropped_from_a_ledge sleeping_native_bodies_skip_water_probes \
       repeated_swings_on_uncut_mountain walk_a_metre_into_stone \
-      one_hour_of_tunnelling two_hours_of_mountain_mining
+      one_hour_of_tunnelling two_hours_of_mountain_mining inside_a_live_tunnel
     FRONTIER_IMPACT_JOINTS=1 FRONTIER_JOINT_RECOIL=1 "${render[@]}" -- \
       --ignored --nocapture --test-threads=1 hundred_metre_slab_impacts
     cargo test --release --locked -p frontier-world --lib -- --ignored --nocapture generated_mountain_detaches

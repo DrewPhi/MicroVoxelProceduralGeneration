@@ -496,3 +496,6 @@ fn walking_moves_sleeping_chips_without_removing_them() {
     assert!(m.fractures[0].body.pose.center.distance(pos) > 0.005);
     assert_eq!(m.fractures[0].voxels[0].color, Rgb::GRAY);
 }
+
+#[path = "mining_active_tunnel.rs"]
+mod active;
