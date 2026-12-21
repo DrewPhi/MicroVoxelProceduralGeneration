@@ -55,7 +55,15 @@ fn prism(size: IVec3, material: Material) -> (FallingBody, Vec<Face>) {
 
 #[test]
 fn compare_wet_faces_to_exhaustive_boxes() {
-    for [x, y, z] in [[6, 2, 8], [12, 1, 12], [8, 8, 8], [16, 16, 16], [32, 2, 8]] {
+    for [x, y, z] in [
+        [6, 2, 8],
+        [12, 1, 12],
+        [8, 8, 8],
+        [16, 16, 16],
+        [17, 17, 17],
+        [21, 20, 20],
+        [32, 2, 8],
+    ] {
         let (body, exact) = prism(IVec3::new(x, y, z), Material::Stone);
         let sampled = body.exposed_faces();
         let mut reference_force = 0.;
@@ -180,7 +188,7 @@ fn pressure_cost_by_body_size() {
         samples.sort_by(f64::total_cmp);
         eprintln!("pressure cost cells={} faces={} steps={steps} first_ms={first:.4} p50_ms={:.4} p95_ms={:.4} peak_impulse={peak:.4}",
             side.pow(3),body.immersion.hydro.faces.as_ref().unwrap().len(),samples[49],samples[94]);
-        if side <= 16 && crate::physics::enabled() {
+        if crate::physics::enabled() {
             assert!(peak > 0.);
         }
     }

@@ -151,6 +151,9 @@ fn water_cells(world: &World, surface: Option<&Surface>, c: Cell) -> i8 {
         .map_or(0, |top| (top - c.y).min(i8::MAX as i64) as i8)
 }
 
+#[path = "pressure_boundary.rs"]
+mod boundary;
+
 impl FallingBody {
     // Volume quadrature can miss an entire wet face of a regular solid.
     // Build boundary loads from the actual shape once on first entry.
@@ -186,6 +189,11 @@ impl FallingBody {
     fn exposed_faces(&self) -> Vec<Face> {
         let mut faces = Vec::new();
         let edge = voxel_size() as f32;
+        if crate::physics::enabled()
+            && f64::from(self.immersion.volume) > 4096.5 * voxel_size().powi(3)
+        {
+            return self.with_aspect(self.boundary_pressure());
+        }
         let cells = self.pressure_cells();
         let area = self.immersion.volume / (cells.len() as f32 * edge);
         for &arm in cells.iter() {
@@ -218,6 +226,9 @@ impl FallingBody {
                 });
             }
         }
+        self.with_aspect(faces)
+    }
+    fn with_aspect(&self, mut faces: Vec<Face>) -> Vec<Face> {
         // Span over mean thickness, using projected area in each body
         // axis. Broad thin surfaces support a longer planing flow.
         let projected = faces
