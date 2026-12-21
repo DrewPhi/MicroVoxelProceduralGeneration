@@ -64,6 +64,8 @@ def main():
     for directory in args.runs:
         raw = json.loads((directory / "routes.json").read_text())
         control = {k: raw[k] for k in ["sha256", "physics64"]}
+        if raw.get("hull_trial"):
+            control["hull_trial"] = True
         if report is not None and control != report:
             raise ValueError("Builds or candidate flags changed")
         report = control

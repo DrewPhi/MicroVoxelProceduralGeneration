@@ -4,6 +4,24 @@
 
 [Watch the 26-second gameplay preview](reference/physics64/preview.mp4) · 720p at 30 fps. Clips from the recorded trial at `fa630b5` show the pickaxe, flat throw, calm rowing, river, beach and broadside storm. To rebuild it, run `python3 -B tools/preview_64.py output/movies output/preview.mp4` after recording.
 
+## Editable hull at 04b8b06
+
+[160 hardware runs](reference/physics64/hulls.json) compare e8dd3b5 to 04b8b06 with ten alternating pairs at each resolution. Each scripted eight-second trial loads ballast, removes nine floor cells, shifts cargo, patches the hull and starts bailing. The new hold samples exterior head at each opening before exchanging water. All 80 paired follow cameras diverged. Frame timings include changes in visible workload.
+
+| Weather | Final fill before → after | Peak roll before → after | Paired frame p95 at 720p / 1080p |
+|---|---|---|---|
+| Calm | 6.3% → 6.3% | 8.4° → 8.4° | +0.08% / +0.28% |
+| Beam | 100% → 100% | 179.9° → 179.9° | −0.50% / −0.66% |
+| Storm | 5.6% → 5.6% | 29.1° → 29.1° | +0.89% / −0.03% |
+| Gale | 14.3% → 14.5% | 48.7° → 49.1° | +0.55% / −0.19% |
+
+All beam trials capsized at 4.52 s and all other trials stayed upright. This is one wave phase per scene. The broader heading sweep remains a separate test. The hardware shader returned the correct dry classification for 12,108 probes of a rotated, breached hull in both optical modes. These probes check membership, not the final composited image. Both switch settings passed 792 active renderer tests, alongside 16 physics tests, the nine targeted boat checks and a 1,080-tick restart replay.
+
+```bash
+python3 -B tools/physics_routes_64.py output/hulls path/to/old/frontier path/to/new/frontier --both64 --hull --scenes calm beam storm gale --heights 720 1080 --pairs 10
+python3 -B tools/report_routes_64.py output/hulls.json output/hulls
+```
+
 ## Follow-up at e8dd3b5
 
 * **Water entry.** Large shapes now sample exposed native faces, preserving surface area separately for each normal. A 409.6 million cell slab used 3,072 pressure samples with 0.497 ms setup. Partial immersion and torque still depend on where the samples fall. At the substep limit, fast faces integrate the time spent crossing wet intervals along a linearized path. The [first experiment](reference/physics64/pressure-routes.json) also applied this below the limit and shortened the no-spin throw from 30.01 to 27.51 m.
@@ -23,7 +41,7 @@
 | 04 · Queries | Compare the moving index against 3,840 exhaustive pairs, including fast rotation. All 349 contact pairs and fractions match. Real supports retain collision for 10,000 sleepers. A 6 km observation jump wakes none. | This tests rejection against the native narrow phase. Independent exact sweeps and an index shared by every actor remain open. |
 | 05 · Rigid contacts | Shared force, work, torque, rotation, point constraints and bank response. Support removal drops stacks. Tested pile and airframe behavior. | General joint graph, ten-minute pile drift, island scheduling and complete energy accounting for chips and split bodies. |
 | 06 · Medium | Water lookup distinguishes free surfaces, stacked layers and lids. GPU checks cover moving water, optical rays, the ocean and a walk under a waterfall. | One revisioned interface for every experimental fluid mode and all editing paths. |
-| 07 · Flotation | Sparse trapped-air search beyond the previous dense limit. The trial hull accepts off-axis cargo, a nine-cell breach, patching, water mass, bailing and save/restore. | Generic user-built compartments, dry-interior rendering, sloshing, arbitrary hull exchange and complete measurements at the size boundary. |
+| 07 · Flotation | Sparse trapped-air search beyond the previous dense limit. The trial hull accepts off-axis cargo, a nine-cell breach, patching, water mass, bailing and save/restore. | Generic user-built compartments, composited interior checks, sloshing, arbitrary hull exchange and complete measurements at the size boundary. |
 | 08 · Impacts | Pressure centroid and reaction, current-relative approach, separate effect of spin. Five throws, 672 pressure cases and a contact-cost probe. | Above 4,096 cells the face quadrature remains bounded. Swept pressure at the 32-step limit approximates rotational motion. Full 3D reaction accounting and general slam loads are incomplete. |
 | 09 · River and waves | Two independent 128² wake regions 10 m apart, overlapping column inheritance, analytical swell, source accounting, dam/reopening and resurvey. Five pinned reaches and a distant-camera continuation. | Flux continuity across every merge or eviction, 16-source coverage and arbitrary simultaneous wakes. |
 | 10 · Rowing and character | Playable boat in ocean, channel and beach, controls, line, bank collision and timed flooding. In 12 wave phases per test, 4 beam-on capsizes, zero bow-on, zero calm. | General boarding, swimming alongside a hull, passenger momentum exchange, mechanically constrained oars and user-built boats. |

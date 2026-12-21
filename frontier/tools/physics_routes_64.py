@@ -79,17 +79,22 @@ def main():
     parser.add_argument("--heights", nargs="+", type=int, choices=(720, 1080), default=[720, 1080])
     parser.add_argument("--scenes", nargs="+", choices=ROUTES, default=ROUTES)
     parser.add_argument("--pairs", type=int, default=3)
+    parser.add_argument("--hull", action="store_true", help="Replay the editable trial hull on both 6.4 builds")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--aa", action="store_true", help="Run two unmodified reference passes")
     modes.add_argument("--both64", action="store_true", help="Compare two 6.4 builds with physics enabled")
     args = parser.parse_args()
     require(args.pairs > 0, "expected at least one pair")
+    if args.hull:
+        require(args.both64 and set(args.scenes) <= set(BOATS), "Hull trials require --both64 and boat routes")
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     binaries = [args.baseline.resolve(), args.candidate.resolve()]
     hashes = list(map(digest, binaries))
     require(not args.aa or hashes[0] == hashes[1], "A/A needs identical executables")
     report = dict(sha256=hashes, physics64=[args.both64, not args.aa], routes={})
+    if args.hull:
+        report["hull_trial"] = True
     for h in args.heights:
         for scene in args.scenes:
             key = f"{scene}-{h}"
@@ -106,6 +111,8 @@ def main():
                     env = {k: v for k, v in os.environ.items() if not k.startswith("FRONTIER_")}
                     env.update(PHYSICS_BENCH_BIN=str(exe), OCEAN_BIN=str(exe),
                                FRONTIER_FIXED_REPLAY="1", FRONTIER_PHYSICS_64=str(int(report["physics64"][side])))
+                    if args.hull:
+                        env["FRONTIER_HULL_TRIAL"] = "1"
                     if scene != "pick":
                         env.update(FRONTIER_OCEAN="1", FRONTIER_SURF="1")
                     print(directory.name, flush=True)
