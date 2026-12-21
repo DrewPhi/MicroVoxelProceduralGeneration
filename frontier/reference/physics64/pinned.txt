@@ -1,0 +1,36 @@
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 792 passed; 0 failed; 97 ignored; 0 measured; 0 filtered out; finished in 22.82s
+test result: ok. 44 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.83s
+test result: ok. 269 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 14.09s
+test result: ok. 792 passed; 0 failed; 97 ignored; 0 measured; 0 filtered out; finished in 22.29s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.48s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test water_voxels::source_capacity::sixteen_pinned_sources ... serial p50_ms=1.2387 p95_ms=2.2915 max_ms=2.7695 parallel mean ms transport/parcels/publication [0.9755026722222223, 0.02393991666666667, 0.2825860222222223]
+pinned=1 ticks=360 p50_ms=1.2591 p95_ms=2.2689 max_ms=2.7663 peak=1796 maps=1 bytes=1328744 runs=0 checkpoint=640282
+serial p50_ms=3.1968 p95_ms=7.7915 max_ms=8.9578 parallel mean ms transport/parcels/publication [2.7406415861111104, 0.328775775, 0.7196202111111112]
+pinned=2 ticks=360 p50_ms=3.1715 p95_ms=7.8424 max_ms=9.2553 peak=3072 maps=2 bytes=1972212 runs=0 checkpoint=1458924
+serial p50_ms=9.4454 p95_ms=16.2285 max_ms=17.1395 parallel mean ms transport/parcels/publication [7.39999033611111, 0.36388779722222236, 1.9096081194444452]
+pinned=5 ticks=360 p50_ms=9.2930 p95_ms=16.0466 max_ms=16.8607 peak=3072 maps=5 bytes=4865808 runs=0 checkpoint=3406228
+serial p50_ms=37.5119 p95_ms=60.4053 max_ms=62.3734 parallel mean ms transport/parcels/publication [6.893876780555555, 0.5672855527777777, 2.5883230000000017]
+pinned=16 ticks=360 p50_ms=9.1966 p95_ms=16.3633 max_ms=17.1324 peak=3070 maps=16 bytes=4484032 runs=0 checkpoint=13424744
+dense comparison 4269056 columns
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 861 filtered out; finished in 323.65s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 888 filtered out; finished in 0.34s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 277 filtered out; finished in 1.59s
+phase 0 tick 9000 elapsed 152.100268161s p50/p95/max [16.930999, 18.139578999999998, 289.30174800000003] ms, 1 bodies, ledger [6465770, 99, 1015101, 0, 5797237, 5797237, 241978, 107633], Rowboat: 300.00s, 3.34m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+phase 1 tick 18000 elapsed 303.128678799s p50/p95/max [16.651585, 17.718615, 27.173099999999998] ms, 1 bodies, ledger [12786572, 86, 1014909, 0, 12224801, 12224801, 241978, 214198], Rowboat: 600.00s, 3.53m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+phase 2 tick 27000 elapsed 438.489494239s p50/p95/max [14.781951, 16.148727, 310.143879] ms, 2 bodies, ledger [18770249, 44, 915866, 0, 18415750, 18415750, 241978, 322113], Rowboat: 900.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+Mid-breach checkpoint 3185495+348491 bytes, encode 16.731607ms, restore 483.292578ms
+phase 3 tick 36000 elapsed 724.811569711s p50/p95/max [31.526394, 34.061314, 555.49288] ms, 2 bodies, ledger [24777453, 48, 915039, 0, 24532092, 24532092, 241978, 430359], Rowboat: 1200.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+phase 4 tick 45000 elapsed 1011.707627316s p50/p95/max [31.583844, 33.995833000000005, 41.912239] ms, 2 bodies, ledger [30787761, 41, 915880, 0, 30649467, 30649467, 241978, 538295], Rowboat: 1500.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+phase 5 tick 54000 elapsed 1331.83566193s p50/p95/max [35.099855999999996, 37.113523, 585.283054] ms, 3 bodies, ledger [37096315, 93, 1012578, 0, 36967904, 36967904, 241978, 645225], Rowboat: 1800.00s, 3.37m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none
+Final gate 534 -> 401 -> 531, released set 2321 cells, wet fraction 1
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 888 filtered out; finished in 1332.02s
+24197 water comparisons (rays and any direct height samples), maximum ray error 0.022 mm
+12108 rotated compartment probes
+optical flags 64, cases [490, 53, 731, 240], rays 1514, mismatches 0, max 0.000666 m
+optical flags 192, cases [490, 53, 731, 240], rays 1514, mismatches 0, max 0.000666 m
+24197 water comparisons (rays and any direct height samples), maximum ray error 0.020 mm
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 884 filtered out; finished in 5.76s

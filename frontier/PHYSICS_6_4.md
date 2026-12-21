@@ -12,6 +12,8 @@ tools/play_64.sh
 FRONTIER_PHYSICS_64=1 tools/skip_63.sh flat
 ```
 
+For a fresh mining save, `FRONTIER_WATER_ANCHORS=auto:16` requests up to sixteen generated reaches within 6 km of spawn. Availability depends on the seed and site. Existing worlds retain their saved survey. Explicit anchors are semicolon-separated world positions in metres, each in x,y,z order. Choose distinct physical falls. Ordinary nearby discovery stays capped at five. Larger fixed sessions share 3,072 airborne cells and can exceed the 90 Hz tick budget.
+
 Choose one launcher at a time. The river and ocean launches are isolated from the mining world. The hull is a trial fixture. The ordinary boat, weather and flight launchers still accept their 6.3 arguments. Set `FRONTIER_PHYSICS_64=1` to select candidate integrations for an existing launcher. In an unconfigured launch the switch is off. The shared math extraction and shader data layout apply to both modes.
 
 ## How to try the hull

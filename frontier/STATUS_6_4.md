@@ -4,6 +4,21 @@
 
 [Watch the 26-second gameplay preview](reference/physics64/preview.mp4) · 720p at 30 fps. Clips from the recorded trial at `fa630b5` show the pickaxe, flat throw, calm rowing, river, beach and broadside storm. To rebuild it, run `python3 -B tools/preview_64.py output/movies output/preview.mp4` after recording.
 
+## Persistent reaches at c2a0466
+
+[Capacity and restart records](reference/physics64/pinned.txt) cover four seconds at 90 ticks per simulated second. The benchmark builds distinct physical reaches across seed 19, flies a second observer 6 km out and back, restores that history on tick 180 and compares water totals and published buffers each tick. End saves must match byte for byte. The observer with the restart uses the serial scheduler. A separate 54,000-tick mixed replay also passed. Its checkpoint took 483 ms to restore.
+
+| Fixed reaches | CPU tick p50 / p95 ms | Serial p95 ms | Peak airborne cells | Final upload bytes |
+|---|---|---|---|---|
+| 1 | 1.26 / 2.27 | 2.29 | 1,796 | 1,328,744 |
+| 2 | 3.17 / 7.84 | 7.79 | 3,072 | 1,972,212 |
+| 5 | 9.29 / 16.05 | 16.23 | 3,072 | 4,865,808 |
+| 16 | 9.20 / 16.36 | 60.41 | 3,070 | 4,484,032 |
+
+The first three tests use the original scheduling policy. Parallel publication increased the two-source cost in an experiment. Fixed sessions above five allocate the free parcel slots before transport, rotating first priority by tick. Unused reservations become available next tick. Up to six workers advance independent beds and prepare column maps. Empty 8×8 blocks omit their cell arrays. All 4,269,056 column values matched a dense reference. The original dense attempt fit only 11 maps with 301,299 fallback runs. The packed test fit 16 with no fallback. Denser domains can still exhaust the buffer. The measured p95 at five and sixteen sources exceeds the 11.11 ms simulation budget. These are diagnostic CPU costs excluding GPU rendering.
+
+[36 locked native views](reference/physics64/pinned-native.json) matched cae5af8. [160 short launches](reference/physics64/pinned-routes.json) matched camera and outcome in each pair. Frame p95 moved from −1.44% to +1.90% across open ocean, shore, pickaxe and flat throw at two resolutions. Six of the eight medians increased. These routes measure the cost on existing gameplay. They do not stress 16 visible waterfalls.
+
 ## Slab cold start at cae5af8
 
 The first contact loop used to construct all 32 plant models even for a probe high above a single rock. Native cell queries now reject heights outside tested bounds and share individual models with the render atlas. Tests cover both rock scales. [All 36 locked views](reference/physics64/flora-native.json) match 4078bd6 and the historical lock in hit buffers, linear RGB and decoded pixels. The five hardware water checks, both renderer switch settings and the scale suite passed.
@@ -55,7 +70,7 @@ python3 -B tools/report_routes_64.py output/hulls.json output/hulls
 | 06 · Medium | Water lookup distinguishes free surfaces, stacked layers and lids. GPU checks cover moving water, optical rays, the ocean and a walk under a waterfall. | One revisioned interface for every experimental fluid mode and all editing paths. |
 | 07 · Flotation | Sparse trapped-air search beyond the previous dense limit. The trial hull accepts off-axis cargo, a nine-cell breach, patching, water mass, bailing and save/restore. | Generic user-built compartments, composited interior checks, sloshing, arbitrary hull exchange and complete measurements at the size boundary. |
 | 08 · Impacts | Pressure centroid and reaction, current-relative approach, separate effect of spin. Five throws, 672 pressure cases and a contact-cost probe. | Above 4,096 cells the face quadrature remains bounded. Swept pressure at the 32-step limit approximates rotational motion. Full 3D reaction accounting and general slam loads are incomplete. |
-| 09 · River and waves | Two independent 128² wake regions 10 m apart, overlapping column inheritance, analytical swell, source accounting, dam/reopening and resurvey. Five pinned reaches and a distant-camera continuation. | Flux continuity across every merge or eviction, 16-source coverage and arbitrary simultaneous wakes. |
+| 09 · River and waves | Two independent 128² wake regions 10 m apart, overlapping column inheritance, analytical swell, source accounting, dam/reopening and resurvey. One, two, five and sixteen pinned reaches with distant-camera restart. | Flux continuity across every merge or eviction, sustained 16-source performance and arbitrary simultaneous wakes. |
 | 10 · Rowing and character | Playable boat in ocean, channel and beach, controls, line, bank collision and timed flooding. In 12 wave phases per test, 4 beam-on capsizes, zero bow-on, zero calm. | General boarding, swimming alongside a hull, passenger momentum exchange, mechanically constrained oars and user-built boats. |
 | 11 · Aircraft | Flight loads, damaged station masks, attached and detached water interactions, runway trace and existing wreckage tests. | Integrated wing loss and full river crash, complete aircraft save and matched cockpit and exterior footage. The mixed run uses 269 aileron-shaped stone cells. |
 | 12 · Mining | Pigment and tool geometry, support and recoil checks, native chips, ledge, slab and tunnel fixtures. Reopening a plugged inlet after restore works. | One ledger for all bond work and material ownership. Compare player-controlled excavation against scripted walking and unassisted loose rubble. |
