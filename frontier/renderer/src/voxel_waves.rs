@@ -2,7 +2,7 @@
 //! Flux is continuous. Splashes accumulate whole-cell transfers per face.
 //! Wind-driven flow rounds integrated column changes within each wet basin.
 use frontier_world::{voxel_size, Cell, Material, World};
-use glam::{DVec3, Vec2};
+use glam::{DVec3, Vec2, Vec3};
 use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     time::Instant,
@@ -24,6 +24,7 @@ pub(crate) fn enabled() -> bool {
 struct Impulse {
     point: DVec3,
     stage: f64,
+    momentum: Vec3,
     strength: f32,
     radius: f64,
 }
@@ -68,6 +69,7 @@ struct Patch {
     pressure: Vec<f32>,
     basins: Vec<Vec<usize>>,
     candidates: Vec<(f32, usize)>,
+    uniform_sea: bool,
     weather_driven: bool,
     age: f32,
     through: u64,
@@ -107,6 +109,17 @@ impl Surface {
 
     pub fn frame(&self) -> Option<(u64, Bounds, &[i8])> {
         Some((self.generation, self.bounds?, &self.positions))
+    }
+
+    // Preserve exact [-8,8] integer occupancy in the low five bits.
+    // Three signed spare bits carry the solver residue for lighting.
+    pub(crate) fn pack_surface(&self, out: &mut [u8]) {
+        let patch = self.patch.as_ref().expect("published water patch");
+        let units = 1. / voxel_size() as f32;
+        for ((byte, &cells), &height) in out.iter_mut().zip(&self.positions).zip(&patch.height) {
+            let residual = ((height * units - f32::from(cells)) * 8.).round().clamp(-4., 3.) as i8;
+            *byte = (cells as u8 & 31) | ((residual as u8) << 5);
+        }
     }
 
     pub fn stage(&self, point: DVec3, base: Option<f64>) -> Option<f64> {
@@ -205,14 +218,57 @@ impl Surface {
     }
 
     pub fn contact(&mut self, world: &World, point: DVec3, stage: f64, strength: f32, radius: f64) {
-        self.observe(world);
-        self.contacts += 1;
         let event = Impulse {
+            momentum: Vec3::ZERO,
             point,
             stage,
             strength,
             radius,
         };
+        self.deposit(world, event);
+    }
+
+    pub(crate) fn track(&mut self, world: &World, center: DVec3, stage: f64) {
+        self.observe(world);
+        if self.pending.is_none()
+            && !self
+                .patch
+                .as_ref()
+                .is_some_and(|p| p.fits(center, stage, 40))
+        {
+            self.request(world, center, stage);
+        }
+    }
+
+    // Impulse delivered to surface water in N s. The vertical component
+    // drives radial outflow. Horizontal momentum travels along wet faces.
+    pub(crate) fn push(
+        &mut self,
+        world: &World,
+        point: DVec3,
+        stage: f64,
+        momentum: Vec3,
+        radius: f64,
+    ) {
+        if momentum.length_squared() < 1e-7 {
+            return;
+        }
+        self.deposit(
+            world,
+            Impulse {
+                point,
+                stage,
+                momentum,
+                strength: 0.,
+                radius,
+            },
+        );
+    }
+
+    fn deposit(&mut self, world: &World, event: Impulse) {
+        self.observe(world);
+        self.contacts += 1;
+        let Impulse { point, stage, .. } = event;
         if let Some(patch) = self.patch.as_mut().filter(|p| p.fits(point, stage, 7)) {
             patch.kick(event);
             return;
@@ -310,6 +366,7 @@ impl Surface {
                 let side = DVec3::Y.cross(combined);
                 point += side * ((n * 2.39).sin() * 0.53) + combined * ((n * 1.15).cos() * 0.32);
                 event = Some(Impulse {
+                    momentum: Vec3::ZERO,
                     point,
                     stage,
                     strength: drive.min(0.65),
@@ -392,14 +449,17 @@ impl Surface {
                     && snapshot.shares_terrain_source_lineage(world)
                     && snapshot.revision() == world.revision()
                 {
+                    if let Some(old) = &self.patch {
+                        patch.inherit(old);
+                    }
                     for event in self.impulses.drain(..) {
                         if patch.fits(event.point, event.stage, 0) {
                             patch.kick(event);
                         }
                     }
+                    self.bounds = patch.bounds();
+                    self.positions.clone_from(&patch.occupied);
                     self.patch = Some(patch);
-                    self.positions.clear();
-                    self.bounds = None;
                     self.generation = self.generation.wrapping_add(1);
                 } else if let Some(event) = latest {
                     self.request(world, event.point, event.stage);
@@ -434,7 +494,7 @@ impl Surface {
             self.generation = self.generation.wrapping_add(1);
             return;
         }
-        self.clock = (self.clock + dt).min(4. * STEP);
+        self.clock = (self.clock + dt).min(8. * STEP);
         let before = p.through;
         while self.clock >= STEP {
             self.clock -= STEP;
@@ -529,6 +589,7 @@ impl Patch {
             pressure: vec![0.; COUNT],
             basins: Vec::new(),
             candidates: Vec::new(),
+            uniform_sea: false,
             weather_driven: false,
             age: LIFE,
             through: 0,
@@ -538,6 +599,12 @@ impl Patch {
     }
 
     fn build_edges(&mut self) {
+        self.uniform_sea = self.current == [0.; 2]
+            && self
+                .columns
+                .iter()
+                .zip(&self.depth)
+                .all(|(c, &d)| c.head == 0 && d == 0.42);
         for z in 0..SIDE {
             for x in 0..SIDE {
                 let i = z * SIDE + x;
@@ -657,7 +724,83 @@ impl Patch {
         })
     }
 
+    // Keep moving waves in world coordinates when the active area shifts.
+    // Reproject continuous heights, then balance integer cells per basin.
+    fn inherit(&mut self, old: &Self) {
+        if old.age >= LIFE {
+            return;
+        }
+        let mut shared = false;
+        for i in 0..COUNT {
+            let x = self.origin[0] + (i % SIDE) as i64;
+            let z = self.origin[1] + (i / SIDE) as i64;
+            let Some(j) = old.index([x, z]) else { continue };
+            if self.depth[i] == 0.
+                || old.depth[j] == 0.
+                || self.columns[i].head != old.columns[j].head
+            {
+                continue;
+            }
+            shared = true;
+            self.height[i] = old.height[j];
+            for axis in 0..2 {
+                let e = &mut self.edges[i][axis];
+                if e.section > 0. {
+                    e.speed = old.edges[j][axis].speed;
+                }
+            }
+        }
+        if shared {
+            self.age = old.age;
+            self.wind = old.wind;
+            self.phase = old.phase;
+            self.target_wind = old.target_wind;
+            self.publish_crests(voxel_size() as f32);
+        }
+    }
+
+    fn push(&mut self, input: Impulse) {
+        if !self.weather_driven {
+            self.build_basins();
+            self.weather_driven = true;
+        }
+        let dx = voxel_size();
+        let radius = input.radius.clamp(2. * dx, 0.55);
+        // Kernel (1-r²)^2 supported to two radii, integral 4πr²/3.
+        // Couple to the upper layer, with a shallower limit at banks.
+        let area = (4. * std::f64::consts::PI / 3. * radius * radius) as f32;
+        let v = input.momentum / (1000. * area);
+        let scale = (dx / (2. * radius)) as f32;
+        let cx = (input.point.x / dx - self.origin[0] as f64 - 0.5) as f32;
+        let cz = (input.point.z / dx - self.origin[1] as f64 - 0.5) as f32;
+        let range = |c: f32| {
+            ((c - 1. / scale - 1.).max(0.) as usize)
+                ..=((c + 1. / scale).ceil() as usize).min(SIDE - 1)
+        };
+        for z in range(cz) {
+            for x in range(cx) {
+                let i = z * SIDE + x;
+                let u = (x as f32 - cx) * scale;
+                let w = (z as f32 - cz) * scale;
+                for (e, a, b, along) in [(0, u + 0.5 * scale, w, v.x), (1, w + 0.5 * scale, u, v.z)]
+                {
+                    let face = &mut self.edges[i][e];
+                    let weight = 1. - a * a - b * b;
+                    if weight > 0. && face.section > 0. {
+                        face.speed +=
+                            (along - 2. * a * v.y) * weight * weight / face.section.min(0.085);
+                    }
+                }
+            }
+        }
+        self.age = 0.;
+    }
+
     fn kick(&mut self, input: Impulse) {
+        if input.momentum != Vec3::ZERO {
+            self.push(input);
+            return;
+        }
         let edge = voxel_size();
         let c = Cell::from_meters(input.point.to_array());
         let r = (input.radius / edge).max(1.);
@@ -731,6 +874,51 @@ impl Patch {
         }
     }
 
+    // Flat deep water has identical sections, no banks and no current.
+    // Integrate velocities then take their divergence without scattering
+    // to neighbouring heights. Absorb outgoing waves near the open edges.
+    fn sea_step(&mut self, friction: f32, dt_dx: f32) {
+        let accel = 9.81 * dt_dx;
+        for z in 0..SIDE {
+            let row = z * SIDE;
+            let hz = (row + SIDE).min(COUNT - SIDE);
+            let border = z.min(SIDE - 1 - z);
+            for x in 0..SIDE {
+                let i = row + x;
+                let distance = border.min(x.min(SIDE - 1 - x));
+                let sponge = (1. - distance as f32 / 14.).max(0.);
+                let decay = friction - 0.28 * sponge * sponge;
+                let h = self.height[i];
+                let e = &mut self.edges[i];
+                e[0].speed =
+                    ((e[0].speed - accel * (self.height[row + (x + 1).min(SIDE - 1)] - h)) * decay)
+                        .clamp(-3., 3.);
+                e[1].speed =
+                    ((e[1].speed - accel * (self.height[hz + x] - h)) * decay).clamp(-3., 3.);
+            }
+            self.edges[row + SIDE - 1][0].speed = 0.;
+        }
+        for e in &mut self.edges[COUNT - SIDE..] {
+            e[1].speed = 0.;
+        }
+        for z in 0..SIDE {
+            let row = z * SIDE;
+            let mut left = 0.;
+            for x in 0..SIDE {
+                let i = row + x;
+                let back = if z == 0 {
+                    0.
+                } else {
+                    self.edges[i - SIDE][1].speed
+                };
+                let right = self.edges[i][0].speed;
+                let change = (left - right + back - self.edges[i][1].speed) * (0.42 * dt_dx);
+                self.height[i] = (self.height[i] + change) * 0.996;
+                left = right;
+            }
+        }
+    }
+
     fn step(&mut self, publish: bool) {
         self.wind_pressure();
         let waves = self.weather_driven || self.wind != Vec2::ZERO;
@@ -739,6 +927,13 @@ impl Patch {
         let dt_dx = STEP / edge;
         let time = (self.age / LIFE).clamp(0., 1.);
         let friction = 0.996 - 0.032 * time * time;
+        if waves && self.uniform_sea && self.wind == Vec2::ZERO && self.target_wind == Vec2::ZERO {
+            self.sea_step(friction, dt_dx);
+            if publish {
+                self.publish_crests(edge);
+            }
+            return;
+        }
         self.step_height.fill(0.);
         for (i, row) in self.edges.iter_mut().enumerate() {
             for (axis, e) in row.iter_mut().enumerate() {
@@ -874,6 +1069,121 @@ mod tests {
     }
 
     #[test]
+    fn lighting_residue_keeps_all_native_water_heights() {
+        let mut p = flat();
+        for i in 0..COUNT {
+            let n = (i % 17) as i8 - 8;
+            let fraction = (i / 17 % 8) as i8 - 4;
+            p.occupied[i] = n;
+            p.height[i] = (n as f32 + fraction as f32 / 8.) * voxel_size() as f32;
+        }
+        let water = Surface {
+            positions: p.occupied.clone(),
+            patch: Some(p),
+            ..Default::default()
+        };
+        let mut bytes = vec![0; COUNT];
+        water.pack_surface(&mut bytes);
+        for (i, byte) in bytes.into_iter().enumerate() {
+            assert_eq!(((byte << 3) as i8) >> 3, water.positions[i]);
+            assert_eq!((byte as i8) >> 5, (i / 17 % 8) as i8 - 4);
+        }
+    }
+
+    #[test]
+    fn walking_and_horizontal_body_motion_drive_the_same_sea_solver() {
+        use crate::destruction::Pose;
+        use crate::play_water::{Interactions, WaterSweep};
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+        let terrain = FbmTerrain::new(
+            7,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail();
+        let world = World::from_fbm_terrain(terrain);
+        let start = DVec3::new(0., 0., -5500.);
+        let dt = 1. / 30.;
+        for player in [true, false] {
+            let mut water = Interactions::default();
+            let patch = Patch::build(&world, start, 0.);
+            assert!(patch.fits(start, 0., 10));
+            water.motion.patch = Some(patch);
+            let mut p = start - DVec3::Y * 0.09;
+            for _ in 0..12 {
+                let q = p + DVec3::X * 0.06;
+                if player {
+                    water.player(&world, p + DVec3::Y, q + DVec3::Y, 0.4, Some(0.), dt);
+                } else {
+                    let pose = |center| Pose {
+                        center,
+                        orientation: glam::Quat::IDENTITY,
+                    };
+                    water.impacts(
+                        &world,
+                        q + DVec3::Y,
+                        std::iter::once(WaterSweep {
+                            before: pose(p),
+                            after: pose(q),
+                            seconds: dt,
+                            step: 0,
+                            mass: 45.,
+                            radius: 0.25,
+                            probes: &[Vec3::ZERO],
+                        }),
+                    );
+                }
+                water.motion.advance(dt);
+                p = q;
+            }
+            assert!(
+                water.motion.contacts >= 10 && water.motion.transfers > 0,
+                "player={player} contacts={} transfers={}",
+                water.motion.contacts,
+                water.motion.transfers
+            );
+            let (_, _, cells) = water.motion.frame().unwrap();
+            assert_eq!(cells.iter().map(|&v| i32::from(v)).sum::<i32>(), 0);
+        }
+    }
+
+    #[test]
+    fn horizontal_impulse_moves_water_and_survives_a_patch_shift() {
+        let mut p = flat();
+        p.push(Impulse {
+            point: DVec3::new(4., 0., 4.),
+            stage: 0.,
+            radius: 0.14,
+            strength: 0.,
+            momentum: Vec3::X * 10.,
+        });
+        for k in 0..10 {
+            p.step(k == 9);
+        }
+        let moment = p
+            .occupied
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i % SIDE) as i32 * i32::from(v))
+            .sum::<i32>();
+        assert!(moment > 0);
+        assert_eq!(p.occupied.iter().map(|&v| i32::from(v)).sum::<i32>(), 0);
+        let mut next = flat();
+        next.origin = [15, 0];
+        next.inherit(&p);
+        for z in 0..SIDE {
+            let start = z * SIDE;
+            assert_eq!(
+                &p.occupied[start + 15..start + SIDE],
+                &next.occupied[start..start + SIDE - 15]
+            );
+        }
+    }
+
+    #[test]
     fn moving_splash_can_reach_above_the_ocean_envelope() {
         let mut water = Surface::default();
         water.ocean.advance(DVec3::ZERO, 7, 1., |_| Vec2::new(12., 4.));
@@ -905,6 +1215,7 @@ mod tests {
             (center as f64 + 0.5) * edge,
         );
         patch.kick(Impulse {
+            momentum: Vec3::ZERO,
             point: p,
             stage: 0.,
             strength: 0.85,
@@ -962,6 +1273,7 @@ mod tests {
             ..Default::default()
         };
         water.patch.as_mut().unwrap().kick(Impulse {
+            momentum: Vec3::ZERO,
             point: p,
             stage: p.y,
             strength: 0.85,

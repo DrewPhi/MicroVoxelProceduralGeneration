@@ -50,6 +50,7 @@ impl Inertia {
         debug_assert_eq!(start, count);
         tensor *= 1. / count as f64;
         (Self { tensor, inverse: tensor.inverse() }, Immersion {
+            pockets: None,
             cache: vec![(Cell::default(), false); n],
             revision: None,
             samples,
@@ -141,6 +142,7 @@ impl Inertia {
                 tensor,
             },
             Immersion {
+                pockets: None,
                 cache: vec![(Cell { x: 0, y: 0, z: 0 }, false); samples.len()],
                 revision: None,
                 samples,

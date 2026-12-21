@@ -2083,12 +2083,13 @@ impl NativeLattice {
         }
     }
 
-    pub(crate) fn update_voxel_water(&self, queue: &wgpu::Queue, frame: Option<(u64, crate::voxel_waves::Bounds, &[i8])>) {
-        let key=frame.map(|(generation,bounds,_)|(generation,bounds));
-        if self.water_frame.replace(key)==key {return;}
-        if let Some((_,_,cells))=frame {
-            debug_assert_eq!(cells.len() as u64,self.wave_buffer.size());
-            queue.write_buffer(&self.wave_buffer,0,bytemuck::cast_slice(cells));
+    pub(crate) fn update_voxel_water(&self, queue: &wgpu::Queue, surface: Option<&crate::voxel_waves::Surface>) {
+        let key = surface.and_then(|s| s.frame()).map(|(generation, bounds, _)| (generation, bounds));
+        if self.water_frame.replace(key) == key { return; }
+        if let Some(s) = surface.filter(|_| key.is_some()) {
+            let mut bytes = [0u8; crate::voxel_waves::SIDE.pow(2)];
+            s.pack_surface(&mut bytes);
+            queue.write_buffer(&self.wave_buffer, 0, &bytes);
         }
     }
 

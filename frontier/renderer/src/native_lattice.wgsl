@@ -47,14 +47,24 @@ fn voxel_water_overlap(lo:vec2i,hi:vec2i) -> bool {
     return b.x<b.z && all(lo<b.zw) && all(hi>b.xy);
 }
 
-fn voxel_water_delta(cell:vec2i) -> i32 {
-    let b=lattice_view.water_bounds;
-    if any(cell<b.xy) || any(cell>=b.zw) {return 0;}
+fn water_sample(cell:vec2i) -> i32 {
     let xy=cell-lattice_view.water_origin.xy;
+    if any(vec2u(xy)>=vec2u(128u)) {return 0;}
     let addr=u32(xy.x+128*xy.y);
     let leaf=water_surface_cells[addr>>4u][(addr>>2u)&3u];
     let shift=(addr&3u)*8u;
     return (i32(leaf<<(24u-shift)))>>24u;
+}
+
+// The lower five bits alone control ray traversal and occupancy.
+fn voxel_water_delta(cell:vec2i) -> i32 {
+    if !voxel_water_overlap(cell,cell+1) {return 0;}
+    return (water_sample(cell)<<27u)>>27u;
+}
+
+fn wake_height(cell:vec2i) -> f32 {
+    let word=water_sample(cell);
+    return f32((word<<27u)>>27u)+.125*f32(word>>5u);
 }
 
 // Matching fixed-point sampler in ocean.rs. The unwrapped phase is only
@@ -848,7 +858,7 @@ fn lattice_patch_bed(heights: vec4i, coefficients: vec3i, local: vec2i, fits: bo
 // March in native cells, bounding every skipped column with the
 // maximum wave slope. Resolve the bed and its pigment once, at first hit.
 fn ocean_patch(ray:LatticeRay,base:vec2i,start:f32,stop:f32,entry:u32,dy:f32,
-    heights:vec4i,materials:vec4u,subsurface:vec4u)->LatticeHit {
+    heights:vec4i,materials:vec4u,subsurface:vec4u,local_wave:bool)->LatticeHit {
     var t=start;
     var face=entry;
     var cell=clamp(lattice_cell_at(ray,t),vec2i(0),vec2i(127));
@@ -856,6 +866,9 @@ fn ocean_patch(ray:LatticeRay,base:vec2i,start:f32,stop:f32,entry:u32,dy:f32,
     let closing=max(0.,-dy)*16.+slope*max(ray.velocity.x,ray.velocity.y);
     let min_depth=-max(max(heights.x,heights.y),max(heights.z,heights.w));
     let min_cap=(min_depth-1)/3;
+    // The local solver can change abruptly between adjacent columns.
+    // Add its full maximum crest to the analytical skip bound.
+    let extra=select(0.,lattice_view.wave_grade.z*16.,local_wave);
     for(var i=0;i<260;i++) {
         let local=lattice_real_cell(ray,cell);
         let world=base+local+lattice_view.origin.xy;
@@ -866,6 +879,7 @@ fn ocean_patch(ray:LatticeRay,base:vec2i,start:f32,stop:f32,entry:u32,dy:f32,
             let cap=(-lattice_interpolate(heights,local)-1)/3;
             level=select(clamp(level,-cap,cap),shoal_level(level,cap,256),coastal());
         }
+        if local_wave {level+=voxel_water_delta(base+local);}
         let height=f32(level)*.0625;
         let exits=lattice_crossings(ray,cell+1);
         let end=min(stop,min(exits.x,exits.y));
@@ -882,7 +896,7 @@ fn ocean_patch(ray:LatticeRay,base:vec2i,start:f32,stop:f32,entry:u32,dy:f32,
         if end>=stop {break;}
         // Account for one cell of horizontal phase uncertainty, half a
         // cell of vertical rounding, and the fixed-point sampler error.
-        let gap=y*16.-max(f32(h)*(1./1048576.),-f32(min_cap))-.85-slope;
+        let gap=y*16.-max(f32(h)*(1./1048576.),-f32(min_cap))-.85-slope-extra;
         if gap>closing*(end-t+.002) {
             let safe=t+gap/max(closing,1e-8)-.001;
             if safe>=stop {break;}
@@ -1000,10 +1014,12 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
     let first=vec2i(0);
     let last=vec2i(LATTICE_WIDTH-1);
     let base=p*LATTICE_WIDTH;
-    if sea && !surf_overlap(base,base+128) && !local_wave && !edited && fall==0 && LATTICE_DETAIL && max_weight==0
+    let extra_depth=select(0.,lattice_view.wave_grade.w,local_wave);
+    if sea && !surf_overlap(base,base+128) && !edited && fall==0 && LATTICE_DETAIL && max_weight==0
         && all(heads==vec4i(0)) && all(heights<vec4i(0))
-        && all(vec4f(heights)*.0625<vec4f(min(y,max(fma(hi,direction.y,lattice_view.eye.y),-ocean_extent()))-.005)) {
-        return ocean_patch(native,base,t,hi,face,direction.y,heights,materials,subsurface);
+        && (!local_wave || all(vec4f(heights)*.0625 < vec4f(-3.*ocean_extent()-extra_depth-.0625)))
+        && all(vec4f(heights)*.0625<vec4f(min(y,max(fma(hi,direction.y,lattice_view.eye.y),-ocean_extent()-extra_depth))-.005)) {
+        return ocean_patch(native,base,t,hi,face,direction.y,heights,materials,subsurface,local_wave);
     }
     var cell=clamp(lattice_cell_at(native,t),first,last);
     var last_block=vec2i(-1);

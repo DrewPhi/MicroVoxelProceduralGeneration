@@ -87,3 +87,55 @@ drive thrust. Drag, wave slope forces and flooding are approximations.
 Water over the rim reduces trapped buoyancy uniformly. There is no internal
 sloshing, drainage, rendered rower, terrain contact or wake feedback.
 The experiment starts in deep water on seed 7 and uses no player save.
+
+### Wakes and floating objects
+
+The hull and blades return their drag and thrust reactions to the local
+shallow-water solver. A pair of transverse flows at each end of the hull
+models how displaced water parts and rejoins during travel. A wading player
+and moving rigid bodies use the same wet-face impulse solver. For loose
+objects the engine estimates drag from up to 12 moving probes per sweep,
+with up to 32 horizontal pushes per presentation frame near the viewer.
+Existing impact splashes are handled separately.
+
+One 128 × 128 patch covers 8 × 8 metres at native resolution. Its overlap
+retains heights and face velocities as it moves. Deep water damps outgoing
+waves near the edges. Closed banks still block flux. The patch balances
+whole voxel transfers in each connected basin. Reflections also use the
+fractional height from the pressure solver, packed into three spare bits
+per column. Ray hits still use the same integer surface as collision.
+The rowboat samples the incoming ocean swell for stability and sends
+its reaction into the patch. Its own wake does not feed back into its oars.
+
+Loose rigid bodies use material mass, submerged solid volume and a centre
+of buoyancy. On first immersion, bodies with a bounding box up to 131,072
+cells also build a map of potential air pockets. A flood fill at the
+current orientation excludes submerged spaces reachable through openings.
+Straight open channels drain freely. Flooding and draining are instantaneous
+for these generic bodies. Larger debris retains solid-volume buoyancy.
+The dedicated rowboat has its own slower flooding and interior rendering.
+The general calculation affects physics only.
+
+For the comparison, use the eight-second replay command above with
+`calm` and set `FRONTIER_RECORD_FRAMES` to a separate output directory
+per build. For timings omit that variable, use `--warmup 30` and add
+`--report output/rowboat63/timing.json`. The report's
+`voxel_ripples.physics_total_ms` measures patch advancement only.
+
+### Wake replay measurements
+
+Ryzen 5 7640U, Radeon 760M, Vulkan, 1280 × 720, native 6.25 cm cells,
+seed 7, 240 fixed simulation frames at 30 Hz, 30 warmup frames, uncapped
+presentation, recording disabled. These are frame intervals in milliseconds
+from individual runs. Hardware power and clock variation can affect them.
+
+| Replay | Median | p95 | p99 |
+|---|---:|---:|---:|
+| Calm, 03f7b19 | 15.60 | 16.41 | 16.66 |
+| Calm, wakes | 16.26 | 17.96 | 19.86 |
+| Storm, 03f7b19 | 20.56 | 23.29 | 23.58 |
+| Storm, wakes | 25.26 | 29.66 | 29.80 |
+
+The first wake renderer took 19.81 ms in calm water and 27.29 ms in the
+storm at the median. Deep-water rays now use the local maximum crest and
+trough in the clearance calculation. Storm performance remains below 60 FPS.

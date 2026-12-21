@@ -367,13 +367,15 @@ fn trace_water_segment(origin:vec3f,d:vec3f,end:f32,wet:bool) -> WaterSegment {
                 // steepest allowed wave. Check native sides until the
                 // entire remaining tile is provably submerged.
                 let slope=f32(lattice_view.ocean_grid.w)/65536.;
+                let wake=voxel_water_overlap(tile_start,tile_start+128);
+                let extra_depth=select(0.,lattice_view.wave_grade.w,wake);
                 let deep=wet && LATTICE_DETAIL && lattice_view.ocean_grid.z>0
                     && -d.y>slope*max(abs(d.x),abs(d.z))
                     && section.wet && section.fall==0 && section.edit.z==0
                     && all(section.heads==vec4i(0)) && all(section.weights==vec4i(0))
                     && all(section.h<vec4i(-3*lattice_view.ocean_grid.z))
                     && all(vec4f(section.h)*.0625<vec4f(y1-.005))
-                    && !voxel_water_overlap(tile_start,tile_start+128);
+                    && (!wake || all(vec4f(section.h)*.0625 < vec4f(-3.*ocean_extent()-extra_depth-.0625)));
                 if deep {
                     var next=cell;
                     var at=t;
@@ -381,13 +383,15 @@ fn trace_water_segment(origin:vec3f,d:vec3f,end:f32,wet:bool) -> WaterSegment {
                     var normal=side;
                     for(var probe=0;probe<6;probe++) {
                         let y=fma(at,d.y,origin_y);
-                        if y < -ocean_extent()-.002 {advance=dur;break;}
+                        if y < -ocean_extent()-extra_depth-.002 {advance=dur;break;}
                         let h=ocean_fixed(next+lattice_view.origin.xy);
-                        if y>=f32((h+524288)>>20u)*.0625 {
+                        var top=(h+524288)>>20u;
+                        if wake {top+=voxel_water_delta(next);}
+                        if y>=f32(top)*.0625 {
                             return WaterSegment(at,-normal,WATER_CLEAR);
                         }
                         let stop=min(exits.x,exits.y);
-                        if stop>=unresolved || y*16.<f32(h)*(1./1048576.)-.85-slope {
+                        if stop>=unresolved || (y+extra_depth)*16.<f32(h)*(1./1048576.)-.85-slope {
                             advance=dur;
                             break;
                         }
@@ -721,6 +725,18 @@ fn native_water_color(ray:vec3f,position:vec3f,center:vec3f,face:vec3f,hit:Latti
         let depth_weight=clamp(hit.water_depth/(3.*ocean_extent()),0.,1.);
         light_normal=normalize(normal-vec3f(slope.x,0.,slope.y)*depth_weight);
     }
+    // Tilt reflected light with the pressure wave even while it is
+    // smaller than one cell. Geometry and refraction retain the voxel face.
+    let wake_cell=cell-lattice_view.water_origin.xy;
+    if geometric && face.y>.5 && lattice_view.water_bounds.x<lattice_view.water_bounds.z && all(vec2u(wake_cell)<vec2u(128u)) {
+        let x=vec2i(1,0);
+        let z=vec2i(0,1);
+        let slope=.5*vec2f(wake_height(cell+x)-wake_height(cell-x),
+                           wake_height(cell+z)-wake_height(cell-z));
+        let edge=min(wake_cell,127-wake_cell);
+        let weight=smoothstep(0.,10.,f32(min(edge.x,edge.y)));
+        light_normal=normalize(light_normal-vec3f(slope.x,0.,slope.y)*weight);
+    }
     let incident=max(0.,-dot(ray,light_normal));
     let transmitted=max(0.,-dot(path,normal));
     let s=(incident-1.333*transmitted)/max(.001,incident+1.333*transmitted);
@@ -735,12 +751,9 @@ fn native_water_color(ray:vec3f,position:vec3f,center:vec3f,face:vec3f,hit:Latti
         // Supported water aerates under steep flow. Receiving water lights
         // up where an impact actually displaced its native surface. Use the
         // signed field's magnitude so peaks and troughs both scatter light.
-        var disturbed=0.;
-        if pool>0. {
-            disturbed=f32(abs(voxel_water_delta(cell)));
-        }
+        let disturbed=f32(abs(voxel_water_delta(cell)));
         let core=smoothstep(.08,.55,hit.water_depth);
-        let impact=pool*smoothstep(.5,3.0,disturbed);
+        let impact=max(pool*smoothstep(.5,3.0,disturbed),smoothstep(.2,2.6,disturbed));
         let air=max(cascade*(.09+.27*core),.46*impact);
         if air<=.001 {record_water_interface(normal,1.);return lit;}
         let light=.49*incident_light.y+.16+.35*incident_light.x*max(dot(normal,native_view.sun.xyz),0.);

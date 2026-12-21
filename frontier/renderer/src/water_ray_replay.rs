@@ -321,7 +321,7 @@ fn compare_displaced(ocean: bool) {
     for _ in 0..22 {
         water.advance(1. / 60.);
     }
-    let (generation, bounds, offsets) = water.frame().expect("the impulse must move visible water");
+    let (_, bounds, offsets) = water.frame().expect("the impulse must move visible water");
     let mesh = mesh::Mesh {
         vertices: vec![],
         indices: vec![],
@@ -343,7 +343,7 @@ fn compare_displaced(ocean: bool) {
     let rolling = gpu.rolling.as_ref().unwrap();
     let lattice = rolling.lattice.as_ref().unwrap();
     lattice.ocean.set(water.ocean.field);
-    lattice.update_voxel_water(&gpu.queue, Some((generation, bounds, offsets)));
+    lattice.update_voxel_water(&gpu.queue, Some(&water));
     lattice.prepare(&gpu.queue, camera, [8, 8], false, false);
     gpu.queue.write_buffer(
         &rolling.native_view,
@@ -370,9 +370,18 @@ fn compare_displaced(ocean: bool) {
         if col.material(top - 4) != Material::Water {
             continue;
         }
-        for wet in [false, true] {
-            let start = if wet { center - DVec3::Y * 0.088 } else { eye };
-            let d = if wet {
+        // Also check a descending transmitted ray just below the crest.
+        // It may emerge through a nearby voxel side or stay fully underwater.
+        for mode in 0..if ocean { 3 } else { 2 } {
+            let wet = mode != 0;
+            let start = match mode {
+                2 => center - DVec3::Y * 0.018,
+                1 => center - DVec3::Y * 0.088,
+                _ => eye,
+            };
+            let d = if mode == 2 {
+                Vec3::new(0.71, -1., 0.12).normalize()
+            } else if wet {
                 Vec3::new(0.11, 1., -0.14).normalize()
             } else {
                 (center - eye).as_vec3().normalize()
@@ -380,16 +389,21 @@ fn compare_displaced(ocean: bool) {
             let relative = (start - eye).as_vec3();
             let start = eye + relative.as_dvec3();
             rays.push(relative.extend(f32::from(wet)).to_array());
-            rays.push(d.extend(9.).to_array());
-            let hit = raycast_cells(start.to_array(), d.as_dvec3().to_array(), 9., |cell| {
+            let limit = if mode == 2 { 0.75 } else { 9. };
+            rays.push(d.extend(limit).to_array());
+            let hit = raycast_cells(start.to_array(), d.as_dvec3().to_array(), f64::from(limit), |cell| {
                 let m = water.occupancy(cell).map_or_else(
                     || world.material(cell),
                     |w| if w { Material::Water } else { Material::Air },
                 );
                 ((!wet && m != Material::Air) || (wet && m != Material::Water)).then_some(m)
-            })
-            .unwrap();
-            expected.push((hit.material as u32, hit.distance));
+            });
+            if let Some(hit) = hit {
+                expected.push((hit.material as u32, hit.distance));
+            } else {
+                assert_eq!(mode, 2);
+                expected.push((15, f64::from(limit))); // WATER_LIMIT
+            }
         }
     }
     assert!(expected.len() >= 16);

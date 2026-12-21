@@ -305,7 +305,7 @@ impl Detector {
     pub(super) fn impacts<'a>(
         &mut self,
         waves: &mut Waves,
-        motion: Option<&mut crate::voxel_waves::Surface>,
+        mut motion: Option<&mut crate::voxel_waves::Surface>,
         world: &World,
         eye: DVec3,
         sweeps: impl Iterator<Item = WaterSweep<'a>>,
@@ -340,9 +340,53 @@ impl Detector {
             self.epoch = self.epoch.wrapping_add(1);
             self.source = Some(world.clone());
         }
+        let mut budget = 32;
         for s in sweeps {
             if self.dry_sweep(world, s, eye, overrides, motion.as_deref()) {
                 continue;
+            }
+            // Sweeps can travel horizontally without ever crossing a
+            // waterline. Use wet probe velocities including angular motion.
+            if let Some(surface) = motion.as_deref_mut().filter(|_| budget > 0) {
+                let mut best = None;
+                let mut peak = 0.01;
+                for &probe in s.probes.iter().step_by(s.probes.len().div_ceil(12).max(1)) {
+                    let a = s.before.center + (s.before.orientation * probe).as_dvec3();
+                    let b = s.after.center + (s.after.orientation * probe).as_dvec3();
+                    let v = ((b - a).as_vec3() / s.seconds).with_y(0.);
+                    let speed = v.length_squared();
+                    if speed <= peak || !near_eye(a, b, 0., eye) {
+                        continue;
+                    }
+                    let c = Cell::from_meters(b.to_array());
+                    let col = world.column(c.x, c.z);
+                    let Some(h) = col
+                        .terrain_column()
+                        .filter(|h| h.visible_top > h.ground_top)
+                    else {
+                        continue;
+                    };
+                    let base = h.visible_top as f64 * voxel_size();
+                    let Some(top) = surface.stage(b, Some(base)) else {
+                        continue;
+                    };
+                    if b.y <= top && b.y > top - 0.45 && surface.is_water(world, c) {
+                        best = Some((b, base, v.clamp_length_max(6.)));
+                        peak = speed;
+                    }
+                }
+                if let Some((p, base, v)) = best {
+                    let area = (s.radius * s.radius * 2.).min(0.4);
+                    let impulse = (500. * area * v.length() * s.seconds).min(s.mass * 0.5);
+                    surface.push(
+                        world,
+                        p,
+                        base,
+                        v * impulse,
+                        f64::from(s.radius.clamp(0.13, 0.35)),
+                    );
+                    budget -= 1;
+                }
             }
             let mass = (s.mass / (s.probes.len().max(1) as f32)).max(0.).sqrt();
             let parts = crate::falling_body::arc_segments(

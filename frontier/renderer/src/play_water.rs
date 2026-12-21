@@ -418,6 +418,17 @@ impl Interactions {
             let entering = self.wet < 0.06 && wet > 0.08;
             let moving = movement.xz().length() > f64::from(dt) * 0.14
                 || movement.y.abs() > f64::from(dt) * 0.24;
+            if moving && wet > 0.04 && physical_surface(world) && dt > 0. {
+                let v = movement.as_vec3() / dt;
+                let area = 0.32 * (wet as f32 * 1.7).min(0.48);
+                let momentum = v.clamp_length_max(5.) * (500. * area * v.length().min(5.) * dt);
+                let c = Cell::from_meters(after.to_array());
+                let base = world
+                    .column(c.x, c.z)
+                    .terrain_column()
+                    .map_or(stage, |c| c.visible_top as f64 * voxel_size());
+                self.motion.push(world, after, base, momentum, 0.19);
+            }
             if entering || (wet > 0.04 && moving && self.foot_clock == 0.) {
                 let speed = (movement.length() / f64::from(dt.max(0.001))) as f32;
                 let impulse = (0.20 + 0.17 * speed + if entering { 0.25 } else { 0. }).min(1.8);

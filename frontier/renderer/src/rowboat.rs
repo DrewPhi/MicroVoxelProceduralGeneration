@@ -173,6 +173,8 @@ pub(crate) struct Boat {
     pub peak_pitch: f32,
     pub peak_tilt: f32,
     pub capsize: Option<f32>,
+    // Integrated reaction impulses for the hull and both blades.
+    pub wake: [(DVec3, Vec3); 7],
     start_rot: Quat,
     initialized: bool,
 }
@@ -198,6 +200,7 @@ impl Boat {
                 peak_pitch: 0.,
                 peak_tilt: 0.,
                 capsize: None,
+                wake: [(START, Vec3::ZERO); 7],
                 start_rot: rot,
                 initialized: false,
             },
@@ -251,13 +254,37 @@ impl Boat {
             self.center.y = (level(field, START) + self.hull.com.y - 0.12) as f64;
             self.initialized = true;
         }
+        self.wake.fill((self.center, Vec3::ZERO));
         self.clock += dt.min(0.1);
+        // The ocean field is immutable across these substeps. Cache exact
+        // native column samples once, including for overlapping hull layers.
+        let origin = Cell::from_meters(self.center.to_array());
+        let mut heights = [i16::MIN; 64 * 64];
+        let mut sample = |p: DVec3| {
+            let c = Cell::from_meters(p.to_array());
+            let x = (c.x - origin.x + 32) as usize;
+            let z = (c.z - origin.z + 32) as usize;
+            if x >= 64 || z >= 64 {
+                return level(field, p);
+            }
+            let h = &mut heights[x + 64 * z];
+            if *h == i16::MIN {
+                *h = field.delta(c.x, c.z, 1000) as i16;
+            }
+            *h as f32 * E
+        };
         while self.clock >= DT {
-            self.step(field, wind, drive);
+            self.step(field, wind, drive, &mut sample);
             self.clock -= DT;
         }
     }
-    fn step(&mut self, field: &Field, wind: Vec3, drive: [f32; 2]) {
+    fn step(
+        &mut self,
+        field: &Field,
+        wind: Vec3,
+        drive: [f32; 2],
+        sample: &mut impl FnMut(DVec3) -> f32,
+    ) {
         let inv = self.rot.conjugate();
         let up = inv * Vec3::Y;
         let velocity = inv * self.vel;
@@ -268,7 +295,7 @@ impl Boat {
         let mut ingress = 0.;
         for s in &self.hull.samples {
             let p = self.center + (self.rot * s.arm).as_dvec3();
-            let head = level(field, p) - p.y as f32;
+            let head = sample(p) - p.y as f32;
             if s.rim && head > 0. {
                 ingress += E * head * (2. * G * head).sqrt() * 0.58;
             }
@@ -291,6 +318,26 @@ impl Boat {
             let drag = -flow
                 * (Vec3::new(1.7, 2.3, 0.17) + flow.abs() * Vec3::new(1.8, 1.3, 0.13))
                 * displaced;
+            // Put the drag reaction on the leading wetted end. The
+            // hydrostatic force itself must not drive a stationary wake.
+            let lead = Vec3::new(flow.x * 0.48, 0., flow.z * 1.12);
+            let lead = lead / flow.length().max(0.1);
+            self.wake[0].0 = self.center + (self.rot * (cb + lead)).as_dvec3();
+            self.wake[0].1 -= self.rot * drag * DT;
+            // The wetted cross section sweeps mass at rho*A*speed.
+            // Split the flow around the hull and let it converge astern.
+            // Paired transverse impulses have zero net momentum.
+            let speed = flow.z.abs().min(3.);
+            let flux = displaced / 2.6 * speed;
+            for (j, side) in [-1., 1.].into_iter().enumerate() {
+                let impulse = self.rot * Vec3::X * (side * 0.5 * flux * speed * DT);
+                for (k, end) in [1., -1.].into_iter().enumerate() {
+                    let arm = Vec3::new(side * 0.43, cb.y, end * flow.z.signum() * 1.15);
+                    let wake = &mut self.wake[3 + 2 * j + k];
+                    wake.0 = self.center + (self.rot * arm).as_dvec3();
+                    wake.1 += impulse * end;
+                }
+            }
             let water = pressure + drag - gradient * G * displaced * 0.5;
             force += water;
             torque += cb.cross(water);
@@ -319,6 +366,8 @@ impl Boat {
             let vn = speed.dot(normal);
             let thrust =
                 -normal * (0.5 * RHO * 1.15 * 0.08 * wet * vn * vn.abs()).clamp(-200., 200.);
+            self.wake[i + 1].0 = p;
+            self.wake[i + 1].1 -= self.rot * thrust * DT;
             force += thrust;
             torque += arm.cross(thrust);
         }

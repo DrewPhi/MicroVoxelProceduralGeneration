@@ -51,7 +51,11 @@ struct Support {
     cell: Cell,
 }
 
+#[path = "displacement.rs"]
+mod displacement;
+
 struct Immersion {
+    pockets: Option<displacement::Pockets>,
     samples: Vec<Vec3>,
     cache: Vec<(Cell, bool)>,
     revision: Option<u64>,
@@ -714,7 +718,7 @@ impl FallingBody {
                 .all(|p| world.blocking_material(p.cell).is_blocking() || rigid(p.world));
             let flooded = self.resting
                 && (self.immersion.revision != self.revision || wave)
-                && self.immersion.volume * density(Material::Water) as f32 > self.mass
+                && self.can_float()
                 && self.submerged(world, surface).is_some_and(|(ratio, _)| ratio > 1.);
             if !supported || flooded {
                 self.anchors.clear();
@@ -737,10 +741,16 @@ impl FallingBody {
         0.5 * self.mass * (self.velocity.length_squared() + spin as f32)
     }
 
+    fn can_float(&self) -> bool {
+        // Before the first immersion, use the bounding volume as an upper
+        // bound so that dense hollow objects still wake on rising water.
+        self.local_box[1].element_product() * 8. * density(Material::Water) as f32 > self.mass
+    }
+
     fn touched_by_wave(&self, surface: Option<&crate::voxel_waves::Surface>) -> bool {
         surface.is_some_and(|water| {
             let r = DVec3::splat(self.radius as f64);
-            self.immersion.volume * density(Material::Water) as f32 > self.mass
+            self.can_float()
                 && water.touches(
                     Cell::from_meters((self.center - r).to_array()),
                     Cell::from_meters((self.center + r).to_array()),
@@ -770,9 +780,17 @@ impl FallingBody {
         if wet == 0 {
             return None;
         }
-        let fraction = wet as f32 / self.immersion.samples.len() as f32;
-        let ratio = density(Material::Water) as f32 * self.immersion.volume * fraction / self.mass;
-        Some((ratio, offset / wet as f32))
+        let sample_volume = water.volume / water.samples.len() as f32;
+        let pockets = water.pockets.get_or_insert_with(|| {
+            let count = (water.volume / (voxel_size() as f32).powi(3)).round() as usize;
+            displacement::Pockets::build(&self.grids, self.center_local, count)
+        });
+        let (air, moment) = pockets.displaced(self.center, self.rotation, |c| {
+            surface.and_then(|s| s.occupancy(c)).unwrap_or_else(|| world.contains_water(c))
+        });
+        let volume = sample_volume * wet as f32 + air;
+        let ratio = density(Material::Water) as f32 * volume / self.mass;
+        Some((ratio, (offset * sample_volume + moment) / volume))
     }
 
     fn apply_water_forces(&mut self, world: &World, surface: Option<&crate::voxel_waves::Surface>) {

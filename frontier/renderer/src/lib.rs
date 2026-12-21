@@ -3394,7 +3394,13 @@ impl Viewer {
                 frame.interpolate_wind(boat.position(), weather_fraction)
             });
             wind.y = 0.;
-            boat.advance(&self.play_water.as_ref().unwrap().motion.ocean.field, wind, dt, drive);
+            let water = &mut self.play_water.as_mut().unwrap().motion;
+            boat.advance(&water.ocean.field, wind, dt, drive);
+            water.track(&self.world, boat.position(), 0.);
+            for (i, (point, momentum)) in boat.wake.into_iter().enumerate() {
+                let radius = match i { 0 => 0.24, 1 | 2 => 0.14, _ => 0.18 };
+                water.push(&self.world, point, 0., momentum, radius);
+            }
             for (body, (pivot, rotation)) in models.detached.iter_mut().zip(boat.poses()) {
                 body.set_model_pose(pivot, rotation);
             }
@@ -3414,7 +3420,7 @@ impl Viewer {
                 native.ocean.set(self.play_water.as_ref().map_or_else(Default::default, |w| w.motion.ocean.field));
                 native.boat.set(self.rowing.as_ref().map_or_else(Default::default,
                     |(boat, _)| boat.mask(display_camera.position)));
-                native.update_voxel_water(&gpu.queue, self.play_water.as_ref().and_then(|water|water.motion.frame()));
+                native.update_voxel_water(&gpu.queue, self.play_water.as_ref().map(|water| &water.motion));
                 native.update_flow_water(&gpu.queue, self.play_water.as_ref().map(|water| &water.voxels),
                     self.play_water.as_ref().and_then(|water| water.motion.shore.as_ref()));
             }
