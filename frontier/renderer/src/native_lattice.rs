@@ -1270,6 +1270,7 @@ pub(crate) struct NativeLattice {
     encoded_ocean_limit: std::cell::Cell<i32>,
     encoded_water: std::cell::Cell<Option<(u64, crate::voxel_waves::Bounds)>>,
     visibility_rect: std::cell::Cell<[u32; 4]>,
+    wet_cache: bool,
     water_local_repair: bool,
     prefix: wgpu::Buffer,
     beam_pipeline: Option<wgpu::ComputePipeline>,
@@ -1393,6 +1394,8 @@ impl NativeLattice {
         let local_hierarchy = local
             && std::env::var_os("FRONTIER_NATIVE_COLUMN_HIERARCHY").is_none_or(|v| v != "0");
         let mut local_constants = config.shader_constants();
+        let wet_cache = std::env::var_os("FRONTIER_NATIVE_WET_CACHE").is_none_or(|v| v != "0");
+        local_constants.insert("LOCAL_WET".to_owned(), f64::from(u32::from(wet_cache)));
         local_constants.insert("LOCAL_SIDE".to_owned(), f64::from(local_side));
         local_constants.insert("LOCAL_HIERARCHY".to_owned(), f64::from(u32::from(local_hierarchy)));
         let airframe = compute && std::env::var_os("FRONTIER_COCKPIT_OCCLUSION").is_none_or(|v| v != "0");
@@ -1530,6 +1533,7 @@ impl NativeLattice {
             encoded_ocean_limit: Default::default(),
             encoded_water: Default::default(),
             visibility_rect: Default::default(),
+            wet_cache,
             water_local_repair: std::env::var_os("FRONTIER_WATER_LOCAL_REPAIR")
                 .is_none_or(|v| v != "0"),
             pending: None,
@@ -1594,7 +1598,7 @@ impl NativeLattice {
                 })
             }),
             local_build: local
-                .then(|| pipeline("local_build", &local_constants, &[32, 33, 34, 40, 51])),
+                .then(|| pipeline("local_build", &local_constants, &[32, 33, 34, 40, 51, 59])),
             local_reduce: local_hierarchy.then(|| pipeline(
                 "local_reduce_roofs", &HashMap::from([("LOCAL_SIDE".to_owned(), f64::from(local_side))]), &[32,51])),
             local_trace: local.then(|| {
@@ -2013,6 +2017,10 @@ impl NativeLattice {
                         binding: 51,
                         resource: self.local_columns.as_ref().unwrap().as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 59,
+                        resource: self.wave_buffer.as_entire_binding(),
+                    },
                 ],
             })
         });
@@ -2172,6 +2180,28 @@ impl NativeLattice {
             }
             (camera.position.y < f64::from(roof) * VOXEL_SIZE + 32.).then_some((patch, vegetation))
         });
+        // Retain dry toroidal slots. Include all local wet tiles even on
+        // the last still frame after a ripple or distant crest disappears.
+        if let Some(([cx, cz], _)) = key.filter(|_| self.wet_cache) {
+            let window = self.window.as_ref().unwrap();
+            let half = self.local_side as i32 / 256;
+            let mut dirty = self.dirty_local.get();
+            // Read the source tags, since packed roof classification can be
+            // disabled independently. The key above guarantees all corners
+            // of this cache window are inside the terrain controls.
+            let stride = SIDE + 1;
+            for z in cz - half..cz + half {
+                for x in cx - half..cx + half {
+                    let i = z as usize * stride + x as usize;
+                    let tags = &window.controls[i..=i + stride + 1];
+                    if (tags[0][1] | tags[1][1] | tags[stride][1] | tags[stride + 1][1]) & WET != 0 {
+                        let [l, t, r, b] = dirty.unwrap_or([x, z, x + 1, z + 1]);
+                        dirty = Some([l.min(x), t.min(z), r.max(x + 1), b.max(z + 1)]);
+                    }
+                }
+            }
+            self.dirty_local.set(dirty);
+        }
         self.prepared_local.set(key);
         let previous_origin = self
             .local_key

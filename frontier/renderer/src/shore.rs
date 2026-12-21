@@ -12,17 +12,13 @@ const DT: f32 = 1. / 120.;
 const WALL: i32 = 32;
 const SEA: i32 = -16;
 
-struct Face {
-    a: usize,
-    b: usize,
-    q: f32,
-}
 pub(crate) struct Shore {
     origin: [i64; 2],
     bed: Vec<i32>,
     depth: Vec<f32>,
-    change: Vec<f32>,
-    faces: Vec<Face>,
+    flux: [Vec<f32>; 2],
+    momentum: [Vec<f32>; 2],
+    runs: [Vec<std::ops::Range<usize>>; 2],
     sea: Vec<usize>,
     active: Vec<usize>,
     seen: Vec<u8>,
@@ -66,21 +62,23 @@ impl Shore {
     fn from_bed(origin: [i64; 2], bed: Vec<i32>) -> Self {
         let mut sea = vec![];
         let mut active = vec![];
-        let mut faces = vec![];
+        let mut runs: [Vec<std::ops::Range<usize>>; 2] = Default::default();
         for (a, &h) in bed.iter().enumerate() {
-            if h == WALL {
-                continue;
-            }
-            if h > SEA {
+            if h > SEA && h != WALL {
                 active.push(a);
             }
-            for b in [a + 1, a + N] {
-                if b >= bed.len()
+            for (axis, b) in [a + 1, a + N].into_iter().enumerate() {
+                if h == WALL
+                    || b >= bed.len()
                     || (b == a + 1 && b % N == 0)
                     || bed[b] == WALL
                     || (h == SEA && bed[b] == SEA)
                 {
                     continue;
+                }
+                match runs[axis].last_mut() {
+                    Some(run) if run.end == a => run.end += 1,
+                    _ => runs[axis].push(a..a + 1),
                 }
                 if h == SEA {
                     sea.push(a);
@@ -88,7 +86,6 @@ impl Shore {
                 if bed[b] == SEA {
                     sea.push(b);
                 }
-                faces.push(Face { a, b, q: 0. });
             }
         }
         sea.sort_unstable();
@@ -98,8 +95,9 @@ impl Shore {
             origin,
             bed,
             depth,
-            change: vec![0.; N * N],
-            faces,
+            flux: std::array::from_fn(|_| vec![0.; N * N]),
+            momentum: std::array::from_fn(|_| vec![0.; N * N]),
+            runs,
             sea,
             active,
             seen: vec![0; N * N],
@@ -115,34 +113,53 @@ impl Shore {
     }
     fn step(&mut self) {
         let g = 9.81 * DT * DT / voxel_size() as f32;
-        for Face { a, b, q } in &mut self.faces {
-            let (i, j) = (*a, *b);
-            let (u, v) = (self.depth[i], self.depth[j]);
-            if u == 0. && v == 0. {
-                *q = 0.;
-                continue;
-            }
-            let l = self.bed[i] as f32 + u;
-            let r = self.bed[j] as f32 + v;
-            let h = (l.max(r) - self.bed[i].max(self.bed[j]) as f32).clamp(0., 24.);
-            // Each donor has up to four outlets. Flux is volume per fixed step.
-            *q = if h > 0. {
-                ((*q + g * h * (l - r)) * 0.993).clamp(-0.25 * v, 0.25 * u)
+        // Independent east and south face fluxes allow contiguous vector loads.
+        // Every face has one owner. A zero sill opening resets old momentum.
+        // All bounds here are ordered and finite. Keeping the comparisons
+        // explicit lets LLVM vectorize the independent faces without a
+        // dynamic clamp assertion inside the loop.
+        fn limit(x: f32, lo: f32, hi: f32) -> f32 {
+            let x = if x < lo { lo } else { x };
+            if x > hi {
+                hi
             } else {
-                0.
-            };
-            // Conservative numerical diffusion damps grid-scale ringing
-            // from stepped boundary heights without moving water over a sill.
-            let flux = (*q + 0.085 * (l - r).clamp(-h, h)).clamp(-0.25 * v, 0.25 * u);
-            self.change[i] -= flux;
-            self.change[j] += flux;
+                x
+            }
         }
+        for (axis, stride) in [1, N].into_iter().enumerate() {
+            for range in &self.runs[axis] {
+                let start = range.start;
+                let count = range.len();
+                let flow = &mut self.flux[axis][range.clone()];
+                let q = &mut self.momentum[axis][range.clone()];
+                let bed = &self.bed[start..range.end + stride];
+                let d = &self.depth[start..range.end + stride];
+                for i in 0..count {
+                    let j = i + stride;
+                    let (u, v) = (d[i], d[j]);
+                    let l = bed[i] as f32 + u;
+                    let r = bed[j] as f32 + v;
+                    let h = limit(
+                        (if l > r { l } else { r }) - bed[i].max(bed[j]) as f32,
+                        0.,
+                        24.,
+                    );
+                    // Cap each of the four outlets at a quarter of the
+                    // donor depth, including the conservative diffusion term.
+                    let next = limit((q[i] + g * h * (l - r)) * 0.993, -0.25 * v, 0.25 * u);
+                    q[i] = if h > 0. { next } else { 0. };
+                    flow[i] = limit(q[i] + 0.085 * limit(l - r, -h, h), -0.25 * v, 0.25 * u);
+                }
+            }
+        }
+        // Preserve the scalar solver's addition order. Closed faces are
+        // outside every run and keep their initial zero flux.
+        let [east, south] = &self.flux;
         for &i in &self.active {
-            self.depth[i] = (self.depth[i] + self.change[i]).max(0.);
-            self.change[i] = 0.;
-        }
-        for &i in &self.sea {
-            self.change[i] = 0.;
+            let north = if i >= N { south[i - N] } else { 0. };
+            let west = if i > 0 { east[i - 1] } else { 0. };
+            let change = north + west - east[i] - south[i];
+            self.depth[i] = (self.depth[i] + change).max(0.);
         }
     }
     pub fn advance(&mut self, field: &Field, dt: f32) {
@@ -227,6 +244,27 @@ impl Shore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn face_runs_do_not_connect_across_walls_or_row_ends() {
+        let mut bed = vec![WALL; N * N];
+        for i in [N - 1, N, N + 1, N + 3, 2 * N, 2 * N + 1, N * N - 1] {
+            bed[i] = 0;
+        }
+        let mut beach = Shore::from_bed([0; 2], bed);
+        beach.depth[N - 1] = 3.;
+        beach.depth[N + 3] = 2.;
+        beach.depth[N * N - 1] = 1.;
+        beach.depth[N] = 4.;
+        beach.step();
+        assert_eq!(beach.depth[N - 1], 3.);
+        assert_eq!(beach.depth[N + 3], 2.);
+        assert_eq!(beach.depth[N * N - 1], 1.);
+        assert!(beach.depth[N + 1] > 0.);
+        assert_eq!(beach.depth[N + 1], beach.depth[2 * N]);
+        assert_eq!(beach.depth[2 * N + 1], 0.);
+        assert!((beach.depth.iter().sum::<f32>() - 10.).abs() < 1e-5);
+    }
 
     #[test]
     fn closed_beach_conserves_mass_and_respects_steps() {

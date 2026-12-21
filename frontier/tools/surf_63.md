@@ -32,3 +32,27 @@ Side boundaries can reflect waves and leave a visible seam. There is no
 overturning surf, spray, erosion or two-way feedback into the offshore
 field. Extending it along a coastline requires connected domains and
 support for edits and other water sources.
+
+## Performance checks
+
+Run `tools/benchmark_surf_63.sh output/surf-ab /path/to/previous/frontier`
+from the same directory. Use a fresh output directory and a baseline that
+supports the shoreline preview. This runs both binaries with identical
+simulation steps, skipping the first 30 frames for timing. The open ocean
+and flight cameras use the normal ocean without the experimental beach.
+The reports separate presentation intervals from GPU stage timestamps.
+
+The near terrain cache stores one native column per cell. For shallow water
+the word holds a signed 11-bit displaced head, 8-bit depth and two material
+IDs. A second layout trades four head bits for four extra depth bits near
+sea level, storing up to 4,095 cells of water at the same precision.
+Wet tiles refresh before tracing and their roofs use the current
+displaced heights. Edits, waterfall masks, values outside the packed range
+and rays leaving the cache use the general tracer. The cache adds no new
+geometry representation or distance-based detail selection. Set
+`FRONTIER_NATIVE_WET_CACHE=0` to compare the original wet tracing path.
+It is independent of `FRONTIER_SURF=0`, which disables run-up.
+
+The solver groups contiguous open faces by direction. Closed faces retain
+zero flux. Cells accumulate flux in the original north, west, east, south
+order so floating-point summation stays consistent across the two paths.

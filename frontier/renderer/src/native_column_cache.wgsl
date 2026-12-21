@@ -1,5 +1,6 @@
-// A camera-local cache of exact dry native columns. Water and edited patches
-// keep using the general solver. Keys and heights are in native cells.
+// Exact local native columns. Refresh wet tiles before tracing so each
+// displaced height is computed once. Edits and falls use the general path.
+override LOCAL_WET:bool=true;
 @group(0) @binding(50) var<storage,read> local_columns:array<u32>;
 @group(0) @binding(51) var<storage,read_write> build_columns:array<u32>;
 override LOCAL_SIDE:i32=1024;
@@ -28,6 +29,7 @@ fn local_build(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation
     let side=i32(lattice_view.config.x);
     var height=LOCAL_UNKNOWN;
     var attrs=0u;
+    var water_word=0xffffffffu;
     if all(tile>=vec2i(0)) && all(tile<vec2i(side)) {
         let i=tile.x+(side+1)*tile.y;
         let a=lattice_controls[i];
@@ -36,40 +38,70 @@ fn local_build(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation
         let d=lattice_controls[i+side+2];
         let tags=vec4i(a.y,b.y,c.y,d.y);
         let roof=lattice_roofs[(side*side-1)/3+tile.x+side*tile.y];
-        if ((roof|tags.x|tags.y|tags.z|tags.w)&(1<<30))==0 {
+        let wet=((tags.x|tags.y|tags.z|tags.w)&(1<<30))!=0;
+        if (roof&(1<<30))==0 && (!wet || (LOCAL_WET && (roof&FALL_ROOF)==0)) {
             let q=position&vec2i(127);
             let world=position+lattice_view.origin.xy;
             let materials=vec4u((tags>>vec4u(22))&vec4i(15));
             let corner=lattice_material_corner(q,world,materials);
             let mat=materials[corner];
             let sample=lattice_detail_node(u32(a.x)>>24u,q,0u);
-            height=lattice_interpolate(lattice_control_heights(vec4i(a.x,b.x,c.x,d.x)),q);
+            let heights=lattice_control_heights(vec4i(a.x,b.x,c.x,d.x));
+            let carrier=lattice_interpolate(heights,q);
+            height=carrier;
             if a.y<0 {height+=lattice_relief_scale((i32(sample)<<24u)>>24u,lattice_small(lattice_relief_weights(tags),q));}
+            let below=u32((tags[corner]>>26u)&15);
+            if wet {
+                let head=lattice_interpolate(lattice_heads(tags,heights),q);
+                if head>carrier {height=min(height,head-1);}
+                let rest=head-height;
+                if rest>0 && !(head==0 && surf_owns(position,height)) {
+                    // The dry material field doubles as the water tag. Use
+                    // the low 19 bits for signed head and positive depth.
+                    let depth=max(1,rest+moved_water(position,head,rest));
+                    height+=depth;
+                    let pigments=(7u<<19u)|(mat<<23u)|(below<<27u);
+                    if depth<=255 && height>=-1024 && height<1024 {
+                        water_word=(u32(height)&2047u)|(u32(depth)<<11u)|pigments;
+                    } else if depth<=4095 && height>=-64 && height<64 {
+                        // Deep ocean needs more depth bits and little head
+                        // range. Bit 31 selects a second lossless layout.
+                        water_word=(u32(height)&127u)|(u32(depth)<<7u)|pigments|0x80000000u;
+                    } else {height=LOCAL_UNKNOWN;}
+                }
+            }
             var blade=0u;
-            if flora_active() && (mat==1u || mat==2u) {
-                let heath=lattice_small((tags>>vec4u(15))&vec4i(127),q)>=HEATH_COLD;
+            if water_word==0xffffffffu && height!=LOCAL_UNKNOWN && flora_active() && (mat==1u || mat==2u) {
+                // Wet controls store water depth in the dry ecology bits.
+                let wet_controls=(tags&vec4i(1<<30))!=vec4i(0);
+                let ecology=select(tags,vec4i(0),wet_controls);
+                let heath=lattice_small((ecology>>vec4u(15))&vec4i(127),q)>=HEATH_COLD;
                 if mat==1u || heath {
-                    let sheltered=heath || lattice_small(tags&vec4i(255),q)>=WOODLAND_LITTER;
+                    let sheltered=heath || lattice_small(ecology&vec4i(255),q)>=WOODLAND_LITTER;
                     blade=select(sample>>24u,(sample>>16u)&255u,sheltered);
                     let n=blade&15u;
                     if heath {blade=min(4u,(n+1u)>>1u);}
-                    else if !sheltered && n>2u && flora_community(world,u32(lattice_view.origin.z))<=32 {
+                    else if !sheltered && n>2u &&
+                        (!wet || lattice_small(select(vec4i(0),vec4i(255),wet_controls),q)<FLORA_WET_MARGIN) &&
+                        flora_community(world,u32(lattice_view.origin.z))<=32 {
                         blade=min(2u,(n+1u)>>2u);
                     }
                 }
             }
             height+=i32(blade&15u);
-            attrs=mat|(u32((tags[corner]>>26u)&15)<<4u)|(blade<<8u);
+            attrs=mat|(below<<4u)|(blade<<8u);
         }
     }
     // The dry column stores its signed integer top in 19 bits and its
     // exact material and cover bytes in 13. Extreme heights use the
-    // general solver just like water and edits.
-    var word=0xffffffffu;
-    if height>=-262144 && height<=262143 {
-        word=(bitcast<u32>(height)&0x7ffffu)|(attrs<<19u);
-    } else {
-        height=LOCAL_UNKNOWN;
+    // general solver just like edits.
+    var word=water_word;
+    if word==0xffffffffu {
+        if height>=-262144 && height<=262143 && (attrs&15u)!=7u {
+            word=(bitcast<u32>(height)&0x7ffffu)|(attrs<<19u);
+        } else {
+            height=LOCAL_UNKNOWN;
+        }
     }
     build_columns[local_index(cell)]=word;
     atomicMax(&local_roof,height);
@@ -144,19 +176,34 @@ fn local_trace(dir:vec3f,start:f32,far:f32)->LatticeHit {
         }
         let col=local_columns[local_index(q)];
         if col==0xffffffffu {break;}
-        let h=(i32(col)<<13u)>>13u;
-        let attrs=col>>19u;
+        var h=(i32(col)<<13u)>>13u;
+        var attrs=col>>19u;
         let sides=lattice_crossings(ray,cell+1);
         let stop=min(far,min(sides.x,sides.y));
         let y=fma(t,dir.y,lattice_view.eye.y);
+        var depth=0;
+        if LOCAL_WET && (attrs&15u)==7u {
+            let deep=(col&0x80000000u)!=0u;
+            let bits=select(11u,7u,deep);
+            let shift=32u-bits;
+            h=(i32(col)<<shift)>>shift;
+            depth=i32((col&0x7ffffu)>>bits);
+            attrs=(attrs>>4u)&255u;
+        }
         let height=f32(h)*.0625;
         let top=(height-lattice_view.eye.y)/dir.y;
         if stop>t && ((dir.y<0. && top<stop) || (dir.y>=0. && y<height)) {
             let top_hit=dir.y<0. && top>=t;
             let side=select(face,0u,top_hit);
             let blade=attrs>>8u;
-            let ground=height-f32(blade&15u)*.0625;
-            let bed=attrs&15u;
+            let ground=height-f32(i32(blade&15u)+depth)*.0625;
+            var bed=attrs&15u;
+            if depth>0 {
+                bed=lattice_bed_surface(local_origin()+q+lattice_view.origin.xy,bed,(attrs>>4u)&15u,true);
+                if side==0u || y>=ground {
+                    return LatticeHit(select(t,top,top_hit),side,7u,bed,select(y,height,side==0u)-ground);
+                }
+            }
             var mat=bed;
             if blade!=0u && (side==0u || y>=ground) {
                 mat=select(5u,6u,(blade&16u)!=0u && (side==0u || y>=height-.0625));
@@ -263,8 +310,11 @@ fn local_visibility(@builtin(global_invocation_id) invocation:vec3u, @builtin(wo
         // The last exact first hit certifies the unchanged interval before
         // the swept ripple bounds. Keep the regular solver for uncertain rays.
         if previous>=0. || previous== -1. {
-            lattice_store_primary(id.xy,lattice_trace(dir,max(start*scale,entry-.004),limit,LATTICE_SPLIT),limit);
-            return;
+            if !LOCAL_WET {
+                lattice_store_primary(id.xy,lattice_trace(dir,max(start*scale,entry-.004),limit,LATTICE_SPLIT),limit);
+                return;
+            }
+            start=max(start,(entry-.004)/scale);
         }
     }
     let hit=local_trace(dir,start*scale,limit);
