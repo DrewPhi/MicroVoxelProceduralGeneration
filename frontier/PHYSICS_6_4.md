@@ -32,6 +32,18 @@ For dynamic sweep, launch `FRONTIER_OAR_HINGES=1 tools/hull_64.sh calm`. Keep th
 
 These are controlled actuator inputs. Loading supplies external mass, patching supplies planks and the pump removes water. There is no connection to a player inventory. The line is an invisible unilateral constraint at the bow with a maximum pull of 2,600 N. The hull remains the authored shape with an 85 kg seated rider, two driven blades and one vented hold. Automatic loading and bailing run only in the fixed trial replay.
 
+## Build a different hull
+
+From the `frontier` directory run the following command.
+
+```bash
+FRONTIER_HULL_FILE=examples/punt.hull FRONTIER_OAR_HINGES=1 tools/hull_64.sh calm
+```
+
+Copy [the punt file](examples/punt.hull) to try new designs. Each line specifies a material or role and two inclusive XYZ corners. One cell is 6.25 cm. Positive Z points forward. Boxes can fill a single cell. Change the timber, its paint or the material, or move the walls. The punt uses the stock timber count but a different footprint. Mass, centre of mass, inertia, contact points and displacement follow the model. A stone shell can float if the air volume is large enough.
+
+The importer accepts up to 64 KiB within X ±10, Y 0…9 and Z ±26. Keep the seat at (0,5,0), one connected structure and one hold. A `lid` marks a virtual closure over an upward opening. A `port` marks exterior blocks removed by H. A `cargo` box identifies space for stone ballast mirrored by J and L. The loader checks all cargo and breach combinations before launch. F5 embeds the source in FVHULL07. F9 reloads the saved design even if the launch file has since changed. Blade mounts, the seat and the drag calibration are common to the trial. There is no freeform in-game construction tool yet.
+
 ## State ownership
 
 Paths under renderer are relative to `renderer/src/`. The core crate `physics/` depends on math types. Rendering, input, procedural terrain and worker management stay outside it.

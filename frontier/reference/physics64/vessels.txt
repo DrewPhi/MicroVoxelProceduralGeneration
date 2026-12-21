@@ -1,0 +1,36 @@
+Selected renderer diagnostic-profile checks, then native release capture summaries.
+film9
+test spillway::film_replay::paired_flow_transport ... film tick=180 active=30051 room=0 reference/optimized p50 p95 ms [[0.624557, 0.9831939999999999], [0.549606, 0.8767739999999999]]
+film tick=360 active=43494 room=256 reference/optimized p50 p95 ms [[1.4045590000000001, 1.726796], [1.2646350000000002, 1.562136]]
+film tick=540 active=53177 room=32 reference/optimized p50 p95 ms [[2.092997, 2.390217], [1.8905949999999998, 2.1786280000000002]]
+film tick=720 active=62900 room=0 reference/optimized p50 p95 ms [[2.687558, 3.1097439999999996], [2.445081, 2.7964930000000003]]
+film tick=900 active=71699 room=128 reference/optimized p50 p95 ms [[3.308118, 3.667666], [2.997873, 3.3618189999999997]]
+pinned=1 ticks=360 p50_ms=1.1784 p95_ms=2.1723 max_ms=2.8541 peak=1796 maps=1 bytes=1328744 runs=0 checkpoint=640282
+pinned=2 ticks=360 p50_ms=3.0023 p95_ms=7.3969 max_ms=8.4025 peak=3072 maps=2 bytes=1972212 runs=0 checkpoint=1458924
+pinned=5 ticks=360 p50_ms=8.9329 p95_ms=15.4287 max_ms=16.3357 peak=3072 maps=5 bytes=4865808 runs=0 checkpoint=3406228
+pinned=16 ticks=360 p50_ms=8.9368 p95_ms=16.0698 max_ms=18.3089 peak=3070 maps=16 bytes=4484032 runs=0 checkpoint=13424744
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 908 filtered out; finished in 71.07s
+board3
+test boarding::tests::step_into_water_swim_and_return_to_a_live_hull ... ok
+DA62 rain and ocean 180 matching frames, 12233031 bytes, encode 56.104053ms, restore 35.326984ms
+test walking::tests::leaving_a_moving_seat_preserves_velocity_until_water_contact ... ok
+weather 6297217 bytes, first CPU frame ready 12.35 ms, visible [658860, 658862] at 658860 s, debt 6 s
+weather 28962786 bytes, first CPU frame ready 55.05 ms, visible [658818, 658820] at 658818.75 s, debt 0 s
+regional weather 28962786 bytes, unpublished forecast and four replay steps identical
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 884 filtered out; finished in 11.22s
+shell2
+test rowboat::boat_shell::tests::afloat_under_strokes ... Punt Rowboat: 8.00s, 4.83m along starting course, peak roll 5.8 deg, peak pitch 4.1 deg, flooded 0.0%, capsize none
+test rowboat::boat_shell::tests::custom_model_refit_wake_and_embedded_restore ... ok
+test rowboat::boat_shell::tests::equal_mass_different_shape_and_material ... ok
+test rowboat::boat_shell::tests::flooded_stone_punt_sinks_while_timber_surfaces ... Punt dry 221.07 kg, flooded 1028.20 kg, max displacement 1190.43 kg, height -0.20 m at 4 s
+Punt dry 1100.75 kg, flooded 1907.88 kg, max displacement 1190.43 kg, height -6.25 m at 4 s
+test rowboat::boat_shell::tests::punt_meets_bank_at_its_own_bow ... ok
+test rowboat::boat_shell::tests::reject_bad_layout_before_launch ... ok
+test spillway::tests::foot_flow_uses_both_signed_faces_and_stops_at_a_wall ... ok
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 881 filtered out; finished in 15.63s
+boarding
+Boarding trial at 2.000 s, aboard=false
+Boarding trial at 4.000 s, aboard=true
+Rowboat: 11.00s, 2.65m along starting course, peak roll 4.2 deg, peak pitch 3.6 deg, flooded 0.0%, capsize none, oar input 648.99 J
+punt
+Rowboat: 11.00s, 5.00m along starting course, peak roll 6.3 deg, peak pitch 4.1 deg, flooded 0.0%, capsize none, oar input 1083.27 J
