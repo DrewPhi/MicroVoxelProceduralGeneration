@@ -1750,3 +1750,7 @@ mod tests {
 #[cfg(test)]
 #[path = "mining_tunnel.rs"]
 mod tunnel;
+
+#[cfg(test)]
+#[path = "mining_slope.rs"]
+mod slope;
