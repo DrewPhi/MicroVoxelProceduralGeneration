@@ -36,6 +36,8 @@ struct LatticeView {
     ocean_dx:array<vec4i,2>,
     ocean_dz:array<vec4i,2>,
     ocean_amp:array<vec4i,256>,
+    boat_rows:array<vec4f,3>,
+    boat_sections:array<vec4u,14>,
 }
 @group(0) @binding(32) var<uniform> lattice_view:LatticeView;
 @group(0) @binding(59) var<uniform> water_surface_cells: array<vec4u,1024>;
@@ -1679,6 +1681,22 @@ fn cut_exposure(voxel:vec3i,face:vec3f) -> vec2f {
     return vec2f(1.-.11*edges,1.-.72*sky);
 }
 
+// Exclude the displaced ocean inside the hull. The voxel body pass draws
+// the floor and benches behind it. See rowboat::HullMask for the packing.
+fn dry_interior(relative:vec3f)->bool {
+    if lattice_view.boat_sections[0].x==0u {return false;}
+    let p=vec4f(relative,1.);
+    let c=vec3i(floor(vec3f(dot(p,lattice_view.boat_rows[0]),
+        dot(p,lattice_view.boat_rows[1]),dot(p,lattice_view.boat_rows[2]))+.5));
+    if abs(c.z)>=26 || abs(c.x)>10 || c.y<1 || c.y>9 {return false;}
+    let i=u32(c.z+26);
+    let word=lattice_view.boat_sections[i/4u][i%4u];
+    let h=c.y-i32(word&15u);
+    if h<=i32(word>>24u) || h>7 {return false;}
+    let width=i32((word>>(4u+4u*min(u32(h),4u)))&15u);
+    return abs(c.x)<width;
+}
+
 fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:bool) -> vec4f {
     let scale=length(direction);
     let ray=direction/scale;
@@ -1706,6 +1724,7 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
         return vec4f(0.,0.,0.,distance);
     }
     let relative=ray*hit.t;
+    if hit.material==7u && dry_interior(relative) {return vec4f(0.,0.,0.,-1.);}
     let p=view.eye.xyz+relative;
     let face=rolling_normal(i32(hit.face&7u));
     let voxel=lattice_material_cell(relative,face);

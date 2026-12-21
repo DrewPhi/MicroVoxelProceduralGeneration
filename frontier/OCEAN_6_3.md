@@ -56,3 +56,34 @@ Radeon 760M integrated graphics, Vulkan RADV, Mesa 25.2.8. Compared the release 
 Every measured analytical ocean frame exceeded the 16.67 ms budget. This remains the main performance limitation. The stationary cameras favor the old renderer's reuse of unmoving water. These small tests do not bound the cost of rough seas, cockpit rendering or dense debris.
 
 All 746 active renderer tests passed. Two additional hardware tests passed. The ocean comparison comprised 12,001 direct samples and 162 primary or underwater ray queries. The maximum measured ocean ray error was 0.022 mm.
+
+## Rowing in open water
+
+Build with `cargo build --release --locked --bin frontier` from `frontier/`.
+Run `tools/rowboat_63.sh calm`, then try `storm`, `beam` and `gale`.
+Click to capture the mouse. Look around to orbit the boat. Hold W or S
+to row forward or backward, and A or D for differential strokes. R relaunches
+at the initial heading in the current sea. Restart for the original wave phase.
+
+The storm and beam presets share location, weather and wave timing. Only the
+starting heading changes by a quarter turn. The boat can yaw freely. For a
+matched eight-second run with both oars pulling, use each preset in turn.
+
+```sh
+FRONTIER_FIXED_REPLAY=1 tools/rowboat_63.sh storm --benchmark-input-lock \
+  --uncapped --warmup 0 --route static --route-clock frame \
+  --route-step 0.03333333333333333 --frames 240
+cargo test --release --locked -p frontier-renderer --lib rowboat::tests::heading_sweep -- --ignored --nocapture
+```
+
+The sweep varies the starting wave phase in 1.7-second increments. It holds
+air drag inputs fixed and compares bow-first and broadside starts with a
+third broadside run using calm waves. A capsize records the first time the
+boat's up vector points below the horizon, even if it later recovers.
+
+The 120 Hz integrator samples the current ocean field across the voxel hull
+and enclosed air, with an 85 kg seated load. Blade immersion and velocity
+drive thrust. Drag, wave slope forces and flooding are approximations.
+Water over the rim reduces trapped buoyancy uniformly. There is no internal
+sloshing, drainage, rendered rower, terrain contact or wake feedback.
+The experiment starts in deep water on seed 7 and uses no player save.

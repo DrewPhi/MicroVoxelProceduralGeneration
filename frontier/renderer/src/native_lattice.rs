@@ -155,6 +155,7 @@ struct View {
     visibility_water_max: [f32; 4],
     flowing_water: [FlowView; crate::water_voxels::MAX_SOURCES],
     ocean: crate::ocean::Field,
+    boat: crate::rowboat::HullMask,
 }
 
 #[repr(C)]
@@ -1267,6 +1268,7 @@ pub(crate) struct NativeLattice {
     wave_frame: std::cell::Cell<Option<(u64, [f64; 2], f64, [f64; 2])>>,
     water_frame: std::cell::Cell<Option<(u64, crate::voxel_waves::Bounds)>>,
     pub(crate) ocean: std::cell::Cell<crate::ocean::Field>,
+    pub(crate) boat: std::cell::Cell<crate::rowboat::HullMask>,
     encoded_ocean_limit: std::cell::Cell<i32>,
     encoded_water: std::cell::Cell<Option<(u64, crate::voxel_waves::Bounds)>>,
     visibility_rect: std::cell::Cell<[u32; 4]>,
@@ -1530,6 +1532,7 @@ impl NativeLattice {
             wave_frame: Default::default(),
             water_frame: Default::default(),
             ocean: Default::default(),
+            boat: Default::default(),
             encoded_ocean_limit: Default::default(),
             encoded_water: Default::default(),
             visibility_rect: Default::default(),
@@ -2212,6 +2215,7 @@ impl NativeLattice {
             });
         let data = View {
             ocean,
+            boat: self.boat.get(),
             eye: [
                 (camera.position.x - x as f64 * VOXEL_SIZE) as f32,
                 camera.position.y as f32,

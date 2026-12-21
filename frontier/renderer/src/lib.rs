@@ -55,6 +55,7 @@ mod water_voxels;
 mod spillway;
 mod voxel_waves;
 mod ocean;
+mod rowboat;
 mod shore;
 mod water_voxel_gpu;
 mod naadf;
@@ -2178,6 +2179,7 @@ struct Viewer {
     play_water: Option<play_water::Interactions>,
     player_edit: player_edit::PlayerEdit,
     mining: Option<mining::Mining>,
+    rowing: Option<(rowboat::Boat, mining::Mining)>,
     queued_player_action: Option<(frontier_world::edit::EditTransaction, Instant, Camera)>,
     visual_settings: settings::VisualSettings,
     torch_check_revision: Option<u64>,
@@ -3005,7 +3007,7 @@ impl Viewer {
             && self.settings_ui.as_ref().is_none_or(|ui| !ui.owns_cursor());
         let piloting = !self.benchmark_input_lock
             && (self.grabbed || clicking_cockpit || watching_weather && self.aircraft.is_some());
-        if (piloting || self.benchmark_flight) && self.pending_teleport.is_none()
+        if self.rowing.is_none() && (piloting || self.benchmark_flight) && self.pending_teleport.is_none()
         {
             if let Some(plane) = &mut self.aircraft {
                 let axis = |positive, negative| {
@@ -3381,6 +3383,26 @@ impl Viewer {
             water.voxels.advance_with_columns(bed, self.camera.position, dt, &water.motion, native);
             water.voxels.apply_landings(&self.world, &mut water.motion, self.camera.position, dt);
         }
+        if let Some((boat, models)) = &mut self.rowing {
+            let key = |code| f32::from(piloting && self.keys.contains(&code));
+            let drive = if self.fixed_replay { [1.; 2] } else {
+                let row = key(KeyCode::KeyW) - key(KeyCode::KeyS);
+                let turn = key(KeyCode::KeyA) - key(KeyCode::KeyD);
+                [(row+turn).clamp(-1.,1.), (row-turn).clamp(-1.,1.)]
+            };
+            let mut wind = weather_frame.as_ref().map_or(Vec3::ZERO, |frame| {
+                frame.interpolate_wind(boat.position(), weather_fraction)
+            });
+            wind.y = 0.;
+            boat.advance(&self.play_water.as_ref().unwrap().motion.ocean.field, wind, dt, drive);
+            for (body, (pivot, rotation)) in models.detached.iter_mut().zip(boat.poses()) {
+                body.set_model_pose(pivot, rotation);
+            }
+            // Orbit the centre of mass without inheriting the boat's roll.
+            self.camera.pitch = self.camera.pitch.clamp(-1.3, -0.23);
+            let focus = boat.position() + DVec3::Y * 0.25;
+            self.camera.position = focus - self.camera.direction().as_dvec3() * 4.8;
+        }
         let terrain_started = Instant::now();
         self.poll_terrain();
         let terrain_ms = terrain_started.elapsed().as_secs_f64() * 1000.;
@@ -3390,6 +3412,8 @@ impl Viewer {
             if let Some(native) = gpu.rolling.as_ref().and_then(|rolling| rolling.lattice.as_ref()) {
                 native.update_waves(&gpu.queue, self.play_water.as_ref().map(|water| &water.waves));
                 native.ocean.set(self.play_water.as_ref().map_or_else(Default::default, |w| w.motion.ocean.field));
+                native.boat.set(self.rowing.as_ref().map_or_else(Default::default,
+                    |(boat, _)| boat.mask(display_camera.position)));
                 native.update_voxel_water(&gpu.queue, self.play_water.as_ref().and_then(|water|water.motion.frame()));
                 native.update_flow_water(&gpu.queue, self.play_water.as_ref().map(|water| &water.voxels),
                     self.play_water.as_ref().and_then(|water| water.motion.shore.as_ref()));
@@ -3414,7 +3438,7 @@ impl Viewer {
                 gpu.update_airborne_water(&[], display_camera);
             }
 
-            gpu.update_mining(self.mining.as_ref(), display_camera, self.width as f32 / self.height as f32, mining_active, now);
+            gpu.update_mining(self.rowing.as_ref().map(|(_, models)| models).or(self.mining.as_ref()), display_camera, self.width as f32 / self.height as f32, mining_active, now);
             gpu.weather_fraction = weather_fraction;
             gpu.weather_frame = weather_frame;
             if let (Some(model), Some(weather)) = (&mut gpu.airframe, &self.world_weather) {
@@ -4189,6 +4213,9 @@ impl ApplicationHandler for Viewer {
                     }
                     if event.state == ElementState::Pressed {
                         self.keys.insert(key);
+                        if key == KeyCode::KeyR && !event.repeat {
+                            if let Some((boat, _)) = &mut self.rowing { boat.reset(); }
+                        }
                         if self.player_edit.enabled && !event.repeat {
                             let slot = match key {
                                 KeyCode::Digit1 => Some(0),
@@ -5350,6 +5377,7 @@ pub fn run() -> Result<()> {
             .then(play_water::Interactions::default),
         player_edit: player_edit::PlayerEdit::new(player_edit_enabled, hand),
         mining,
+        rowing: None,
         queued_player_action: None,
         visual_settings,
         torch_check_revision: None,
@@ -5535,7 +5563,21 @@ pub fn run() -> Result<()> {
             water.motion.shore = Some(shore::Shore::new(&viewer.world, &value)?);
         }
     }
+    if let Ok(mode) = std::env::var("FRONTIER_ROWBOAT") {
+        if !matches!(mode.as_str(), "head" | "beam") || viewer.world.seed()!=7
+            || viewer.play_water.is_none() || !play_water::physical_surface(&viewer.world)
+            || play_path.is_some() || water_path.is_some() || viewer.mining.is_some()
+            || viewer.aircraft.is_some() || std::env::var("FRONTIER_OCEAN").as_deref()==Ok("0")
+            || !ocean::coastal() || viewer.camera.position.distance(DVec3::new(0.,0.,-5500.))>15. {
+            return Err("Rowing requires the open-ocean fixture in tools/rowboat_63.sh without player saves".into());
+        }
+        let (boat, pieces) = rowboat::Boat::new(mode=="beam");
+        let mut models = mining::Mining::default();
+        models.ingest_detached(pieces, Vec3::ZERO, viewer.world.seed());
+        viewer.rowing = Some((boat, models));
+    }
     EventLoop::new()?.run_app(&mut viewer)?;
+    if let Some((boat, _)) = &viewer.rowing { eprintln!("{}", boat.summary()); }
     if let Some(shore) = viewer.play_water.as_ref().and_then(|w| w.motion.shore.as_ref()) {
         shore.report();
     }

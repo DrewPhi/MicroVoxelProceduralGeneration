@@ -630,6 +630,13 @@ impl FallingBody {
         )
     }
 
+    // The rowing trial supplies a pivot pose from its own hydrodynamic
+    // integrator. These bodies only provide immutable native render grids.
+    pub(crate) fn set_model_pose(&mut self, pivot: DVec3, rotation: Quat) {
+        self.center = pivot + (rotation * self.center_local).as_dvec3();
+        self.rotation = rotation;
+    }
+
     pub(crate) fn model_pose(&self) -> (DVec3, Quat) {
         let rotation = self.rotation;
         (
