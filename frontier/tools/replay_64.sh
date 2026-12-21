@@ -20,8 +20,8 @@ case "${1:-check}" in
       flight_tick_budget wreckage_replay_benchmark crash_crater_collapse_and_player_crossing \
       recutting_a_full_alder native_airframe_parts_rotate heading_sweep dry_native_water_collision_cost \
       five_metre_river_impact five_pinned_spillways many_falling_stones_close_the_inlet \
-      quarry_release_with_a_running_river cut_the_river_ledge river_dam_stops_supply \
-      split_a_hundred_metre_stone_slab settled_and_moving_voxel_groups_with_a_walker \
+      quarry_release_with_a_running_river cut_the_river_ledge migrate_legacy_ledge_and_recover river_dam_stops_supply \
+      split_a_hundred_metre_stone_slab settled_and_moving_voxel_groups_with_a_walker sleeper_capacity_and_recovery \
       detached_alder_dropped_from_a_ledge sleeping_native_bodies_skip_water_probes \
       repeated_swings_on_uncut_mountain walk_a_metre_into_stone \
       one_hour_of_tunnelling two_hours_of_mountain_mining

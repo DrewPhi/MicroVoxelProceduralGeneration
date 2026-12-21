@@ -327,3 +327,61 @@ fn cut_the_river_ledge_from_a_camera() {
     }
     assert!(encode(&other, &n, &mut v).unwrap() == encode(&world, &m, &mut w).unwrap());
 }
+
+#[test]
+#[ignore = "migrate the protected 6.3 river fixture, including interrupted publication"]
+fn migrate_legacy_ledge_and_recover() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../reference/fixtures/river-ledge-63.bin.gz");
+    let gzip = std::process::Command::new("gzip")
+        .arg("-dc")
+        .arg(&fixture)
+        .output()
+        .unwrap();
+    assert!(gzip.status.success());
+    let old = gzip.stdout;
+    let base = mountain();
+    let lip = DVec3::new(1850.48, 151.05, 3660.75);
+    let restore = |bytes: &[u8]| load(base.clone(), true, vec![lip], Some(bytes));
+    let start = Instant::now();
+    let (mut world, mut mining, mut water) = restore(&old).unwrap();
+    let load_time = start.elapsed();
+    let counts = water.voxels.counts();
+    assert!(counts[1] > 0);
+    let dir = std::env::temp_dir().join(format!(
+        "frontier-migration-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("copy.bin");
+    std::fs::write(&path, &old).unwrap();
+    let tmp = dir.join(format!("copy.bin.{}.tmp", std::process::id()));
+    // A process stopped partway through writing the sibling, before rename.
+    std::fs::write(&tmp, &old[..old.len()/2]).unwrap();
+    assert!(save(&path, &mut world, &mut mining, &mut water).is_err());
+    assert!(std::fs::read(&path).unwrap() == old);
+    std::fs::remove_file(tmp).unwrap();
+    let start = Instant::now();
+    save(&path, &mut world, &mut mining, &mut water).unwrap();
+    let save_time = start.elapsed();
+    let migrated = std::fs::read(&path).unwrap();
+    let start = Instant::now();
+    let (mut world, mut mining, mut water) = restore(&migrated).unwrap();
+    let resume_time = start.elapsed();
+    assert_eq!(water.voxels.counts(), counts);
+    save(&path, &mut world, &mut mining, &mut water).unwrap();
+    let again = std::fs::read(&path).unwrap();
+    assert!(migrated == again, "noncanonical reload at byte {:?}, lengths {} and {}",
+        migrated.iter().zip(&again).position(|(a,b)| a != b), migrated.len(), again.len());
+    assert!(restore(&again[..again.len() - 1]).is_err());
+    assert!(load(World::new(20), true, vec![lip], Some(&again)).is_err());
+    assert!(load(base.clone(), true, vec![], Some(&again)).is_err());
+    let mut damaged = again.clone();
+    damaged[120] ^= 1;
+    assert!(restore(&damaged).is_err());
+    assert!(std::fs::read(&path).unwrap() == again);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    eprintln!("legacy river migration old_bytes={} new_bytes={} old_read={load_time:?} commit={save_time:?} new_read={resume_time:?} counts={counts:?}", old.len(), again.len());
+}

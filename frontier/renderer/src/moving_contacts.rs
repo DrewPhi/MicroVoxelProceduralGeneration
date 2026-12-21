@@ -562,3 +562,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "contact_scale.rs"]
+mod scale;
