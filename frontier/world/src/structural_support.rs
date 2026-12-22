@@ -35,6 +35,10 @@ impl TerrainPiece {
     }
 }
 
+#[path = "beam.rs"]
+mod beam;
+pub use beam::{BeamAxis, BeamLoad, BeamStress, FailureMode};
+
 #[path = "section_load.rs"]
 mod section_load;
 
@@ -46,6 +50,30 @@ struct Span {
     z: i64,
     bottom: i64,
     top: i64, // inclusive
+}
+
+impl Span {
+    // Authored spans often contain only overrides. Resolve a procedural
+    // column lazily, once per span, only for missing materials. This uses
+    // the same precedence as WorldColumn::material_without_fluid.
+    fn materials(self, world: &World) -> impl Fn(i64) -> Material + '_ {
+        let source = std::cell::OnceCell::<crate::WorldColumn<'_>>::new();
+        move |y| {
+            if let Some(column) = source.get() {
+                return column.material_without_fluid(y);
+            }
+            let c = Cell {
+                x: self.x,
+                y,
+                z: self.z,
+            };
+            world.edits.get(&c).copied().unwrap_or_else(|| {
+                source
+                    .get_or_init(|| world.column(self.x, self.z))
+                    .material_without_fluid(y)
+            })
+        }
+    }
 }
 
 fn structural(m: Material) -> bool {
@@ -74,7 +102,7 @@ fn neighbors(c: Cell) -> impl Iterator<Item = Cell> {
 
 #[derive(Default)]
 pub(crate) struct SupportSearch {
-    columns: HashMap<Column, Vec<Span>>,
+    columns: HashMap<Column, (Vec<Span>, i64)>,
     // Query the existing edit index once per metre-wide tile during this search.
     edit_tiles: HashMap<Column, HashMap<Column, Vec<i64>>>,
     supported: HashSet<Span>,
@@ -151,8 +179,20 @@ impl SupportSearch {
                     }
                 }
             }
-            spans
-        })
+            (spans, column.ground_height_cells())
+        }).0.as_slice()
+    }
+
+    /// Between load analysis and the connectivity pass only failed
+    /// footings were edited. Their column profiles and index tiles are
+    /// stale. Other columns retain exactly the same vertical spans.
+    fn invalidate_footings(&mut self, broken: &[Cell]) {
+        debug_assert!(self.supported.is_empty() && self.released.is_empty());
+        for c in broken {
+            self.columns.remove(&(c.x, c.z));
+            self.edit_tiles
+                .remove(&(c.x.div_euclid(16), c.z.div_euclid(16)));
+        }
     }
 
     /// Terrain components can bear on rooted native wood/stone. Keep source
@@ -396,22 +436,30 @@ impl World {
     /// world. Ground reaches the continuous deep substrate. A span crossing a
     /// search tile or render window continues at its exact neighboring column.
     pub fn detach_unsupported_voxels(&mut self, changed: &[Cell]) -> Vec<DetachedVoxelBody> {
-        self.resolve_support(changed, true, None)
+        self.resolve_support(changed, true, None, SupportSearch::default())
     }
 
     /// An old checkpoint may already contain several layers of a severed stem.
     /// A local path between today's neighboring cells cannot certify yesterday's
     /// support. Walk each adjacent component to an actual footing.
     pub fn recheck_unsupported_voxels(&mut self, changed: &[Cell]) -> Vec<DetachedVoxelBody> {
-        self.resolve_support(changed, false, None)
+        self.resolve_support(changed, false, None, SupportSearch::default())
     }
 
     pub fn detach_packed(
         &mut self,
         changed: &[Cell],
     ) -> (Vec<TerrainPiece>, Vec<DetachedVoxelBody>) {
+        self.detach_scanned(changed, SupportSearch::default())
+    }
+
+    fn detach_scanned(
+        &mut self,
+        changed: &[Cell],
+        search: SupportSearch,
+    ) -> (Vec<TerrainPiece>, Vec<DetachedVoxelBody>) {
         let mut pieces = Vec::new();
-        let plants = self.resolve_support(changed, true, Some(&mut pieces));
+        let plants = self.resolve_support(changed, true, Some(&mut pieces), search);
         (pieces, plants)
     }
 
@@ -420,6 +468,7 @@ impl World {
         changed: &[Cell],
         known_previous_support: bool,
         mut packed: Option<&mut Vec<TerrainPiece>>,
+        mut initial: SupportSearch,
     ) -> Vec<DetachedVoxelBody> {
         if changed.is_empty() {
             return Vec::new();
@@ -428,7 +477,15 @@ impl World {
         let mut detached = Vec::new();
         let mut soft_seeds = HashSet::new();
         while !dirty.is_empty() {
-            let groups = SupportSearch::default().components(self, &dirty);
+            // A subsequent cascade sees different terrain and must rescan.
+            let mut search = std::mem::take(&mut initial);
+            let groups = search.components(self, &dirty);
+            // Release the edit tiles and connectivity sets before allocating
+            // output buffers. Never retain mountain-scale flood maps here.
+            let profiles = (search.columns.len() <= 65_536).then_some(search.columns);
+            drop(search.edit_tiles);
+            drop(search.supported);
+            drop(search.released);
             let total: usize = groups.iter().flatten().map(|s| (s.top - s.bottom + 1) as usize).sum();
             // Deep, homogeneous generated rock can be cleared by its two
             // column boundaries. Existing point overrides, fixtures, surface
@@ -459,12 +516,14 @@ impl World {
                     count: 0,
                 };
                 for span in group {
-                    let column = self.column(span.x, span.z);
+                    let ground = || profiles.as_ref()
+                        .and_then(|columns| columns.get(&(span.x, span.z)))
+                        .map_or_else(|| self.column(span.x, span.z).ground_height_cells(), |p| p.1);
                     if compact && span.top.abs_diff(span.bottom) >= 63
                         && span.top.abs_diff(span.bottom) <= 65536
                         && [span.x, span.z, span.bottom, span.top].iter().all(|v| v.unsigned_abs() < 1 << 48)
-                        && span.top < column.ground_height_cells() - 160
-                        && column.terrain_column().is_none_or(|c|
+                        && span.top < ground() - 160
+                        && self.column(span.x, span.z).terrain_column().is_none_or(|c|
                             span.top < c.ground_top - i64::from(c.cover_depth) - 12)
                         && !exceptions.get(&(span.x, span.z)).is_some_and(|ys|
                             ys.iter().any(|&y| (span.bottom..=span.top).contains(&y)))
@@ -482,13 +541,38 @@ impl World {
                     }
                     if restrict_plants {
                         let base = Cell{x: span.x, y: span.bottom, z: span.z};
-                        let ground = column.ground_height_cells();
-                        let all = crate::module_flora::nearby_plants(self.fbm_terrain().unwrap(), base).next().is_some();
-                        let range = if all {span.bottom..=span.top} else {
+                        // Only cuts through a template or immediately below
+                        // one can affect its support. A nearby plant's broad
+                        // site radius alone does not prove such a contact.
+                        let all =
+                            crate::module_flora::nearby_plants(self.fbm_terrain().unwrap(), base)
+                                .any(|(kind, record)| {
+                                    let local = record.local_cell(base);
+                                    let model = &crate::module_flora::templates()[kind];
+                                    if !(model.min.x..model.max.x).contains(&local.x)
+                                        || !(model.min.z..model.max.z).contains(&local.z)
+                                    {
+                                        return false;
+                                    }
+                                    let end =
+                                        span.top.saturating_sub(record.root.y).saturating_add(1);
+                                    (local.y.max(model.min.y)..=end.min(model.max.y - 1)).any(|y| {
+                                        crate::module_flora::template_voxel(
+                                            kind,
+                                            Cell { y, ..local },
+                                        )
+                                        .is_some()
+                                    })
+                                });
+                        let range = if all {
+                            span.bottom..=span.top
+                        } else {
+                            let ground = ground();
                             span.bottom.max(ground-1)..=span.top.min(ground+crate::module_flora::GRASS_HEIGHT-1)
                         };
                         plant_cuts.extend(range.map(|y| Cell{y,..base}));
                     }
+                    let material_at = span.materials(self);
                     let mut last = None;
                     for y in span.bottom..=span.top {
                         let cell = Cell {
@@ -496,7 +580,7 @@ impl World {
                             y,
                             z: span.z,
                         };
-                        let material = column.material_without_fluid(y);
+                        let material = material_at(y);
                         if last == Some(material) {
                             piece.runs.last_mut().unwrap().1 = y;
                         } else {
@@ -517,6 +601,7 @@ impl World {
                     });
                 }
             }
+            drop(profiles);
             if !removed.is_empty() {
                 // These source cells have just been verified solid and each
                 // finite component is disjoint. Avoid a second material query.

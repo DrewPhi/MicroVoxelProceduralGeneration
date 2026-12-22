@@ -135,3 +135,17 @@ mod tests {
         assert_eq!(weakest(5000., offset, &square), None);
     }
 }
+
+/// Effective shear stress limit (Pa) of a weathered joint. These are
+/// simulation parameters, independent of voxel size and render settings.
+pub fn shear_strength(m: Material) -> f64 {
+    match m {
+        Material::Stone => 3.2e6,
+        Material::Wood => 2.8e6,
+        Material::Ice => 0.7e6,
+        Material::Soil | Material::Grass => 0.10e6,
+        Material::Sand => 0.025e6,
+        Material::Snow => 0.035e6,
+        _ => 0.,
+    }
+}

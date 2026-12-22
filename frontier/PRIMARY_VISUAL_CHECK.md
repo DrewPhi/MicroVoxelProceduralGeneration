@@ -1,9 +1,25 @@
-# Primary visual check: player-height spiky terrain
+# Native visual check
+
+Run the current game view from `frontier/` with a release build.
+
+```sh
+python3 tools/primary_visual_check.py --skip-build
+```
+
+Inspect `output/primary-check/grove.png` and its capture metadata. The script asks for the Eroded grove at 1280 × 720, scale 1, 6 km visibility and 6.25 cm native cells. It fails if the native lattice was not published, either filter was enabled or the resolution, sample count or horizon changed. This is a still. Repeat the [moving grove route](PROJECTS.md#qualification) and compare stationary cache reuse with full redraws as well. For geometry, compare the GPU hits against CPU traversal on the same terrain with `production_depth_matches_native_detail_and_sparse_edits` and `production_depth_matches_native_detail_on_ridges_and_water`.
+
+![Unfiltered native game image](reference/physics64/native-grove.png)
+
+[Capture settings](reference/physics64/native-grove.capture.json)
+
+## Historical spiky terrain comparison
+
+The earlier experiment below uses a different terrain recipe and an older renderer. Keep it for historical comparisons only. Its right panel is unsuitable as a target for the native game.
 
 User-selected on 2026-11-05. This is the first visual comparison to inspect for
 LOD, transition, geometry, filtering and lighting changes.
 
-![Exact reference on the left; current hybrid renderer on the right](reference/gallery/player-spiky.png)
+[Archived comparison image](reference/gallery/player-spiky.png)
 
 The completed full-resolution comparison is at
 `output/player-spiky-reference/side-by-side.png`. Its frozen settings and initial
@@ -30,7 +46,7 @@ grain, so appearance differences are not purely geometric errors.
 Reproduce from `frontier/`:
 
 ```sh
-python3 tools/primary_visual_check.py
+python3 tools/primary_visual_check.py --scene hybrid
 ```
 
 This builds the binaries and writes a new comparison to `output/primary-check/`,

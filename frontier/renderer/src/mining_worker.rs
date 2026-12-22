@@ -66,6 +66,11 @@ impl Mining {
                 .filter(|b| !b.splinter && !b.sleeping())
                 .nth(127)
                 .is_none();
+        if split && !self.contacts.split_timber {
+            // Preserve the first foreground sweep too.
+            self.worker.chips = SettledBodies::default();
+            self.worker.chips.chip_targets(&self.detached);
+        }
         self.contacts.split_timber = split;
         if split {
             self.contacts
@@ -90,6 +95,7 @@ impl Mining {
                 if let Some(slots) = step.slots {
                     if !self.worker.invalidated
                         && step.revision == world.revision()
+                        && contacts.chip_geometry_matches(&self.detached)
                         && slots
                             .iter()
                             .zip(&next)
@@ -137,18 +143,23 @@ impl Mining {
             let revision = world.revision();
             let motion = self.contacts.motion_revision;
             let (mut contacts, mut next, slots) = if split {
+                let mut contacts = std::mem::take(&mut self.worker.chips);
+                let rebuild = contacts.chip_targets(&self.detached);
                 let slots: Vec<_> = self
                     .detached
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, b)| b.needs_chip_step(revision, surface).then_some(i))
+                    .filter_map(|(i, b)| {
+                        ((b.splinter && (rebuild || contacts.touches_moving_support(b)))
+                            || b.needs_chip_step(revision, surface))
+                        .then_some(i)
+                    })
                     .collect();
                 if slots.is_empty() {
+                    self.worker.chips = contacts;
                     return;
                 }
                 let next = slots.iter().map(|&i| self.detached[i].clone()).collect();
-                let mut contacts = std::mem::take(&mut self.worker.chips);
-                contacts.terrain_only = true;
                 (contacts, next, Some(slots))
             } else {
                 (self.contacts.fork_step(), self.detached.clone(), None)

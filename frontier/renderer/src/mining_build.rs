@@ -1,0 +1,455 @@
+//! On-foot construction with material gathered through the native salvage bag.
+
+use super::*;
+use crate::{player_edit, shared_world::Reach};
+use frontier_world::construction::{Blueprint, EditPreview, History, QuarterTurn};
+use winit::{event::ElementState, keyboard::KeyCode};
+
+// Standing eye height is 1.6875 m. The working distance leaves room
+// to aim over the last row and extend it without standing on the edge.
+const REACH: f64 = 2.35;
+const MAX_CELLS: usize = 256;
+
+#[derive(Default)]
+pub(super) struct Build {
+    enabled: bool,
+    message: String,
+    cells: Vec<Cell>,
+}
+
+struct Deck {
+    material: Material,
+    pieces: Vec<usize>,
+    edit: EditPreview,
+}
+
+fn native_materials(piece: &Loose) -> Option<&[Material]> {
+    if piece.edge != voxel_size() as f32 {
+        return None;
+    }
+    piece
+        .materials
+        .as_deref()
+        .filter(|m| m.len() == piece.voxels.len())
+}
+
+impl Mining {
+    fn plan_deck(
+        &self,
+        world: &World,
+        camera: Camera,
+        physical_eye: [f64; 3],
+        owns: impl Fn(Cell) -> bool,
+        reach: Reach<'_>,
+    ) -> Result<Deck, String> {
+        let eye = camera.position;
+        let direction = camera.direction();
+        let hit = frontier_world::raycast_solid(
+            world,
+            eye.to_array(),
+            direction.as_dvec3().to_array(),
+            REACH,
+        )
+        .ok_or("Aim at the edge of a solid bank or deck")?;
+        if hit.normal[1] < 0 || hit.normal == [0; 3] || !owns(hit.cell) {
+            return Err("Aim at an exposed, loaded top or side".into());
+        }
+        if reach.blocked(eye, direction, hit.distance) {
+            return Err("A vehicle blocks the target".into());
+        }
+        let material = self
+            .bag
+            .pieces
+            .iter()
+            .rev()
+            .find_map(|piece| {
+                let materials = native_materials(piece)?;
+                let &material = materials.first()?;
+                (material.is_blocking() && materials.iter().all(|&m| m == material))
+                    .then_some(material)
+            })
+            .ok_or("Collect native fragments of a solid material with [")?;
+        let mut pieces = Vec::new();
+        let mut count = 0;
+        for (index, piece) in self.bag.pieces.iter().enumerate().rev() {
+            if native_materials(piece).is_some_and(|m| m.iter().all(|&m| m == material))
+                && !piece.voxels.is_empty()
+                && count + piece.voxels.len() <= MAX_CELLS
+            {
+                pieces.push(index);
+                count += piece.voxels.len();
+            }
+        }
+        let width = (0.5 / voxel_size()).ceil().clamp(1., MAX_CELLS as f64) as usize;
+        if count < width {
+            return Err(format!(
+                "Need {width} {material:?} cells for one deck row. Carrying {count}."
+            ));
+        }
+        let normal = IVec3::from_array(hit.normal);
+        let along = if normal.y == 0 {
+            normal
+        } else if direction.x.abs() >= direction.z.abs() {
+            IVec3::X * if direction.x < 0. { -1 } else { 1 }
+        } else {
+            IVec3::Z * if direction.z < 0. { -1 } else { 1 }
+        };
+        let start = if normal.y == 0 {
+            offset(hit.cell, normal)
+        } else {
+            // From behind the edge its outward face is invisible. Looking
+            // down on the deck still extends it in the direction of play.
+            let mut found = None;
+            let cells = (0.75 / voxel_size()).ceil().min(MAX_CELLS as f64) as i32;
+            for distance in 1..=cells {
+                let next = offset(hit.cell, along * distance);
+                if !owns(next) || !player_edit::reachable(next, camera, REACH) {
+                    break;
+                }
+                if !world.blocking_material(next).is_blocking() {
+                    found = Some(next);
+                    break;
+                }
+            }
+            found.ok_or("Aim down near the edge of the bank or the last deck row")?
+        };
+        let across = IVec3::new(-along.z, 0, along.x);
+        let cells: Vec<_> = (0..count)
+            .map(|index| {
+                let row = (index / width) as i32;
+                let row_width = (count - row as usize * width).min(width);
+                let lateral = (index % width) as i32 - (row_width / 2) as i32;
+                offset(Cell::default(), along * row + across * lateral)
+            })
+            .collect();
+
+        let blueprint = Blueprint::new(cells.into_iter().map(|c| (c, material)).collect())
+            .map_err(|e| e.to_string())?;
+        let edit = blueprint
+            .preview_place(world, start, QuarterTurn::Zero)
+            .map_err(|e| e.to_string())?;
+        let bodies: Vec<_> = self
+            .contacts
+            .near(&self.detached, eye, REACH as f32)
+            .into_iter()
+            .map(|i| &self.detached[i])
+            .collect();
+        let mut loose = Vec::new();
+        self.debris.near_walk(
+            eye,
+            DVec3::splat(REACH + 0.5),
+            self.fractures.len(),
+            &mut loose,
+        );
+        if bodies.len() > 128 || loose.len() > 128 {
+            return Err("Clear nearby debris before building".into());
+        }
+        let targets: HashSet<_> = edit.changes().iter().map(|change| change.cell).collect();
+        for index in loose {
+            let piece = &self.fractures[index];
+            for voxel in &piece.voxels {
+                let local = voxel.cell.as_vec3() * piece.edge - piece.local_center;
+                let center =
+                    piece.body.pose.center + (piece.body.pose.orientation * local).as_dvec3();
+                if targets.contains(&Cell::from_meters(center.to_array())) {
+                    return Err("Move the loose debris out of the deck footprint".into());
+                }
+            }
+        }
+        for change in edit.changes() {
+            let cell = change.cell;
+            if !owns(cell)
+                || !player_edit::reachable(cell, camera, REACH)
+                || player_edit::intersects_player(cell, physical_eye)
+            {
+                return Err(
+                    "Deck footprint is outside reach, overlaps the player or is still loading"
+                        .into(),
+                );
+            }
+            let delta = DVec3::from_array(cell.center_m()) - eye;
+            let direction = delta.as_vec3().normalize_or_zero();
+            let range = delta.length() + voxel_size() * 0.5;
+            if reach.parked_solid(cell)
+                || reach.blocked(eye, direction, range)
+                || bodies.iter().any(|b| {
+                    b.walking_collider(eye)
+                        .is_some_and(|c| c.material(cell).is_some())
+                        || b.ray(eye, direction, range).is_some()
+                })
+            {
+                return Err("A vehicle or detached body blocks the footprint".into());
+            }
+        }
+        Ok(Deck {
+            material,
+            pieces,
+            edit,
+        })
+    }
+
+    fn place_deck(&mut self, world: &mut World, deck: Deck) -> Result<(), String> {
+        let cells = deck
+            .edit
+            .changes()
+            .iter()
+            .map(|change| change.cell)
+            .collect();
+        History::default()
+            .apply(world, deck.edit)
+            .map_err(|e| e.to_string())?;
+        for index in deck.pieces {
+            self.bag.pieces.remove(index);
+        }
+        self.terrain_changed(world, cells, Vec3::ZERO);
+        self.build.cells.clear();
+        Ok(())
+    }
+
+    pub(super) fn build_overlay(
+        &self,
+        camera: Camera,
+        aspect: f32,
+    ) -> (Vec<[[f32; 2]; 4]>, Option<String>) {
+        if !self.build.enabled {
+            return (Vec::new(), None);
+        }
+        let matrix = camera.matrix(camera.position, aspect);
+        let edge = voxel_size();
+        let outlines = self
+            .build
+            .cells
+            .iter()
+            .filter_map(|&cell| {
+                let base = DVec3::from_array(cell.center_m()) - camera.position;
+                let mut outline = [[0.; 2]; 4];
+                for (point, (u, v)) in
+                    outline
+                        .iter_mut()
+                        .zip([(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)])
+                {
+                    let position = base + DVec3::new(u, 1.01, v) * edge * 0.5;
+                    let clip = matrix * position.as_vec3().extend(1.);
+                    if clip.w <= 0.025 {
+                        return None;
+                    }
+                    *point = [clip.x / clip.w, clip.y / clip.w];
+                }
+                Some(outline)
+            })
+            .collect();
+        (outlines, Some(self.build.message.clone()))
+    }
+}
+
+impl crate::Viewer {
+    fn deck(&self) -> Result<Deck, String> {
+        let mining = self.mining.as_ref().ok_or("Mining unavailable")?;
+        let rolling = self
+            .gpu
+            .as_ref()
+            .and_then(|g| g.rolling.as_ref())
+            .ok_or("Native terrain unavailable")?;
+        let eye = self.camera.position;
+        let deck = mining.plan_deck(
+            &self.world,
+            self.camera,
+            self.walking.physical_eye().unwrap_or(eye.to_array()),
+            |cell| rolling.owns_column(cell),
+            Reach::near(eye, self.rowing.as_ref(), self.parked_aircraft.as_ref()),
+        )?;
+        if let Some(project) = &self.project {
+            if deck
+                .edit
+                .changes()
+                .iter()
+                .any(|change| project.session.reserved_water_endpoint(change.cell))
+            {
+                return Err("Keep the channel inlet and outlet clear".into());
+            }
+        }
+        Ok(deck)
+    }
+
+    pub(crate) fn update_build_preview(&mut self) {
+        if !self.can_mine() || !self.mining.as_ref().is_some_and(|m| m.build.enabled) {
+            return;
+        }
+        let preview = self.deck();
+        let build = &mut self.mining.as_mut().unwrap().build;
+        build.cells.clear();
+        build.message = match preview {
+            Ok(deck) => {
+                build
+                    .cells
+                    .extend(deck.edit.changes().iter().map(|change| change.cell));
+                format!(
+                    "K place {} {:?} cells · [ collect · J exit build",
+                    build.cells.len(),
+                    deck.material
+                )
+            }
+            Err(message) => format!("{message} · J exit build"),
+        };
+    }
+
+    pub(crate) fn build_key(&mut self, key: KeyCode, state: ElementState, repeat: bool) -> bool {
+        if !crate::physics::enabled()
+            || self.player_edit.enabled
+            || self.voyage.is_some()
+            || !self.visual_settings.native_lattice
+            || !self.can_mine()
+        {
+            return false;
+        }
+        if key == KeyCode::KeyJ {
+            let build = &mut self.mining.as_mut().unwrap().build;
+            if state == ElementState::Pressed && !repeat {
+                build.enabled = !build.enabled;
+                build.cells.clear();
+                build.message.clear();
+            }
+            return true;
+        }
+        if key != KeyCode::KeyK || !self.mining.as_ref().unwrap().build.enabled {
+            return false;
+        }
+        if state != ElementState::Pressed || repeat {
+            return true;
+        }
+        match self.deck() {
+            Ok(deck) => {
+                if let Err(message) = self
+                    .mining
+                    .as_mut()
+                    .unwrap()
+                    .place_deck(&mut self.world, deck)
+                {
+                    eprintln!("Deck placement rejected: {message}");
+                }
+            }
+            Err(message) => eprintln!("Deck placement rejected: {message}"),
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fragment(count: usize, material: Material) -> Loose {
+        let voxels = (0..count)
+            .map(|i| Voxel {
+                cell: IVec3::new((i % 4) as i32, 0, (i / 4) as i32),
+                color: Rgb::GRAY,
+                pinned: false,
+            })
+            .collect();
+        Loose::from_cells(
+            voxels,
+            Some(vec![material; count].into_boxed_slice()),
+            DVec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            voxel_size() as f32,
+        )
+    }
+
+    #[test]
+    fn native_salvage_deck_rejects_stale_and_replayed_edits_and_survives_reload() {
+        let mut world = World::new(19);
+        let mut mining = Mining::new(false);
+        let edge = voxel_size();
+        // Two full rows of the same wood came from carried native fragments.
+        let width = (0.5 / edge).ceil() as usize;
+        let wood_cells = width * 2;
+        mining.bag.pieces.extend([
+            fragment(3, Material::Stone),
+            fragment(width, Material::Wood),
+            fragment(width, Material::Wood),
+        ]);
+        let bank = Cell { x: 0, y: 640, z: 0 };
+        world.set_batch(
+            (-((width as i64) / 2)..=width as i64)
+                .flat_map(|x| (-20..=0).map(move |z| (Cell { x, z, ..bank }, Material::Stone))),
+        );
+        let mut footing = Vec::new();
+        for x in -(width as i64 / 2)..(width as i64 / 2) {
+            let ground = world.column(x, bank.z).ground_height_cells();
+            footing.extend((ground - 1..bank.y).map(|y| (Cell { x, y, ..bank }, Material::Stone)));
+        }
+        world.set_batch(footing);
+        let target = DVec3::from_array(bank.center_m());
+        let foot_height = target.y + edge * 0.5;
+        let eye = DVec3::new(
+            target.x,
+            foot_height + crate::walking::EYE_HEIGHT,
+            target.z - 0.6,
+        );
+        let mut camera = Camera::fixture();
+        camera.set_explicit_pose(Some(eye.to_array()), Some(target.to_array()));
+        let preview = |mining: &Mining, world: &World| {
+            mining.plan_deck(world, camera, eye.to_array(), |_| true, Reach::default())
+        };
+        let stale = preview(&mining, &world).unwrap();
+        assert_eq!(stale.edit.changes().len(), wood_cells);
+        assert!(stale
+            .edit
+            .changes()
+            .iter()
+            .all(|c| c.cell.y == bank.y && c.cell.z > 0));
+        let obstruction = stale.edit.changes()[0].cell;
+        world.set(obstruction, Material::Stone);
+        assert!(preview(&mining, &world).is_err());
+        assert!(mining.place_deck(&mut world, stale).is_err());
+        assert_eq!(
+            mining
+                .bag
+                .pieces
+                .iter()
+                .map(|p| p.voxels.len())
+                .sum::<usize>(),
+            wood_cells + 3
+        );
+        assert_eq!(world.material(obstruction), Material::Stone);
+
+        world.set(obstruction, Material::Air);
+        let deck = preview(&mining, &world).unwrap();
+        let cells: Vec<_> = deck.edit.changes().iter().map(|c| c.cell).collect();
+        let retry = Deck {
+            material: deck.material,
+            pieces: deck.pieces.clone(),
+            edit: deck.edit.clone(),
+        };
+        mining.place_deck(&mut world, deck).unwrap();
+        let revision = world.revision();
+        assert!(mining.place_deck(&mut world, retry).is_err());
+        assert_eq!(world.revision(), revision);
+        assert!(cells
+            .iter()
+            .all(|&cell| world.material(cell) == Material::Wood));
+        assert_eq!(mining.bag.pieces.len(), 1);
+
+        mining.finish_pending(&mut world).unwrap();
+        let data = session::encode(&world, &mining, &mut Default::default()).unwrap();
+        let (loaded, mining, _) =
+            session::load(World::new(19), false, vec![], Some(&data)).unwrap();
+        assert!(cells
+            .iter()
+            .all(|&cell| loaded.material(cell) == Material::Wood));
+        assert_eq!(mining.bag.pieces.len(), 1);
+        assert_eq!(
+            native_materials(&mining.bag.pieces[0]),
+            Some(&[Material::Stone; 3][..])
+        );
+        assert_eq!(
+            loaded
+                .terrain_edits()
+                .filter(|&(_, m)| m == Material::Wood)
+                .count(),
+            wood_cells
+        );
+    }
+}

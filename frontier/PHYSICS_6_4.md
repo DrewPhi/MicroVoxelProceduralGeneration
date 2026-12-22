@@ -90,7 +90,19 @@ The checkpoint drains support, split and local water work. If the local water wo
 
 ## Mining and aircraft controls
 
+### Build from salvage
+
+In `./tools/play_64.sh`, collect matching solid fragments with **[**, then press **J** to preview a deck. Aim at an exposed edge within 2.35 m. **K** places a strip from the available material and **J** leaves build mode. The footprint must be loaded, empty and clear of actors. A successful placement consumes whole matching pieces from the bag. The new terrain can immediately fail under load. Authoring undo applies to static blueprints, and gameplay construction uses physical inventory.
+
+The [native project guide](PROJECTS.md) covers the bridge, lodge, dam, rotor, headless runs, scene queries and project checkpoints.
+
+The [optional levering trial](PROJECTS.md#what-to-inspect) uses the same material bonds as the strike. Start with `FRONTIER_PICK_PRY=1 ./tools/play_64.sh` to try it. Standard swings remain the default.
+
 ### Large collapses and save recovery
+
+Before replacing an intact 6.4 play slot, the engine retains its last verified generation as `.previous`. On recovery check the warning and the last edits before continuing. An unknown file format is rejected.
+
+The [moving-camera trials](PROJECTS.md#qualification) report longer frames than the fixed cameras below. Keep the two measurements separate.
 
 In standalone interactive 6.4 mining, 128 or more moving bodies can run on a background thread. One batch owns a snapshot of the terrain, contacts, air and published water state. It publishes the complete result together. Terrain changes, strikes and replacement bodies invalidate stale work. Walking, aiming and saving use the last published state. A checkpoint never includes a partially evaluated contact batch. The game continues to render while the solver works. Under sustained overload, detached objects can move in slow motion. Fixed replays and shared vehicle worlds retain synchronous contacts.
 
@@ -114,9 +126,13 @@ With a stationary camera, a change confined to woody plants can reuse native ter
 
 Mature trunks begin rotating around the cut. A stationary pivot can only convert the actual drop in center of mass into additional kinetic energy, even when a collision truncates the swing. For blunt impacts on wood, the wood present in the local seven-cell-wide contact region limits the energy available for excavation and bond failure. Compression absorbs work before bonds break. Focused tool hits retain their own path. Detached pieces share batches of up to 128 native transforms, with separate per-piece visibility and shadow flags.
 
-When at least 256 timber splinters coexist in a standalone session and fewer than 128 other bodies are awake, limbs and other heavy objects advance on the foreground clock. Splinters of up to 32 wood cells plus foliage run separately against terrain, wind and water. In this overload mode they can pass through each other or other detached bodies. They retain their individual geometry and save records. Sleeping chips remain available for walking and mining. A distant fixed waterfall can show its previous complete frame while the next transport step runs. The game joins that work before the next scene update or checkpoint.
+When at least 256 timber splinters coexist in a standalone session and fewer than 128 other bodies are awake, limbs and other heavy objects advance on the foreground clock. Splinters of up to 32 wood cells plus foliage run separately against terrain, wind and water. In overload mode they sweep against snapshots of larger detached bodies and land on settled pieces. Large bodies receive no recoil from these chips, and chip-to-chip collisions are skipped. They retain their individual geometry and save records. Sleeping chips remain available for walking and mining. A distant fixed waterfall can show its previous complete frame while the next transport step runs. The game joins that work before the next scene update or checkpoint.
 
 For a repeatable tree fall, run the ignored renderer test `native_tree_last_hand_strike_falls_and_rests` with `FRONTIER_PHYSICS_64=1`. Its physics timings include waiting for fracture jobs. To measure interactive stalls, repeat the same camera and frame count from separate copies of a checkpoint. `FRONTIER_PHYSICS_TIMING=1` reports foreground time spent running or submitting contacts and publishing results. Use frame intervals and the rigid-body clock together to distinguish responsiveness from simulation throughput.
+
+During ordinary 6.4 play, saving retains one validated prior generation beside the primary slot with a `.previous` suffix. If the primary has a torn record or bad checksum, loading that generation gives a warning about missing recent edits. A seed mismatch still fails. Protect both files before changing versions.
+
+To measure moving views, use `./tools/grove_motion.sh 3` or `./tools/grove_motion.sh 6 --repeat`. Each uses a disposable scene, real walking input and camera turns. Read the reported cut-to-one-degree interval alongside frame times. A trunk can still stall later. Inspect the tilt logs and test repeated cuts separately from single cuts.
 
 The automatic waterfall message identifies the selected reach. The next startup message confirms that the play session loaded before the window and GPU are created. On Linux, if startup ends with a segmentation fault, check the corresponding process and library with `journalctl -k -b --grep='frontier.*segfault'`. Keep the original save when diagnosing a failure.
 

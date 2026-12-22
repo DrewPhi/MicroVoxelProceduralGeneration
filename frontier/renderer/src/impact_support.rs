@@ -1,7 +1,7 @@
 //! Resolve disconnected geometry and prepare its rigid bodies on one worker.
 //! The standing geometry remains visible until its replacement is ready.
 use crate::falling_body::FallingBody;
-use frontier_world::{Cell, World};
+use frontier_world::{BeamLoad, Cell, World};
 use glam::{DVec3, Vec3};
 use std::{
     sync::Arc,
@@ -29,6 +29,8 @@ struct Prepared {
 #[derive(Default)]
 pub(crate) struct ImpactSupport {
     pending: Vec<Cut>,
+    load_delay: f32,
+    sampled_load: Option<(u64, Cell, f64)>,
     worker: Option<Job>,
     #[cfg(test)]
     pub(crate) times_ms: [f64; 2],
@@ -42,10 +44,51 @@ impl ImpactSupport {
         }
     }
 
+    /// Admit at most one contact every 100 ms. Never backlog footsteps
+    /// behind actual cuts, and never copy a world for generated terrain.
+    pub(crate) fn standing_load(
+        &mut self,
+        world: &World,
+        walking: &crate::walking::WalkingCamera,
+        dt: f32,
+        carried_kg: f64,
+    ) {
+        self.load_delay = (self.load_delay - dt).max(0.);
+        if dt <= 0. || self.load_delay > 0. || self.active() {
+            return;
+        }
+        self.load_delay = 0.1;
+        let Some(cell) = walking.standing_cell() else {
+            self.sampled_load = None;
+            return;
+        };
+        let key = (world.revision(), cell, carried_kg);
+        if self.sampled_load == Some(key) {
+            return;
+        }
+        self.sampled_load = Some(key);
+        if world.is_constructed_solid(cell)
+            && crate::woodland_volume::render_option("FRONTIER_SECTION_LOAD", true)
+        {
+            self.submit(
+                world,
+                Some(BeamLoad {
+                    cell,
+                    newtons: (crate::walking::PLAYER_KG + carried_kg) * 9.80665,
+                }),
+            );
+        }
+    }
+
     fn start(&mut self, world: &World) {
         if self.worker.is_some() || self.pending.is_empty() {
             return;
         }
+        self.submit(world, None);
+    }
+
+    fn submit(&mut self, world: &World, load: Option<BeamLoad>) {
+        debug_assert_eq!(load.is_some(), self.pending.is_empty());
         let cuts = Arc::new(std::mem::take(&mut self.pending));
         let task_cuts = cuts.clone();
         let mut next = world.clone();
@@ -60,12 +103,15 @@ impl ImpactSupport {
                 changed.dedup();
                 #[cfg(test)]
                 let start = std::time::Instant::now();
-                let (rocks, parts) =
-                    if crate::woodland_volume::render_option("FRONTIER_SECTION_LOAD", true) {
-                        next.excavate_loaded(&changed)
-                    } else {
-                        next.detach_packed(&changed)
-                    };
+                let (rocks, parts) = if let Some(load) = load {
+                    next.fracture_platform(load)
+                        .map(|(_, rocks, plants)| (rocks, plants))
+                        .unwrap_or_default()
+                } else if crate::woodland_volume::render_option("FRONTIER_SECTION_LOAD", true) {
+                    next.excavate_loaded(&changed)
+                } else {
+                    next.detach_packed(&changed)
+                };
                 #[cfg(test)]
                 let split = std::time::Instant::now();
                 let impulse = |cell: Cell| {
@@ -115,7 +161,10 @@ impl ImpactSupport {
                     handle,
                 })
             }
-            Err(_) => self.pending = Arc::into_inner(cuts).unwrap(),
+            Err(_) => {
+                self.sampled_load = None;
+                self.pending = Arc::into_inner(cuts).unwrap();
+            }
         }
     }
 
@@ -134,6 +183,21 @@ impl ImpactSupport {
             return Ok(());
         }
         let interrupted = result.is_err();
+        // Empty cuts denote a standing-load snapshot. A newer cut may
+        // alter its bending moment even if disjoint from the failed cells.
+        // Reject the entire stale sample and resample at the current feet.
+        if job.cuts.is_empty()
+            && (!world.shares_source_lineage(&job.source)
+                || !world.shares_terrain_edits(&job.source)
+                || interrupted)
+        {
+            self.sampled_load = None;
+            return if interrupted {
+                Err("platform worker interrupted".into())
+            } else {
+                Ok(())
+            };
+        }
         if let Ok(mut ready) = result {
             #[cfg(test)]
             for (total, ms) in self.times_ms.iter_mut().zip(ready.times_ms) {
@@ -212,6 +276,40 @@ impl ImpactSupport {
 mod tests {
     use super::*;
     use frontier_world::Material;
+
+    #[test]
+    fn platform_weight_rejects_a_stale_moment_then_transfers_the_break_once() {
+        let mut world = World::new(8);
+        let cell = Cell {
+            x: 432,
+            y: 240,
+            z: 400,
+        };
+        world.set_batch((400..=464).map(|x| (Cell { x, ..cell }, frontier_world::Material::Wood)));
+        for x in [400, 464] {
+            world.set_batch(
+                (-32..240).map(|y| (Cell { x, y, ..cell }, frontier_world::Material::Stone)),
+            );
+        }
+        let mut queue = ImpactSupport::default();
+        let mut bodies = Vec::new();
+        let mut walker = crate::walking::WalkingCamera::default();
+        let mut eye = cell.center_m();
+        eye[1] += crate::walking::EYE_HEIGHT + 0.5 * frontier_world::voxel_size();
+        walker.advance(&world, eye, [0.; 2], false, 1. / 60.);
+        assert_eq!(walker.standing_cell(), Some(cell));
+        queue.standing_load(&world, &walker, 1. / 60., 0.);
+        assert!(queue.active());
+        let changed = Cell { x: 900, ..cell };
+        world.set(changed, frontier_world::Material::Stone);
+        queue.finish(&mut world, &mut bodies).unwrap();
+        assert!(bodies.is_empty());
+        queue.standing_load(&world, &walker, 0.125, 0.);
+        queue.finish(&mut world, &mut bodies).unwrap();
+        queue.finish(&mut world, &mut bodies).unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(world.material(changed), frontier_world::Material::Stone);
+    }
 
     #[test]
     fn continuous_cuts_publish_before_the_last_request() {

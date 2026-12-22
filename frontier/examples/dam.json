@@ -1,0 +1,7 @@
+{
+  "version":1, "seed":6401777571733596131, "site":[5360,7024],
+  "eye":[0.22,2.8,0.62], "target":[0,1.32,0],
+  "parts":[{"id":"plinth","at":[-12,14,-5],"size":[24,2,10],"foundation":true,"material":"stone"}],
+  "channel":[-12,16,-5],
+  "actions":[{"tick":120,"op":"breach"}]
+}

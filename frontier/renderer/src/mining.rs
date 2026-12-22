@@ -19,6 +19,12 @@ use std::{
 mod debris;
 #[path = "grove_trial.rs"]
 mod grove_trial;
+#[path = "mining_pry.rs"]
+mod pry;
+#[path = "mining_build.rs"]
+mod construction;
+#[path = "rotor_trial.rs"]
+mod rotor_trial;
 #[path = "mining_foot.rs"]
 mod foot;
 #[path = "quarry_saw.rs"]
@@ -104,6 +110,8 @@ pub struct Overlay {
     pub charge: Option<f32>,
     cracked: bool,
     bag_litres: Option<f64>,
+    build_outlines: Vec<[[f32; 2]; 4]>,
+    build_message: Option<String>,
 }
 
 impl Overlay {
@@ -119,6 +127,27 @@ impl Overlay {
         let rect = ctx.screen_rect();
         let cursor = rect.center();
         let bright = Color32::from_rgb(244, 245, 237);
+        if let Some(message) = &self.build_message {
+            painter.text(
+                cursor + Vec2::new(0., 52.),
+                egui::Align2::CENTER_TOP,
+                message,
+                egui::FontId::proportional(14.),
+                bright,
+            );
+        }
+        for outline in &self.build_outlines {
+            let points = outline.map(|p| {
+                egui::pos2(
+                    rect.left() + (p[0] + 1.) * 0.5 * rect.width(),
+                    rect.top() + (1. - p[1]) * 0.5 * rect.height(),
+                )
+            });
+            painter.add(Shape::closed_line(
+                points.to_vec(),
+                Stroke::new(1.0, Color32::from_rgb(136, 237, 181)),
+            ));
+        }
         if let Some(litres) = self.bag_litres {
             painter.text(
                 cursor + Vec2::new(0., 32.),
@@ -244,6 +273,7 @@ struct Stroke {
     power: f32,
     elapsed: f32,
     follow: Option<f32>,
+    grip_released: bool,
     // A stroke revisits the same small set of cells across fixed ticks.
     solid: HashMap<IVec3, bool>,
     cursor: Option<frontier_world::EditCursor>,
@@ -295,6 +325,7 @@ impl Stroke {
             power: 0.85 + 2.15 * charge,
             elapsed: 0.,
             follow: None,
+            grip_released: false,
             solid: HashMap::new(),
             cursor: None,
             revision,
@@ -327,6 +358,16 @@ impl Stroke {
     }
 
     fn collide(&mut self, tool: &Pick, world: &World, dt: f32) -> Option<Contact> {
+        self.collide_except(tool, world, dt, None)
+    }
+
+    fn collide_except(
+        &mut self,
+        tool: &Pick,
+        world: &World,
+        dt: f32,
+        seated: Option<(usize, Cell)>,
+    ) -> Option<Contact> {
         if self.cursor.is_none() || self.revision != world.revision() {
             if let Some(changed) = self.cursor.as_ref().and_then(|c| world.edit_candidates(c)) {
                 for p in changed {
@@ -364,6 +405,9 @@ impl Stroke {
                     for y in lo.y..=hi.y {
                         let at = IVec3::new(x, y, z);
                         let cell = offset(self.anchor, at);
+                        if seated == Some((moving, cell)) {
+                            continue;
+                        }
                         if !*self.solid.entry(at).or_insert_with(|| {
                             columns
                                 .entry((col.x, col.z))
@@ -564,6 +608,8 @@ mod body_labels;
 #[derive(Default)]
 pub struct Mining {
     grove: grove_trial::Trial,
+    build: construction::Build,
+    rotor: rotor_trial::Trial,
     labels: body_labels::Labels,
     pick: Option<Pick>,
     held: Option<Instant>,
@@ -608,6 +654,12 @@ impl Mining {
 
     pub(crate) fn settled_material(&self, cell: Cell) -> Option<Material> {
         self.contacts.walking_material(&self.detached, cell)
+    }
+
+    pub(crate) fn ingest_prepared(&mut self, pieces: Vec<crate::falling_body::FallingBody>) {
+        let start = self.detached.len();
+        self.detached.extend(pieces);
+        self.transfer_faces(start);
     }
 
     pub(crate) fn ingest_detached(
@@ -1069,6 +1121,9 @@ impl Mining {
         }
         // The immersed hull owns its mass and motion. Its model supplies
         // native geometry only, never a second detached-body mass.
+        let on_land = vessel
+            .as_ref()
+            .is_none_or(|(boat, _)| boat.position().distance_squared(grip) >= 36.);
         let mut hull = None;
         if let Some((boat, models)) = vessel.filter(|(boat,_)| !boat.aboard()
             && boat.position().distance_squared(grip) < 36.) {
@@ -1203,7 +1258,9 @@ impl Mining {
                 }));
             pick.refresh_inertia();
         }
-        true
+        // The first tip contact often releases a flake completely. Its normal
+        // follow-through can seat the point on a second, genuine stone contact.
+        !(on_land && pry::enabled() && self.try_pry(world, stroke, &hit, velocity))
     }
 
     pub fn advance(&mut self, world: &mut World, camera: Camera, active: bool, dt: f32) {
@@ -1265,7 +1322,8 @@ impl Mining {
                     break;
                 }
             }
-            if stroke.elapsed <= STROKE_LIMIT
+            if !stroke.grip_released
+                && stroke.elapsed <= STROKE_LIMIT
                 && !stroke.follow.is_some_and(|t| stroke.elapsed - t > 0.14)
             {
                 self.stroke = Some(stroke);
@@ -1372,7 +1430,10 @@ impl Mining {
                     })
             })
         });
+        let (build_outlines, build_message) = self.build_overlay(camera, aspect);
         Overlay {
+            build_outlines,
+            build_message,
             visible: true,
             outline,
             charge: self.charge(now),
@@ -1383,7 +1444,10 @@ impl Mining {
     }
 
     pub fn has_models(&self, active: bool) -> bool {
-        (active && self.pick.is_some()) || !self.fractures.is_empty() || self.has_detached()
+        (active && self.pick.is_some())
+            || !self.fractures.is_empty()
+            || self.has_detached()
+            || !self.rotor_models().is_empty()
     }
 
     pub fn append_grids(

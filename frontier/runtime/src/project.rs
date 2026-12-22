@@ -1,0 +1,521 @@
+//! Data-only projects. Authored IDs refer to the original placed geometry.
+//! Dynamic pieces are handed back to the host's normal rigid body solver.
+use frontier_world::{
+    construction::{Blueprint, History, QuarterTurn},
+    dam::Dam,
+    tree_felling::DetachedVoxelBody,
+    BeamAxis, BeamLoad, Cell, Material, World,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Read;
+use std::sync::Arc;
+
+#[path = "project_checkpoint.rs"]
+mod checkpoint;
+#[path = "project_queries.rs"]
+mod queries;
+pub use queries::Query;
+
+type Result<T> = std::result::Result<T, String>;
+const MAX_PROJECT: usize = 1024 * 1024;
+const MAX_CELLS: usize = 262144;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Project {
+    #[serde(skip)]
+    source: Vec<u8>,
+    version: u32,
+    pub seed: u64,
+    // Native X,Z. The datum is the first cell above the generated surface.
+    site: [i64; 2],
+    eye: [f64; 3],
+    target: [f64; 3],
+    parts: Vec<Part>,
+    #[serde(default)]
+    actions: VecDeque<Action>,
+    #[serde(default)]
+    channel: Option<[i64; 3]>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Part {
+    id: String,
+    at: [i64; 3],
+    size: [u32; 3],
+    material: String,
+    #[serde(default)]
+    foundation: bool,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    Remove {
+        tick: u32,
+        id: String,
+    },
+    Load {
+        tick: u32,
+        at: [i64; 3],
+        axis: String,
+        newtons: f64,
+    },
+    Breach {
+        tick: u32,
+    },
+}
+impl Action {
+    fn tick(&self) -> u32 {
+        match self {
+            Self::Remove { tick, .. } | Self::Load { tick, .. } | Self::Breach { tick } => *tick,
+        }
+    }
+}
+
+fn offset(o: Cell, a: [i64; 3]) -> Result<Cell> {
+    if a.iter().any(|v| v.unsigned_abs() > 16384) {
+        return Err("local cell outside project range".into());
+    }
+    Ok(Cell {
+        x: o.x + a[0],
+        y: o.y + a[1],
+        z: o.z + a[2],
+    })
+}
+
+impl Project {
+    pub fn read(reader: impl Read) -> Result<Self> {
+        let mut b = Vec::new();
+        reader
+            .take(MAX_PROJECT as u64 + 1)
+            .read_to_end(&mut b)
+            .map_err(|e| e.to_string())?;
+        if b.len() > MAX_PROJECT {
+            return Err("project exceeds 1 MiB".into());
+        }
+        let mut scene: Self = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
+        scene.source = b;
+        if scene.version != 1
+            || scene.parts.len() > 1024
+            || scene.actions.len() > 4096
+            || scene.site.iter().any(|v| v.unsigned_abs() > 100_000_000)
+            || scene
+                .eye
+                .iter()
+                .chain(&scene.target)
+                .any(|v| !v.is_finite() || v.abs() > 6000.)
+            || scene.eye == scene.target
+        {
+            return Err("unsupported project version, extent or camera".into());
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for part in &scene.parts {
+            if part.id.is_empty()
+                || part.id.len() > 64
+                || !part
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                || !ids.insert(part.id.as_str())
+            {
+                return Err(format!("invalid or duplicate part ID {}", part.id));
+            }
+        }
+        let mut last = 0;
+        let mut intact = scene.channel.is_some();
+        for action in &scene.actions {
+            if action.tick() < last {
+                return Err("actions must be ordered by tick".into());
+            }
+            last = action.tick();
+            match action {
+                Action::Load {
+                    at, axis, newtons, ..
+                } => {
+                    offset(Cell::default(), *at)?;
+                    if !matches!(axis.as_str(), "x" | "z") || !(0.0..=1e10).contains(newtons) {
+                        return Err("invalid beam axis or force".into());
+                    }
+                }
+                Action::Remove { id, .. } if !ids.remove(id.as_str()) => {
+                    return Err(format!("unknown or removed part {id}"))
+                }
+                Action::Breach { .. } if !std::mem::take(&mut intact) => {
+                    return Err("breach requires an intact channel".into())
+                }
+                _ => {}
+            }
+        }
+        Ok(scene)
+    }
+
+    /// Validate and stage in an isolated world branch. No partial placements.
+    pub fn mount(self, world: &mut World) -> Result<Session> {
+        if world.seed() != self.seed {
+            return Err("project seed mismatch".into());
+        }
+        let [x, z] = self.site;
+        let y = world
+            .column(x, z)
+            .terrain_column()
+            .ok_or("project requires generated terrain")?
+            .visible_top;
+        let origin = Cell { x, y, z };
+        let mut next = world.clone();
+        let mut parts = BTreeMap::new();
+        let mut budget = MAX_CELLS;
+        let mut all = Vec::new();
+        let mut grass = Vec::new();
+        for part in self.parts {
+            let base = offset(origin, part.at)?;
+            let [sx, sy, sz] = part.size.map(i64::from);
+            if part.size.iter().any(|&n| n == 0 || n > 2048) || sx * sy * sz > budget as i64 {
+                return Err(format!("invalid dimensions or cell budget for {}", part.id));
+            }
+            let mat = Material::ALL
+                .into_iter()
+                .find(|m| format!("{m:?}").eq_ignore_ascii_case(&part.material) && m.is_blocking())
+                .ok_or("expected a solid material")?;
+            let mut cells = Vec::new();
+            for x in base.x..base.x + sx {
+                for z in base.z..base.z + sz {
+                    let mut low = base.y;
+                    if part.foundation {
+                        while !next.material(Cell { x, y: low - 1, z }).is_blocking() {
+                            if base.y - low >= 512 {
+                                return Err(format!("{} has no footing", part.id));
+                            }
+                            low -= 1;
+                        }
+                    }
+                    // Footings displace generated ground cover. Never erase a
+                    // tree, player edit or a liquid to make the blueprint fit.
+                    if part.foundation {
+                        let column = next.column(x, z);
+                        let surface = column.terrain_column().ok_or("missing column")?.ground_top;
+                        for y in low.max(surface)
+                            ..(base.y + sy)
+                                .min(surface + frontier_world::module_flora::GRASS_HEIGHT)
+                        {
+                            if column.material_without_fluid(y) == Material::Air
+                                && matches!(
+                                    column.terrain_and_ground_cover(y),
+                                    Material::Leaf | Material::Flower
+                                )
+                                && matches!(
+                                    next.material(Cell { x, y, z }),
+                                    Material::Leaf | Material::Flower
+                                )
+                            {
+                                grass.push((Cell { x, y, z }, Material::Air));
+                            }
+                        }
+                    }
+                    for y in low..base.y + sy {
+                        budget = budget
+                            .checked_sub(1)
+                            .ok_or("project exceeds native cell budget")?;
+                        cells.push((Cell { x, y, z }, mat));
+                    }
+                }
+            }
+            all.extend_from_slice(&cells);
+            parts.insert(
+                part.id,
+                Arc::new(Blueprint::new(cells).map_err(|e| e.to_string())?),
+            );
+        }
+        if !all.is_empty() {
+            let union = Blueprint::new(all).map_err(|e| e.to_string())?;
+            next.set_batch(grass);
+            let preview = union
+                .preview_place(&next, Cell::default(), QuarterTurn::Zero)
+                .map_err(|e| e.to_string())?;
+            History::default()
+                .apply(&mut next, preview)
+                .map_err(|e| e.to_string())?;
+        }
+        let channel = if let Some(at) = self.channel {
+            let pos = offset(origin, at)?;
+            let [sx, sy, sz] = frontier_world::dam::DIMENSIONS.map(|n| n as i64);
+            for x in pos.x..pos.x + sx {
+                for z in pos.z..pos.z + sz {
+                    for y in pos.y..pos.y + sy {
+                        if next.material(Cell { x, y, z }) != Material::Air {
+                            return Err("channel needs an empty reserved volume".into());
+                        }
+                    }
+                }
+            }
+            let dam = Dam::new(pos)?;
+            dam.publish(&mut next);
+            Some(dam)
+        } else {
+            None
+        };
+        *world = next;
+        let pose = |v: [f64; 3]| std::array::from_fn(|i| origin.center_m()[i] + v[i]);
+        Ok(Session {
+            source: self.source,
+            origin,
+            eye: pose(self.eye),
+            target: pose(self.target),
+            parts,
+            actions: self.actions,
+            channel,
+            tick: 0,
+            placed: MAX_CELLS - budget,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Session {
+    source: Vec<u8>,
+    pub origin: Cell,
+    pub eye: [f64; 3],
+    pub target: [f64; 3],
+    pub placed: usize,
+    parts: BTreeMap<String, Arc<Blueprint>>,
+    actions: VecDeque<Action>,
+    channel: Option<Dam>,
+    tick: u32,
+}
+
+pub struct Update {
+    pub events: Vec<Value>,
+    pub bodies: Vec<DetachedVoxelBody>,
+}
+impl Session {
+    pub fn has_channel(&self) -> bool {
+        self.channel.is_some()
+    }
+
+    /// Even a currently dry outlet must remain open for future flow.
+    pub fn reserved_water_endpoint(&self, cell: Cell) -> bool {
+        self.channel.as_ref().is_some_and(|dam| {
+            let water = dam.simulation();
+            water.is_source(cell) || water.is_outlet(cell)
+        })
+    }
+
+    /// Number of completed schedule and channel ticks.
+    pub fn completed_ticks(&self) -> u32 {
+        self.tick
+    }
+
+    /// Structural edits can synchronously search a large connected component.
+    /// Hosts with a display may prepare one such tick on a snapshot.
+    pub fn structural_tick_due(&self) -> bool {
+        self.actions
+            .iter()
+            .take_while(|a| a.tick() == self.tick)
+            .any(|a| matches!(a, Action::Remove { .. } | Action::Load { .. }))
+    }
+
+    /// Query batches are bounded separately from project content, so a tool
+    /// can request a small subset of a dense scene at a tick boundary.
+    pub fn inspect(&self, world: &World, input: impl Read) -> Result<Value> {
+        let mut bytes = Vec::new();
+        input
+            .take(65537)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > 65536 {
+            return Err("query file exceeds 64 KiB".into());
+        }
+        let batch: Vec<Query> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if batch.len() > 64 {
+            return Err("query batch exceeds 64 operations".into());
+        }
+        batch
+            .into_iter()
+            .map(|query| self.query(world, query))
+            .collect::<Result<Vec<_>>>()
+            .map(Value::Array)
+    }
+    /// A bounded sample of rigid motion, supplied by the simulation host.
+    /// IDs are scoped to a run. Use part IDs to address authored geometry.
+    pub fn motion_sample(poses: impl Iterator<Item = (u64, [f64; 3], [f32; 4], bool)>) -> Value {
+        Value::Array(
+            poses
+                .take(64)
+                .map(|(id, center_m, xyzw, resting)| {
+                    json!({
+                        "run_id":id,"center_m":center_m,"rotation_xyzw":xyzw,"resting":resting
+                    })
+                })
+                .collect(),
+        )
+    }
+    pub fn describe(&self) -> Value {
+        let c = self.origin;
+        let channel=self.channel.as_ref().map(|dam|{
+            let b=dam.balance();
+            json!({"stored":b.stored,"supplied":b.supplied,"escaped":b.escaped,"downstream":b.downstream,"conserved":b.conserved()})
+        });
+        json!({"tick":self.tick,"origin":[c.x,c.y,c.z],"placed":self.placed,"remaining_actions":self.actions.len(),"channel":channel,
+            "authored_parts":self.parts.keys().collect::<Vec<_>>()})
+    }
+    /// Advance one 60 Hz project tick. A changed world can invalidate an authored
+    /// action. Report that conflict instead of destroying replacement material.
+    pub fn step(&mut self, world: &mut World) -> Result<Update> {
+        let mut bodies = Vec::new();
+        let mut events = Vec::new();
+        let tick = self.tick;
+        while self.actions.front().is_some_and(|a| a.tick() == tick) {
+            match self.actions.pop_front().unwrap() {
+                Action::Remove { id, .. } => {
+                    let part = self.parts.get(&id).ok_or("part absent")?;
+                    match part.preview_remove(world, Cell::default(), QuarterTurn::Zero) {
+                        Ok(edit) => {
+                            let cut: Vec<_> = edit.changes().iter().map(|c| c.cell).collect();
+                            History::default()
+                                .apply(world, edit)
+                                .map_err(|e| e.to_string())?;
+                            let (rocks, mut freed) = world.excavate_loaded(&cut);
+                            freed.extend(rocks.into_iter().map(|r| DetachedVoxelBody {
+                                pivot: r.pivot(),
+                                voxels: r.cells().collect(),
+                                module: None,
+                            }));
+                            events.push(json!({"tick":tick,"removed":id,"cells":cut.len(),"released":freed.len()}));
+                            bodies.extend(freed);
+                            self.parts.remove(&id);
+                        }
+                        Err(e) => {
+                            events.push(json!({"tick":tick,"conflict":id,"error":e.to_string()}))
+                        }
+                    }
+                }
+                Action::Load {
+                    at, axis, newtons, ..
+                } => {
+                    let cell = offset(self.origin, at)?;
+                    let axis = if axis == "x" {
+                        BeamAxis::X
+                    } else {
+                        BeamAxis::Z
+                    };
+                    let loads = [BeamLoad { cell, newtons }];
+                    if let Some(s) = world.inspect_beam(cell, axis, &loads) {
+                        let mut count = 0;
+                        if let Some((_, rocks, plants)) = world.fracture_beam(cell, axis, &loads) {
+                            count = rocks.len() + plants.len();
+                            bodies.extend(rocks.into_iter().map(|r| DetachedVoxelBody {
+                                pivot: r.pivot(),
+                                voxels: r.cells().collect(),
+                                module: None,
+                            }));
+                            bodies.extend(plants);
+                        }
+                        events.push(json!({"tick":tick,"newtons":newtons,"mode":format!("{:?}",s.mode),"utilization":s.utilization,"failed":s.utilization>1.,"released":count,"section":[s.cell.x,s.cell.y,s.cell.z],"moment_nm":s.moment_nm,"shear_n":s.shear_n}));
+                    } else {
+                        events.push(
+                            json!({"tick":tick,"error":"no supported rectangular beam","at":at}),
+                        )
+                    }
+                }
+                Action::Breach { .. } => {
+                    let dam = self.channel.as_ref().ok_or("missing channel")?;
+                    events.push(match dam.breach_published(world) {
+                        Ok(removed) => json!({"tick":tick,"breach_cells":removed}),
+                        Err(e) => json!({"tick":tick,"conflict":"breach","error":e}),
+                    });
+                }
+            }
+        }
+        if let Some(dam) = self.channel.as_mut() {
+            if !dam.step_published(world)?.conserved() {
+                return Err("channel lost volume".into());
+            }
+        }
+        self.tick = self.tick.checked_add(1).ok_or("tick counter overflow")?;
+        Ok(Update { events, bodies })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+
+    fn fresh(seed: u64) -> World {
+        let source = FbmTerrain::new(
+            seed,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        World::from_fbm_terrain(source.with_native_detail().with_physical_waterfalls())
+            .with_vegetation()
+            .with_module_flora(true)
+    }
+
+    #[test]
+    fn same_payload_breaks_only_after_support_loss() {
+        let manifest = include_str!("../../examples/bridge.json");
+        let project = Project::read(manifest.as_bytes()).unwrap();
+        let mut world = fresh(project.seed);
+        let mut scene = project.mount(&mut world).unwrap();
+        let mut log = vec![];
+        for _ in 0..181 {
+            let update = scene.step(&mut world).unwrap();
+            log.extend(update.events);
+        }
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0]["failed"], false, "{log:?}");
+        assert_eq!(log[1]["removed"], "pier", "{log:?}");
+        assert_eq!(log[2]["failed"], true, "{log:?}");
+        assert!(log[2]["released"].as_u64().unwrap() > 0);
+    }
+    #[test]
+    fn gate_replacement_before_breach_keeps_the_entire_gate_intact() {
+        let project = Project::read(include_bytes!("../../examples/dam.json").as_slice()).unwrap();
+        let mut world = fresh(project.seed);
+        let mut scene = project.mount(&mut world).unwrap();
+        for _ in 0..120 {
+            scene.step(&mut world).unwrap();
+        }
+        let channel = scene.channel.as_ref().unwrap().simulation().origin();
+        let first = offset(channel, [8, 4, 3]).unwrap();
+        let last = offset(channel, [8, 11, 6]).unwrap();
+        world.set(last, Material::Wood);
+        let update = scene.step(&mut world).unwrap();
+        assert_eq!(update.events[0]["conflict"], "breach");
+        assert_eq!(world.material(first), Material::Stone);
+        assert_eq!(world.material(last), Material::Wood);
+        assert_eq!(scene.describe()["remaining_actions"], 0);
+    }
+
+    #[test]
+    fn failure_during_mount_does_not_publish_staged_edits() {
+        let manifest =
+            include_str!("../../examples/dam.json").replace("[-12,16,-5]", "[-12,14,-5]");
+        let project = Project::read(manifest.as_bytes()).unwrap();
+        let mut world = fresh(project.seed);
+        let rev = world.revision();
+        assert!(project
+            .mount(&mut world)
+            .err()
+            .unwrap()
+            .contains("channel needs"));
+        assert_eq!(world.revision(), rev);
+        assert_eq!(world.terrain_edits().len(), 0);
+        let project = Project::read(include_bytes!("../../examples/dam.json").as_slice()).unwrap();
+        let mut scene = project.mount(&mut world).unwrap();
+        let mut observed = false;
+        for _ in 0..180 {
+            scene.step(&mut world).unwrap();
+            let b = scene.channel.as_ref().unwrap().balance();
+            assert!(b.conserved());
+            observed |= b.downstream > 0;
+        }
+        assert!(observed);
+    }
+}

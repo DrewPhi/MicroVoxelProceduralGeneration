@@ -32,6 +32,7 @@ impl World {
                     z: s.z,
                 });
             }
+            let material_at = s.materials(self);
             if s.bottom < floor {
                 feet.push((
                     Cell {
@@ -39,7 +40,7 @@ impl World {
                         y: seed.y,
                         z: s.z,
                     },
-                    self.column(s.x, s.z).material_without_fluid(seed.y),
+                    material_at(seed.y),
                 ));
                 if feet.len() > 512 {
                     return None;
@@ -50,9 +51,8 @@ impl World {
             if count > 4_194_304 || seen.len() > 65_536 {
                 return None;
             }
-            let col = self.column(s.x, s.z);
             let mass = (bottom..=s.top)
-                .map(|y| density(col.material_without_fluid(y)))
+                .map(|y| density(material_at(y)))
                 .sum::<f64>()
                 * edge.powi(3);
             weight[0] += mass;
@@ -107,6 +107,15 @@ impl World {
         &mut self,
         changed: &[Cell],
     ) -> (Vec<TerrainPiece>, Vec<DetachedVoxelBody>) {
+        let (mut pieces, mut plants) = self.excavate_bearings(changed);
+        self.resolve_beam_cuts(changed, &mut pieces, &mut plants);
+        (pieces, plants)
+    }
+
+    fn excavate_bearings(
+        &mut self,
+        changed: &[Cell],
+    ) -> (Vec<TerrainPiece>, Vec<DetachedVoxelBody>) {
         let mut candidates = changed.to_vec();
         candidates.sort_unstable_by_key(|c| (c.y, c.x, c.z));
         candidates.dedup();
@@ -154,17 +163,17 @@ impl World {
                 })
                 .collect::<Vec<_>>();
             self.set_batch(broken.iter().map(|&p| (p, Material::Air)));
+            search.invalidate_footings(&broken);
             dirty.extend(broken);
-            let (parts, foliage) = self.detach_packed(&dirty);
+            let (parts, foliage) = self.detach_scanned(&dirty, std::mem::take(&mut search));
             rocks.extend(parts);
             rocks.extend(chips);
             plants.extend(foliage);
             dirty.clear();
-            search = SupportSearch::default();
             searches = 0;
         }
         if !dirty.is_empty() {
-            return self.detach_packed(&dirty);
+            return self.detach_scanned(&dirty, search);
         }
         (rocks, plants)
     }

@@ -14,6 +14,8 @@ cargo build --release --locked --bin frontier
 ./target/release/frontier
 ```
 
+Try a destructible structure with `./tools/project.sh examples/bridge.json` from `frontier/`. It uses its own world and leaves play saves alone. The [project guide](frontier/PROJECTS.md) includes the house collapse, dam breach, wind rotor and headless commands.
+
 Use `--seed INTEGER` to revisit a world, `--rolling-terrain` for the sampled
 heightfield renderer, or `--packed-terrain` for the mesh renderer.
 See the [controls and launch options](frontier/VISUAL_PREVIEW.md).

@@ -1168,6 +1168,11 @@ impl MovingWater {
             if solid && cell.water {
                 return Err("solid placement would displace dormant water".into());
             }
+            // Repeated excavation events must not erase a dormant parcel's
+            // pressure, momentum or partially accumulated face transfers.
+            if cell.solid == solid {
+                return Ok(());
+            }
             let was_solid = cell.solid;
             cell.solid = solid;
             cell.pressure = 0.;
@@ -1247,34 +1252,47 @@ impl MovingWater {
     pub fn occupancy(&self) -> Result<Vec<(Cell, bool)>, String> {
         self.occupancy_in_bounds(None)
     }
+    /// Clip active and dormant cells to the exact half-open query. Views
+    /// crossing native tile seams need neither padding nor a second filter.
     pub fn occupancy_in_bounds(
         &self,
         bounds: Option<(Cell, Cell)>,
     ) -> Result<Vec<(Cell, bool)>, String> {
         let mut out = Vec::new();
         for (&key, saved) in &self.blocks {
-            if let Some((a, b)) = bounds {
-                let o = key.origin()?;
-                if o.x < a.x || o.y < a.y || o.z < a.z || o.x >= b.x || o.y >= b.y || o.z >= b.z {
-                    continue;
+            let o = key.origin()?;
+            let [xs, ys, zs] = match bounds {
+                Some((a, b)) => {
+                    let local =
+                        |v: i64, origin: i64| v.saturating_sub(origin).clamp(0, 16) as usize;
+                    [
+                        local(a.x, o.x)..local(b.x, o.x),
+                        local(a.y, o.y)..local(b.y, o.y),
+                        local(a.z, o.z)..local(b.z, o.z),
+                    ]
                 }
-            }
-            let active;
-            let block = if self.is_active_key(key) {
-                active = self.simulation().export_block(key.origin()?, [16; 3])?;
-                &active
-            } else {
-                saved.as_ref()
+                None => [0..16, 0..16, 0..16],
             };
-            for (i, cell) in block.cells.iter().enumerate() {
-                out.push((
-                    Cell {
-                        x: block.origin.x + (i % 16) as i64,
-                        y: block.origin.y + ((i / 16) % 16) as i64,
-                        z: block.origin.z + (i / 256) as i64,
-                    },
-                    cell.water,
-                ));
+            if xs.is_empty() || ys.is_empty() || zs.is_empty() {
+                continue;
+            }
+            let active = self.is_active_key(key);
+            for z in zs {
+                for y in ys.clone() {
+                    for x in xs.clone() {
+                        let c = Cell {
+                            x: o.x + x as i64,
+                            y: o.y + y as i64,
+                            z: o.z + z as i64,
+                        };
+                        let wet = if active {
+                            self.simulation().water_at(c)
+                        } else {
+                            saved.cells[x + 16 * (y + 16 * z)].water
+                        };
+                        out.push((c, wet));
+                    }
+                }
             }
         }
         Ok(out)
@@ -1552,6 +1570,34 @@ mod tests {
     fn origin() -> TileKey {
         TileKey([0, 1000, 0])
     }
+    #[test]
+    fn irregular_query_across_active_seam_and_repeated_dig_preserve_state() {
+        let w = lake();
+        let mut s = MovingWater::new(&w, origin(), 256).unwrap();
+        let a = Cell {
+            x: -1,
+            y: Y + 3,
+            z: 15,
+        };
+        let b = Cell {
+            x: 2,
+            y: Y + 5,
+            z: 17,
+        };
+        let cells = s.occupancy_in_bounds(Some((a, b))).unwrap();
+        assert_eq!(cells.len(), 3 * 2 * 2);
+        for (c, wet) in cells {
+            assert!((-1..2).contains(&c.x) && (15..17).contains(&c.z));
+            assert!((Y + 3..Y + 5).contains(&c.y));
+            assert_eq!(wet, c.y == Y + 3);
+        }
+        assert!(s.occupancy_in_bounds(Some((b, a))).unwrap().is_empty());
+        let block = Arc::make_mut(s.blocks.get_mut(&TileKey::containing(a)).unwrap());
+        block.cell_mut(a).unwrap().momentum_mps = [0.5, 0., 0.];
+        s.edit_cell_solid(a, false).unwrap();
+        assert_eq!(s.native_state(a).unwrap().momentum_mps, [0.5, 0., 0.]);
+    }
+
     #[test]
     fn connected_lake_has_open_native_seams_and_exact_finite_accounting() {
         let w = lake();

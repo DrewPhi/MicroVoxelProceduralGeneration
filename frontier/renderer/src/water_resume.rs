@@ -11,8 +11,8 @@ impl WaterVoxels {
     pub(crate) fn start_session(&mut self, world: &World, path: &Path) -> crate::Result<()> {
         let mut staged = Self::fixed_reaches(world, Self::requested_anchors()?)?;
         if path.try_exists()? {
-            check(path.metadata()?.len() < 128 * 1024 * 1024)?;
-            staged.resume(&std::fs::read(path)?, world.seed())?;
+            let bytes = crate::save_file::read_bounded(path, 128 * 1024 * 1024 - 1)?;
+            staged.resume(&bytes, world.seed())?;
         }
         *self = staged;
         Ok(())
@@ -195,6 +195,8 @@ impl WaterVoxels {
         self.ticks = word(&mut input)?;
         self.supplied = word(&mut input)?;
         self.returned = word(&mut input)?;
+        // As in the per-reach ledgers, leave headroom for subsequent ticks.
+        check(self.supplied < (1 << 60) && self.returned < (1 << 60))?;
         check(word(&mut input)? == self.sources.len() as u64)?;
         for s in &mut self.sources {
             for n in [s.key.x, s.key.y, s.key.z] {
@@ -210,7 +212,8 @@ impl WaterVoxels {
             count <= MAX_AIRBORNE as u64 && self.supplied.checked_sub(self.returned) == Some(count),
         )?;
         for _ in 0..count {
-            let index = word(&mut input)? as usize;
+            let index =
+                usize::try_from(word(&mut input)?).map_err(|_| io::ErrorKind::InvalidData)?;
             check(index < self.sources.len())?;
             let mut v = [0.; 7];
             for value in &mut v {

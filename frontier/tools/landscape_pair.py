@@ -72,7 +72,7 @@ def main():
              if gpu.get('scene', '').startswith('adaptive')
              else 'Experimental uniform GPU pages | proxy + exact native region'
              if gpu.get('scene', '').startswith('pages')
-             else 'Current real-time terrain | LOD + voxel appearance filter')
+             else 'Historical hybrid terrain | LOD + voxel appearance filter')
     if 'adaptive' in gpu:
         label += f" | {gpu['adaptive']['pixel_error']:g}px, MSAA{gpu.get('samples', 1)}"
     draw.text((width + 20, 20), label, font=font, fill='white')

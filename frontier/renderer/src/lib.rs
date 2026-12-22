@@ -2181,7 +2181,10 @@ impl Default for EditTest {
     }
 }
 
+mod project_host;
+
 struct Viewer {
+    project: Option<project_host::Host>,
     rolling_terrain: bool,
     aircraft: Option<aircraft::Aircraft>,
     parked_aircraft: Option<(aircraft::Aircraft, Camera)>,
@@ -2965,6 +2968,16 @@ impl Viewer {
     }
 
     fn play_key(&mut self, key: KeyCode, state: ElementState, repeat: bool) {
+        if self.build_key(key, state, repeat) {
+            return;
+        }
+        if self
+            .mining
+            .as_mut()
+            .is_some_and(|m| m.rotor_key(key, state, repeat))
+        {
+            return;
+        }
         if let Some(voyage) = &mut self.voyage {
             if !matches!(key, KeyCode::Escape | KeyCode::F12) {
                 if self.grabbed || state == ElementState::Released {
@@ -3285,11 +3298,21 @@ impl Viewer {
             && self.settings_ui.as_ref().is_none_or(|ui| !ui.owns_cursor());
         let piloting = !self.benchmark_input_lock
             && (self.grabbed || clicking_cockpit || watching_weather && self.aircraft.is_some());
-        let seat_replay = self.fixed_replay && self.rowing.as_ref().is_some_and(|(boat,_)|boat.trial()) && boarding::enabled();
-        if seat_replay { self.seat_replay()?; }
-        let swimming_beside_boat = self.rowing.as_ref().is_some_and(|(boat,_)| !boat.aboard());
-        if self.voyage.is_none() && (self.rowing.is_none() || swimming_beside_boat) && self.skipping.is_none()
-            && (piloting || self.benchmark_flight || swimming_beside_boat) && self.pending_teleport.is_none()
+        let seat_replay = self.fixed_replay
+            && self.rowing.as_ref().is_some_and(|(boat, _)| boat.trial())
+            && boarding::enabled();
+        if seat_replay {
+            self.seat_replay()?;
+        }
+        let swimming_beside_boat = self.rowing.as_ref().is_some_and(|(boat, _)| !boat.aboard());
+        if self.voyage.is_none()
+            && (self.rowing.is_none() || swimming_beside_boat)
+            && self.skipping.is_none()
+            && (piloting
+                || self.benchmark_flight
+                || swimming_beside_boat
+                || mining::Mining::grove_motion())
+            && self.pending_teleport.is_none()
         {
             if let Some(plane) = &mut self.aircraft {
                 let axis = |positive, negative| {
@@ -3413,6 +3436,11 @@ impl Viewer {
                     self.walking.water_input(sample.surface, dive, sample.current);
                     let horizontal =
                         Vec3::new(movement.x, 0., movement.z).normalize_or_zero() * speed.min(6.);
+                    let horizontal = self
+                        .mining
+                        .as_mut()
+                        .and_then(|m| m.grove_walk(&mut self.camera))
+                        .unwrap_or(horizontal);
                     if let Some(m) = &mut self.mining {
                         if physics::enabled() {
                             let reach = shared_world::Reach::near(before, self.rowing.as_ref(), self.parked_aircraft.as_ref());
@@ -3593,6 +3621,9 @@ impl Viewer {
         }
         record(2);
         let mining_active = self.can_mine() || self.pick_replay;
+        if last {
+            self.update_build_preview();
+        }
         if let Some(mining) = &mut self.mining {
             if self.pick_replay {
                 // Window focus changes must not release a fixed input.
@@ -3606,7 +3637,26 @@ impl Viewer {
                     water.motion.observe(&self.world);
                     (water.motion.ocean.field.limit()>0 || water.motion.regions().next().is_some()).then_some(&water.motion)
                 });
+            if let Some(host) = &mut self.project {
+                let lattice = self
+                    .gpu
+                    .as_mut()
+                    .and_then(|g| g.rolling.as_mut())
+                    .and_then(|r| r.lattice.as_mut());
+                host.advance(&mut self.world, mining, dt, lattice)?;
+            }
+            if self.visual_settings.walking
+                && physics::enabled()
+                && self.aircraft.is_none()
+                && self.pending_teleport.is_none()
+                && self.rowing.as_ref().is_none_or(|(boat, _)| !boat.aboard())
+            {
+                mining
+                    .support
+                    .standing_load(&self.world, &self.walking, dt, mining.carried_kg());
+            }
             mining.grove_trial(&mut self.world);
+            mining.rotor_trial(&self.world, dt, air)?;
             mining.interactive_contacts = physics::enabled() && !shared_world::enabled()
                 && !self.fixed_replay && self.control_trace.is_none() && !self.pick_replay;
             mining.track_wreckage(!self.destruction.bodies.is_empty() || self.parked_aircraft.is_some());
@@ -3650,7 +3700,16 @@ impl Viewer {
                 self.camera.position = focus - self.camera.direction().as_dvec3() * 3.25;
             }
             record(3);
-            water.flow(&mut self.world, self.camera.position, dt);
+            // A channel project owns the finite-fluid clock and volume ledger.
+            // A second local-flow worker would redistribute the same water
+            // after a breach, even while the project clock is paused.
+            if !self
+                .project
+                .as_ref()
+                .is_some_and(|p| p.session.has_channel())
+            {
+                water.flow(&mut self.world, self.camera.position, dt);
+            }
             water.waves.apply_edits(&self.world);
             water.waves.advance(dt);
             record(4);
@@ -4880,6 +4939,8 @@ pub fn run() -> Result<()> {
     if red_pickaxe && !mining_enabled {
         return Err("--red-pickaxe requires the playable native terrain renderer".into());
     }
+    let spec = project_host::specification(mining_enabled)?;
+    let seed = spec.as_ref().map_or(seed, |project| project.seed);
     let visual_disk_cache = adaptive_disk_cache.clone();
     let mut visual_settings = settings::VisualSettings {
         pixel_error,
@@ -4967,6 +5028,17 @@ pub fn run() -> Result<()> {
         .with_vegetation_enabled(visual_settings.vegetation)
         .with_module_flora(visual_settings.module_flora);
 
+    let mut project = spec
+        .map(|spec| project_host::Host::mount(spec, &mut world))
+        .transpose()?;
+    let (eye, explicit_target) = if let Some(host) = &mut project {
+        if host.run_headless(&mut world)? {
+            return Ok(());
+        }
+        (Some(host.session.eye), Some(host.session.target))
+    } else {
+        (eye, explicit_target)
+    };
     let mut live_water = if live_water_enabled {
         Some(discrete_water_live::WaterDriver::new(
             &mut world,
@@ -5637,6 +5709,13 @@ pub fn run() -> Result<()> {
             .map_or(frontier_world::SOURCE_VERSION, |source| {
                 source.source_version()
             });
+        // --renderer selects a fixture backend and defaults to "mesh" even
+        // when the active terrain pipeline is the native voxel lattice.
+        let renderer = if gpu.rolling.as_ref().is_some_and(|r| r.lattice.is_some()) {
+            "native-lattice"
+        } else {
+            renderer.as_str()
+        };
         metadata.push_str(&format!(",\"seed\":{seed},\"scene\":{scene:?},\"renderer\":{renderer:?},\"source_version\":{source_version},\"edit_revision\":{}{bounds},\"terrain_recipe\":\"{:?}\",\"horizontal_scale_m\":{},\"amplitude_m\":{},\"octaves\":{},\"roughness\":{},\"appearance_version\":{},\"surface_layout\":{surface_layout:?},\"view_levels\":{view_levels}}}", world.revision(), params.recipe, params.horizontal_scale, params.amplitude, params.octaves, params.roughness, world.fbm_terrain().map_or(0, |source| source.appearance_version())));
         metadata.pop();
         metadata.push_str(&format!(
@@ -5732,6 +5811,7 @@ pub fn run() -> Result<()> {
         }
     }
     let mut viewer = Viewer {
+        project,
         rolling_terrain,
         aircraft,
         parked_aircraft,
@@ -6344,8 +6424,18 @@ pub fn run() -> Result<()> {
         json.pop();
         let gpu_stats = viewer.gpu_probe.as_ref().map(|p| p.stats.summary());
         let number = |x: Option<f64>| x.map_or("null".into(), |v| v.to_string());
+        let backend = if viewer
+            .gpu
+            .as_ref()
+            .and_then(|g| g.rolling.as_ref())
+            .is_some_and(|r| r.lattice.is_some())
+        {
+            "native-lattice"
+        } else {
+            viewer.renderer.as_str()
+        };
         json.push_str(&format!(",\"renderer_backend\":\"{}\",\"gpu_render_pass\":{{\"samples\":{},\"p50_ms\":{},\"p95_ms\":{},\"p99_ms\":{}}},\"teleports\":{{\"completed\":{},\"last_readiness_ms\":{}}},\"prediction_horizon_seconds\":{},\"brick_gpu_bytes\":{}}}",
-            viewer.renderer, gpu_stats.as_ref().map_or(0,|s| s.sample_count), number(gpu_stats.as_ref().and_then(|s|s.p50_ms)), number(gpu_stats.as_ref().and_then(|s|s.p95_ms)), number(gpu_stats.as_ref().and_then(|s|s.p99_ms)), viewer.teleport_count, viewer.teleport_last_ms,
+            backend, gpu_stats.as_ref().map_or(0,|s| s.sample_count), number(gpu_stats.as_ref().and_then(|s|s.p50_ms)), number(gpu_stats.as_ref().and_then(|s|s.p95_ms)), number(gpu_stats.as_ref().and_then(|s|s.p99_ms)), viewer.teleport_count, viewer.teleport_last_ms,
             number(viewer.hybrid_stream.as_ref().map(|s|s.prediction_horizon_seconds())), viewer.gpu.as_ref().and_then(|g|g.brick.as_ref()).map_or(0,|b|b.resident_bytes)));
         json.pop();
         json.push_str(&format!(

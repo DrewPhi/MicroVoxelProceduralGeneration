@@ -5,6 +5,9 @@ use destruction::Contact;
 
 #[path = "moving_contacts.rs"]
 mod moving;
+pub(super) use moving::sampled_sweep;
+#[path = "splinter_contacts.rs"]
+mod splinter;
 #[path = "rigid_exchange.rs"]
 mod shared;
 
@@ -27,6 +30,10 @@ impl<'a> SolidBody<'a> {
             origin: body.center_local.as_dvec3() + DVec3::splat(voxel_size() / 2.),
             bounds: body.pose_bounds(Pose { center: body.center, orientation: body.rotation }),
         }
+    }
+
+    pub(super) fn body_id(&self) -> u64 {
+        self.collider.tree.id
     }
 
     fn local_point(&self, point: DVec3) -> DVec3 {
@@ -65,10 +72,13 @@ impl<'a> SolidBody<'a> {
             center: self.local_point(p.center),
             orientation: self.collider.axes.inverse * p.orientation,
         };
-        let mut contact =
-            rigid_rotation::sweep_arc(local(before), local(after), segments, probes, |c| {
-                self.material(c)
-            })?;
+        let mut contact = moving::support_sweep(
+            self.collider.tree,
+            local(before),
+            local(after),
+            segments,
+            probes,
+        )?;
         let rotation = self.collider.axes.inverse.conjugate();
         contact.normal = rotation * contact.normal;
         contact.point = self.collider.tree.center
@@ -87,11 +97,13 @@ pub(crate) struct SettledBodies {
     starts: Vec<(usize, u64, Pose)>,
     track_actors: bool,
     pub(crate) split_timber: bool,
-    pub(crate) terrain_only: bool,
+    terrain_only: bool,
+    shields: splinter::Scene,
     work: Vec<usize>,
     water_motion: Vec<(usize, Pose, Pose, usize, Vec3, Option<DVec3>)>,
     collisions: Vec<moving::Event>,
     batch: moving::Batch,
+    trace: moving::Trace,
     pub(crate) impacts: Vec<impact::CollisionWork>,
     epoch: u64,
     collision_cells: destruction::CollisionCells,
@@ -370,7 +382,13 @@ impl SettledBodies {
         }
         self.collision_cells.reserve_contacts(bodies.len());
         let substeps = (dt / STEP).ceil().max(1.) as usize;
+        if self.terrain_only {
+            self.shields.index();
+        }
         for step in 0..substeps {
+            if self.terrain_only {
+                self.shields.next(step, substeps);
+            }
             self.advance_one(bodies, world, dt / substeps as f32, eye, step, surface, air);
         }
     }
@@ -476,9 +494,15 @@ impl SettledBodies {
                 // independent of storage slots and bucket insertion order.
                 candidates.sort_unstable_by_key(|&j| self.ids[j]);
             }
+            if self.terrain_only {
+                self.shields.candidates(body, reach, &mut candidates);
+            }
             let nearby: Vec<_> = candidates
                 .iter()
                 .filter_map(|&j| {
+                    if self.terrain_only {
+                        return self.shields.support(j);
+                    }
                     let other = if j < i {
                         &left[j]
                     } else {
@@ -493,6 +517,22 @@ impl SettledBodies {
                 .collect();
             let before = moving::State::from_body(body);
             body.advance_near(world, dt, &nearby, self.epoch, &mut self.collision_cells, &mut self.impacts, surface, air);
+            // Supports in the chip scene are kinematic, so their recoil
+            // cannot index into the worker's unrelated chip array.
+            if self.terrain_only {
+                drop(nearby);
+                moving::chip_sweep(
+                    body,
+                    before,
+                    candidates.iter().filter_map(|&j| self.shields.moving(j)),
+                );
+            } else {
+                for other in nearby {
+                    if let Some(motion) = other.recoil.get() {
+                        reactions.push((other.index, motion));
+                    }
+                }
+            }
             if !was_resting || !body.resting {
                 if self.track_actors && dt > 0. && (step == 0 || was_resting) {
                     self.starts.push((i, body.id, before.pose()));
@@ -506,11 +546,6 @@ impl SettledBodies {
                     body.radius,
                     body.resting,
                 );
-            }
-            for other in nearby {
-                if let Some(motion) = other.recoil.get() {
-                    reactions.push((other.index, motion));
-                }
             }
             for (j, motion) in reactions.drain(..) {
                 if self.track_actors {
@@ -530,6 +565,7 @@ impl SettledBodies {
                 &mut self.impacts,
                 &mut self.batch,
             );
+            self.trace.record(bodies, &self.collisions);
         }
         if let Some(eye) = eye {
             for t in &self.awake {

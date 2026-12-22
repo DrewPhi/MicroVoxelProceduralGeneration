@@ -185,8 +185,12 @@ impl Display {
         self.eye = split_position(camera.position);
         // Keep stable vessel slots as the number of loose bodies changes.
         let extra = vessel.map_or(&[][..], |v| v.detached.as_slice());
-        let count = extra.len() + mining.detached.len();
-        let bodies: Vec<_> = extra.iter().chain(&mining.detached).collect();
+        let bodies: Vec<_> = extra
+            .iter()
+            .chain(&mining.detached)
+            .chain(mining.rotor_models())
+            .collect();
+        let count = bodies.len();
         if self.shadows.is_none() && count != 0 {
             self.shadows = receiver
                 .filter(|r| r.texture.width() > 1)

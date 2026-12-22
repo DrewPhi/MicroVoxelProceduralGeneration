@@ -12,6 +12,7 @@ may no longer exist; curated reference files remain versioned.
 | Need | Document |
 | --- | --- |
 | Build, launch, controls and workspace layout | [Developer guide](../guide_for_devs.md) |
+| Native project format, headless queries and checkpoints | [Projects](PROJECTS.md) |
 | Engine release milestones, AI editor and first game | [Publication checklist](PUBLICATION_CHECKLIST.md) |
 | Design contracts and staged gates | [Architecture](ARCHITECTURE.md), [agent instructions](AGENTS.md) |
 | Rendering regression and acceptance | [Primary visual check](PRIMARY_VISUAL_CHECK.md), [validation contract](VALIDATION.md) |

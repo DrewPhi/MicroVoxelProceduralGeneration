@@ -14,9 +14,20 @@ pub(crate) fn publish_with(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
-    let mut file = File::create_new(&tmp)?;
+    // A killed process can leave a partial sibling and its PID can be
+    // reused. Never truncate a sibling we did not create, even on restart.
+    let mut attempt = 0;
+    let (tmp, mut file) = loop {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(".{}.{attempt}.tmp", std::process::id()));
+        match File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 128 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let result = (|| {
         write(&mut file)?;
         file.sync_all()?;
@@ -35,6 +46,31 @@ pub(crate) fn publish_with(
     )?
     .sync_all()?;
     Ok(())
+}
+
+/// Limit the actual stream as well as the length on the opened descriptor.
+/// A metadata check on a path followed by a separate read can race a rename.
+pub(crate) fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid checkpoint size or type",
+        ));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(metadata.len() as usize)
+        .map_err(io::Error::other)?;
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != metadata.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "checkpoint changed during read",
+        ));
+    }
+    Ok(bytes)
 }
 
 use crate::spillway::checkpoint::{check, fingerprint, word};
@@ -332,6 +368,29 @@ mod tests {
         }
         assert!(split_play(b"world").unwrap().1.is_none());
     }
+    #[test]
+    fn interrupted_save_leaves_primary_and_unowned_sibling_intact() {
+        let dir = std::env::temp_dir().join(format!("frontier-interrupt-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("play.bin");
+        let sibling = dir.join(format!("play.bin.{}.0.tmp", std::process::id()));
+        publish(&path, b"original").unwrap();
+        std::fs::write(&sibling, b"interrupted").unwrap();
+        assert!(publish_with(&path, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("interrupted"))
+        })
+        .is_err());
+        assert_eq!(read_bounded(&path, 8).unwrap(), b"original");
+        assert!(read_bounded(&path, 7).is_err());
+        publish(&path, b"new").unwrap();
+        assert_eq!(read_bounded(&path, 3).unwrap(), b"new");
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"interrupted");
+        std::fs::remove_file(sibling).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn failed_rename_releases_only_our_sibling() {
         let dir = std::env::temp_dir().join(format!("frontier-publication-{}", std::process::id()));

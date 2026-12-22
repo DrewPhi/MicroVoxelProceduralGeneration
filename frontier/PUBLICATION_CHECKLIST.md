@@ -13,6 +13,10 @@ Work in order. During mechanics work, expose ordinary engine commands, IDs, even
 
 For each completed item, link the build and shortest useful evidence beside the box. Record any exceptions with an owner and user-visible limitation. A partial result stays open. Use focused checks during development and repeat the full matrix for release candidates.
 
+## Current engineering work
+
+[Playable project examples and commands](PROJECTS.md) cover part placement, loading, failure, a finite channel and a driven hinge. [Measurements and remaining limits](PROJECTS.md#qualification) cover movement, repeat cuts, checkpoints and rendering on the reference laptop. These are partial results for Gates 1–3. The startup crash, combined play route, frame time under motion and complete external project API remain open.
+
 ## Evidence already in hand
 
 - [x] [Recorded three- and six-tree falls](reference/physics64/grove.mp4) at normal speed. [Measurements and launcher](PHYSICS_6_4.md) at `44e1ff1` cover fixed cameras on a Radeon 760M at native 720p and 6 km. The six-tree take averaged 60.1 FPS with one 41.88 ms frame.
@@ -44,7 +48,7 @@ The first result proves that trees can fall while the renderer keeps up in those
 
 ## Gate 3 — Prove performance and separate the game API
 
-- [ ] Preserve 6.25 cm native voxels, 6 km visibility, native resolution, no mesh conversion, no LOD and no footprint merging. Run the [primary visual check](PRIMARY_VISUAL_CHECK.md), then inspect moving views, caves, snow, riverbed boundaries, water squares and fresh cuts. Compare cached and full redraws.
+- [ ] Preserve 6.25 cm native voxels, 6 km visibility, native resolution, no mesh conversion, no LOD and no footprint merging. Run the [unfiltered native visual check](PRIMARY_VISUAL_CHECK.md), then inspect moving views, caves, snow, riverbed boundaries, water squares and fresh cuts. Compare cached and full redraws.
 - [ ] Pin a baseline and repeat the same input routes in release builds. Cover cold start, walking, turning, flight, destruction and a populated save. Record CPU, GPU, driver, resolution, seed, build, frame p50/p95/p99/max, input latency, simulation debt, memory and disk growth. Record video separately from timing.
 - [ ] Agree on supported tiers before scoring. Proposed starting target for ordinary play on the reference laptop at native 720p is p95 at or below 20 ms, p99 at or below 33.3 ms, no recurrent 50 ms stalls and no growing simulation backlog. Report stress limits separately. Repeat at native 1080p on a discrete GPU and a second GPU vendor. Retain the original 6.4 comparison criteria for its sign-off.
 - [ ] Give the runtime ownership of world state, simulation time and entity lifetimes. Run a headless scene and a rendered scene through the same game commands. Compare resulting edits, bodies and events.

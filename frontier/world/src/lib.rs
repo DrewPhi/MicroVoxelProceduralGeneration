@@ -12,6 +12,8 @@ use std::{
 pub mod affine_bounds;
 mod alpine;
 pub mod discrete_water;
+pub mod construction;
+pub mod dam;
 pub mod edit;
 mod edit_index;
 pub use edit_index::EditQueryStats;
@@ -27,7 +29,7 @@ pub mod module_flora;
 pub mod tree_felling;
 mod structural_support;
 pub mod mechanics;
-pub use structural_support::TerrainPiece;
+pub use structural_support::{BeamAxis, BeamLoad, BeamStress, FailureMode, TerrainPiece};
 mod terrain_edits;
 mod stone_cuts;
 pub mod physical_fluid;
@@ -436,6 +438,17 @@ impl World {
         cells
     }
 
+    /// True only for a point-owned air edit with no competing volume owner.
+    /// Renderer clients must separately prove the generated terrain, rocks
+    /// and ground cover at this coordinate are empty. Tree masks still apply.
+    pub fn isolated_air_override(&self, cell: Cell) -> bool {
+        self.topology_base.is_none()
+            && self.rock_formations.is_empty()
+            && self.edits.point(&cell) == Some(&Material::Air)
+            && !self.fluid.contains_key(&cell)
+            && !self.edits.overlaps_void(cell.x, cell.z, cell.y, cell.y)
+    }
+
     /// All point writes and both ends of every compact air interval. Consumers
     /// must resample the canonical material between adjacent vertical edges.
     pub fn edit_boundaries_in_columns(&self, min: [i64; 2], max: [i64; 2]) -> Vec<Cell> {
@@ -682,6 +695,30 @@ impl World {
         snapshot.bump_revision();
         snapshot
     }
+    /// Replace all stored wet and dry overrides from a checkpoint. Live
+    /// occupancy updates skip dry cells over air and water hidden under
+    /// solids, but these overrides still own the cell after later edits.
+    pub fn restore_fluid_edits(&mut self, saved: BTreeMap<Cell, bool>) {
+        if *self.fluid == saved {
+            return;
+        }
+        let mut changed: Vec<_> = self
+            .fluid
+            .iter()
+            .filter(|(c, wet)| saved.get(*c) != Some(*wet))
+            .map(|(&c, _)| c)
+            .collect();
+        changed.extend(
+            saved
+                .keys()
+                .filter(|c| !self.fluid.contains_key(*c))
+                .copied(),
+        );
+        self.record_changes(changed);
+        self.fluid = Arc::new(saved);
+        self.bump_revision();
+    }
+
     /// Batch only changed visible occupancies. Fractional mass remains in the
     /// simulator, while each occupied cell renders on the native voxel lattice.
     pub fn set_fluid_occupancy(&mut self, values: impl IntoIterator<Item = (Cell, bool)>) {

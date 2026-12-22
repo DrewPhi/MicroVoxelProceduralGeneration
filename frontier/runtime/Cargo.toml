@@ -6,3 +6,6 @@ edition = "2021"
 [dependencies]
 frontier-physics = { path = "../physics" }
 glam = "=0.29.3"
+frontier-world = { path = "../world" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"

@@ -102,7 +102,6 @@ fn cell(out: &mut Vec<u8>, c: Cell) {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn encode(world: &World, m: &Mining, water: &mut Interactions) -> Result<Vec<u8>> {
     encode_player(world, m, water, None, None)
 }
@@ -342,7 +341,6 @@ impl Reader<'_> {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn load(world: World, red: bool, anchors: Vec<DVec3>, file: Option<&[u8]>) -> Result<(World, Mining, Interactions)> {
     let (world, mining, water, _) = load_player(world, red, anchors, file)?;
     Ok((world, mining, water))
@@ -384,11 +382,13 @@ fn load_player(
             return Err("Unexpected pending native cuts".into());
         }
         let mut reader = Reader(&bytes[pos..]);
-        let mut fluid = Vec::new();
+        let mut fluid = std::collections::BTreeMap::new();
         for _ in 0..reader.count(25)? {
-            fluid.push((reader.cell()?, reader.boolean()?));
+            if fluid.insert(reader.cell()?, reader.boolean()?).is_some() {
+                return Err("Duplicate saved fluid cell".into());
+            }
         }
-        world.set_fluid_occupancy(fluid);
+        world.restore_fluid_edits(fluid);
         m.detached = saved.bodies;
         for b in &mut m.detached {
             b.restored(&world);
@@ -467,6 +467,67 @@ fn load_player(
     Ok((world, m, water, player))
 }
 
+const FILE_LIMIT: u64 = MAX_BYTES + crate::save_file::EXTRA as u64 + 24;
+
+fn previous(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".previous");
+    name.into()
+}
+
+// Only recover torn writes or corruption. A different seed, launch mode,
+// world settings or unsupported format must still fail explicitly.
+fn intact(bytes: &[u8]) -> bool {
+    let Ok((scene, _)) = crate::save_file::split_play(bytes) else {
+        return false;
+    };
+    let Some((data, mut sum)) = scene.split_at_checked(scene.len().saturating_sub(8)) else {
+        return false;
+    };
+    scene.len() as u64 <= MAX_BYTES
+        && data.starts_with(MAGIC)
+        && word(&mut sum).is_ok_and(|expected| fingerprint(data) == expected)
+}
+
+fn read_play(path: &Path) -> Result<Vec<u8>> {
+    let bytes = crate::save_file::read_bounded(path, FILE_LIMIT)?;
+    if intact(&bytes) {
+        return Ok(bytes);
+    }
+    if bytes.len() >= 8 && !bytes.starts_with(MAGIC) && !bytes.starts_with(b"FVPLAYW1") {
+        return Err("Unrecognized native play format".into());
+    }
+    drop(bytes);
+    let backup = previous(path);
+    let prior = crate::save_file::read_bounded(&backup, FILE_LIMIT)
+        .map_err(|e| format!("Damaged checkpoint {}. Cannot read {} ({e})", path.display(), backup.display()))?;
+    if !intact(&prior) {
+        return Err("Damaged native play checkpoint and invalid previous generation".into());
+    }
+    eprintln!(
+        "Damaged checkpoint {}. Loading previous generation {}. Recent edits may be missing.",
+        path.display(),
+        backup.display()
+    );
+    Ok(prior)
+}
+
+/// Keep exactly one previous generation. Stage it separately so a failed
+/// copy leaves the original slot and the last good backup untouched.
+pub(crate) fn retain_previous(path: &Path) -> Result<()> {
+    if path.try_exists()? {
+        let bytes = crate::save_file::read_bounded(path, FILE_LIMIT)?;
+        if intact(&bytes) {
+            crate::save_file::publish(&previous(path), &bytes)?;
+        } else {
+            // A recovered session may replace a torn primary. Never rotate
+            // corrupt bytes over its valid backup, or destroy an unknown file.
+            read_play(path)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn start(
     path: &Path,
     world: &World,
@@ -490,14 +551,7 @@ pub(crate) fn start(
     } else {
         Vec::new()
     };
-    let file = if exists {
-        if path.metadata()?.len() > MAX_BYTES + crate::save_file::EXTRA as u64 + 24 {
-            return Err("Oversized native play save".into());
-        }
-        Some(std::fs::read(path)?)
-    } else {
-        None
-    };
+    let file = if exists { Some(read_play(path)?) } else { None };
     let selected = automatic.then(|| anchors.clone());
     let (payload, climate) = match file.as_deref() {
         None => (None, None),
@@ -514,12 +568,14 @@ pub(crate) fn start(
         } else if water.rubble.selected.is_empty() {
             return Err("Use a fresh save for automatic waterfall discovery".into());
         }
-        eprintln!("Persistent waterfalls at {:?}", water.rubble.selected);
     }
     if exists && shared != player.as_ref().is_some_and(|p|p.fleet.is_some()) {
         return Err("Use the matching shared or mining launcher for this checkpoint".into());
     }
     sky.restore(climate)?;
+    if automatic {
+        eprintln!("Persistent waterfalls at {:?}", water.rubble.selected);
+    }
     Ok((world, m, water, player))
 }
 
@@ -559,6 +615,33 @@ mod tests {
     }
     use super::*;
     use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+
+    #[test]
+    fn torn_play_slot_recovers_verified_previous_generation() {
+        let path =
+            std::env::temp_dir().join(format!("frontier-generation-{}.bin", std::process::id()));
+        let backup = previous(&path);
+        let world = World::new(19);
+        let original = encode(&world, &Mining::new(false), &mut Interactions::default()).unwrap();
+        crate::save_file::publish(&path, &original).unwrap();
+        retain_previous(&path).unwrap();
+        crate::save_file::publish(&path, &original[..original.len() / 2]).unwrap();
+        assert_eq!(read_play(&path).unwrap(), original);
+        retain_previous(&path).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert!(load(
+            World::new(21),
+            false,
+            vec![],
+            Some(&read_play(&path).unwrap())
+        )
+        .is_err());
+        crate::save_file::publish(&backup, b"broken").unwrap();
+        assert!(read_play(&path).is_err());
+        assert!(retain_previous(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&backup).unwrap();
+    }
 
     #[test]
     fn mixed_density_chip_and_tool_piece_restore_their_distinct_mass_and_spin() {
@@ -603,7 +686,11 @@ mod tests {
         };
         let d = Cell { x: 501, ..c };
         world.set_batch([(c, Material::Stone), (d, Material::Stone)]);
-        world.set_fluid_occupancy([(Cell { x: 502, ..c }, true)]);
+        let dry = Cell { x: 503, ..c };
+        let covered = Cell { x: 504, ..c };
+        world.set_fluid_occupancy([(Cell { x: 502, ..c }, true), (dry, true), (covered, true)]);
+        world.set_fluid_occupancy([(dry, false)]);
+        world.set_batch([(covered, Material::Stone)]);
         mining.broken_faces.insert([c, d], [Material::Stone; 2]);
         mining.fractures.push(Loose::new(
             vec![Voxel {
@@ -618,8 +705,10 @@ mod tests {
             EDGE,
         ));
         let save = encode(&world, &mining, &mut water).unwrap();
-        let (mut next, mut restored, mut wet) =
-            load(base.clone(), false, vec![], Some(&save)).unwrap();
+        let mut mount = base.clone();
+        mount.set_fluid_occupancy([(Cell { x: 505, ..c }, true)]);
+        let (mut next, mut restored, mut wet) = load(mount, false, vec![], Some(&save)).unwrap();
+        assert!(world.changed_override_cells(&next).is_empty());
         assert_eq!(encode(&next, &restored, &mut wet).unwrap(), save);
         for _ in 0..90 {
             mining.advance(&mut world, Camera::fixture(), false, 1. / 60.);

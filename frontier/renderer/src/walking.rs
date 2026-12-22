@@ -9,6 +9,7 @@ type Hull<'a> = (&'a mut Boat, BodyCollider<'a>);
 #[path = "walking_save.rs"]
 pub(crate) mod save;
 
+pub(crate) const PLAYER_KG: f64 = 85.;
 pub const EYE_HEIGHT: f64 = 1.6875;
 const BODY_HEIGHT: f64 = 1.75;
 const HALF_WIDTH: f64 = 0.225;
@@ -167,6 +168,19 @@ impl WalkingCamera {
             eye[1] += self.crouch;
             eye
         })
+    }
+
+    /// Project the body center onto the contacting plane. Avoid applying
+    /// full dry weight while swimming or a walking animation is airborne.
+    pub(crate) fn standing_cell(&self) -> Option<Cell> {
+        if !self.grounded || self.wet_fraction >= 0.4 {
+            return None;
+        }
+        let [x, y, z] = self.physical_eye()?;
+        let feet = y - EYE_HEIGHT;
+        let edge = voxel_size();
+        let c = Cell::from_meters([x, feet - edge * 0.5, z]);
+        ((feet - (c.y as f64 + 1.) * edge).abs() <= 0.002).then_some(c)
     }
 
     pub(crate) fn crouch_offset(&self) -> f64 {

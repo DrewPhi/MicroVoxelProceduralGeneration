@@ -151,6 +151,7 @@ impl Reader<'_> {
                 power,
                 elapsed,
                 follow,
+                grip_released: false,
                 solid: HashMap::new(),
                 cursor: None,
                 revision,

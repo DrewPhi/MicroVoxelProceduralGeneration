@@ -23,5 +23,5 @@ esac
 export FRONTIER_GROVE_TRIAL="${FRONTIER_GROVE_TRIAL:-$roots}"
 exec ./run.sh --preset eroded --module-flora --seed 6401777571733596131 \
     "${camera[@]}" --capture-far 6000 \
-    --width 1280 --height 720 --weather off --naadf off --msaa 1 \
+    --width 1280 --height 720 --weather off --naadf off --voxel-filter off --msaa 1 \
     --native-shading-filter off --render-scale 1 --walk off --red-pickaxe "$@"

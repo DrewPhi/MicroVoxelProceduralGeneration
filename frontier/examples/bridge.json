@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "seed": 6401777571733596131,
+  "site": [5360, 7024],
+  "eye": [3, 5, 10],
+  "target": [0, 2.5, 0],
+  "parts": [
+    {"id":"west","at":[-63,32,-7],"size":[3,16,15],"foundation":true,"material":"stone"},
+    {"id":"pier","at":[-1,32,-7],"size":[3,16,15],"foundation":true,"material":"stone"},
+    {"id":"east","at":[61,32,-7],"size":[3,16,15],"foundation":true,"material":"stone"},
+    {"id":"deck","at":[-64,48,-8],"size":[129,2,17],"material":"wood"}
+  ],
+  "actions": [
+    {"tick":30,"op":"load","axis":"x","at":[0,48,0],"newtons":9000},
+    {"tick":120,"op":"remove","id":"pier"},
+    {"tick":180,"op":"load","axis":"x","at":[0,48,0],"newtons":9000},
+    {"tick":210,"op":"load","axis":"x","at":[-5,48,0],"newtons":9000},
+    {"tick":210,"op":"load","axis":"x","at":[5,48,0],"newtons":9000}
+  ]
+}

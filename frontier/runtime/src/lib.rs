@@ -9,6 +9,8 @@ use std::hash::Hash;
 
 pub mod benchmark;
 pub mod occlusion;
+pub mod project;
+pub mod rotor;
 pub mod representation;
 pub mod routes;
 pub mod structure;

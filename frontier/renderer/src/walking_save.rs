@@ -249,6 +249,9 @@ impl Viewer {
                 smoothing: self.visual_settings.step_smoothing,
             })
         };
+        if crate::physics::enabled() {
+            mining::session::retain_previous(&slot.path)?;
+        }
         mining::session::save_play(
             &slot.path,
             &mut self.world,

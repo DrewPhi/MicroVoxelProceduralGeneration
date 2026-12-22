@@ -44,6 +44,7 @@ impl Travel {
 #[derive(Clone, Copy)]
 struct Hit {
     samples: usize,
+    penetration: f64,
     cells: [Cell; 2],
     fraction: f64,
     point: DVec3,
@@ -54,27 +55,149 @@ struct Hit {
 // native DDA. This rejects probes on distant limbs of interleaved bodies.
 use crate::physics::meets_box;
 
-fn relative_segment(
-    shape: &FallingBody, from: DVec3, to: DVec3, p: Vec3, initial: bool,
+// A probe can be inside another body's cells at the start of a sweep
+// (a second cut, a body settling, or roundoff at a shared face). Use the
+// nearest *exposed* face, never a seam between two cells of one solid.
+// Search one shell at a time. Even a badly interlocked pair has bounded
+// lookup cost and falls back to a conservative stop if no face is near.
+fn exit_face(
+    mut sample: impl FnMut(Cell) -> Option<Material>,
+    cell: Cell,
+    point: DVec3,
+) -> Option<(usize, i64, i64)> {
+    let offset = point - DVec3::from_array(cell.center_m());
+    for depth in 1..=4 {
+        let mut best = None;
+        let mut nearest = f64::INFINITY;
+        for axis in 0..3 {
+            for sign in [-1, 1] {
+                let distance = -offset[axis] * sign as f64;
+                if distance < nearest && sample(shift(cell, axis, sign * depth)).is_none() {
+                    nearest = distance;
+                    best = Some((axis, sign, depth));
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    None
+}
+
+fn shift(mut c: Cell, axis: usize, amount: i64) -> Cell {
+    match axis {
+        0 => c.x += amount,
+        1 => c.y += amount,
+        _ => c.z += amount,
+    }
+    c
+}
+
+fn relative_segment(shape: &FallingBody, from: DVec3, to: DVec3, p: Vec3) -> Option<Contact> {
+    sampled_segment::<false>(|c| shape.local_material(c), from, to, p)
+}
+
+fn sampled_segment<const TERRAIN: bool>(
+    mut sample: impl FnMut(Cell) -> Option<Material>,
+    from: DVec3,
+    to: DVec3,
+    p: Vec3,
 ) -> Option<Contact> {
-    let hit = destruction::sweep_segment(from, to, 0, p, |c| shape.local_material(c))?;
-    if !initial || hit.hit.normal != [0; 3] || !crate::physics::enabled() {
+    let hit = destruction::sweep_segment(from, to, 0, p, &mut sample)?;
+    if hit.hit.normal != [0; 3] || !crate::physics::enabled() {
         return Some(hit);
     }
-    let offset = from - DVec3::from_array(hit.hit.cell.center_m());
-    let d = offset.abs();
-    let axis = if d.x >= d.y.max(d.z) { 0 } else if d.y >= d.z { 1 } else { 2 };
-    if offset[axis] * (to[axis] - from[axis]) < 0. {
-        // Closing motion still has a valid face. Use its geometric normal
-        // so friction cannot turn a tangential slide into a head-on impact.
+    let start = hit.hit.cell;
+    let Some((axis, sign, depth)) = exit_face(&mut sample, start, from) else {
+        return Some(hit);
+    };
+    let outward = (to[axis] - from[axis]) * sign as f64;
+    if TERRAIN {
+        // Only a shallow opening contact can result from one pair projection.
+        // Preserve the terrain landing manifold on inward motion. Choosing
+        // the nearest side of each stair can alternate opposing normals and
+        // pin a falling trunk above the ground.
+        let distance = (depth as f64 - 0.5) * voxel_size()
+            - (from[axis] - start.center_m()[axis]) * sign as f64;
+        if outward <= 0. || distance > voxel_size() / 16. + 1e-6 {
+            return Some(hit);
+        }
+    }
+    if outward < 0. {
         let mut normal = Vec3::ZERO;
-        normal[axis] = offset[axis].signum() as f32;
+        normal[axis] = sign as f32;
         return Some(Contact { normal, ..hit });
     }
-    // Ignore only the initial cell. A subsequent obstacle still stops the sweep.
+    // Follow the same surface across seams only while tangential or
+    // separating. A step above the supporting face or the first solid
+    // after an air gap must still stop motion at its exact entry time.
+    let mut separated = false;
+    let outside = shift(start, axis, sign * depth);
     destruction::sweep_segment(from, to, 0, p, |c| {
-        if c == hit.hit.cell { None } else { shape.local_material(c) }
+        let material = sample(c);
+        if material.is_none() {
+            separated = true;
+        }
+        if separated {
+            return material;
+        }
+        let mut surface = c;
+        match axis {
+            0 => surface.x = outside.x,
+            1 => surface.y = outside.y,
+            _ => surface.z = outside.z,
+        }
+        sample(surface).and(material)
     })
+}
+
+// Use the same overlap policy when the target has gone to sleep. Keep
+// the native arc segments and deterministic first-probe tie breaking.
+pub(super) fn support_sweep(
+    shape: &FallingBody,
+    before: Pose,
+    after: Pose,
+    segments: usize,
+    probes: impl Iterator<Item = (usize, Vec3)> + Clone,
+) -> Option<Contact> {
+    sampled_sweep::<false>(before, after, segments, probes, |cell| shape.local_material(cell))
+}
+
+// Depenetrating one pair can push a corner slightly into the terrain.
+// Apply the same opening-face test there, too, or a retreating corner
+// becomes a new obstacle with its normal opposite the attempted motion.
+pub(in crate::falling_body) fn sampled_sweep<const TERRAIN: bool>(
+    before: Pose,
+    after: Pose,
+    segments: usize,
+    probes: impl Iterator<Item = (usize, Vec3)> + Clone,
+    mut sample: impl FnMut(Cell) -> Option<Material>,
+) -> Option<Contact> {
+    let mut a = before;
+    for i in 0..segments {
+        let b = rigid_rotation::interpolate(before, after, (i + 1) as f32 / segments as f32);
+        let mut first = None;
+        for (node, local) in probes.clone() {
+            let from = a.center + (a.orientation * local).as_dvec3();
+            let to = b.center + (b.orientation * local).as_dvec3();
+            if let Some(mut hit) = sampled_segment::<TERRAIN>(&mut sample, from, to, local) {
+                if first.is_none_or(|prior: Contact| hit.fraction < prior.fraction) {
+                    hit.node = node;
+                    first = Some(hit);
+                    if hit.fraction == 0. {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(mut hit) = first {
+            hit.fraction = (i as f64 + hit.fraction) / segments as f64;
+            return Some(hit);
+        }
+        a = b;
+    }
+    None
 }
 
 fn sweep(mover: &FallingBody, from: State, shape: &FallingBody, previous: State) -> Option<Hit> {
@@ -168,7 +291,7 @@ fn sweep(mover: &FallingBody, from: State, shape: &FallingBody, previous: State)
             // An already interlocked corner is not an entering impact.
             // Reversing the delta as its normal would arrest *separation*
             // at t=0, repeatedly rewinding a whole crown onto its splinters.
-            let Some(hit) = relative_segment(shape, from, to, p, i == 0) else {
+            let Some(hit) = relative_segment(shape, from, to, p) else {
                 continue;
             };
             if contact.is_none_or(|old: Contact| hit.fraction < old.fraction - 1e-6) {
@@ -193,14 +316,72 @@ fn sweep(mover: &FallingBody, from: State, shape: &FallingBody, previous: State)
     let rotation = shape_from
         .orientation
         .slerp(shape_to.orientation, contact.fraction as f32);
+    // Only a probe already inside at the beginning has penetration.
+    // Measure to a real exterior plane, not the internal cell boundary.
+    let penetration = if contact.fraction == 0. && contact.hit.normal == [0; 3] {
+        let cell = contact.hit.cell;
+        exit_face(|c| shape.local_material(c), cell, contact.point).map_or(
+            0.,
+            |(axis, sign, depth)| {
+                let offset = contact.point[axis] - cell.center_m()[axis];
+                ((depth as f64 - 0.5) * voxel_size() - offset * sign as f64).max(0.)
+            },
+        )
+    } else {
+        0.
+    };
     Some(Hit {
         samples,
+        penetration,
         cells: [mover.impact_cell(contact.local), contact.hit.cell],
         fraction: contact.fraction,
         point: previous.center.lerp(shape.center, contact.fraction)
             + (rotation * (point - origin).as_vec3()).as_dvec3(),
         normal: rotation * contact.normal,
     })
+}
+
+// The trunk's trajectory has already been published. Resolve only the chip,
+// against the earliest entering face along both relative paths. The impulse
+// uses the prescribed velocity of that face and a fixed inverse mass.
+pub(super) fn chip_sweep<'a>(
+    chip: &mut FallingBody,
+    before: State,
+    targets: impl Iterator<Item = (&'a FallingBody, State)>,
+) {
+    use crate::physics::contact::Site;
+    let Some((target, from, hit)) = targets
+        .filter_map(|(b, from)| sweep(chip, before, b, from).map(|hit| (b, from, hit)))
+        .min_by(|(a, _, left), (b, _, right)| {
+            left.fraction
+                .total_cmp(&right.fraction)
+                .then_with(|| a.id.cmp(&b.id))
+        })
+    else {
+        return;
+    };
+    let t = hit.fraction;
+    let point = hit.point;
+    let pose = rigid_rotation::interpolate(before.pose(), State::from_body(chip).pose(), t as f32);
+    let support =
+        rigid_rotation::interpolate(from.pose(), State::from_body(target).pose(), t as f32);
+    let local = support.orientation.conjugate() * (point - support.center).as_vec3();
+    let carried = target.center + (target.rotation * local).as_dvec3() - point;
+    let mut motion = shared::Motion::of(chip);
+    motion.angular = chip.spin_at(chip.rotation, pose.orientation);
+    let site = motion.site(chip, pose, point);
+    let fixed = Site {
+        velocity: shared::Motion::of(target)
+            .site(target, support, point)
+            .velocity,
+        ..Site::FIXED
+    };
+    let result = shared::exchange(site, fixed, hit.normal);
+    if result.impulse != DVec3::ZERO {
+        chip.rotation = pose.orientation;
+        chip.center = pose.center + carried + hit.normal.as_dvec3() * 0.0005;
+        motion.receive(site, result.impulse).apply(chip);
+    }
 }
 
 fn contact(a: &FallingBody, pa: State, b: &FallingBody, pb: State) -> Option<Hit> {
@@ -224,6 +405,20 @@ fn contact(a: &FallingBody, pa: State, b: &FallingBody, pb: State) -> Option<Hit
     }
 }
 
+// A zero-time contact can rewind both bodies to an already overlapping
+// pose indefinitely, even after their relative closing speed is gone.
+// Resolve position separately from restitution and fracture work. Inverse
+// mass weighting leaves the centre of mass (and thus potential energy)
+// unchanged. Bound this correction to 1/16 of a native cell.
+fn overlap_shift(a: &FallingBody, b: &FallingBody, hit: Hit) -> [DVec3; 2] {
+    let n = hit.normal.as_dvec3().normalize_or_zero();
+    let length = (hit.penetration + 0.000125).min(voxel_size() / 16.);
+    let ma = f64::from(a.mass);
+    let mb = f64::from(b.mass);
+    let delta = n * (length / (ma + mb));
+    [delta * mb, -delta * ma]
+}
+
 fn impact(a: &mut FallingBody, pa: State, b: &mut FallingBody, pb: State, hit: Hit) -> Option<impact::CollisionWork> {
     let normal = hit.normal;
     let at = |p: State, body: &FallingBody| {
@@ -236,8 +431,25 @@ fn impact(a: &mut FallingBody, pa: State, b: &mut FallingBody, pb: State, hit: H
     let ca = at(pa, a);
     let cb = at(pb, b);
     if crate::physics::enabled() && !a.resting && !b.resting {
-        return shared::moving_pair(a, pa.pose(), ca, b, pb.pose(), cb,
-            hit.fraction as f32, hit.point, normal, hit.cells);
+        let predicted = (State::from_body(a), State::from_body(b));
+        let work = shared::moving_pair(
+            a,
+            pa.pose(),
+            ca,
+            b,
+            pb.pose(),
+            cb,
+            hit.fraction as f32,
+            hit.point,
+            normal,
+            hit.cells,
+        );
+        if hit.penetration > 0. && (State::from_body(a), State::from_body(b)) != predicted {
+            let [da, db] = overlap_shift(a, b, hit);
+            a.center += da;
+            b.center += db;
+        }
+        return work;
     }
     let ra = (hit.point - ca).as_vec3();
     let rb = (hit.point - cb).as_vec3();
@@ -289,6 +501,50 @@ pub(super) struct Event {
     hit: Hit,
 }
 
+/// Opt-in diagnostics distinguish a sleeping support from a repeatedly
+/// rewound moving pair. Count only events that actually shortened a path.
+#[derive(Default)]
+pub(super) struct Trace {
+    steps: usize,
+    interrupted: HashMap<u64, (usize, usize, u64, f64, f32)>,
+}
+
+impl Trace {
+    pub(super) fn record(&mut self, bodies: &[FallingBody], events: &[Event]) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("FRONTIER_CONTACT_TRACE").is_ok_and(|v| v == "1"))
+        {
+            return;
+        }
+        for e in events {
+            for (a, after, b) in [(e.a, e.after_a, e.b), (e.b, e.after_b, e.a)] {
+                let body = &bodies[a.index];
+                if body.grids.cells.len() <= 20_000 || State::from_body(body) == after {
+                    continue;
+                }
+                let record = self.interrupted.entry(body.id).or_default();
+                record.0 += 1;
+                record.1 += usize::from(e.hit.fraction < 0.05);
+                record.2 = bodies[b.index].id;
+                record.3 = e.hit.fraction;
+                record.4 = e.hit.normal.y;
+            }
+        }
+        self.steps += 1;
+        if self.steps >= 30 {
+            for b in bodies.iter().filter(|b| b.grids.cells.len() > 20_000) {
+                let (hits, early, other, fraction, ny) =
+                    self.interrupted.get(&b.id).copied().unwrap_or_default();
+                let degrees = (b.rotation * Vec3::Y).y.clamp(-1., 1.).acos().to_degrees();
+                eprintln!("contact_trace id={} tilt={degrees:.1} sleeping={} anchors={} y={:.3} vy={:.3} spin={:.3} hits={hits} early={early} other={other} toi={fraction:.3} ny={ny:.2}",
+                    b.id, b.resting, b.anchors.len(), b.center.y, b.velocity.y, b.angular.length());
+            }
+            self.steps = 0;
+            self.interrupted.clear();
+        }
+    }
+}
+
 fn detect(
     bodies: &[FallingBody],
     active: &[Travel],
@@ -333,6 +589,7 @@ pub(super) fn collide(
     impacts: &mut Vec<impact::CollisionWork>,
     batch: &mut Batch,
 ) {
+    events.clear();
     if active.len() < 2 {
         return;
     }
@@ -342,7 +599,6 @@ pub(super) fn collide(
             .total_cmp(&b.min.x)
             .then_with(|| bodies[a.index].id.cmp(&bodies[b.index].id))
     });
-    events.clear();
     // Detection reads a single immutable post-integration snapshot.
     // Resolve only after sorting by TOI and stable body IDs, independent
     // of worker completion order. Small scenes stay entirely inline.
@@ -442,6 +698,26 @@ mod tests {
     }
 
     #[test]
+    fn moving_trunk_sweeps_a_stationary_splinter_without_rewinding() {
+        let cell = Cell {
+            x: 100,
+            y: 1000,
+            z: 130,
+        };
+        let mut chip = block(cell, Material::Wood);
+        let mut trunk = block(Cell { x: 97, ..cell }, Material::Stone);
+        let from = State::from_body(&trunk);
+        let start = State::from_body(&chip);
+        trunk.center.x += voxel_size() * 6.;
+        trunk.velocity = Vec3::X * 15.;
+        let end = trunk.center;
+        chip_sweep(&mut chip, start, [(&trunk, from)].into_iter());
+        assert!(chip.center.x > end.x && chip.velocity.x > 0.);
+        assert_eq!(trunk.center, end);
+        assert_eq!(trunk.velocity, Vec3::X * 15.);
+    }
+
+    #[test]
     fn repeated_rewind_does_not_bank_gravity_from_a_cancelled_fall() {
         let mut body = block(Cell::default(), Material::Wood);
         body.velocity = Vec3::new(1., -12., 2.);
@@ -459,11 +735,123 @@ mod tests {
         let shape = block(c, Material::Wood);
         let start = DVec3::from_array(c.center_m()) + DVec3::X * 0.029;
         let dx = DVec3::X * 0.01;
-        assert!(relative_segment(&shape, start, start + dx, Vec3::ZERO, true).is_none());
-        let hit = relative_segment(&shape, start, start - dx, Vec3::ZERO, true).unwrap();
+        assert!(relative_segment(&shape, start, start + dx, Vec3::ZERO).is_none());
+        let hit = relative_segment(&shape, start, start - dx, Vec3::ZERO).unwrap();
         assert_eq!(hit.normal, Vec3::X);
         let next = start + 2. * dx;
-        assert!(relative_segment(&shape, next, start, Vec3::ZERO, true).unwrap().fraction > 0.);
+        assert!(
+            relative_segment(&shape, next, start, Vec3::ZERO)
+                .unwrap()
+                .fraction
+                > 0.
+        );
+    }
+
+    #[test]
+    fn sliding_across_a_native_seam_preserves_motion_but_stops_at_the_next_wall() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let slab = FallingBody::new(
+            DetachedVoxelBody {
+                pivot: Cell::default(),
+                module: None,
+                voxels: [0, 1, 3]
+                    .map(|x| PlantVoxel {
+                        cell: Cell {
+                            x,
+                            ..Cell::default()
+                        },
+                        material: Material::Stone,
+                        color: Material::Stone.color(),
+                    })
+                    .to_vec(),
+            },
+            Vec3::ZERO,
+            7,
+        );
+        let edge = voxel_size();
+        let start = DVec3::new(0.999, 0.98, 0.5) * edge;
+        let sweep = |delta: DVec3| {
+            let pose = |center| Pose {
+                center,
+                orientation: Quat::IDENTITY,
+            };
+            support_sweep(
+                &slab,
+                pose(start),
+                pose(start + delta),
+                1,
+                [(0, Vec3::ZERO)].into_iter(),
+            )
+        };
+        assert!(sweep(DVec3::X * edge).is_none());
+        assert!(sweep(DVec3::new(1., 0.1, 0.) * edge).is_none());
+        let closing = sweep(DVec3::new(1., -0.1, 0.) * edge).unwrap();
+        assert_eq!(closing.normal, Vec3::Y);
+        assert_eq!(closing.fraction, 0.);
+        let wall = sweep(DVec3::X * 3. * edge).unwrap();
+        assert_eq!(wall.normal, -Vec3::X);
+        assert!((wall.point.x - 3. * edge).abs() < 1e-9);
+
+        // A real support reaction can only remove kinetic energy.
+        let mut slider = block(Cell::default(), Material::Wood);
+        slider.center = closing.point + DVec3::Y * edge * 0.5;
+        slider.velocity = Vec3::new(3., -1., 0.);
+        let before = slider.kinetic_energy();
+        let motion = shared::Motion::of(&slider);
+        let site = motion.site(&slider, State::from_body(&slider).pose(), closing.point);
+        let reaction = shared::exchange(site, crate::physics::contact::Site::FIXED, closing.normal);
+        motion.receive(site, reaction.impulse).apply(&mut slider);
+        assert!(slider.kinetic_energy() <= before);
+        assert!(slider.velocity.y.abs() < 1e-5 && slider.velocity.x > 0.);
+    }
+
+    #[test]
+    fn a_body_can_leave_a_shallow_terrain_overlap_after_pair_projection() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let cell = Cell {
+            x: 10,
+            y: 1900,
+            z: 100,
+        };
+        let mut world = World::new(7);
+        // A flat pad keeps all four bottom probes away from exposed
+        // edges. The initial overlap is smaller than the pair correction.
+        for x in -1..=1 {
+            for z in -1..=1 {
+                world.set(
+                    Cell {
+                        x: cell.x + x,
+                        z: cell.z + z,
+                        ..cell
+                    },
+                    Material::Stone,
+                );
+            }
+        }
+        let mut b = block(
+            Cell {
+                y: cell.y + 1,
+                ..cell
+            },
+            Material::Wood,
+        );
+        b.center.y -= voxel_size() * 0.025;
+        b.velocity = Vec3::Y * 2.;
+        let start = b.center;
+        b.tick(
+            &world,
+            &[],
+            &mut destruction::CollisionCells::default(),
+            &mut Vec::new(),
+            STEP,
+        );
+        assert!(b.center.y > start.y + f64::from(STEP));
+        assert!(b.velocity.y > 1. && b.velocity.y < 2.);
+        assert!(b.anchors.is_empty());
     }
 
     #[test]
@@ -485,6 +873,52 @@ mod tests {
         );
         let v = stones[0].velocity.x;
         assert!(v>0. && (fragment.velocity.x-v).abs()<1e-6, "{v} vs {}", fragment.velocity.x);
+    }
+
+    #[test]
+    fn initial_overlap_relaxes_in_an_island_without_adding_momentum_or_energy() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let mut bodies =
+            [Material::Wood, Material::Stone, Material::Wood].map(|m| block(Cell::default(), m));
+        let gap = voxel_size() * 0.96;
+        for (i, sign) in [(0, -1.), (2, 1.)] {
+            bodies[i].center += DVec3::new(sign * gap, gap * 0.2, gap * 0.2);
+            bodies[i].velocity.x = -sign as f32;
+        }
+        let before = bodies.each_ref().map(State::from_body);
+        let totals = |bodies: &[FallingBody]| {
+            let mut centre = DVec3::ZERO;
+            let mut momentum = Vec3::ZERO;
+            let mut energy = 0.;
+            for b in bodies {
+                centre += b.center * f64::from(b.mass);
+                momentum += b.velocity * b.mass;
+                energy += b.kinetic_energy();
+            }
+            (centre, momentum, energy)
+        };
+        let (centre, momentum, energy) = totals(&bodies);
+        let mut active = Vec::new();
+        for (i, b) in bodies.iter_mut().enumerate() {
+            b.center += b.velocity.as_dvec3() * f64::from(STEP);
+            active.push(Travel::new(i, before[i], b));
+        }
+        let mut events = Vec::new();
+        collide(
+            &mut bodies,
+            &mut active,
+            &mut events,
+            &mut Vec::new(),
+            &mut Batch::default(),
+        );
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.hit.penetration > 0.));
+        assert!(bodies[1].center.x - bodies[0].center.x > gap);
+        assert!(bodies[2].center.x - bodies[1].center.x > gap);
+        let (c, p, k) = totals(&bodies);
+        assert!(c.distance(centre) < 1e-10 && p.distance(momentum) < 1e-5 && k <= energy);
     }
 
     #[test]

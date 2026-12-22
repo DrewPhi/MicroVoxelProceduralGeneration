@@ -1,0 +1,9 @@
+[
+  {"op":"scene"},
+  {"op":"materials"},
+  {"op":"part","id":"deck"},
+  {"op":"cell","at":[0,49,0]},
+  {"op":"bounds","min":[-8,47,-8],"max":[9,51,9]},
+  {"op":"ray","origin_m":[0,6,0],"direction":[0,-1,0],"max_distance_m":12},
+  {"op":"nearest_part","at":[0,53,0],"max_distance_m":3}
+]

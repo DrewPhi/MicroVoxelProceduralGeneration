@@ -8,7 +8,7 @@ use crate::physics::contact::{Exchange, Site};
 mod swimmer;
 
 pub(super) fn passenger() -> physics::Mass {
-    let kg = 85.;
+    let kg = crate::walking::PLAYER_KG;
     physics::Mass {
         kg,
         // Preserve the seat coordinate used by the original f32 model.

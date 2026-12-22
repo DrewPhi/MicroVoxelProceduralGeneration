@@ -969,7 +969,7 @@ impl FallingBody {
                 .filter_map(|(p, &inside)| (!inside).then_some((0, p)))
         };
         let segments = rigid_rotation::arc_segments(rotation, next_rotation, self.radius);
-        let mut hit = rigid_rotation::sweep_arc(before, after, segments, probes(), |cell| {
+        let mut hit = contacts::sampled_sweep::<true>(before, after, segments, probes(), |cell| {
             cells.blocking_with(cell, |c| world.blocking_material(c))
         });
         let mut target = None;
@@ -992,6 +992,22 @@ impl FallingBody {
             }
             return;
         };
+        if hit.fraction < 0.05 && self.grids.cells.len() > 20_000 {
+            static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TRACE
+                .get_or_init(|| std::env::var("FRONTIER_CONTACT_TRACE").is_ok_and(|v| v == "1"))
+            {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+                let i = SAMPLES.fetch_add(1, Ordering::Relaxed);
+                if i < 8192 && i % 16 == 0 {
+                    eprintln!("support_trace id={} source={} anchors={} toi={:.3} inside={} normal={:.3?} vy={:.3} spin={:.3}",
+                        self.id, target.map_or(0, |s| s.body_id()), self.anchors.len(),
+                        hit.fraction, hit.hit.normal == [0; 3], hit.normal, self.velocity.y,
+                        self.angular.length());
+                }
+            }
+        }
         self.rotation = rotation
             .slerp(next_rotation, hit.fraction as f32)
             .normalize();
@@ -1001,6 +1017,10 @@ impl FallingBody {
             // The contact truncated this rotation. Gravity did not supply
             // the full predicted torque along the discarded part of the arc.
             self.limit_pivot_work(start, before.center.y);
+        } else if crate::physics::enabled() {
+            // A landing rewinds free flight just like a wall or pair
+            // contact. Lost time must not bank gravity in the new pivot.
+            self.velocity = self.velocity_at_drop(self.center.y - next_center.y, dt);
         }
         let r = self.rotation * hit.local;
         let closing_speed = -(self.velocity + self.angular.cross(r))
@@ -1008,7 +1028,6 @@ impl FallingBody {
             .min(0.);
         let side = hit.normal.y < 0.45;
         if side && crate::physics::enabled() {
-            self.velocity = self.velocity_at_drop(self.center.y - next_center.y, dt);
             self.strike_side(hit, target, impacts);
             return;
         }

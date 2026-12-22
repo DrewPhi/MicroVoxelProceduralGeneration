@@ -13,6 +13,7 @@ pub(in crate::falling_body::contacts) struct Batch {
     parent: Vec<usize>,
     order: Vec<(usize, usize)>,
     sorted: Vec<Event>,
+    shifts: Vec<DVec3>,
 }
 impl Batch {
     fn sample(&mut self, bodies: &[FallingBody], travel: Travel, fraction: f64) -> usize {
@@ -137,11 +138,35 @@ impl Batch {
             });
         }
         let reactions = self.graph.solve(&mut self.nodes, &self.edges, 24);
-        for (edge, r) in self.edges.iter().zip(reactions) {
+        let overlap = events.iter().any(|e| e.hit.penetration > 0.);
+        if overlap {
+            self.shifts.clear();
+            self.shifts.resize(self.nodes.len(), DVec3::ZERO);
+        }
+        for ((edge, r), e) in self.edges.iter().zip(reactions).zip(events) {
             if r.impulse != DVec3::ZERO {
+                if e.hit.penetration > 0. {
+                    let [da, db] = overlap_shift(&bodies[e.a.index], &bodies[e.b.index], e.hit);
+                    self.shifts[edge.pair[0]] += da;
+                    self.shifts[edge.pair[1]] += db;
+                }
                 for &i in &edge.pair {
                     self.actors[i].2 = true;
                 }
+            }
+        }
+        // Scale the entire island together. Individual clamping would
+        // translate the mass centre of a body touching several neighbours.
+        if overlap {
+            let limit = voxel_size() / 16.;
+            let peak = self
+                .shifts
+                .iter()
+                .map(|d| d.length_squared())
+                .fold(limit * limit, f64::max);
+            let scale = limit / peak.sqrt();
+            for (node, shift) in self.nodes.iter_mut().zip(&self.shifts) {
+                node.center += *shift * scale;
             }
         }
         for (&(slot, rotation, changed), node) in self.actors.iter().zip(&self.nodes) {

@@ -271,6 +271,11 @@ fn excavate(required: f64, seconds: usize) {
     assert!(run.frames <= budget);
     eprintln!("live tunnel walked_m={walked:.4} cut_from_inside={cut_from_inside} simulated_s={:.2} swings={swings} dry={dry} mined={} chips={} pushes={} push_j={:.3} contact_queries={} crouch_frames={} collected={} dropped={} tool={}/{initial} wall_s={:.2}",run.frames as f64/60.,m.mined,m.fractures.len(),m.foot.impulses,m.foot.supplied_j,run.queried_chips,run.crouched,run.gathered,run.dropped,count(&m),start.elapsed().as_secs_f64());
     m.ledger.check(&m);
+    eprintln!(
+        "live tunnel pry attempts={} tip_contacts={} seats={} sweeps={} strokes={} detached_cells={} work_j={:.3}",
+        m.ledger.pry_attempts, m.ledger.pry_tip_contacts, m.ledger.pry_seated, m.ledger.pry_sweeps,
+        m.ledger.pry_contacts, m.ledger.pry_terrain_cells, m.ledger.pry_j,
+    );
     assert!(m.bag.valid());
     assert_eq!(run.gathered, run.dropped + m.bag.pieces.len());
     assert_eq!(count(&m), initial);
