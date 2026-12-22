@@ -60,6 +60,7 @@ mod voxel_waves;
 mod ocean;
 mod collision_cache;
 mod rowboat;
+mod frigate;
 mod boarding;
 mod shore;
 mod water_voxel_gpu;
@@ -333,6 +334,7 @@ struct Gpu {
     airframe_pose: Option<aircraft::Presentation>,
     fragments: Option<destruction_gpu::Display>,
     airborne_water: Option<water_voxel_gpu::Display>,
+    frigate_display: Option<frigate::Display>,
     mining_display: Option<mining_gpu::Display>,
     weather_frame: Option<Arc<world_weather::Frame>>,
     weather_fraction: f32,
@@ -623,6 +625,7 @@ impl Gpu {
             airframe_pose: None,
             fragments: None,
             airborne_water: None,
+            frigate_display: None,
             mining_display: None,
             weather_frame: None,
             weather_fraction: 0.,
@@ -1410,6 +1413,9 @@ impl Gpu {
         }
         if let Some(rolling) = &self.rolling {
             rolling.draw(&mut pass, occlusion.as_ref());
+            if let Some(ship) = &self.frigate_display {
+                ship.draw(&mut pass);
+            }
             if self.formation_mesh.revision.is_some() {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
@@ -2190,6 +2196,7 @@ struct Viewer {
     play_water: Option<play_water::Interactions>,
     player_edit: player_edit::PlayerEdit,
     mining: Option<mining::Mining>,
+    voyage: Option<frigate::Voyage>,
     rowing: Option<(rowboat::Boat, mining::Mining)>,
     skipping: Option<falling_body::skip_trial::Trial>,
     #[cfg(feature = "skip-camera-replay")]
@@ -2884,6 +2891,9 @@ impl Viewer {
     }
 
     fn grab(&mut self, grabbed: bool) {
+        if !grabbed {
+            if let Some(voyage) = &mut self.voyage { voyage.release(); }
+        }
         self.pointer = None;
         if !grabbed {
             self.throw_started = None;
@@ -2941,6 +2951,10 @@ impl Viewer {
         }
     }
     fn look_by(&mut self, delta: (f64, f64)) {
+        if let Some(voyage) = &mut self.voyage {
+            voyage.look(delta);
+            return;
+        }
         if let Some(plane) = &mut self.aircraft {
             plane.look(delta);
         } else {
@@ -2951,6 +2965,14 @@ impl Viewer {
     }
 
     fn play_key(&mut self, key: KeyCode, state: ElementState, repeat: bool) {
+        if let Some(voyage) = &mut self.voyage {
+            if !matches!(key, KeyCode::Escape | KeyCode::F12) {
+                if self.grabbed || state == ElementState::Released {
+                    voyage.key(key, state == ElementState::Pressed, repeat);
+                }
+                return;
+            }
+        }
         if physics::enabled() && key == KeyCode::KeyY && self.aircraft.is_none() {
             if !self.can_mine() {
                 self.throw_started = None;
@@ -3264,7 +3286,7 @@ impl Viewer {
         let seat_replay = self.fixed_replay && self.rowing.as_ref().is_some_and(|(boat,_)|boat.trial()) && boarding::enabled();
         if seat_replay { self.seat_replay()?; }
         let swimming_beside_boat = self.rowing.as_ref().is_some_and(|(boat,_)| !boat.aboard());
-        if (self.rowing.is_none() || swimming_beside_boat) && self.skipping.is_none()
+        if self.voyage.is_none() && (self.rowing.is_none() || swimming_beside_boat) && self.skipping.is_none()
             && (piloting || self.benchmark_flight || swimming_beside_boat) && self.pending_teleport.is_none()
         {
             if let Some(plane) = &mut self.aircraft {
@@ -3704,6 +3726,11 @@ impl Viewer {
                         self.camera.position = focus - self.camera.direction().as_dvec3() * 4.8;
                     }
                 }
+                if let Some(voyage) = &mut self.voyage {
+                    voyage.advance(&self.world, &mut water.motion, &mut self.camera, dt, |point| {
+                        weather_frame.map_or(Vec3::ZERO, |frame| frame.interpolate_wind(point, weather_fraction))
+                    });
+                }
                 record(7);
             });
             // Charge only the exposed wait to waterfall wall time.
@@ -3839,6 +3866,9 @@ impl Viewer {
             let last = step + 1 == steps;
             self.advance_scene(dt, now, weather_frame.as_deref(), weather_fraction, last)?;
         }
+        if let (Some(voyage), Some(ui)) = (&self.voyage, &mut self.settings_ui) {
+            ui.sailing = Some(voyage.instruments());
+        }
         let mining_active = self.can_mine() || self.pick_replay;
         if self.control_trace.is_some() {
             self.finish_trace_tick()?;
@@ -3885,6 +3915,12 @@ impl Viewer {
                 .or(self.mining.as_ref()).or(vessel);
             gpu.update_scene_models(models, vessel.filter(|_| self.mining.is_some()), display_camera,
                 self.width as f32 / self.height as f32, mining_active, now);
+            if let Some(voyage) = &mut self.voyage {
+                let display = gpu.frigate_display.get_or_insert_with(|| frigate::Display::new(
+                    &gpu.device, &gpu.queue, gpu.scene_format, gpu.sample_count, voyage));
+                display.update(&gpu.device, &gpu.queue, voyage, display_camera,
+                    self.width as f32 / self.height as f32, self.visual_settings.terrain_light_direction(), self.fixed_replay);
+            }
             gpu.weather_fraction = weather_fraction;
             gpu.weather_frame = weather_frame;
             if let (Some(model), Some(weather)) = (&mut gpu.airframe, &self.world_weather) {
@@ -4365,7 +4401,9 @@ impl Viewer {
         self.total_frames += 1;
         let elapsed = now.duration_since(self.fps_start).as_secs_f64();
         if elapsed >= 0.5 {
-            if let Some(view) = &self.adaptive_view {
+            if let Some(voyage) = &self.voyage {
+                window.set_title(&format!("{} | {:.0} FPS", voyage.status(), self.frames as f64 / elapsed));
+            } else if let Some(view) = &self.adaptive_view {
                 let state = if self.pending_edit.is_some() {
                     "edit building"
                 } else if !view.coverage_ready {
@@ -4613,6 +4651,14 @@ impl ApplicationHandler for Viewer {
                     plane.set_cockpit_control(None);
                 }
             }
+            WindowEvent::MouseWheel { delta, .. } if self.grabbed && !self.benchmark_input_lock => {
+                if let Some(voyage) = &mut self.voyage {
+                    voyage.zoom(match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, lines) => lines,
+                        winit::event::MouseScrollDelta::PixelDelta(pixels) => pixels.y as f32 / 48.,
+                    });
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 if self.benchmark_input_lock || self.pending_teleport.is_some() {
                     return;
@@ -4641,7 +4687,7 @@ impl ApplicationHandler for Viewer {
                             mining.repeat(down);
                         }
                     }
-                } else if self.aircraft.is_none()
+                } else if self.aircraft.is_none() && self.voyage.is_none()
                     && matches!(button, MouseButton::Left | MouseButton::Right)
                 {
                     if self.player_edit.enabled {
@@ -4820,7 +4866,8 @@ pub fn run() -> Result<()> {
     let visual_menu_enabled =
         scene == "adaptive" && !benchmark_input_lock && !adaptive_wait_quality;
     let mining_enabled = rolling_terrain && visual.native_lattice && visual_menu_enabled
-        && !live_water_enabled && !player_edit_enabled;
+        && !live_water_enabled && !player_edit_enabled
+        && std::env::var("FRONTIER_CONSTITUTION").as_deref() != Ok("1");
     if red_pickaxe && !mining_enabled {
         return Err("--red-pickaxe requires the playable native terrain renderer".into());
     }
@@ -5687,6 +5734,7 @@ pub fn run() -> Result<()> {
             .then(play_water::Interactions::default),
         player_edit: player_edit::PlayerEdit::new(player_edit_enabled, hand),
         mining,
+        voyage: None,
         rowing: None,
         skipping: None,
         #[cfg(feature = "skip-camera-replay")]
@@ -5922,6 +5970,16 @@ pub fn run() -> Result<()> {
         models.ingest_detached(pieces, Vec3::ZERO, viewer.world.seed());
         viewer.rowing = Some((boat, models));
     }
+    if std::env::var("FRONTIER_CONSTITUTION").as_deref() == Ok("1") {
+        if viewer.world.seed() != 7 || viewer.play_water.is_none() || !play_water::physical_surface(&viewer.world)
+            || viewer.rowing.is_some() || viewer.aircraft.is_some() || viewer.mining.is_some()
+            || !ocean::coastal() || shared_world::enabled() || !physics::enabled() {
+            return Err("Launch the sailing trial with tools/constitution_64.sh".into());
+        }
+        let voyage = frigate::Voyage::new(&viewer.world);
+        voyage.camera(&mut viewer.camera, 0.);
+        viewer.voyage = Some(voyage);
+    }
     if let Ok(mode) = std::env::var("FRONTIER_SKIP_TRIAL") {
         if !matches!(mode.as_str(), "flat" | "steep" | "round" | "slow" | "nospin")
             || viewer.world.seed() != 7 || viewer.play_water.is_none() || !play_water::physical_surface(&viewer.world)
@@ -5957,6 +6015,7 @@ pub fn run() -> Result<()> {
         }
     }
     if let Some(trial) = &viewer.skipping { trial.report(); }
+    if let Some(voyage) = &viewer.voyage { eprintln!("{}", voyage.status()); }
     if let Some((boat, _)) = &viewer.rowing { eprintln!("{}", boat.summary()); }
     if let Some(shore) = viewer.play_water.as_ref().and_then(|w| w.motion.shore.as_ref()) {
         shore.report();
@@ -6332,6 +6391,9 @@ pub fn run() -> Result<()> {
             json.push_str(&format!(",\"live_water\":{}}}", live.diagnostics_json()));
         }
         json.pop();
+        if let Some(voyage) = &viewer.voyage {
+            json.push_str(&format!(r#","constitution":{}"#, voyage.report()));
+        }
         if let Some(water) = &viewer.play_water {
             let [supplied, airborne, returned] = water.voxels.counts();
             let (sources, columns, ticks) = water.voxels.spillway_work();

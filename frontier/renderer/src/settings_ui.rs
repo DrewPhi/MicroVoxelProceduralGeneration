@@ -141,6 +141,7 @@ pub struct SettingsUi {
     started: std::time::Instant,
     settings_error: Option<String>,
     player_overlay: crate::player_edit::Overlay,
+    pub(crate) sailing: Option<crate::frigate::Instruments>,
     mining_overlay: crate::mining::Overlay,
     radar: crate::weather_panel::Panel,
 }
@@ -173,6 +174,7 @@ impl SettingsUi {
             started: std::time::Instant::now(),
             settings_error: None,
             player_overlay: Default::default(),
+            sailing: None,
             mining_overlay: Default::default(),
             radar: Default::default(),
             context,
@@ -305,6 +307,7 @@ impl SettingsUi {
                 crate::flight_instruments::show(ctx, flight);
             }
             if !self.open && !self.radar.open {
+                if let Some(sailing) = &self.sailing { sailing.draw(ctx); }
                 self.mining_overlay.draw(ctx);
                 if let (Some(pointer), Some(control)) = (stats.cockpit_pointer, stats.cockpit_control) {
                     let screen = ctx.screen_rect();
@@ -332,6 +335,8 @@ impl SettingsUi {
                 }
                 painter.circle_stroke(rect.center(),3.,egui::Stroke::new(1.,egui::Color32::WHITE));
             }
+            let clean_view = self.sailing.as_ref().is_some_and(|s| s.hidden) && !self.open;
+            if !clean_view {
             egui::Area::new(egui::Id::new("frontier telemetry"))
                 .anchor(egui::Align2::LEFT_TOP, [14., 14.])
                 .interactable(false)
@@ -349,6 +354,7 @@ impl SettingsUi {
                             ))
                             .strong(),
                         );
+                        if self.sailing.is_some() && !self.open { return; }
                         if stats.can_board && !self.open { ui.label("V · Board aircraft"); }
                         ui.horizontal(|ui| {
                             if let Some(ms) = stats.gpu_full_ms {
@@ -403,6 +409,7 @@ impl SettingsUi {
                             });
                         });
                     });
+            }
             }
             self.radar.show(ctx, observation, &mut self.settings);
             if !self.open {

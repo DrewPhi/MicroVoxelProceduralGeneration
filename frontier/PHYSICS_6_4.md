@@ -1,5 +1,7 @@
 # MicroVoxel 6.4 physics trial
 
+[Sail USS Constitution](CONSTITUTION.md) with `tools/constitution_64.sh` for the separate life-size wind and wave trial.
+
 Run these from `frontier/` on branch `6.4-changes`. Build with the Rust toolchain used for the project, a hardware Vulkan device and the checked-in Cargo lockfile. The measured laptop uses Rust 1.99.1. The 6.3 reference is revision `7de96c5eadd421b32d8f95e0aa7fc9d7451c821a`.
 
 ```bash

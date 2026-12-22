@@ -1,0 +1,821 @@
+{
+  "adapter": "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+  "sha256": "8178c0090c26c528ffcaff6293559f1bcc13029f9e066f17c844e0f9b380fbc3",
+  "output": {
+    "width": 1280,
+    "height": 720
+  },
+  "scope": "1 run each. 720p, 6 km. Live trials 330 frames including 30 warmup, third-person chase. Scripted trials 900 fixed input frames, synchronous sail updates. See CONSTITUTION.md.",
+  "runs": {
+    "calm": {
+      "constitution": {
+        "elapsed_s": 29.999886,
+        "distance_m": 0.5809463509158096,
+        "peak_knots": 0.05902927,
+        "peak_heel_deg": 0.47313088,
+        "peak_pitch_deg": 0.65039206,
+        "peak_apparent_mps": 1.9952865,
+        "position_m": [
+          -0.08307395940073281,
+          -0.0014444081069200365,
+          -5499.425062432431
+        ],
+        "velocity_mps": [
+          -0.0045344285,
+          -0.051393725,
+          0.030026903
+        ],
+        "wind_local_mps": [
+          1.5947467,
+          0.086237565,
+          0.07713616
+        ],
+        "exposed_fraction": [
+          0.22,
+          0.22,
+          0.18,
+          0.4,
+          0.4
+        ],
+        "trim_rad": [
+          0.82442284,
+          0.82551414,
+          0.83184624,
+          0.790707,
+          0.7812346
+        ],
+        "pressure_pa": [
+          1.3105845,
+          1.3621942,
+          1.2712884,
+          1.2182059,
+          1.2488325
+        ],
+        "damage_fraction": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "flood_kg": 0,
+        "breach_m2": 0,
+        "anchor": 0,
+        "helm": true,
+        "foot_local_m": [
+          -0.73,
+          5.5,
+          -13.48
+        ]
+      },
+      "frames": {
+        "sample_count": 869,
+        "accepted_frames": 869,
+        "missed_budget_frames": 374,
+        "rejected_inputs": 0,
+        "p50_ms": 7.876289,
+        "p95_ms": 61.919815,
+        "p99_ms": 72.784316
+      },
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 730,
+        "p50_ms": 21.054042942317963,
+        "p95_ms": 24.41138192796707,
+        "p99_ms": 25.248171839160918,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "process_memory": {
+        "rss_bytes": 483373056,
+        "peak_rss_bytes": 490786816,
+        "scope": "Linux whole-process RSS and high-water RSS including startup and active workers; not GPU allocation accounting or a hard memory bound"
+      },
+      "wake_impulses": {
+        "requested": {
+          "events": 900,
+          "net_ns": [
+            1359.1348875635822,
+            0.0,
+            1881.671873793095
+          ],
+          "sum_magnitudes_ns": 2411.721638459935
+        },
+        "deposited": {
+          "events": 888,
+          "net_ns": [
+            1359.133550614381,
+            0.0,
+            1881.6688882694725
+          ],
+          "sum_magnitudes_ns": 2411.718410580788
+        },
+        "residual": {
+          "events": 888,
+          "net_ns": [
+            0.0004445643851844512,
+            0.0,
+            0.0017190442147909163
+          ],
+          "sum_magnitudes_ns": 0.004424381132316359
+        },
+        "rejected": {
+          "events": 12,
+          "net_ns": [
+            0.0008923848154154257,
+            0.0,
+            0.001266479406694998
+          ],
+          "sum_magnitudes_ns": 0.0015493411058136214
+        },
+        "queued": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "stalled": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "radial_net_ns": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radial_face_abs_ns": 0,
+        "vertical_residual_abs_ns": 0,
+        "balance_error_ns": [
+          6.31741729241464e-13,
+          0.0,
+          1.0698603461478662e-12
+        ],
+        "worker_failures": 0,
+        "rejections": {
+          "tiny": 12,
+          "terrain": 0,
+          "queue_full": 0,
+          "regions_full": 0,
+          "outside_survey": 0,
+          "no_transfer": 0,
+          "reset": 0
+        }
+      }
+    },
+    "reach-live": {
+      "constitution": {
+        "elapsed_s": 9.388296,
+        "distance_m": 2.5295189274068823,
+        "peak_knots": 1.0792456,
+        "peak_heel_deg": 3.6028972,
+        "peak_pitch_deg": 2.5238817,
+        "peak_apparent_mps": 13.659999,
+        "position_m": [
+          -0.6676623069863865,
+          -0.04376793298627035,
+          -5497.5609004543685
+        ],
+        "velocity_mps": [
+          -0.160048,
+          -0.012555625,
+          0.5316449
+        ],
+        "wind_local_mps": [
+          11.889045,
+          0.43166098,
+          2.8591664
+        ],
+        "exposed_fraction": [
+          0.55,
+          0.55,
+          0.4,
+          0.65,
+          0.65
+        ],
+        "trim_rad": [
+          0.7178206,
+          0.7165112,
+          0.71736884,
+          0.6908289,
+          0.69513834
+        ],
+        "pressure_pa": [
+          88.859856,
+          89.8872,
+          90.29056,
+          85.11436,
+          87.41031
+        ],
+        "damage_fraction": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "flood_kg": 0,
+        "breach_m2": 0,
+        "anchor": 0,
+        "helm": true,
+        "foot_local_m": [
+          -0.73,
+          5.5,
+          -13.48
+        ]
+      },
+      "frames": {
+        "sample_count": 299,
+        "accepted_frames": 299,
+        "missed_budget_frames": 299,
+        "rejected_inputs": 0,
+        "p50_ms": 28.578867000000002,
+        "p95_ms": 30.047461000000002,
+        "p99_ms": 30.309734000000002
+      },
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 222,
+        "p50_ms": 27.92870488514328,
+        "p95_ms": 28.486644978229524,
+        "p99_ms": 28.656567833759308,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "process_memory": {
+        "rss_bytes": 459051008,
+        "peak_rss_bytes": 459051008,
+        "scope": "Linux whole-process RSS and high-water RSS including startup and active workers; not GPU allocation accounting or a hard memory bound"
+      },
+      "wake_impulses": {
+        "requested": {
+          "events": 330,
+          "net_ns": [
+            60251.072485788725,
+            0.0,
+            84366.01046049874
+          ],
+          "sum_magnitudes_ns": 103951.05862228747
+        },
+        "deposited": {
+          "events": 330,
+          "net_ns": [
+            59652.10541720022,
+            0.0,
+            83349.55193477818
+          ],
+          "sum_magnitudes_ns": 102776.24313074713
+        },
+        "residual": {
+          "events": 330,
+          "net_ns": [
+            598.967068588518,
+            0.0,
+            1016.4585257205117
+          ],
+          "sum_magnitudes_ns": 1180.5579738353194
+        },
+        "rejected": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "queued": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "stalled": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "radial_net_ns": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radial_face_abs_ns": 0,
+        "vertical_residual_abs_ns": 0,
+        "balance_error_ns": [
+          -1.1368683772161603e-11,
+          0.0,
+          5.002220859751105e-11
+        ],
+        "worker_failures": 0,
+        "rejections": {
+          "tiny": 0,
+          "terrain": 0,
+          "queue_full": 0,
+          "regions_full": 0,
+          "outside_survey": 0,
+          "no_transfer": 0,
+          "reset": 0
+        }
+      }
+    },
+    "reach": {
+      "constitution": {
+        "elapsed_s": 29.999886,
+        "distance_m": 24.55350866032688,
+        "peak_knots": 2.2889757,
+        "peak_heel_deg": 4.870187,
+        "peak_pitch_deg": 2.5747135,
+        "peak_apparent_mps": 13.655996,
+        "position_m": [
+          -10.930227160151105,
+          -0.021474935189502276,
+          -5478.199626018059
+        ],
+        "velocity_mps": [
+          -0.690131,
+          -0.16108729,
+          0.9541235
+        ],
+        "wind_local_mps": [
+          10.079692,
+          0.45158803,
+          1.943146
+        ],
+        "exposed_fraction": [
+          0.22,
+          0.22,
+          0.18,
+          0.4,
+          0.4
+        ],
+        "trim_rad": [
+          0.78248554,
+          0.78669125,
+          0.77966595,
+          0.73489535,
+          0.7391696
+        ],
+        "pressure_pa": [
+          60.891468,
+          59.834976,
+          62.82088,
+          59.344467,
+          59.01718
+        ],
+        "damage_fraction": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "flood_kg": 0,
+        "breach_m2": 0,
+        "anchor": 0,
+        "helm": true,
+        "foot_local_m": [
+          -0.73,
+          5.5,
+          -13.48
+        ]
+      },
+      "frames": {
+        "sample_count": 869,
+        "accepted_frames": 869,
+        "missed_budget_frames": 442,
+        "rejected_inputs": 0,
+        "p50_ms": 20.236963,
+        "p95_ms": 84.526507,
+        "p99_ms": 97.889668
+      },
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 731,
+        "p50_ms": 28.050576442611693,
+        "p95_ms": 29.484300536144257,
+        "p99_ms": 30.476946575912475,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "process_memory": {
+        "rss_bytes": 480088064,
+        "peak_rss_bytes": 487329792,
+        "scope": "Linux whole-process RSS and high-water RSS including startup and active workers; not GPU allocation accounting or a hard memory bound"
+      },
+      "wake_impulses": {
+        "requested": {
+          "events": 900,
+          "net_ns": [
+            855934.9247759951,
+            0.0,
+            1177914.588007483
+          ],
+          "sum_magnitudes_ns": 1456457.7385278086
+        },
+        "deposited": {
+          "events": 900,
+          "net_ns": [
+            847387.1257203913,
+            0.0,
+            1163853.3192880224
+          ],
+          "sum_magnitudes_ns": 1440062.7585068857
+        },
+        "residual": {
+          "events": 900,
+          "net_ns": [
+            8547.799055602998,
+            0.0,
+            14061.268719459766
+          ],
+          "sum_magnitudes_ns": 16464.853858620398
+        },
+        "rejected": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "queued": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "stalled": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "radial_net_ns": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radial_face_abs_ns": 0,
+        "vertical_residual_abs_ns": 0,
+        "balance_error_ns": [
+          8.003553375601768e-10,
+          0.0,
+          8.167262421920896e-10
+        ],
+        "worker_failures": 0,
+        "rejections": {
+          "tiny": 0,
+          "terrain": 0,
+          "queue_full": 0,
+          "regions_full": 0,
+          "outside_survey": 0,
+          "no_transfer": 0,
+          "reset": 0
+        }
+      }
+    },
+    "storm-live": {
+      "constitution": {
+        "elapsed_s": 12.735805,
+        "distance_m": 11.433807700680614,
+        "peak_knots": 3.3211455,
+        "peak_heel_deg": 10.437294,
+        "peak_pitch_deg": 6.536897,
+        "peak_apparent_mps": 24.477531,
+        "position_m": [
+          -3.5170083458955474,
+          -0.26117106458241324,
+          -5489.141162134308
+        ],
+        "velocity_mps": [
+          -0.68142885,
+          -0.4231321,
+          1.5667782
+        ],
+        "wind_local_mps": [
+          20.719048,
+          2.5709245,
+          2.4159718
+        ],
+        "exposed_fraction": [
+          0.55,
+          0.55,
+          0.4,
+          0.65,
+          0.65
+        ],
+        "trim_rad": [
+          0.8127463,
+          0.81073433,
+          0.81071514,
+          0.7692073,
+          0.76530135
+        ],
+        "pressure_pa": [
+          249.17818,
+          255.60022,
+          258.06577,
+          233.39137,
+          242.75029
+        ],
+        "damage_fraction": [
+          0.0,
+          0.0,
+          0.0,
+          0.3166948,
+          0.3166948
+        ],
+        "flood_kg": 0,
+        "breach_m2": 0,
+        "anchor": 0,
+        "helm": true,
+        "foot_local_m": [
+          -0.73,
+          5.5,
+          -13.48
+        ]
+      },
+      "frames": {
+        "sample_count": 299,
+        "accepted_frames": 299,
+        "missed_budget_frames": 299,
+        "rejected_inputs": 0,
+        "p50_ms": 38.692806000000004,
+        "p95_ms": 40.03438,
+        "p99_ms": 40.584144
+      },
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 222,
+        "p50_ms": 37.73357425837326,
+        "p95_ms": 38.67159651227188,
+        "p99_ms": 39.11700278971481,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "process_memory": {
+        "rss_bytes": 454905856,
+        "peak_rss_bytes": 467144704,
+        "scope": "Linux whole-process RSS and high-water RSS including startup and active workers; not GPU allocation accounting or a hard memory bound"
+      },
+      "wake_impulses": {
+        "requested": {
+          "events": 330,
+          "net_ns": [
+            768701.9165192544,
+            0.0,
+            1055644.9133792687
+          ],
+          "sum_magnitudes_ns": 1307811.5138098497
+        },
+        "deposited": {
+          "events": 330,
+          "net_ns": [
+            761429.2332720571,
+            0.0,
+            1043661.2781029647
+          ],
+          "sum_magnitudes_ns": 1293846.9318390936
+        },
+        "residual": {
+          "events": 330,
+          "net_ns": [
+            7272.683247197435,
+            0.0,
+            11983.63527630396
+          ],
+          "sum_magnitudes_ns": 14025.92192606624
+        },
+        "rejected": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "queued": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "stalled": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "radial_net_ns": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radial_face_abs_ns": 0,
+        "vertical_residual_abs_ns": 0,
+        "balance_error_ns": [
+          -1.318767317570746e-10,
+          0.0,
+          1.6370904631912708e-11
+        ],
+        "worker_failures": 0,
+        "rejections": {
+          "tiny": 0,
+          "terrain": 0,
+          "queue_full": 0,
+          "regions_full": 0,
+          "outside_survey": 0,
+          "no_transfer": 0,
+          "reset": 0
+        }
+      }
+    },
+    "storm": {
+      "constitution": {
+        "elapsed_s": 29.999886,
+        "distance_m": 57.15208546911382,
+        "peak_knots": 5.320389,
+        "peak_heel_deg": 14.378613,
+        "peak_pitch_deg": 6.6560388,
+        "peak_apparent_mps": 24.47022,
+        "position_m": [
+          -31.530146774262334,
+          -0.4657599846559606,
+          -5453.285129977659
+        ],
+        "velocity_mps": [
+          -1.8892486,
+          -0.16779648,
+          1.9804512
+        ],
+        "wind_local_mps": [
+          18.751036,
+          0.9719976,
+          1.7075586
+        ],
+        "exposed_fraction": [
+          0.22,
+          0.22,
+          0.18,
+          0.4,
+          0.4
+        ],
+        "trim_rad": [
+          0.7883699,
+          0.7782135,
+          0.7904708,
+          0.75292534,
+          0.75438565
+        ],
+        "pressure_pa": [
+          211.41806,
+          216.1687,
+          206.13565,
+          193.82474,
+          195.76888
+        ],
+        "damage_fraction": [
+          0.0,
+          0.0,
+          0.0,
+          0.31761807,
+          0.31761146
+        ],
+        "flood_kg": 0,
+        "breach_m2": 0,
+        "anchor": 0,
+        "helm": true,
+        "foot_local_m": [
+          -0.73,
+          5.5,
+          -13.48
+        ]
+      },
+      "frames": {
+        "sample_count": 869,
+        "accepted_frames": 869,
+        "missed_budget_frames": 644,
+        "rejected_inputs": 0,
+        "p50_ms": 37.075603,
+        "p95_ms": 91.569787,
+        "p99_ms": 100.945627
+      },
+      "gpu_full_render": {
+        "supported": true,
+        "samples": 698,
+        "p50_ms": 36.270073588977816,
+        "p95_ms": 41.57851970233154,
+        "p99_ms": 43.79585266241455,
+        "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+      },
+      "process_memory": {
+        "rss_bytes": 521023488,
+        "peak_rss_bytes": 523395072,
+        "scope": "Linux whole-process RSS and high-water RSS including startup and active workers; not GPU allocation accounting or a hard memory bound"
+      },
+      "wake_impulses": {
+        "requested": {
+          "events": 900,
+          "net_ns": [
+            2869027.510599839,
+            0.0,
+            4405945.407855756
+          ],
+          "sum_magnitudes_ns": 5265835.977425981
+        },
+        "deposited": {
+          "events": 900,
+          "net_ns": [
+            2841758.2866917797,
+            0.0,
+            4355979.254581736
+          ],
+          "sum_magnitudes_ns": 5209061.462581511
+        },
+        "residual": {
+          "events": 900,
+          "net_ns": [
+            27269.22390806203,
+            0.0,
+            49966.15327402556
+          ],
+          "sum_magnitudes_ns": 56997.871883433385
+        },
+        "rejected": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "queued": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "stalled": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "radial_net_ns": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radial_face_abs_ns": 0,
+        "vertical_residual_abs_ns": 0,
+        "balance_error_ns": [
+          -2.7321220841258764e-09,
+          0.0,
+          -6.30825525149703e-09
+        ],
+        "worker_failures": 0,
+        "rejections": {
+          "tiny": 0,
+          "terrain": 0,
+          "queue_full": 0,
+          "regions_full": 0,
+          "outside_survey": 0,
+          "no_transfer": 0,
+          "reset": 0
+        }
+      }
+    }
+  }
+}
