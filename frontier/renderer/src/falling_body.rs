@@ -63,6 +63,7 @@ mod hydrodynamics;
 #[path = "skip_trial.rs"]
 pub(crate) mod skip_trial;
 
+#[derive(Clone)]
 struct Immersion {
     hydro: hydrodynamics::Impact,
     pockets: Option<displacement::Pockets>,
@@ -72,6 +73,7 @@ struct Immersion {
     volume: f32,
 }
 
+#[derive(Clone)]
 pub(crate) struct FallingBody {
     stone: Option<Arc<[rock_runs::Span]>>,
     immersion: Immersion,
@@ -84,6 +86,7 @@ pub(crate) struct FallingBody {
     center: DVec3,
     radius: f32,
     local_box: [Vec3; 2],
+    solid_box: [Vec3; 2],
     direction: Vec3,
     rotation: Quat,
     angular: Vec3,
@@ -219,6 +222,17 @@ fn small_body_corners(grids: &Grids, center: Vec3, count: usize) -> Vec<Vec3> {
         }
     }
     points
+}
+
+// The pair probes on a small limb include every corner of every
+// blocking cell. Nonblocking foliage still contributes to mass, drag,
+// displacement and rendering, but cannot widen a contact sweep.
+fn solid_box(full: [Vec3; 2], points: &[Vec3]) -> [Vec3; 2] {
+    let Some(&first) = points.first() else { return full };
+    let (lo, hi) = points.iter().fold((first, first), |(lo,hi), &p| (lo.min(p), hi.max(p)));
+    // Corners are inset .002 cells. Round outwards beyond the cell face.
+    let pad = Vec3::splat(voxel_size() as f32 * 0.003);
+    [(lo + hi) * 0.5, (hi - lo) * 0.5 + pad]
 }
 
 fn local_box(grids: &Grids, center: Vec3) -> [Vec3; 2] {
@@ -562,6 +576,7 @@ impl FallingBody {
         Self {
             stone,
             id: next_body_id(),
+            solid_box: solid_box(local_box, &pair_probes),
             local_box,
             mass,
             upload: grids.body_upload().map(Arc::new),
@@ -603,13 +618,17 @@ impl FallingBody {
             i32::try_from(cell.y).ok()?,
             i32::try_from(cell.z).ok()?,
         );
-        let &brick = self.bricks.get(&(c >> 4))?;
-        let word = self.grids.grid[brick].sample(c, &self.grids.cells);
+        let grid = if let [only] = self.grids.grid.as_slice() {
+            only
+        } else {
+            &self.grids.grid[*self.bricks.get(&(c >> 4))?]
+        };
+        let word = grid.sample(c, &self.grids.cells);
         let m = Material::ALL[(word >> 24) as usize];
         m.is_blocking().then_some(m)
     }
     fn pose_bounds(&self, pose: Pose) -> (DVec3, DVec3) {
-        let [offset, half] = self.local_box;
+        let [offset, half] = self.solid_box;
         let rotation = glam::Mat3::from_quat(pose.orientation);
         let center = pose.center + (rotation * offset).as_dvec3();
         let half = rotation.x_axis.abs() * half.x
@@ -716,7 +735,7 @@ impl FallingBody {
                     let c = Cell::from_meters(
                         (self.center + (rotation * *probe).as_dvec3()).to_array(),
                     );
-                    *inside = world.blocking_material(c).is_blocking();
+                    *inside = cells.blocking_with(c, |p| world.blocking_material(p)).is_some();
                 }
             }
             self.revision = Some(world.revision());
@@ -729,7 +748,7 @@ impl FallingBody {
             let supported = self
                 .anchors
                 .iter()
-                .all(|p| world.blocking_material(p.cell).is_blocking() || rigid(p.world));
+                .all(|p| cells.blocking_with(p.cell, |c| world.blocking_material(c)).is_some() || rigid(p.world));
             let flooded = self.resting
                 && (self.immersion.revision != self.revision || wave)
                 && self.can_float()
@@ -890,7 +909,7 @@ impl FallingBody {
         for (inside, p) in overlapping.iter_mut().zip(&self.probes) {
             if *inside {
                 let cell = Cell::from_meters((self.center + (rotation * *p).as_dvec3()).to_array());
-                *inside = world.blocking_material(cell).is_blocking();
+                *inside = cells.blocking_with(cell, |p| world.blocking_material(p)).is_some();
             }
         }
         let probes = || {
@@ -932,6 +951,7 @@ impl FallingBody {
             .min(0.);
         let side = hit.normal.y < 0.45;
         if side && crate::physics::enabled() {
+            self.velocity = self.velocity_at_drop(self.center.y - next_center.y, dt);
             self.strike_side(hit, target, impacts);
             return;
         }
@@ -1048,6 +1068,7 @@ pub(crate) struct BodyCollider<'a> {
     axes: &'a ColliderAxes,
 }
 
+#[derive(Clone)]
 struct ColliderAxes {
     inverse: Quat,
     bound: Vec3,

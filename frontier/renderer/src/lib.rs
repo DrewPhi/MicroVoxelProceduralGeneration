@@ -3604,6 +3604,8 @@ impl Viewer {
                     water.motion.observe(&self.world);
                     (water.motion.ocean.field.limit()>0 || water.motion.regions().next().is_some()).then_some(&water.motion)
                 });
+            mining.interactive_contacts = physics::enabled() && !shared_world::enabled()
+                && !self.fixed_replay && self.control_trace.is_none() && !self.pick_replay;
             mining.track_wreckage(!self.destruction.bodies.is_empty() || self.parked_aircraft.is_some());
             mining.advance_in_scene(&mut self.world, self.camera, mining_active, dt, surface, self.rowing.as_mut(), Some(air));
             if physics::enabled() && dt > 0. {
@@ -5709,6 +5711,10 @@ pub fn run() -> Result<()> {
         }
         return Ok(());
     }
+    // Initialize the platform input connection on the main thread before
+    // restoring play sessions or starting persistent waterfall work. Keep
+    // windowless captures above this point independent of X11.
+    let event_loop = EventLoop::new()?;
     let now = Instant::now();
     let adaptive_route_started =
         adaptive_view.is_none() && !(rolling_terrain && adaptive_wait_quality);
@@ -6009,7 +6015,10 @@ pub fn run() -> Result<()> {
             }
         }
     }
-    EventLoop::new()?.run_app(&mut viewer)?;
+    if play_path.is_some() {
+        eprintln!("Play session ready. Creating window and graphics device.");
+    }
+    event_loop.run_app(&mut viewer)?;
     if viewer.error.is_none() {
         if let Some(trace) = &mut viewer.control_trace {
             trace.close()?;

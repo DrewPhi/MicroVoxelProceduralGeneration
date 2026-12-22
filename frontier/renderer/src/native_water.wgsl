@@ -592,9 +592,38 @@ fn water_incident_light(relative:vec3f) -> vec2f {
     return vec2f(direct,exposure.y);
 }
 
+// Shade the actual refracted bed cell, not the surface entry tile. Wet
+// controls use substrate in place of dry grass, snow and ice. Keep edits,
+// solid walls and individual cobbles on their own native material.
+fn bed_pigment(cell:vec2i,material:u32)->vec3f {
+    let base=native_view.palette[water_bed_material(material)].rgb;
+    if !LATTICE_DETAIL || (material!=2u && material!=3u && material!=8u) {return base;}
+    let tile=cell>>vec2u(7u);
+    if any(vec2u(tile)>=vec2u(lattice_view.config.x)) {return base;}
+    let p=water_patch(tile);
+    let local=cell&vec2i(127);
+    if p.edit.z>0 && lattice_edit_column(p.edit,local.x+local.y*128).y>0 {return base;}
+    let top=vec4u((p.tags>>vec4u(22u))&vec4i(15));
+    let below=vec4u((p.tags>>vec4u(26u))&vec4i(15));
+    let bed=select(top,below,(top==vec4u(1u)) | (top>=vec4u(9u)));
+    if all(bed==vec4u(bed.x)) || all(bed!=vec4u(material)) {return base;}
+    let uv=(vec2f(local)+.5)/128.;
+    let tint=mix(mix(native_view.palette[bed.x].rgb,native_view.palette[bed.y].rgb,uv.x),
+                 mix(native_view.palette[bed.z].rgb,native_view.palette[bed.w].rgb,uv.x),uv.y);
+    let world=vec2f(cell+lattice_view.origin.xy)*.0625;
+    let grain=pigment_noise(world/1.7,0x20a90ab4u)-.5;
+    let same=vec4f(select(vec4i(0),vec4i(1),bed==vec4u(material)));
+    let share=mix(mix(same.x,same.y,uv.x),mix(same.z,same.w,uv.x),uv.y);
+    return mix(tint*(1.+.24*grain),base,smoothstep(.63,.97,share));
+}
+
 fn water_bed_shade(hit:WaterSegment,relative:vec3f,ray:vec3f,dist:f32,light:vec2f) -> vec3f {
-    let pigment=native_view.palette[water_bed_material(hit.material)].rgb;
-    let voxel=vec3f(lattice_material_cell(relative,hit.normal))*.0625+vec3f(.03125);
+    let cell=lattice_material_cell(relative,hit.normal);
+    let voxel=vec3f(cell)*.0625+vec3f(.03125);
+    var pigment=native_view.palette[water_bed_material(hit.material)].rgb;
+    if hit.normal.y>.5 {
+        pigment=bed_pigment(cell.xz-lattice_view.origin.xy,hit.material);
+    }
     let footprint=rolling_water_footprint(ray,hit.normal,dist);
     var pattern=1.;
     if !physical_water_surface() {pattern=water_bed_pattern(voxel.xz,native_view.water.z,footprint,hit.distance);}
@@ -805,7 +834,7 @@ fn native_water_color(ray:vec3f,position:vec3f,center:vec3f,face:vec3f,hit:Latti
                 }
                 below=native_water_medium(incident,bed.distance);
             } else {
-                let fallback=native_view.palette[water_bed_material(hit.bed)].rgb;
+                let fallback=bed_pigment(cell,hit.bed);
                 below=rolling_bed_transmission(ray,normal,fallback,hit.water_depth,center,hit.t);
             }
         }

@@ -435,6 +435,7 @@ impl<'a> Reader<'a> {
         Ok(FallingBody {
             timeline,
             stone,
+            solid_box: super::solid_box(local_box, &pair_probes),
             pair_probes,
             local_box,
             id: super::next_body_id(),

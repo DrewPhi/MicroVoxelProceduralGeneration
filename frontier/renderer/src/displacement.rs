@@ -5,7 +5,7 @@ use super::*;
 
 // Avoid expanding a sparse mountain fracture into its full bounding box.
 const MAX_CELLS: usize = 131072;
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Pockets {
     air: Vec<(usize, Vec3, bool)>,
     wet: Vec<bool>,

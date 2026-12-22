@@ -555,6 +555,8 @@ impl Loose {
     }
 }
 
+#[path = "mining_worker.rs"]
+mod worker;
 #[path = "body_labels.rs"]
 mod body_labels;
 #[derive(Default)]
@@ -571,6 +573,8 @@ pub struct Mining {
     pub(crate) detached: Vec<crate::falling_body::FallingBody>,
     pub(crate) contacts: crate::falling_body::contacts::SettledBodies,
     track_wreckage: bool,
+    pub(crate) interactive_contacts: bool,
+    worker: worker::Pending,
     body_fractures: crate::falling_body::fracture::Fractures,
     fracture_clearance: destruction::Clearance,
     fracture_cells: destruction::CollisionCells,
@@ -834,6 +838,7 @@ impl Mining {
         let Some(index) = self.detached.iter().position(|b| b.id == id) else {
             return;
         };
+        self.worker.invalidate();
         let body = &mut self.detached[index];
         let was_resting = body.sleeping();
         let pick = self.pick.is_some();
@@ -1280,7 +1285,7 @@ impl Mining {
         let start = Self::profile_physics();
         let wrecks = std::mem::take(&mut self.track_wreckage);
         self.contacts.track_actors((vessel.is_some() || wrecks) && crate::physics::enabled());
-        self.contacts.advance_in_air(&mut self.detached, world, dt, Some(camera.position), surface, air);
+        self.step_contacts(world, camera.position, dt, surface, air, vessel.is_some() || wrecks);
         let contact = Self::profile_physics();
         let count = self.contacts.impacts.len();
         let mut ejecta = Vec::new();

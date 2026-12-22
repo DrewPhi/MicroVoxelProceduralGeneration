@@ -64,7 +64,7 @@ use crate::voxel_waves::Surface;
 use frontier_world::voxel_size;
 use glam::IVec3;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Impact {
     faces: Option<Vec<Face>>,
     // Keep pressure separate for impact and skip detection. A continuously

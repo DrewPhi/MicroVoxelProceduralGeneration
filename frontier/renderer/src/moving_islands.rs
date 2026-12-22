@@ -28,7 +28,7 @@ impl Batch {
         self.nodes.push(Node {
             id: b.id,
             center,
-            velocity: b.velocity.as_dvec3(),
+            velocity: b.velocity_at_drop(center.y - b.center.y, STEP).as_dvec3(),
             spin: spin.as_dvec3(),
             inverse_mass,
             inverse_inertia: b.inertia.world_inverse(rotation) * inverse_mass,

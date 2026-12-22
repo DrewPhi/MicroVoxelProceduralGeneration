@@ -116,10 +116,10 @@ pub(super) fn moving_pair(
     normal: Vec3,
     cells: [Cell; 2],
 ) -> Option<impact::CollisionWork> {
-    let sample = |body: &FallingBody, start: Pose, center| {
+    let sample = |body: &FallingBody, start: Pose, center: DVec3| {
         let (orientation, angular) = body.contact_spin(start.orientation, body.rotation, fraction);
         let motion = Motion {
-            velocity: body.velocity,
+            velocity: body.velocity_at_drop(center.y - body.center.y, STEP),
             angular,
         };
         let site = motion.site(

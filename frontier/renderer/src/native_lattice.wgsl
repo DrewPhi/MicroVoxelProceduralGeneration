@@ -1835,6 +1835,7 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
     var woodland=0.;
     var bank=0.;
     var snow_cover=0.;
+    var border=0.;
     var rock_cover=-1.;
     let edited=(hit.face&8u)!=0u;
     if !edited {
@@ -1909,6 +1910,16 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
             let exposed=(materials==vec4u(3u)) & dry;
             let earth=((materials==vec4u(1u)) | (materials==vec4u(2u))) & dry;
             let surface=dot(h,weights);
+            // A physical ID comes from one control. Its weathering must not
+            // switch recipes abruptly halfway between two controls. Keep
+            // exposed substrate, edits and authored plants independent.
+            if any(materials!=vec4u(materials.x)) && surface-material_center.y<.8
+                && (hit.material<=3u || hit.material>=8u) {
+                let share=dot(weights,vec4f(select(vec4i(0),vec4i(1),materials==vec4u(hit.material))));
+                if share>0. {
+                    border=1.-smoothstep(.63,.97,share);
+                }
+            }
             if any(exposed) && any(earth) && surface-material_center.y<.8 {
                 rock_cover=dot(vec4f(select(vec4u(0u),vec4u(1u),exposed)),weights);
             }
@@ -2091,6 +2102,12 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
             let organic=lattice_tundra_color(voxel.xz,hit.material!=2u && !rock,low_grain,relief_grain,bank);
             let soft=mix(ground_tint,organic,.95*tundra);
             albedo=mix(albedo,mix(soft,bedrock,cover_fraction),smoothstep(0.,.48,tundra));
+        }
+        // Modulate the continuous surface pigment with the same world-space
+        // grains on either side. Keep the exact hit, material and face light.
+        if border>0. {
+            let weathered=ground_tint*mix(1.,.78,snow_cover);
+            albedo=mix(albedo,weathered,border);
         }
         let pigment_grain=vec3f(.23*micro.x+.12*micro.y,.20*micro.x,.22*micro.x-.10*micro.y);
         albedo*=vec3f(1.)+pigment_grain*fine_weight;

@@ -200,6 +200,20 @@ impl FallingBody {
         (at.as_dquat().normalize() * local).as_vec3()
     }
 
+    // Semi-implicit gravity predicts dy = v_end * dt. If a sweep rewinds
+    // part of that drop, the discarded time cannot keep accelerating the
+    // body. This matters when many splinters repeatedly shorten a trunk's
+    // path to almost zero. Retain the static gravity load at resting speed.
+    pub(super) fn velocity_at_drop(&self, rewound_height: f64, dt: f32) -> Vec3 {
+        let mut v = self.velocity;
+        let fall_speed = -v.y;
+        if rewound_height > 0. && fall_speed > destruction::GRAVITY * dt && self.anchors.is_empty() {
+            let lost = (rewound_height / f64::from(fall_speed)).min(f64::from(dt));
+            v.y += destruction::GRAVITY * lost as f32;
+        }
+        v
+    }
+
     // Project angular momentum in the inertia metric. A Euclidean projection
     // of angular velocity onto an oblique contact normal can add energy.
     pub(super) fn supported_twist(&self, normal: Vec3) -> f32 {

@@ -90,6 +90,16 @@ The checkpoint drains support, split and local water work. If the local water wo
 
 ## Mining and aircraft controls
 
+### Large collapses and save recovery
+
+In standalone interactive 6.4 mining, 128 or more moving bodies can run on a background thread. One batch owns a snapshot of the terrain, contacts, air and published water state. It publishes the complete result together. Terrain changes, strikes and replacement bodies invalidate stale work. Walking, aiming and saving use the last published state. A checkpoint never includes a partially evaluated contact batch. The game continues to render while the solver works. Under sustained overload, detached objects can move in slow motion. Fixed replays and shared vehicle worlds retain synchronous contacts.
+
+For a repeatable tree fall, run the ignored renderer test `native_tree_last_hand_strike_falls_and_rests` with `FRONTIER_PHYSICS_64=1`. Its physics timings include waiting for fracture jobs. To measure interactive stalls, repeat the same camera and frame count from separate copies of a checkpoint. `FRONTIER_PHYSICS_TIMING=1` reports foreground time spent running or submitting contacts and publishing results. Use frame intervals and the rigid-body clock together to distinguish responsiveness from simulation throughput.
+
+The automatic waterfall message identifies the selected reach. The next startup message confirms that the play session loaded before the window and GPU are created. On Linux, if startup ends with a segmentation fault, check the corresponding process and library with `journalctl -k -b --grep='frontier.*segfault'`. Keep the original save when diagnosing a failure.
+
+### Controls and checkpoints
+
 In `tools/play_64.sh`, press **F** to switch to walking. Hold **Ctrl** to crouch under low ceilings on dry ground or in shallow water. This lowers the head and camera by up to 0.625 m and limits speed to 2 m/s. The player stays crouched under an obstruction after release. In swimming depth Ctrl still dives. Look down at loose chips. Hold **[** to gather and **]** to put them back. The bag holds 12 litres of whole fragments within 1.85 m reach. Their cells and colors survive a save. Carried mass changes walking speed. Foot contact pushes loose pieces during walking. Larger rubble can still block the passage. Aim at a detached rigid body and press **F6** for a terminal report of material counts, mass, inertia and bounds. The saved object number follows that piece through a mining reload. The separate runtime ID changes on load so pending contacts cannot bind to a restored body.
 
 In native 6.4 mining, **F5** saves the terrain, tools, debris, water, atmosphere, player camera and walking controller. **F9** restores them, discarding cuts made after the save. Finish pending edits and teleports first. An explicit checkpoint stops an unlocked camera route. Locked benchmark routes keep the saved player separate. The optional FVFEET01 record adds 188 bytes. Older saves without this record use the launch position. The river launcher reads its configured save on startup and writes on clean exit. Without an explicit world path, manual checkpoints use `output/play64/mining-{seed}.bin` with no automatic load or save.

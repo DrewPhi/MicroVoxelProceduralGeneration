@@ -98,6 +98,26 @@ pub(crate) struct SettledBodies {
 }
 
 impl SettledBodies {
+    // Keep the published spatial index available to walking, aiming and
+    // rendering while advancing the next tick on an independent snapshot.
+    pub(crate) fn fork_step(&mut self) -> Self {
+        self.water_motion.clear();
+        Self {
+            buckets: self.buckets.clone(),
+            ids: self.ids.clone(),
+            epoch: self.epoch,
+            revision: self.revision,
+            motion_revision: self.motion_revision,
+            collision_cells: std::mem::take(&mut self.collision_cells),
+            batch: std::mem::take(&mut self.batch),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn clear_sweeps(&mut self) {
+        self.water_motion.clear();
+    }
+
     fn buckets(center: DVec3, radius: f32) -> impl Iterator<Item = [i64; 2]> {
         let interval = |c: f64| {
             ((c - f64::from(radius)) / 2.).floor() as i64
@@ -307,6 +327,7 @@ impl SettledBodies {
             self.collision_cells.invalidate();
             self.revision = Some(world.revision());
         }
+        self.collision_cells.reserve_contacts(bodies.len());
         let substeps = (dt / STEP).ceil().max(1.) as usize;
         for step in 0..substeps {
             self.advance_one(bodies, world, dt / substeps as f32, eye, step, surface, air);

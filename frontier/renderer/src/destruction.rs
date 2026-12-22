@@ -651,7 +651,7 @@ impl Fragment {
 // Impact probes tend to revisit a small set of adjacent native cells. Direct
 // addressing avoids hash-table growth during a crash. The full key is checked
 // on every lookup, so aliasing only causes a fresh canonical query.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct CollisionCells {
     entries: Vec<Option<(Cell, u64, Material)>>,
     generation: u64,
@@ -660,14 +660,24 @@ pub(crate) struct CollisionCells {
 impl CollisionCells {
     const SLOTS: usize = 4096;
 
-    fn index(cell: Cell) -> usize {
+    // Dense debris can visit tens of thousands of nearby cells in one
+    // tick. Grow only this solver's cache; ordinary tools keep 4096 slots.
+    pub(crate) fn reserve_contacts(&mut self, bodies: usize) {
+        let slots = (bodies.min(2048) * 32).next_power_of_two().max(Self::SLOTS);
+        if slots > self.entries.len() && slots > Self::SLOTS {
+            self.entries.resize(slots, None);
+        }
+    }
+
+    fn index(&self, cell: Cell) -> usize {
         ((cell.x as usize).wrapping_mul(67) ^ (cell.y as usize).wrapping_mul(809)
-            ^ (cell.z as usize).wrapping_mul(3079)) & (Self::SLOTS - 1)
+            ^ (cell.z as usize).wrapping_mul(3079)) & (self.entries.len() - 1)
     }
 
     fn mark_excavated(&mut self, cell: Cell) {
         if !self.entries.is_empty() {
-            self.entries[Self::index(cell)] = Some((cell, self.generation, Material::Air));
+            let index = self.index(cell);
+            self.entries[index] = Some((cell, self.generation, Material::Air));
         }
     }
 
@@ -690,7 +700,8 @@ impl CollisionCells {
         if self.entries.is_empty() {
             self.entries.resize(Self::SLOTS, None);
         }
-        let slot = &mut self.entries[Self::index(cell)];
+        let index = self.index(cell);
+        let slot = &mut self.entries[index];
         if let Some((position, generation, material)) = *slot {
             if position == cell && generation == self.generation {
                 return material.is_blocking().then_some(material);

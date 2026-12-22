@@ -110,6 +110,7 @@ pub(crate) struct Bounds {
     pub fall: i32,
 }
 
+#[derive(Clone)]
 struct Patch {
     stage: f64,
     origin: [i64; 2],
@@ -160,6 +161,20 @@ pub(crate) struct Surface {
 }
 
 impl Surface {
+    // Queries on the detached-body worker see just the last published waves.
+    // The owner keeps the patch builder, pending impulses and live water clock.
+    pub(crate) fn collision_snapshot(&self) -> Self {
+        debug_assert!(self.shore.is_none() && self.dry_hull.is_none());
+        let mut snapshot = Self {
+            patch: self.patch.clone(),
+            source: self.source.clone(),
+            satellites: self.satellites.iter().map(Self::collision_snapshot).collect(),
+            ..Default::default()
+        };
+        snapshot.ocean.field = self.ocean.field;
+        snapshot
+    }
+
     pub fn fits(&self, point: DVec3) -> bool {
         self.patch_at(Cell::from_meters(point.to_array()))
             .is_some_and(|p| p.fits(point, point.y, 0))

@@ -54,6 +54,29 @@ struct Hit {
 // native DDA. This rejects probes on distant limbs of interleaved bodies.
 use crate::physics::meets_box;
 
+fn relative_segment(
+    shape: &FallingBody, from: DVec3, to: DVec3, p: Vec3, initial: bool,
+) -> Option<Contact> {
+    let hit = destruction::sweep_segment(from, to, 0, p, |c| shape.local_material(c))?;
+    if !initial || hit.hit.normal != [0; 3] || !crate::physics::enabled() {
+        return Some(hit);
+    }
+    let offset = from - DVec3::from_array(hit.hit.cell.center_m());
+    let d = offset.abs();
+    let axis = if d.x >= d.y.max(d.z) { 0 } else if d.y >= d.z { 1 } else { 2 };
+    if offset[axis] * (to[axis] - from[axis]) < 0. {
+        // Closing motion still has a valid face. Use its geometric normal
+        // so friction cannot turn a tangential slide into a head-on impact.
+        let mut normal = Vec3::ZERO;
+        normal[axis] = offset[axis].signum() as f32;
+        return Some(Contact { normal, ..hit });
+    }
+    // Ignore only the initial cell. A subsequent obstacle still stops the sweep.
+    destruction::sweep_segment(from, to, 0, p, |c| {
+        if c == hit.hit.cell { None } else { shape.local_material(c) }
+    })
+}
+
 fn sweep(mover: &FallingBody, from: State, shape: &FallingBody, previous: State) -> Option<Hit> {
     let origin = shape.center_local.as_dvec3() + DVec3::splat(voxel_size() / 2.);
     let local = |p: Pose, s: Pose| {
@@ -89,7 +112,7 @@ fn sweep(mover: &FallingBody, from: State, shape: &FallingBody, previous: State)
     } else {
         &mover.pair_probes
     };
-    let [offset, half] = shape.local_box.map(|v| v.as_dvec3());
+    let [offset, half] = shape.solid_box.map(|v| v.as_dvec3());
     let min = origin + offset - half - DVec3::splat(0.001);
     let max = origin + offset + half + DVec3::splat(0.001);
     // A small rotating target can require many angular substeps, even
@@ -142,7 +165,10 @@ fn sweep(mover: &FallingBody, from: State, shape: &FallingBody, previous: State)
             if !meets_box(from, to, min, max) {
                 continue;
             }
-            let Some(hit) = destruction::sweep_segment(from, to, 0, p, |c| shape.local_material(c)) else {
+            // An already interlocked corner is not an entering impact.
+            // Reversing the delta as its normal would arrest *separation*
+            // at t=0, repeatedly rewinding a whole crown onto its splinters.
+            let Some(hit) = relative_segment(shape, from, to, p, i == 0) else {
                 continue;
             };
             if contact.is_none_or(|old: Contact| hit.fraction < old.fraction - 1e-6) {
@@ -413,6 +439,31 @@ mod tests {
             Vec3::ZERO,
             7,
         )
+    }
+
+    #[test]
+    fn repeated_rewind_does_not_bank_gravity_from_a_cancelled_fall() {
+        let mut body = block(Cell::default(), Material::Wood);
+        body.velocity = Vec3::new(1., -12., 2.);
+        for _ in 0..900 {
+            let (_, predicted) = body.predict_for(STEP);
+            body.velocity = body.velocity_at_drop(body.center.y - predicted.y, STEP);
+        }
+        assert!((body.velocity - Vec3::new(1., -12., 2.)).length() < 1e-4);
+    }
+
+    #[test]
+    fn separating_corner_can_exit_but_entry_still_collides() {
+        if !crate::physics::enabled() { return; }
+        let c = Cell::default();
+        let shape = block(c, Material::Wood);
+        let start = DVec3::from_array(c.center_m()) + DVec3::X * 0.029;
+        let dx = DVec3::X * 0.01;
+        assert!(relative_segment(&shape, start, start + dx, Vec3::ZERO, true).is_none());
+        let hit = relative_segment(&shape, start, start - dx, Vec3::ZERO, true).unwrap();
+        assert_eq!(hit.normal, Vec3::X);
+        let next = start + 2. * dx;
+        assert!(relative_segment(&shape, next, start, Vec3::ZERO, true).unwrap().fraction > 0.);
     }
 
     #[test]

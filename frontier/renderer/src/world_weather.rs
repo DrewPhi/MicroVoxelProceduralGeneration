@@ -93,6 +93,7 @@ impl Clock {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Frame {
     pub previous: Arc<Snapshot>,
     pub current: Arc<Snapshot>,

@@ -353,6 +353,11 @@ fn native_tree_last_hand_strike_falls_and_rests() {
     for tick in 1..=1800 {
         let frame = Instant::now();
         mining.advance(&mut world, camera, false, STEP);
+        // Match the fixed replay path. Wall-clock fracture worker completion
+        // must not pick which simulated tick first sees the separated limbs.
+        if mining.pending() {
+            mining.finish_pending(&mut world).unwrap();
+        }
         let elapsed = frame.elapsed().as_secs_f64() * 1000.;
         physics_ms += elapsed;
         step_times.push(elapsed);
