@@ -12,7 +12,7 @@ pub(super) struct Channel {
 }
 
 impl Channel {
-    fn observe(&mut self, w: &World, stage: i64) {
+    pub(super) fn observe(&mut self, w: &World, stage: i64) {
         if self.stage != stage || self.source.as_ref().is_none_or(|old| {
             old.revision() != w.revision() || !w.shares_terrain_source_lineage(old)
         }) {
@@ -27,7 +27,6 @@ impl Channel {
     // The generated channel flow is constant within a native column.
     // Only reuse that term. The moving wake is sampled at every site.
     pub(super) fn current(&mut self, w: &World, p: DVec3, stage: f64) -> Vec3 {
-        self.observe(w, (stage / f64::from(E)).round() as i64);
         let c = Cell::from_meters(p.to_array());
         let key = [c.x, c.z];
         if let Some((at, level, velocity)) = self.current {
@@ -40,8 +39,10 @@ impl Channel {
         velocity
     }
 
-    pub(super) fn head(&mut self, w: &World, c: Cell, stage: i64) -> Option<i64> {
-        self.observe(w, stage);
+    pub(super) fn head(&mut self, c: Cell) -> Option<i64> {
+        // Observe once at the start of the immutable sampling pass.
+        let w = self.source.as_ref()?;
+        let stage = self.stage;
         let slot = &mut self.columns[(c.x as usize & 127) + 128 * (c.z as usize & 127)];
         if let Some((x, z, value)) = *slot {
             if x == c.x && z == c.z {

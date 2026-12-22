@@ -44,7 +44,7 @@ impl Surface {
         self.patch
             .as_ref()
             .map(|p| p.origin)
-            .or_else(|| self.impulses.first().map(|p| origin(p.point)))
+            .or_else(|| self.impulses.front().map(|p| origin(p.point)))
     }
 
     pub(super) fn second_deposit(&mut self, world: &World, input: Impulse) -> bool {

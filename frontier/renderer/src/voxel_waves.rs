@@ -48,7 +48,10 @@ pub(crate) const REGIONS: usize = 4;
 pub(crate) const MAX_LIFT: i32 = 8;
 const STEP: f32 = 1. / 120.;
 const LIFE: f32 = 5.;
-const MAX_IMPULSES: usize = 24;
+// A hull and both oars can submit several impulses per 120 Hz step.
+// Keep a quarter second of eight simultaneous emitters during survey
+// construction. Allocate on demand and keep overload eviction O(1).
+const MAX_IMPULSES: usize = 8 * 120 / 4;
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -121,7 +124,7 @@ pub(crate) struct Surface {
     patch: Option<Patch>,
     satellites: Vec<Surface>,
     pending: Option<Receiver<(World, Patch)>>,
-    impulses: Vec<Impulse>,
+    impulses: std::collections::VecDeque<Impulse>,
     totals: impulses::Totals,
     last_wind: f32,
     waterfall_hold: f32,
@@ -330,10 +333,10 @@ impl Surface {
             return;
         }
         if self.impulses.len() == MAX_IMPULSES {
-            let dropped = self.impulses.remove(0);
+            let dropped = self.impulses.pop_front().unwrap();
             self.totals.reject(dropped.momentum, Rejection::QueueFull);
         }
-        self.impulses.push(event);
+        self.impulses.push_back(event);
         if self.pending.is_none() {
             self.request(world, point, stage);
         }
@@ -516,7 +519,7 @@ impl Surface {
         match ready {
             Ok((snapshot, mut patch)) => {
                 self.pending = None;
-                let latest = self.impulses.last().copied();
+                let latest = self.impulses.back().copied();
                 let keep = latest.is_none_or(|p| {
                     let c = Cell::from_meters(p.point.to_array());
                     patch.index([c.x, c.z]).is_some()

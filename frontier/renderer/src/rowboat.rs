@@ -753,7 +753,10 @@ impl Boat {
         let origin = Cell::from_meters(self.center.to_array());
         let stage = self.stage();
         let river = world.filter(|_| stage > 0.);
-        let current = river.map_or(Vec3::ZERO, |w| self.channel.current(w, self.center, stage));
+        let current = river.map_or(Vec3::ZERO, |w| {
+            self.channel.observe(w, (stage / f64::from(E)).round() as i64);
+            self.channel.current(w, self.center, stage)
+        });
         // Read the incident wake before publishing any hull or blade
         // reactions. Use only horizontal velocities in dissipative loads.
         // The free surface for lift stays independent of our own splash.
@@ -761,9 +764,9 @@ impl Boat {
         let mut channel = std::mem::take(&mut self.channel);
         let mut heights = [i16::MIN; 64 * 64];
         let mut height = |c: Cell| -> i16 {
-            if let Some(w) = river {
+            if river.is_some() {
                 return channel
-                    .head(w, c, (stage / f64::from(E)).round() as i64)
+                    .head(c)
                     .map_or(-512, |h| h as i16);
             }
             if let Some(w) = world {

@@ -208,14 +208,34 @@ pub(crate) fn sweep_segment(
     hi: DVec3,
     node: usize,
     local: Vec3,
-    sample: impl FnMut(Cell) -> Option<Material>,
+    mut sample: impl FnMut(Cell) -> Option<Material>,
 ) -> Option<Contact> {
     let delta = hi - lo;
     let length = delta.length();
     if length < 1e-7 {
         return None;
     }
-    let hit = frontier_world::raycast_cells(lo.to_array(), delta.to_array(), length, sample)?;
+    // Slow motion often stays entirely inside one native cell. Strict
+    // interior endpoints prove the segment cannot cross a grid plane.
+    // Leave ties, large coordinates and decimal grids to the canonical DDA.
+    let edge = frontier_world::voxel_size();
+    let hit = if length < edge && edge.to_bits() & ((1u64 << 52) - 1) == 0 {
+        let a = lo / edge;
+        let b = hi / edge;
+        let cell = a.floor();
+        let lower = a.min(b) - cell;
+        let upper = a.max(b) - cell;
+        if lower.min_element() > 1e-9 && upper.max_element() < 1. - 1e-9
+            && cell.abs().max_element() < (1u64 << 50) as f64
+        {
+            let cell = Cell { x: cell.x as i64, y: cell.y as i64, z: cell.z as i64 };
+            RayHit { cell, material: sample(cell)?, distance: 0., normal: [0; 3] }
+        } else {
+            frontier_world::raycast_cells(lo.to_array(), delta.to_array(), length, sample)?
+        }
+    } else {
+        frontier_world::raycast_cells(lo.to_array(), delta.to_array(), length, sample)?
+    };
     let point = lo + delta * (hit.distance / length);
     let normal = Vec3::from_array(hit.normal.map(|n| n as f32));
     let normal = if normal == Vec3::ZERO {
@@ -936,6 +956,23 @@ mod scene_checkpoint;
 #[cfg(test)]
 mod contact_work_tests {
     use super::*;
+
+    #[test]
+    fn short_sweeps_keep_native_plane_ownership() {
+        let edge = frontier_world::voxel_size();
+        for (start, end) in [(-0.7, -0.3), (-0.1, 0.), (0., -0.3), (0.1, -0.05), (1., 1.2)] {
+            let a = DVec3::new(start, 0.5, 0.5) * edge;
+            let b = DVec3::new(end, 0.5, 0.5) * edge;
+            for target in -1..=1 {
+                let sample = |c: Cell| (c.x == target).then_some(Material::Stone);
+                let reference = frontier_world::raycast_cells(
+                    a.to_array(), (b - a).to_array(), a.distance(b), sample);
+                let hit = sweep_segment(a, b, 0, Vec3::ZERO, sample);
+                let key = |h: RayHit| (h.cell, h.distance.to_bits(), h.normal);
+                assert_eq!(reference.map(key), hit.map(|c| key(c.hit)));
+            }
+        }
+    }
 
     fn contact(cell: Cell) -> Contact {
         Contact {
