@@ -180,13 +180,25 @@ impl ImpactSupport {
         world: &mut World,
         bodies: &mut Vec<FallingBody>,
     ) -> crate::Result<()> {
-        while self.active() {
+        // The barrier exclusively owns the world and the queue. Only
+        // the already-running job can be stale. A second job starts at
+        // the current revision with every remaining cut and must commit.
+        // If publication still fails, preserve the cuts and refuse this
+        // checkpoint instead of relaunching the same job indefinitely.
+        let existing = self.worker.take();
+        if let Some(job) = existing {
+            self.complete(job, world, bodies)?;
+        }
+        if !self.pending.is_empty() {
             self.start(world);
             let job = self
                 .worker
                 .take()
                 .ok_or("failed to start the checkpoint support worker")?;
             self.complete(job, world, bodies)?;
+            if self.active() {
+                return Err("fresh support result rejected, cuts retained for retry".into());
+            }
         }
         Ok(())
     }

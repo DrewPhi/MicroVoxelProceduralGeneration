@@ -103,6 +103,7 @@ pub(crate) struct WaterVoxels {
     flow_maps: [FlowMap; MAX_SOURCES],
     flow_words: Vec<u32>,
     flow_generation: u64,
+    published: Option<(u64, u64, bool)>,
     drops: Vec<Drop>,
     reach_drops: Vec<Vec<Drop>>,
     reach_columns: Vec<(Option<FlowMap>, Vec<u32>)>,
@@ -159,6 +160,12 @@ impl WaterVoxels {
         let foot = Cell::from_meters([point.x, feet + 0.5 * voxel_size(), point.z]);
         self.sources.iter().filter_map(|s| s.spillway.as_ref())
             .filter_map(|s| s.surface_at(foot)).max().map(|h| h as f64 * voxel_size())
+    }
+
+    pub(crate) fn spillway_work(&self) -> (usize, usize, u64) {
+        let columns = self.sources.iter().filter_map(|s| s.spillway.as_ref())
+            .map(|s| s.active_columns()).sum();
+        (self.sources.len(), columns, self.ticks)
     }
 
     pub(crate) fn spillway_counts(&self) -> [u64; 8] {
@@ -347,6 +354,14 @@ impl WaterVoxels {
         // All substeps emit landings and update the authoritative fluid.
         // Pack columns and draw lists once at the presentation boundary.
         if !publish { return; }
+        // Fixed reaches use their own bed and ignore viewer-local wakes.
+        // A 120 Hz presentation can revisit a 90 Hz transport tick. Edits,
+        // mode switches and skipped publications must still reach the GPU.
+        let stamp = (self.ticks, world.revision(), native);
+        if self.fixed && self.pinned > 0 && self.published == Some(stamp) {
+            return;
+        }
+        self.published = Some(stamp);
 
         self.render_cells.clear();
         self.runs.clear();
@@ -354,7 +369,11 @@ impl WaterVoxels {
         self.flow_maps = Default::default();
         #[cfg(test)]
         let publication=std::time::Instant::now();
-        self.flow_generation = self.flow_generation.wrapping_add(1);
+        // A restored scene can have identical maps but different water.
+        // The renderer may still have the previous scene's generation.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(1);
+        self.flow_generation = NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed);
         let sparse = self.sources.len() > LOCAL_SOURCES;
         if !(native && sparse && self.fixed && crate::physics::enabled() && self.publish_pinned()) {
             let mut slot = 0;
@@ -1192,6 +1211,37 @@ mod tests {
             a.len() * 4,
             start.elapsed().as_secs_f64() * 1000. / 720.
         );
+    }
+
+    #[test]
+    fn pinned_publication_tracks_steps_edits_and_reload() {
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+        let terrain = FbmTerrain::new(19, FbmParams {
+            recipe: FbmRecipe::Eroded, ..Default::default()
+        }).unwrap().with_native_detail().with_physical_waterfalls();
+        let mut world = World::from_fbm_terrain(terrain);
+        let anchor = DVec3::new(1845.53, 158.65, 3651.22);
+        let mut water = WaterVoxels::fixed_reaches(&world, vec![anchor]).unwrap();
+        let waves = Surface::default();
+        water.advance_scene(&world, anchor, 0., &waves, true, true);
+        let first = water.flow_generation;
+        assert_ne!(first, 0);
+        let bytes = water.checkpoint(&world).unwrap();
+        water.advance_scene(&world, anchor, 0., &waves, true, true);
+        assert_eq!(water.flow_generation, first);
+        water.advance_scene(&world, anchor, 0.02, &waves, true, false);
+        water.advance_scene(&world, anchor, 0., &waves, true, true);
+        let second = water.flow_generation;
+        assert_ne!(second, first);
+        water = WaterVoxels::fixed_reaches(&world, vec![anchor]).unwrap();
+        water.resume(&bytes, world.seed()).unwrap();
+        water.advance_scene(&world, anchor, 0., &waves, true, true);
+        let restored = water.flow_generation;
+        assert_ne!(restored, second);
+        assert_ne!(restored, first);
+        world.set(Cell { x: 1, y: 10000, z: 0 }, Material::Stone);
+        water.advance_scene(&world, anchor, 0., &waves, true, true);
+        assert_ne!(water.flow_generation, restored);
     }
 
     #[test]

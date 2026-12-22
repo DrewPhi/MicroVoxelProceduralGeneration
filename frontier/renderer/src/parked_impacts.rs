@@ -66,6 +66,7 @@ pub(crate) fn advance_parked(
 
 fn first_hit(
     plane: &Aircraft,
+    start: Camera,
     pose: Camera,
     body: &FallingBody,
     old: Pose,
@@ -74,9 +75,16 @@ fn first_hit(
     let joints = damage::pose_joints(view);
     let model = damage::asset_for(view.kind);
     let frame = Quat::from_mat3(&axes(pose)).normalize();
+    let previous = Quat::from_mat3(&axes(start)).normalize();
+    let cg = plane.dynamics.loading.center;
+    let start_center = start.position + (previous * cg).as_dvec3();
+    let end_center = pose.position + (frame * cg).as_dvec3();
     let mut found: Option<(usize, sweep::Hit)> = None;
     let (center, rotation) = body.world_pose();
-    let moving = center != old.center || rotation != old.orientation;
+    let moving = center != old.center
+        || rotation != old.orientation
+        || start_center != end_center
+        || previous != frame;
     for (node, cells) in model.cells.iter().enumerate() {
         if !damage::live(plane.attached(), node) {
             continue;
@@ -90,23 +98,27 @@ fn first_hit(
                 continue;
             }
             let q = q.normalize();
+            let from = Pose {
+                center: start_center,
+                orientation: (previous * q).normalize(),
+            };
             let projected = Pose {
-                center: pose.position,
+                center: end_center,
                 orientation: (frame * q).normalize(),
             };
             let points = group.iter().map(|&(_, cell, _)| {
                 let p = (cell.as_vec3() + 0.5) * damage::EDGE;
                 let moved = joint.transform_point3(p);
-                q.conjugate()
-                    * if (1..17).contains(&node) {
-                        damage::flex_point(view.kind, moved, p.x, view.wing_flex)
-                    } else {
-                        moved
-                    }
+                let local = if (1..17).contains(&node) {
+                    damage::flex_point(view.kind, moved, p.x, view.wing_flex)
+                } else {
+                    moved
+                };
+                q.conjugate() * (local - cg)
             });
             let edge = scale * damage::EDGE;
             let h = if moving {
-                sweep::lattice(body, projected, projected, old, 10., edge, points.clone())
+                sweep::lattice(body, from, projected, old, 10., edge, points.clone())
             } else {
                 None
             }
@@ -131,7 +143,8 @@ fn first_hit(
 impl Aircraft {
     pub(crate) fn strike_parked(
         &mut self,
-        pose: Camera,
+        start: Camera,
+        pose: &mut Camera,
         bodies: &mut [FallingBody],
         contacts: &mut SettledBodies,
         scene: &mut destruction::Scene,
@@ -139,71 +152,131 @@ impl Aircraft {
         if bodies.is_empty() || !crate::physics::enabled() {
             return;
         }
-        let candidates = contacts.swept_candidates(bodies, pose.position, pose.position, 10.);
+        let end = *pose;
+        let from = self.node(start).center;
+        let to = self.node(end).center;
+        let traveling = from != to || axes(start) != axes(end);
+        let candidates = contacts.swept_candidates(bodies, from, to, 10.);
         let mut events = Vec::new();
-        for (i, old) in candidates {
-            let body = &bodies[i];
-            if body.sleeping()
-                && self.dynamics.velocity == Vec3::ZERO
-                && self.dynamics.angular_velocity == Vec3::ZERO
-            {
-                continue;
-            }
-            if let Some((node, hit)) = first_hit(self, pose, body, old) {
-                events.push((node, hit, i, old));
-            }
-        }
-        if events.is_empty() {
-            return;
-        }
-        events.sort_unstable_by(|a, b| {
-            a.1.t
-                .total_cmp(&b.1.t)
-                .then_with(|| bodies[a.2].id.cmp(&bodies[b.2].id))
-        });
-        let basis = axes(pose);
         let model = damage::asset_for(self.kind());
-        let before = self.node(pose);
+        let mut before = self.node(end);
         let mut loads = [Load::default(); damage::COUNT];
         let mut work = 0.;
-        for (node, hit, i, old) in events {
-            let rock = &mut bodies[i];
-            let (center, orientation) = rock.world_pose();
-            let saved = (hit.t < 1.).then(|| rock.rewind_contact(old, hit.t));
-            let a = self.node(pose).site(hit.point);
-            let b = rock.contact_site(hit.point);
-            let hit_impulse = Exchange::stop(a, b, hit.normal, 0.53);
-            let impulse = hit_impulse.impulse;
-            if impulse.length_squared() < 1e-18 {
-                if let Some(spin) = saved {
-                    rock.restore_contact(
-                        Pose {
-                            center,
-                            orientation,
-                        },
-                        spin,
-                    );
+        // After a moving airframe stops at an impact, previously predicted
+        // later contacts can be invalid. Sweep the remaining rock segments
+        // against the stopped pose, excluding the rock that stopped it.
+        let mut stop: Option<(usize, f64)> = None;
+        loop {
+            let path_start = if stop.is_some() { *pose } else { start };
+            for &(i, old) in &candidates {
+                let body = &bodies[i];
+                if body.sleeping()
+                    && !traveling
+                    && self.dynamics.velocity == Vec3::ZERO
+                    && self.dynamics.angular_velocity == Vec3::ZERO
+                {
+                    continue;
                 }
-                continue;
+                let (rock_start, t0) = if let Some((prior, t)) = stop {
+                    if i == prior {
+                        continue;
+                    }
+                    let (center, orientation) = body.world_pose();
+                    (
+                        Pose {
+                            center: old.center.lerp(center, t),
+                            orientation: old.orientation.slerp(orientation, t as f32).normalize(),
+                        },
+                        t,
+                    )
+                } else {
+                    (old, 0.)
+                };
+                if let Some((node, mut hit)) = first_hit(self, path_start, *pose, body, rock_start)
+                {
+                    hit.t = t0 + (1. - t0) * hit.t;
+                    events.push((node, hit, i, old));
+                }
             }
-            rock.contact_reaction(b, -impulse);
-            contacts.wake_at(i, rock, center);
-            self.dynamics.velocity += (impulse * a.inverse_mass).as_vec3();
-            self.dynamics.angular_velocity +=
-                basis.transpose() * (a.inverse_inertia * a.arm.cross(impulse)).as_vec3();
-            let local = basis.transpose() * (hit.point - pose.position).as_vec3();
-            loads[node].apply(
-                basis.transpose() * impulse.as_vec3() / STEP,
-                local - model.structure[node].center,
-            );
-            work += hit_impulse.normal_loss;
+            events.sort_unstable_by(|a, b| {
+                a.1.t
+                    .total_cmp(&b.1.t)
+                    .then_with(|| bodies[a.2].id.cmp(&bodies[b.2].id))
+            });
+            let mut resweep = false;
+            for (node, hit, i, old) in events.drain(..) {
+                let rewind = traveling && stop.is_none() && hit.t < 1.;
+                let saved_spin = self.dynamics.angular_velocity;
+                if rewind {
+                    let mass = &self.dynamics.loading;
+                    let (q, spin) = crate::falling_body::rigid_rotation::rewind(
+                        crate::physics::Rotation {
+                            tensor: mass.inertia.as_dmat3(),
+                            inverse: mass.inverse_inertia.as_dmat3(),
+                        },
+                        Quat::from_mat3(&axes(start)).normalize(),
+                        Quat::from_mat3(&axes(end)).normalize(),
+                        axes(end) * saved_spin,
+                        hit.t as f32,
+                    );
+                    apply_frame(pose, Mat3::from_quat(q));
+                    pose.position = from.lerp(to, hit.t) - (axes(*pose) * mass.center).as_dvec3();
+                    self.dynamics.angular_velocity = axes(*pose).transpose() * spin;
+                }
+                let basis = axes(*pose);
+                let sample = self.node(*pose);
+                let rock = &mut bodies[i];
+                let (center, orientation) = rock.world_pose();
+                let saved = (hit.t < 1.).then(|| rock.rewind_contact(old, hit.t));
+                let a = sample.site(hit.point);
+                let b = rock.contact_site(hit.point);
+                let hit_impulse = Exchange::stop(a, b, hit.normal, 0.53);
+                let impulse = hit_impulse.impulse;
+                if impulse.length_squared() < 1e-18 {
+                    if rewind {
+                        *pose = end;
+                        self.dynamics.angular_velocity = saved_spin;
+                    }
+                    if let Some(spin) = saved {
+                        rock.restore_contact(
+                            Pose {
+                                center,
+                                orientation,
+                            },
+                            spin,
+                        );
+                    }
+                    continue;
+                }
+                rock.contact_reaction(b, -impulse);
+                contacts.wake_at(i, rock, center);
+                self.dynamics.velocity += (impulse * a.inverse_mass).as_vec3();
+                self.dynamics.angular_velocity +=
+                    basis.transpose() * (a.inverse_inertia * a.arm.cross(impulse)).as_vec3();
+                let local = basis.transpose() * (hit.point - pose.position).as_vec3();
+                loads[node].apply(
+                    basis.transpose() * impulse.as_vec3() / STEP,
+                    local - model.structure[node].center,
+                );
+                work += hit_impulse.normal_loss;
+                if rewind {
+                    before = sample;
+                    stop = Some((i, hit.t));
+                    resweep = true;
+                    break;
+                }
+            }
+            if !resweep {
+                break;
+            }
         }
         if work <= 0. {
             return;
         }
         // A rock transfers impulse directly. Never enqueue a terrain hit
         // here, or a second excavation would be charged at the same point.
-        let after = self.node(pose);
+        let basis = axes(*pose);
+        let after = self.node(*pose);
         let accel = basis.transpose() * (after.velocity - before.velocity).as_vec3() / STEP;
         let alpha = basis.transpose() * (after.spin - before.spin).as_vec3() / STEP;
         for (i, part) in model.structure.iter().enumerate().skip(1) {
@@ -214,7 +287,7 @@ impl Aircraft {
             }
         }
         self.enable_damage();
-        self.apply_structural_loads(self.presentation(pose), &loads, Some(work));
+        self.apply_structural_loads(self.presentation(*pose), &loads, Some(work));
         let damage = self.damage.as_mut().unwrap();
         scene.bodies.append(&mut damage.fragments);
     }
@@ -224,6 +297,68 @@ impl Aircraft {
 mod tests {
     use super::*;
     use frontier_world::{tree_felling::DetachedVoxelBody, vegetation::PlantVoxel, Cell, Material};
+
+    #[test]
+    fn moving_parked_wing_stops_on_the_first_stationary_stone() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let mut plane = Aircraft {
+            dynamics: Dynamics::for_kind(ModelKind::Da62),
+            grounded: true,
+            ..Default::default()
+        };
+        plane.enable_damage();
+        plane.dynamics.velocity = Vec3::NEG_Y * 6.;
+        let mut mid = Camera::fixture();
+        mid.position = DVec3::new(-42., 120., 100.);
+        mid.yaw = 0.;
+        mid.pitch = 0.;
+        mid.roll = 0.;
+        let (_, cell, _) = damage::asset_for(plane.kind()).cells[8]
+            .iter()
+            .find(|(part, _, _)| *part == Part::Body)
+            .unwrap();
+        let at = mid.position + (axes(mid) * ((cell.as_vec3() + 0.5) * damage::EDGE)).as_dvec3();
+        let stone = |p| {
+            let material = Material::Stone;
+            let pivot = Cell::default();
+            let mut rock = FallingBody::new(
+                DetachedVoxelBody {
+                    pivot,
+                    module: None,
+                    voxels: vec![PlantVoxel {
+                        cell: pivot,
+                        material,
+                        color: material.color(),
+                    }],
+                },
+                Vec3::ZERO,
+                7,
+            );
+            rock.launch(p, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO);
+            rock
+        };
+        // Reverse storage order. Neither end pose intersects either stone.
+        let mut rocks = [stone(at - DVec3::Y), stone(at)];
+        let mut start = mid;
+        start.position.y += 1.;
+        let mut end = mid;
+        end.position.y -= 2.;
+        let mut scene = destruction::Scene::interactive();
+        let mut contacts = SettledBodies::default();
+        let before = plane.node(end);
+        plane.strike_parked(start, &mut end, &mut rocks, &mut contacts, &mut scene);
+        assert!(end.position.y > mid.position.y && end.position.y < start.position.y);
+        let hit = rocks[1].node();
+        assert!(hit.velocity.y < -1.);
+        assert_eq!(rocks[0].node().velocity, DVec3::ZERO);
+        let after = plane.node(end);
+        let change = (after.velocity - before.velocity) / before.inverse_mass
+            + hit.velocity / hit.inverse_mass;
+        assert!(change.length() < 0.002, "net impulse {change:?}");
+        assert!(scene.bodies.is_empty());
+    }
 
     #[test]
     fn parked_wing_intercepts_a_fast_rock_once_and_retains_damage_on_restore() {
@@ -287,7 +422,7 @@ mod tests {
         let initial = rocks[0].node();
         let full = plane.attached();
         let total_mass = plane.dynamics.loading.mass;
-        plane.strike_parked(pose, &mut rocks, &mut contacts, &mut scene);
+        plane.strike_parked(pose, &mut pose, &mut rocks, &mut contacts, &mut scene);
         assert!(rocks[0].world_pose().0.y > point.y);
         assert!(plane.damage.as_ref().unwrap().peak_seen > 0.);
         assert_ne!(full, plane.attached());

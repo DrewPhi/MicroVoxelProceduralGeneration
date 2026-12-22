@@ -2261,6 +2261,8 @@ struct Viewer {
     minimized: bool,
     last_frame: Instant,
     scene_time: physics::SceneTime,
+    scene_cost: [f64; 8],
+    measure_scene: bool,
     presentation: physics::Presentation,
     fps_start: Instant,
     frames: u32,
@@ -3213,6 +3215,17 @@ impl Viewer {
     fn advance_scene(&mut self, dt: f32, now: Instant,
         weather_frame: Option<&world_weather::Frame>, weather_fraction: f32,
         last: bool) -> Result<()> {
+        // Aggregate work only for requested reports. Keep timing probes
+        // outside the hot loops over water cells, contacts and bodies.
+        let mut start = self.measure_scene.then(Instant::now);
+        let mut costs = [0.; 8];
+        let mut record = |slot: usize| {
+            if let Some(prev) = &mut start {
+                let end = Instant::now();
+                costs[slot] += (end - *prev).as_secs_f64() * 1000.;
+                *prev = end;
+            }
+        };
         let air = aircraft::Air { frame: weather_frame, fraction: weather_fraction, fallback: self.flight_wind };
         if let Some(water) = &mut self.play_water {
             water.motion.dry_hull = self.rowing.as_ref().and_then(|(b,_)| b.dry_hull());
@@ -3231,6 +3244,8 @@ impl Viewer {
                 }
             }
         }
+        record(0);
+        let parked_start = self.parked_aircraft.as_ref().map(|(_, pose)| *pose);
         if physics::enabled() {
             aircraft::advance_parked(&mut self.parked_aircraft, &mut self.world,
                 &mut self.destruction, dt, air, self.play_water.as_mut().map(|w| &mut w.motion));
@@ -3428,6 +3443,7 @@ impl Viewer {
             }
             self.destruction.receive(&mut self.world, damage);
         }
+        record(1);
         self.destruction.advance_in_air(&mut self.world, self.camera.position, dt, air,
             self.play_water.as_ref().map(|water| &water.motion));
         if let Some(mining) = self.mining.as_mut() {
@@ -3549,6 +3565,7 @@ impl Viewer {
                 controls: plane.radar,
             });
         }
+        record(2);
         let mining_active = self.can_mine() || self.pick_replay;
         if let Some(mining) = &mut self.mining {
             if self.pick_replay {
@@ -3567,10 +3584,10 @@ impl Viewer {
             mining.advance_in_scene(&mut self.world, self.camera, mining_active, dt, surface, self.rowing.as_mut(), Some(air));
             if physics::enabled() && dt > 0. {
                 if let Some((plane,pose)) = self.parked_aircraft.as_mut().filter(|_|shared_world::enabled()) {
-                    plane.strike_parked(*pose, &mut mining.detached, &mut mining.contacts, &mut self.destruction);
+                    plane.strike_parked(parked_start.unwrap_or(*pose), pose, &mut mining.detached, &mut mining.contacts, &mut self.destruction);
                 }
                 if self.rowing.is_none() {
-                    self.destruction.resolve_actors(&mut mining.detached,&mut mining.contacts,None);
+                    self.destruction.resolve_actors_in(&mut mining.detached,&mut mining.contacts,None,&self.world,dt);
                 }
             }
             if let Some(ui) = self.settings_ui.as_mut().filter(|_| last) {
@@ -3603,9 +3620,11 @@ impl Viewer {
                 focus.y = 0.18 + (focus.y - 0.5).max(0.) * 0.8;
                 self.camera.position = focus - self.camera.direction().as_dvec3() * 3.25;
             }
+            record(3);
             water.flow(&mut self.world, self.camera.position, dt);
             water.waves.apply_edits(&self.world);
             water.waves.advance(dt);
+            record(4);
             if play_water::physical_surface(&self.world) {
                 let eye=self.camera.position;
                 let wind=weather_frame.as_ref().map_or(Vec3::new(2.7,0.,1.2),
@@ -3617,12 +3636,14 @@ impl Viewer {
                 );
                 water.motion.advance(dt);
             }
+            record(5);
             let native = self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref())
                 .is_some_and(|rolling| rolling.lattice.is_some());
             let bed = water.rubble.update(&self.world, self.mining.as_ref(), &water.voxels);
             water.voxels.advance_scene(bed, self.camera.position, dt, &water.motion, native, last);
             water.voxels.apply_landings(&self.world, &mut water.motion, self.camera.position, dt);
         }
+        record(6);
         if let Some((boat, models)) = &mut self.rowing {
             let key = |code| f32::from(piloting && !swimming_beside_boat && self.keys.contains(&code));
             let drive = if swimming_beside_boat || (seat_replay && boat.elapsed < 4.5) {
@@ -3652,7 +3673,7 @@ impl Viewer {
                 boat.advance_on(&self.world, water, wind, dt, drive);
                 if let Some(mining) = &mut self.mining {
                     let vessel = models.detached.first_mut().map(|grid| (&mut *boat, before, grid));
-                    self.destruction.resolve_actors(&mut mining.detached, &mut mining.contacts, vessel);
+                    self.destruction.resolve_actors_in(&mut mining.detached, &mut mining.contacts, vessel, &self.world, dt);
                 }
                 if !boat.aboard() && self.visual_settings.walking {
                     boat.sweep_swimmer(before, &mut self.walking);
@@ -3676,6 +3697,10 @@ impl Viewer {
                 let focus = boat.position() + DVec3::Y * 0.25;
                 self.camera.position = focus - self.camera.direction().as_dvec3() * 4.8;
             }
+        }
+        record(7);
+        for (total, cost) in self.scene_cost.iter_mut().zip(costs) {
+            *total += cost;
         }
         Ok(())
     }
@@ -5764,6 +5789,8 @@ pub fn run() -> Result<()> {
         minimized: false,
         last_frame: now,
         scene_time: Default::default(),
+        scene_cost: [0.; 8],
+        measure_scene: report_path.is_some(),
         presentation: Default::default(),
         fps_start: now,
         frames: 0,
@@ -6078,6 +6105,10 @@ pub fn run() -> Result<()> {
             json.push_str(&format!(
                 r#","weather_time":{{"outstanding_s":{},"peak_debt_s":{},"cancelled_on_pause_s":{}}}}}"#,
                 w.credit,w.peak_credit,w.cancelled));
+            let [ocean, controls, solids, mining, flow, wakes, falls, boat] = viewer.scene_cost;
+            json.pop();
+            json.push_str(&format!(
+                r#","scene_cpu_ms":{{"ocean":{ocean},"controls":{controls},"solids":{solids},"mining":{mining},"flow":{flow},"wakes":{wakes},"falls":{falls},"boat":{boat}}}}}"#));
             let p=&viewer.presentation;
             json.pop();
             json.push_str(&format!(
@@ -6283,6 +6314,10 @@ pub fn run() -> Result<()> {
         json.pop();
         if let Some(water) = &viewer.play_water {
             let [supplied, airborne, returned] = water.voxels.counts();
+            let (sources, columns, ticks) = water.voxels.spillway_work();
+            json.push_str(&format!(
+                r#","water_work":{{"sources":{sources},"active_columns":{columns},"ticks":{ticks}}}"#));
+            json.push_str(&format!(r#","wake_impulses":{}"#, water.motion.impulse_totals_json()));
             let active:usize=water.motion.regions().filter_map(|s|s.frame()).map(|(_,_,cells)|cells.iter().filter(|&&v|v!=0).count()).sum();
             let transfers=water.motion.transfers;
             let cpu=water.motion.cpu_ms;

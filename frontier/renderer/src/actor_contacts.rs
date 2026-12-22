@@ -25,6 +25,9 @@ struct Set<'a> {
     hull: Option<&'a mut Boat>,
 }
 
+#[path = "actor_drift.rs"]
+mod drift;
+
 impl Set<'_> {
     fn sample(&mut self, actor: Actor, start: Pose, t: f64) -> (Node, Pose, Vec3) {
         match actor {
@@ -76,7 +79,12 @@ impl Set<'_> {
         }
     }
 
-    fn solve(&mut self, events: &mut [Event], loss: &mut f64) -> Vec<(usize, DVec3)> {
+    fn solve(
+        &mut self,
+        events: &mut [Event],
+        loss: &mut f64,
+        mut impacts: Option<&mut Vec<Event>>,
+    ) -> Vec<(usize, DVec3)> {
         if events.is_empty() {
             return Vec::new();
         }
@@ -126,6 +134,12 @@ impl Set<'_> {
             for (edge, r) in edges.iter().zip(graph.solve(&mut nodes, &edges, 12)) {
                 if r.impulse.length_squared() < 1e-18 {
                     continue;
+                }
+                if let Some(out) = impacts.as_mut().filter(|out| t < 1. && out.len() < 2) {
+                    let actors = edge.pair.map(|i| saved[i].0);
+                    if let Some(event) = group.iter().find(|e| e.actors == actors) {
+                        out.push(*event);
+                    }
                 }
                 for i in edge.pair {
                     saved[i].3 = true;
@@ -205,15 +219,37 @@ pub(crate) fn test_hull(
         rocks,
         hull: Some(boat),
     }
-    .solve(&mut events, &mut 0.)
+    .solve(&mut events, &mut 0., None)
 }
 
 impl Scene {
+    #[cfg(test)]
     pub(crate) fn resolve_actors(
         &mut self,
         rocks: &mut [FallingBody],
         contacts: &mut SettledBodies,
+        vessel: Option<(&mut Boat, Pose, &mut FallingBody)>,
+    ) {
+        self.resolve(rocks, contacts, vessel, None);
+    }
+
+    pub(crate) fn resolve_actors_in(
+        &mut self,
+        rocks: &mut [FallingBody],
+        contacts: &mut SettledBodies,
+        vessel: Option<(&mut Boat, Pose, &mut FallingBody)>,
+        world: &World,
+        dt: f32,
+    ) {
+        self.resolve(rocks, contacts, vessel, Some((world, dt)));
+    }
+
+    fn resolve(
+        &mut self,
+        rocks: &mut [FallingBody],
+        contacts: &mut SettledBodies,
         mut vessel: Option<(&mut Boat, Pose, &mut FallingBody)>,
+        continuation: Option<(&World, f32)>,
     ) {
         if !crate::physics::enabled() {
             return;
@@ -273,6 +309,7 @@ impl Scene {
             }
         }
         self.contact_starts.clear();
+        let hull_start = vessel.as_ref().map(|(_, pose, _)| pose.center);
         let hull = vessel.map(|(boat, start, _)| {
             let candidates = contacts.vessel_candidates(rocks, start.center, boat.position());
             hull_events(&mut events, boat, rocks, start, &candidates);
@@ -283,8 +320,25 @@ impl Scene {
             parts: &mut self.bodies,
             hull,
         };
-        for (i, center) in set.solve(&mut events, &mut self.pair_loss_j) {
-            contacts.wake_at(i, &rocks[i], center);
+        let mut impacts = Vec::new();
+        let capture = continuation.is_some();
+        let touched = set.solve(
+            &mut events,
+            &mut self.pair_loss_j,
+            capture.then_some(&mut impacts),
+        );
+        for (i, center) in touched {
+            contacts.wake_at(i, &set.rocks[i], center);
+        }
+        if let (Some((world, dt)), [impact]) = (continuation, impacts.as_slice()) {
+            set.resume_pair(
+                world,
+                dt,
+                *impact,
+                contacts,
+                &mut self.pair_loss_j,
+                hull_start,
+            );
         }
     }
 }

@@ -94,8 +94,10 @@ impl Surface {
                 .filter(|(_, s)| s.pending.is_none() && s.impulses.is_empty() && s.age()>=0.5)
                 .max_by(|(_, a), (_, b)| a.age().total_cmp(&b.age()))
             else {
+                self.totals.reject(input.momentum, Rejection::RegionsFull);
                 return true;
             };
+            self.totals.merge(self.satellites[i].totals);
             self.satellites[i] = Self::default();
             i
         };
@@ -136,7 +138,7 @@ impl Surface {
                 && s.impulses.is_empty()
                 && (self.merge(s) || prior.iter_mut().any(|r| r.merge(s)))
             {
-                regions.remove(i);
+                self.totals.merge(regions.remove(i).totals);
             } else {
                 i += 1;
             }
@@ -149,7 +151,11 @@ impl Surface {
             let previous = s.transfers;
             s.advance(dt);
             self.transfers += s.transfers - previous;
-            s.pending.is_some() || !s.impulses.is_empty() || s.age() < LIFE
+            let keep = s.pending.is_some() || !s.impulses.is_empty() || s.age() < LIFE;
+            if !keep {
+                self.totals.merge(s.totals);
+            }
+            keep
         });
     }
 }

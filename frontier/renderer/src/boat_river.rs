@@ -6,18 +6,42 @@ use frontier_world::World;
 #[derive(Default)]
 pub(super) struct Channel {
     source: Option<World>,
+    stage: i64,
+    current: Option<([i64; 2], u64, Vec3)>,
     columns: Vec<Option<(i64, i64, i64)>>,
 }
 
 impl Channel {
-    pub(super) fn head(&mut self, w: &World, c: Cell, stage: i64) -> Option<i64> {
-        if self.source.as_ref().is_none_or(|old| {
+    fn observe(&mut self, w: &World, stage: i64) {
+        if self.stage != stage || self.source.as_ref().is_none_or(|old| {
             old.revision() != w.revision() || !w.shares_terrain_source_lineage(old)
         }) {
             self.source = Some(w.clone());
+            self.stage = stage;
+            self.current = None;
             self.columns.resize(128 * 128, None);
             self.columns.fill(None);
         }
+    }
+
+    // The generated channel flow is constant within a native column.
+    // Only reuse that term. The moving wake is sampled at every site.
+    pub(super) fn current(&mut self, w: &World, p: DVec3, stage: f64) -> Vec3 {
+        self.observe(w, (stage / f64::from(E)).round() as i64);
+        let c = Cell::from_meters(p.to_array());
+        let key = [c.x, c.z];
+        if let Some((at, level, velocity)) = self.current {
+            if at == key && level == stage.to_bits() {
+                return velocity;
+            }
+        }
+        let velocity = crate::medium::Water { world: w, surface: None }.current(p, stage);
+        self.current = Some((key, stage.to_bits(), velocity));
+        velocity
+    }
+
+    pub(super) fn head(&mut self, w: &World, c: Cell, stage: i64) -> Option<i64> {
+        self.observe(w, stage);
         let slot = &mut self.columns[(c.x as usize & 127) + 128 * (c.z as usize & 127)];
         if let Some((x, z, value)) = *slot {
             if x == c.x && z == c.z {

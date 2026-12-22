@@ -7,7 +7,7 @@ use frontier_world::{
 use glam::{DVec3, Vec3Swizzles};
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{Arc, mpsc::{self, Receiver, SyncSender}},
 };
 
 #[path = "water_impacts.rs"]
@@ -372,6 +372,10 @@ mod local_flow_save;
 #[path = "surface_save.rs"]
 mod surface_save;
 
+// The viewer retains a read-only pre-step image until commit. If the
+// worker disappears, the original mass, activation and edit history still
+// belong to this transaction, including edits undone during the step.
+#[derive(Clone)]
 struct FlowRequest {
     state: Box<LocalFlow>,
     deferred: Vec<Cell>,
@@ -379,16 +383,10 @@ struct FlowRequest {
     previous: World,
     eye: DVec3,
 }
-// Only the worker copies transient fluid state. Keep a pre-step image until
-// the owning world accepts the transaction. Replaying a stale step from
-// post-step mass would move water twice.
-struct Retry {
-    state: Box<LocalFlow>,
-    pending: Vec<Cell>,
-}
+
+type FlowWorker = (SyncSender<Arc<FlowRequest>>, Receiver<FlowResult>);
 
 struct FlowResult {
-    retry: Option<Retry>,
     state: Box<LocalFlow>,
     changed: Vec<(Cell, bool)>,
     awake: bool,
@@ -408,8 +406,8 @@ pub(crate) struct Interactions {
     observed: Option<World>,
     local: Option<Box<LocalFlow>>,
     deferred: Vec<Cell>,
-    worker: Option<(SyncSender<FlowRequest>, Receiver<FlowResult>)>,
-    busy: bool,
+    worker: Option<FlowWorker>,
+    flight: Option<Arc<FlowRequest>>,
     awake: bool,
     clock: f32,
     timeline: crate::physics::Clock,
@@ -478,24 +476,36 @@ impl Interactions {
         self.impact.impacts(&mut self.waves, motion, world, eye, sweeps);
     }
 
-    fn publish_flow(&mut self, world: &mut World, result: FlowResult) {
-        self.busy = false;
-        if let Some(retry) = result.retry {
-            let Some(source) = self.observed.as_ref() else { return };
-            if !world.shares_terrain_source_lineage(source) {
-                *self = Self { observed: Some(world.clone()), ..Default::default() };
-                return;
-            }
-            if !world.shares_terrain_edits(source) {
-                self.local = Some(retry.state);
-                self.deferred.extend(retry.pending);
-                self.awake = true;
-                // A rejected job never consumed the outstanding tick.
-                self.timeline.debt = self.timeline.debt.max(FLOW_PERIOD);
-                self.clock = FLOW_TICK;
-                return;
-            }
+    fn rollback_flow(&mut self, world: &World) {
+        let Some(job) = self.flight.take() else { return; };
+        if !world.shares_terrain_source_lineage(&job.world) {
+            *self = Self { observed: Some(world.clone()), ..Default::default() };
+            return;
         }
+        let job = Arc::unwrap_or_clone(job);
+        self.local = Some(job.state);
+        self.deferred.extend(job.deferred);
+        self.deferred.extend(job.world.changed_terrain_overrides(&job.previous));
+        self.deferred.sort_unstable();
+        self.deferred.dedup();
+        self.observed = Some(job.world);
+        self.awake = true;
+        self.timeline.debt = self.timeline.debt.max(FLOW_PERIOD);
+        self.clock = FLOW_TICK;
+    }
+
+    fn abandon_worker(&mut self, world: &World) {
+        self.worker = None;
+        self.rollback_flow(world);
+    }
+
+    fn publish_flow(&mut self, world: &mut World, result: FlowResult) {
+        let Some(job) = self.flight.as_ref() else { return; };
+        if !world.shares_source_lineage(&job.world) || !world.shares_terrain_edits(&job.world) {
+            self.rollback_flow(world);
+            return;
+        }
+        self.flight = None;
         if crate::physics::enabled() {
             // Commit only on publication. A pending, stale or refused job
             // retains its entire admission in the shared time base.
@@ -520,46 +530,56 @@ impl Interactions {
             *self = Self { observed: Some(world.clone()), ..Default::default() };
             return;
         }
-        if let Some(value) = self.worker.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
-            self.publish_flow(world, value);
+        if self.flight.is_some() {
+            match self.worker.as_ref().map(|(_, rx)| rx.try_recv()) {
+                Some(Ok(value)) => self.publish_flow(world, value),
+                Some(Err(mpsc::TryRecvError::Empty)) => {}
+                None | Some(Err(mpsc::TryRecvError::Disconnected)) => self.abandon_worker(world),
+            }
         }
         let previous = self.observed.as_ref().unwrap();
         // Crash excavations can be thousands of cells. Both the exact edit
         // diff and neighboring wet/solid queries belong on the fluid worker.
         let timed = crate::physics::enabled();
-        if !self.awake && !(timed && self.busy) && self.deferred.is_empty()
+        // A full sleeping pool needs no ticks until travel opens a slot.
+        let can_evict = !self.awake && self.local.as_ref().is_some_and(|tile| {
+            !tile.activation.is_empty() && tile.fluid.loaded_regions().any(|r|
+                DVec3::from_array(r.min.center_m()).distance_squared(eye) > 144.)
+        });
+        if !self.awake && !can_evict && !(timed && self.flight.is_some()) && self.deferred.is_empty()
             && world.shares_terrain_edits(previous)
         {
             return;
         }
         if timed {
             self.timeline.accrue(dt);
-            if self.busy || self.timeline.debt < FLOW_PERIOD {
+            if self.flight.is_some() || self.timeline.debt < FLOW_PERIOD {
                 return;
             }
         } else {
             self.clock = (self.clock + dt).min(FLOW_TICK);
-            if self.busy || self.clock < FLOW_TICK {
+            if self.flight.is_some() || self.clock < FLOW_TICK {
                 return;
             }
             self.clock = 0.;
         }
-        let (tx, _) = self.worker.get_or_insert_with(flow_worker);
-        let job = FlowRequest {
+        if self.worker.is_none() {
+            self.worker = flow_worker();
+        }
+        let Some((tx, _)) = &self.worker else {
+            self.clock = FLOW_TICK;
+            return;
+        };
+        let job = Arc::new(FlowRequest {
             previous: previous.clone(), world: world.clone(), eye,
             state: self.local.take().unwrap_or_default(),
             deferred: std::mem::take(&mut self.deferred),
-        };
-        match tx.try_send(job) {
-            Ok(()) => {
-                self.observed = Some(world.clone());
-                self.busy = true;
-            }
-            Err(mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job)) => {
-                self.local = Some(job.state);
-                self.deferred = job.deferred;
-                self.worker = None;
-            }
+        });
+        self.flight = Some(job.clone());
+        if tx.try_send(job).is_ok() {
+            self.observed = Some(world.clone());
+        } else {
+            self.abandon_worker(world);
         }
     }
 }
@@ -577,17 +597,16 @@ fn region_at(c: Cell) -> FluidRegion {
     FluidRegion::new(min, offset(min, [TILE; 3]))
 }
 
-fn flow_worker() -> (SyncSender<FlowRequest>, Receiver<FlowResult>) {
-    let (request, rx) = mpsc::sync_channel::<FlowRequest>(1);
+fn flow_worker() -> Option<FlowWorker> {
+    let (request, rx) = mpsc::sync_channel::<Arc<FlowRequest>>(1);
     let (result, complete) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        while let Ok(FlowRequest { world, previous, eye, mut state, mut deferred }) = rx.recv() {
+    std::thread::Builder::new().name("frontier-local-flow".into()).spawn(move || {
+        while let Ok(job) = rx.recv() {
+            let FlowRequest { world, previous, eye, mut state, mut deferred } = (*job).clone();
+            drop(job);
             deferred.extend(world.changed_terrain_overrides(&previous));
             deferred.sort_unstable();
             deferred.dedup();
-            let retry = crate::physics::enabled().then(|| Retry {
-                state: state.clone(), pending: deferred.clone(),
-            });
             let LocalFlow { fluid, activation } = &mut *state;
             let loaded: Vec<_> = fluid.loaded_regions().collect();
             for region in loaded {
@@ -616,10 +635,11 @@ fn flow_worker() -> (SyncSender<FlowRequest>, Receiver<FlowResult>) {
                 !fluid.is_loaded(r.min)
                     && DVec3::from_array(r.min.center_m()).distance_squared(eye) <= 144.
             });
-            if let Some(region) = activation.pop_first() {
+            let mut room = false;
+            if let Some(&region) = activation.first() {
                 if fluid.loaded_regions().count() < FLOW_TILES {
                     let mut columns = HashMap::new();
-                    let _ = fluid.load_region(region, |c| {
+                    if fluid.load_region(region, |c| {
                         let col = columns
                             .entry((c.x, c.z))
                             .or_insert_with(|| world.column(c.x, c.z));
@@ -628,7 +648,12 @@ fn flow_worker() -> (SyncSender<FlowRequest>, Receiver<FlowResult>) {
                         } else {
                             0
                         }
-                    });
+                    }).is_ok() {
+                        // Do not consume a queued activation until the
+                        // solver accepts it, even at the dormant mass cap.
+                        activation.remove(&region);
+                        room = fluid.loaded_regions().count() < FLOW_TILES;
+                    }
                 }
             }
             let mut columns = HashMap::new();
@@ -652,9 +677,8 @@ fn flow_worker() -> (SyncSender<FlowRequest>, Receiver<FlowResult>) {
                 .collect();
             debug_assert!(fluid.diagnostics().conserved());
             let answer = FlowResult {
-                retry,
                 changed,
-                awake: fluid.diagnostics().awake_cells > 0 || !activation.is_empty(),
+                awake: fluid.diagnostics().awake_cells > 0 || (room && !activation.is_empty()),
                 transfers: step.transfers,
                 state,
             };
@@ -662,8 +686,8 @@ fn flow_worker() -> (SyncSender<FlowRequest>, Receiver<FlowResult>) {
                 break;
             }
         }
-    });
-    (request, complete)
+    }).ok()?;
+    Some((request, complete))
 }
 
 #[cfg(test)]

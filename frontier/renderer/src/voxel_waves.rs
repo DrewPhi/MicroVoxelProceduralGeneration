@@ -37,6 +37,9 @@ pub(crate) fn sea_level(world:&World,field:&crate::ocean::Field,cell:Cell,local:
 pub(crate) const SIDE: usize = 128;
 #[path="wave_regions.rs"]
 mod regions;
+#[path = "wave_impulses.rs"]
+mod impulses;
+use impulses::{Projection, Rejection};
 #[path = "wake_checkpoint.rs"]
 mod checkpoint;
 const COUNT: usize = SIDE * SIDE;
@@ -119,6 +122,7 @@ pub(crate) struct Surface {
     satellites: Vec<Surface>,
     pending: Option<Receiver<(World, Patch)>>,
     impulses: Vec<Impulse>,
+    totals: impulses::Totals,
     last_wind: f32,
     waterfall_hold: f32,
     clock: f32,
@@ -292,7 +296,9 @@ impl Surface {
         momentum: Vec3,
         radius: f64,
     ) {
+        self.totals.request(momentum);
         if momentum.length_squared() < 1e-7 {
+            self.totals.reject(momentum, Rejection::Tiny);
             return;
         }
         self.deposit(
@@ -315,15 +321,17 @@ impl Surface {
 
     fn deposit_here(&mut self,world:&World,event:Impulse) {
         if !world.fbm_terrain().is_some_and(|terrain| terrain.native_lattice_enabled()) {
+            self.totals.reject(event.momentum, Rejection::Terrain);
             return;
         }
         let Impulse { point, stage, .. } = event;
         if let Some(patch) = self.patch.as_mut().filter(|p| p.fits(point, stage, 7)) {
-            patch.kick(event);
+            self.totals.apply(patch, event);
             return;
         }
         if self.impulses.len() == MAX_IMPULSES {
-            self.impulses.remove(0);
+            let dropped = self.impulses.remove(0);
+            self.totals.reject(dropped.momentum, Rejection::QueueFull);
         }
         self.impulses.push(event);
         if self.pending.is_none() {
@@ -449,6 +457,8 @@ impl Surface {
             .is_ok()
         {
             self.pending = Some(rx);
+        } else {
+            self.totals.worker_failures += 1;
         }
     }
 
@@ -470,7 +480,7 @@ impl Surface {
             .as_ref()
             .is_some_and(|old| !old.shares_terrain_source_lineage(world))
         {
-            *self = Self::default();
+            self.reset_survey();
         }
         if let (Some(old), Some(patch)) = (&self.source, &self.patch) {
             if old.revision() != world.revision() {
@@ -520,7 +530,9 @@ impl Surface {
                     }
                     for event in self.impulses.drain(..) {
                         if patch.fits(event.point, event.stage, 0) {
-                            patch.kick(event);
+                            self.totals.apply(&mut patch, event);
+                        } else {
+                            self.totals.reject(event.momentum, Rejection::OutsideSurvey);
                         }
                     }
                     self.bounds = patch.bounds();
@@ -531,7 +543,10 @@ impl Surface {
                     self.request(world, event.point, event.stage);
                 }
             }
-            Err(TryRecvError::Disconnected) => self.pending = None,
+            Err(TryRecvError::Disconnected) => {
+                self.pending = None;
+                self.totals.worker_failures += 1;
+            }
             Err(TryRecvError::Empty) => (),
         }
     }
@@ -851,7 +866,8 @@ impl Patch {
         }
     }
 
-    fn push(&mut self, input: Impulse) {
+    fn push(&mut self, input: Impulse) -> Projection {
+        let mut projection = Projection::default();
         if !self.weather_driven {
             self.build_basins();
             self.weather_driven = true;
@@ -879,20 +895,34 @@ impl Patch {
                     let face = &mut self.edges[i][e];
                     let weight = 1. - a * a - b * b;
                     if weight > 0. && face.section > 0. {
-                        face.speed +=
-                            (along - 2. * a * v.y) * weight * weight / face.section.min(0.085);
+                        let before = face.speed;
+                        let layer = face.section.min(0.085);
+                        let radial = 2. * a * v.y;
+                        face.speed += (along - radial) * weight * weight / layer;
+                        // Count the actual stored speed change, including f32
+                        // rounding and bank clipping. The radial term is a
+                        // component of that kick, not a second deposit.
+                        let axis = e * 2;
+                        let delta = f64::from(face.speed) - f64::from(before);
+                        projection.changed |= delta != 0.;
+                        projection.deposited[axis] += delta * f64::from(layer);
+                        let r = -f64::from(radial * weight * weight);
+                        projection.radial[axis] += r;
+                        projection.radial_abs += r.abs();
                     }
                 }
             }
         }
         self.age = 0.;
+        let mass_per_depth = 1000. * dx * dx;
+        projection.deposited *= mass_per_depth;
+        projection.radial *= mass_per_depth;
+        projection.radial_abs *= mass_per_depth;
+        projection
     }
 
     fn kick(&mut self, input: Impulse) {
-        if input.momentum != Vec3::ZERO {
-            self.push(input);
-            return;
-        }
+        debug_assert_eq!(input.momentum, Vec3::ZERO);
         let edge = voxel_size();
         let c = Cell::from_meters(input.point.to_array());
         let r = (input.radius / edge).max(1.);
@@ -1144,7 +1174,7 @@ pub(crate) fn raft(pivot: Cell) -> frontier_world::tree_felling::DetachedVoxelBo
 mod tests {
     use super::*;
 
-    fn flat() -> Patch {
+    pub(super) fn flat() -> Patch {
         Patch::new(
             [0, 0],
             vec![

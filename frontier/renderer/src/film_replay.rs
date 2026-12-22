@@ -45,9 +45,9 @@ fn paired_flow_transport() {
                     .active
                     .iter()
                     .copied()
-                    .find(|&i| s.depth[i] < s.cols[i].room)
+                    .find(|&i| s.cells[i].depth < s.cols[i].room)
                     .unwrap();
-                assert!(s.attach(s.cell(i, s.cols[i].bottom + s.depth[i] as i32)));
+                assert!(s.attach(s.cell(i, s.cols[i].bottom + s.cells[i].depth as i32)));
             }
             let start = Instant::now();
             if j == 0 {
@@ -60,7 +60,7 @@ fn paired_flow_transport() {
         let [a, b] = &flows;
         assert_eq!(a.balance(), b.balance());
         assert!(
-            a.active == b.active && a.depth == b.depth,
+            a.active == b.active && a.cells == b.cells,
             "film diverged at {tick}"
         );
         let [da, db] = &released;

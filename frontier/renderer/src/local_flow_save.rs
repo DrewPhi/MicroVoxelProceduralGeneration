@@ -1,5 +1,5 @@
 //! A checkpoint waits for the sole in-flight tile step. The tile worker
-//! returns ownership at the end of every step, so ordinary frames never
+//! modifies a private copy of the admitted state, so ordinary frames never
 //! serialize water or acquire a lock to make the snapshot possible.
 use super::*;
 use crate::{spillway::checkpoint::word, Result};
@@ -9,20 +9,22 @@ const MAGIC: &[u8; 8] = b"FVPOND01";
 
 impl Interactions {
     pub(crate) fn finish_local(&mut self, world: &mut World) -> Result<()> {
-        if self.busy {
-            let value = self
-                .worker
-                .as_ref()
-                .ok_or("Missing active water worker")?
-                .1
-                .recv()?;
-            self.publish_flow(world, value);
+        if self.flight.is_some() {
+            // A stalled worker cannot hold a save indefinitely. Abandon
+            // its result channel before recovering the original step.
+            let wait = std::time::Duration::from_secs(5);
+            match self.worker.as_ref().and_then(|(_, rx)| rx.recv_timeout(wait).ok()) {
+                Some(value) => self.publish_flow(world, value),
+                // Save the admitted tick and original solver state, exactly as
+                // for a stale response. A later frame can retry this step.
+                None => self.abandon_worker(world),
+            }
         }
         Ok(())
     }
 
     pub(crate) fn write_local(&mut self, world: &World, out: &mut Vec<u8>) -> Result<()> {
-        if self.busy {
+        if self.flight.is_some() {
             return Err("Pending water tick at checkpoint".into());
         }
         // Commit the exact same observation frontier on the writer and
@@ -142,7 +144,10 @@ mod tests {
         let mut world = World::new(7);
         let mut live = Interactions::default();
         live.observed = Some(world.clone());
-        live.busy = true;
+        live.flight = Some(Arc::new(FlowRequest {
+            previous: world.clone(), world: world.clone(), eye: DVec3::ZERO,
+            state: Default::default(), deferred: vec![],
+        }));
         live.timeline.accrue(FLOW_TICK);
         let (request, _rx) = mpsc::sync_channel(1);
         let (send, done) = mpsc::sync_channel(1);
@@ -151,7 +156,7 @@ mod tests {
         live.flow(&mut world, DVec3::ZERO, 0.25);
         assert_eq!(live.timeline.debt, 252);
         send.send(FlowResult {
-            state: Default::default(), changed: vec![], awake: true, transfers: 0, retry: None,
+            state: Default::default(), changed: vec![], awake: true, transfers: 0,
         }).unwrap();
         live.finish_local(&mut world).unwrap();
         assert_eq!(live.timeline.tick, 72);
@@ -173,25 +178,80 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_step_retains_fractional_mass_and_retries_once_on_both_paths() {
+        let c = Cell { x: 505, y: 505, z: 505 };
+        let eye = DVec3::from_array(c.center_m());
+        let bed = Cell { x: c.x + 1, ..c };
+        let mut initial = World::new(7);
+        let mut water = Interactions::default();
+        let mut tile = LocalFlow::default();
+        tile.fluid.load_region(region_at(c), |p| if p == c {123} else {0}).unwrap();
+        water.local = Some(Box::new(tile));
+        water.observed = Some(initial.clone());
+        water.deferred.push(c);
+        initial.set(bed, Material::Stone);
+        let mut reference = initial.clone();
+        let mut control = Interactions::default();
+        control.local = water.local.clone();
+        control.observed = water.observed.clone();
+        control.deferred.push(c);
+        let stage = |water: &mut Interactions, world: &mut World| {
+            let (request, rx) = mpsc::sync_channel(1);
+            let (send, done) = mpsc::sync_channel(1);
+            water.worker = Some((request,done));
+            water.flow(world,eye,FLOW_TICK);
+            // Simulate loss after the request left the channel.
+            drop(rx.try_recv().unwrap());
+            drop(send);
+        };
+        stage(&mut water, &mut initial);
+        stage(&mut control, &mut reference);
+        water.finish_local(&mut initial).unwrap();
+        assert!(water.worker.is_none() && water.flight.is_none());
+        assert_eq!(water.local.as_ref().unwrap().fluid.mass(c),Some(123));
+        assert_eq!(water.deferred, [c,bed]);
+        assert_eq!(water.flow_transfers,0);
+        let mut save = vec![];
+        water.write_local(&initial, &mut save).unwrap();
+        let mut copy = Interactions::default();
+        copy.read_local(&initial,&mut save.as_slice()).unwrap();
+        // Polling the dead worker must replay precisely the step that
+        // loading the rollback checkpoint now runs. No new time is due.
+        copy.flow(&mut initial,eye,0.);
+        control.flow(&mut reference,eye,0.);
+        assert!(copy.flight.is_some() && control.flight.is_some());
+        copy.finish_local(&mut initial).unwrap();
+        control.finish_local(&mut reference).unwrap();
+        assert!(copy.flow_transfers>0);
+        let (mut left, mut right) = (vec![],vec![]);
+        copy.write_local(&initial,&mut left).unwrap();
+        control.write_local(&reference,&mut right).unwrap();
+        assert_eq!(left,right);
+        assert!(initial.fluid_edits().eq(reference.fluid_edits()));
+    }
+
+    #[test]
     fn stale_tile_result_cannot_publish_at_checkpoint() {
         let c = Cell { x: -42, y: 900, z: 100 };
         let mut world = World::new(7);
         let mut water = Interactions::default();
         water.observed = Some(world.clone());
-        water.busy = true;
+        water.flight = Some(Arc::new(FlowRequest {
+            previous: world.clone(), world: world.clone(), eye: DVec3::ZERO,
+            state: Default::default(), deferred: vec![c],
+        }));
         let (request,_) = mpsc::sync_channel(1);
         let (send,done) = mpsc::sync_channel(1);
         water.worker = Some((request,done));
         send.send(FlowResult {
             state: Default::default(), changed: vec![(c,true)], awake: false, transfers: 12,
-            retry: Some(Retry { state: Default::default(), pending: vec![c] }),
         }).unwrap();
         world.set(Cell { y: 899, ..c },Material::Stone);
         water.finish_local(&mut world).unwrap();
         assert_eq!(water.flow_transfers,0);
         assert!(!world.contains_water(c));
         assert_eq!(water.deferred,vec![c]);
-        assert!(water.awake && !water.busy);
+        assert!(water.awake && water.flight.is_none());
         assert_eq!(water.clock,FLOW_TICK);
     }
 
@@ -229,7 +289,7 @@ mod tests {
         let bed = Cell { y: c.y - 1, ..c };
         world.set(bed, Material::Stone);
         a.flow(&mut world, eye, FLOW_TICK);
-        assert!(a.busy);
+        assert!(a.flight.is_some());
         world.set(bed, Material::Air);
         a.finish_local(&mut world).unwrap();
         let mut bytes = Vec::new();

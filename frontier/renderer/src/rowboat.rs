@@ -50,6 +50,31 @@ struct Sample {
 // One packed word per longitudinal slice: floor height, five half widths,
 // then the waterline inside the hull. Width is constant above layer four.
 type Sections = [[u32; 4]; 14];
+// Immutable native material nibbles. Zero is outside, 7 identifies
+// hold cells whose current wetness comes from the existing dry mask.
+type Optical = [[[u32; 4]; 32]; 11];
+fn optical_cells(voxels: &[PlantVoxel], holds: &[physics::Hold]) -> Optical {
+    let mut packed = Optical::default();
+    let mut put = |p: IVec3, m: u32| {
+        debug_assert!(p.x.abs() <= 10 && (0..10).contains(&p.y) && p.z.abs() <= 26);
+        let j = (p.x + 10 + 21 * (p.y + 10 * (p.z + 26))) as usize;
+        packed[j / 1024][j / 32 % 32][j / 8 % 4] |= m << (4 * (j % 8));
+    };
+    if !holds.is_empty() {
+        for v in voxels {
+            put(
+                IVec3::new(v.cell.x as i32, v.cell.y as i32, v.cell.z as i32),
+                v.material as u32,
+            );
+        }
+        for h in holds {
+            for &p in h.native_cells() {
+                put(p, Material::Water as u32);
+            }
+        }
+    }
+    packed
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -57,6 +82,7 @@ pub(crate) struct HullMask {
     rows: [[f32; 4]; 3],
     sections: Sections,
     interior: Interior,
+    optical: Optical,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
@@ -73,6 +99,7 @@ struct Hull {
     ingress: Vec<f32>,
     sections: Sections,
     interior: Interior,
+    optical: Optical,
     air_volume: f32,
     samples: Vec<Sample>,
     mass: f32,
@@ -302,6 +329,7 @@ impl Geometry {
         );
         Some((
             Hull {
+                optical: optical_cells(&voxels, &holds),
                 ingress: vec![0.; holds.len()],
                 holds,
                 air,
@@ -379,7 +407,7 @@ impl Boat {
         Some(DryHull {
             pivot,
             inverse: rot.conjugate(),
-            interior: self.mask(pivot).interior,
+            interior: self.interior_mask(),
         })
     }
 }
@@ -602,8 +630,33 @@ impl Boat {
         let cells: usize = self.hull.holds.iter().map(|h| h.native_cells().len()).sum();
         self.flood = (self.carried_water() / (cells as f64 * f64::from(E).powi(3))) as f32;
     }
-    pub fn mask(&self, eye: DVec3) -> HullMask {
+    fn interior_mask(&self) -> Interior {
+        let Some(hold) = self.hull.holds.first() else {
+            return Interior::default();
+        };
         if self.flood >= 1. {
+            return Interior::default();
+        }
+        if self.flood > 0. && (self.hull.holds.len() > 1 || hold.motion() != [0.; 4]) {
+            let dry = self.hull.holds.iter().flat_map(|h| {
+                let level = h.waterline();
+                h.native_cells().iter().copied().filter(move |p| {
+                    let q = p.as_dvec3() * f64::from(E);
+                    q.y > level + h.rise(q)
+                })
+            });
+            return Interior::build(dry)
+                .unwrap_or_default()
+                .flooded_to(f32::MIN);
+        }
+        self.hull.interior.flooded_to(if hold.fluid.water() == 0. {
+            f32::MIN
+        } else {
+            hold.waterline() as f32 / E
+        })
+    }
+    pub fn mask(&self, eye: DVec3) -> HullMask {
+        if !self.trial() && self.flood >= 1. {
             return HullMask::default();
         }
         let offset = (eye - self.poses()[0].0).as_vec3();
@@ -611,34 +664,12 @@ impl Boat {
             let d = (self.rot * axis) / E;
             d.extend(d.dot(offset)).to_array()
         });
-        if let Some(hold) = self.hull.holds.first() {
-            if self.flood>0. && (self.hull.holds.len() > 1 || hold.motion() != [0.; 4]) {
-                // Compose independent tilted surfaces into the existing
-                // native dry-cell mask. Never mark solid walls dry.
-                let dry = self.hull.holds.iter().flat_map(|h| {
-                    let level = h.waterline();
-                    h.native_cells().iter().copied().filter(move |p| {
-                        let q = p.as_dvec3() * f64::from(E);
-                        q.y > level + h.rise(q)
-                    })
-                });
-                return HullMask {
-                    rows,
-                    sections: Sections::default(),
-                    interior: Interior::build(dry)
-                        .unwrap_or_default()
-                        .flooded_to(f32::MIN),
-                };
-            }
-            let height = if hold.fluid.water() == 0. {
-                f32::MIN
-            } else {
-                hold.payload().1 as f32 / E
-            };
+        if self.trial() {
             return HullMask {
                 rows,
                 sections: Sections::default(),
-                interior: self.hull.interior.flooded_to(height),
+                interior: self.interior_mask().with_optics(),
+                optical: self.hull.optical,
             };
         }
         let mut sections = self.hull.sections;
@@ -648,7 +679,7 @@ impl Boat {
         HullMask {
             rows,
             sections,
-            interior: Interior::default(),
+            ..HullMask::default()
         }
     }
     pub fn poses(&self) -> [(DVec3, Quat); 3] {
@@ -722,13 +753,7 @@ impl Boat {
         let origin = Cell::from_meters(self.center.to_array());
         let stage = self.stage();
         let river = world.filter(|_| stage > 0.);
-        let current = river.map_or(Vec3::ZERO, |world| {
-            crate::medium::Water {
-                world,
-                surface: None,
-            }
-            .current(self.center, stage)
-        });
+        let current = river.map_or(Vec3::ZERO, |w| self.channel.current(w, self.center, stage));
         // Read the incident wake before publishing any hull or blade
         // reactions. Use only horizontal velocities in dissipative loads.
         // The free surface for lift stays independent of our own splash.
@@ -1345,5 +1370,18 @@ pub(crate) fn mask_probe(
         }
     }
     assert!(count > 1000);
+    // Independently known interfaces in the rotated stock trial. The
+    // centre thwart is solid, the next bay has a horizontal liquid plane.
+    for (z, y, dir, medium, material, distance) in [
+        (0., 7.2, -1., -4., 4u32, 1.7 * E),
+        (4., 7.2, -1., -4., 7u32, 7.2 * E - level),
+        (4., 1., 1., -5., 0u32, level - E),
+        (4., 1., -1., -5., 4u32, 0.5 * E),
+    ] {
+        let start = Vec3::new(0., y, z) * E;
+        samples.push((origin + boat.rot * start).extend(medium).to_array());
+        samples.push((boat.rot * Vec3::Y * dir).extend(1.).to_array());
+        expected.push((material, f64::from(distance)));
+    }
     boat.mask(eye)
 }

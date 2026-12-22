@@ -18,6 +18,12 @@ const KERNEL: &str = r#"
         optical_first[id.x]=vec2u(0u,bitcast<u32>(f32(v)));
         return;
     }
+    if start.w == -4. || start.w == -5. {
+        let outer=WaterSegment(ray.w,vec3f(0.),WATER_LIMIT);
+        let h=hull_optical(start.xyz,ray.xyz,ray.w,start.w == -5.,outer);
+        optical_first[id.x]=vec2u(h.material,bitcast<u32>(h.distance));
+        return;
+    }
     if start.w == -2. {
         optical_first[id.x]=vec2u(select(7u,0u,dry_interior(start.xyz)),0u);
         return;
@@ -276,7 +282,10 @@ fn river_and_excavated_water_interfaces_match_native_dda() {
         {
             let measured = f64::from(f32::from_bits(hit[1]));
             let error = (distance - measured).abs();
-            if error > 0.0625 || class(material) != class(hit[0]) {
+            let vessel=samples[2*i][3]<=-4.;
+            let fail=if vessel { error>0.00005 || material!=hit[0] }
+                else {error>0.0625 || class(material)!=class(hit[0])};
+            if fail {
                 if mismatches < 5 {
                     eprintln!(
                         "ray {i}: {:?} {:?}: CPU {material} {distance}, GPU {} {measured}",

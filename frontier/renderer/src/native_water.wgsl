@@ -293,7 +293,98 @@ fn voxel_water_slab(lo:vec2i,hi:vec2i,y0:f32,y1:f32) -> bool {
     return min(y0,y1)<levels.y+.004 && max(y0,y1)>levels.x-.004 && voxel_water_overlap(lo,hi);
 }
 
-fn trace_water_segment(origin:vec3f,d:vec3f,end:f32,wet:bool) -> WaterSegment {
+fn hull_at(cell:vec3i)->u32 {
+    let j=u32(cell.x+21*(cell.y+10*cell.z));
+    let word=lattice_view.hull_cells[j/32u][(j/8u)%4u];
+    return (word>>((j%8u)*4u))&15u;
+}
+
+// The canonical sea and the carried liquid may be at different levels.
+fn hull_camera_wet()->bool {
+    let exterior=lattice_view.eye_fraction.w>.5;
+    if lattice_view.hold_origin.w==0 {return exterior;}
+    let p=vec3f(lattice_view.boat_rows[0].w,lattice_view.boat_rows[1].w,lattice_view.boat_rows[2].w);
+    let cell=vec3i(floor(p+vec3f(10.5,.5,26.5)));
+    if any(vec3u(cell)>=vec3u(21u,10u,53u)) || hull_at(cell)!=7u {return exterior;}
+    return !dry_interior(vec3f(0.));
+}
+
+// Intersect the actual moving solid cells and trapped liquid. The
+// canonical terrain traversal stays independent of the vessel. A
+// chamber suppresses the exterior interface only while inside it.
+fn hull_optical(origin:vec3f,d:vec3f,end:f32,wet:bool,outer:WaterSegment)->WaterSegment {
+    if lattice_view.hold_origin.w==0 {return outer;}
+    let a=lattice_view.boat_rows[0];
+    let b=lattice_view.boat_rows[1];
+    let c=lattice_view.boat_rows[2];
+    let point=vec4f(origin,1.);
+    let offset=vec3f(dot(a,point),dot(b,point),dot(c,point))+vec3f(10.5,.5,26.5);
+    let dir=vec3f(dot(a.xyz,d),dot(b.xyz,d),dot(c.xyz,d));
+    let extent=vec3f(21.,10.,53.);
+    let parallel=abs(dir)<vec3f(1e-9);
+    if any(parallel & ((offset<vec3f(0.)) | (offset>=extent))) {return outer;}
+    let inv=1./select(dir,vec3f(1.),parallel);
+    let t0=-offset*inv;
+    let t1=(extent-offset)*inv;
+    let near=select(min(t0,t1),vec3f(-INF),parallel);
+    let far=select(max(t0,t1),vec3f(INF),parallel);
+    var t=max(0.,max(max(near.x,near.y),near.z));
+    let stop=min(end,min(min(far.x,far.y),far.z));
+    if t>=stop || t>outer.distance {return outer;}
+    let axes=mat3x3f(a.xyz,b.xyz,c.xyz)*.0625;
+    let positive=dir>vec3f(0.);
+    let step=select(vec3i(-1),vec3i(1),positive);
+    var cell=clamp(vec3i(floor(fma(dir,vec3f(t),offset))),vec3i(0),vec3i(20,9,52));
+    let edge=vec3f(cell+select(vec3i(0),vec3i(1),positive));
+    var times=select((edge-offset)*inv,vec3f(INF),parallel);
+    var n=-d;
+    var masked=false;
+    // At most 21+10+53 distinct grid crossings, including tangencies.
+    for(var i=0u;i<85u;i+=1u){
+        if any(vec3u(cell)>=vec3u(21u,10u,53u)) || t>=stop {break;}
+        let next=min(stop,min(times.x,min(times.y,times.z)));
+        if next>t {
+            let m=hull_at(cell);
+            if m==0u {
+                if masked {return WaterSegment(t,select(n,-n,wet),outer.material);}
+                if outer.distance<next {return outer;}
+            } else if m!=7u {
+                return WaterSegment(t,n,m);
+            } else {
+                let local_y=fma(dir.y,t,offset.y)-.5;
+                let level=bitcast<f32>(lattice_view.hold_extent.w);
+                let at=min((next-t)*.5,.00001);
+                let dry=dry_interior(origin+d*(t+at));
+                if dry==wet {return WaterSegment(t,select(n,-n,wet),select(7u,WATER_CLEAR,wet));}
+                // A single level hold retains its fractional water plane.
+                // Multiple tilted holds store their native dry membership.
+                if dir.y!=0. && ((dir.y>0.)==wet) && level> -100. {
+                    let plane=t+(level-local_y)/dir.y;
+                    if plane>t+at && plane<next && dry_interior(origin+d*((plane+next)*.5))==wet {
+                        return WaterSegment(plane,axes[1],select(7u,WATER_CLEAR,wet));
+                    }
+                }
+                if outer.distance<next && (outer.material==7u || outer.material==WATER_CLEAR) {masked=true;}
+                if outer.distance<next && !masked {return outer;}
+            }
+        }
+        let crossed=times<=vec3f(next);
+        let axis=select(select(2u,1u,crossed.y),0u,crossed.x);
+        n=-axes[axis]*f32(step[axis]);
+        cell+=select(vec3i(0),step,crossed);
+        times+=select(vec3f(0.),abs(inv),crossed);
+        t=next;
+    }
+    if masked {return WaterSegment(stop,select(n,-n,wet),select(outer.material,WATER_LIMIT,stop>=end));}
+    return outer;
+}
+
+fn trace_water_segment(origin:vec3f,d:vec3f,end:f32,wet:bool)->WaterSegment {
+    let outer=trace_exterior_water(origin,d,end,wet);
+    return hull_optical(origin,d,end,wet,outer);
+}
+
+fn trace_exterior_water(origin:vec3f,d:vec3f,end:f32,wet:bool) -> WaterSegment {
     let local=fma(origin.xz,vec2f(16.),lattice_view.eye_fraction.xy);
     let base=lattice_view.eye_cell.xy+vec2i(floor(local));
     let fraction=fract(local);

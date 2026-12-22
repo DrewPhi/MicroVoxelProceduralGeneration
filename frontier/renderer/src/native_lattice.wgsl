@@ -41,6 +41,7 @@ struct LatticeView {
     hold_origin:vec4i,
     hold_extent:vec4u,
     hold_bits:array<vec4u,96>,
+    hull_cells:array<vec4u,352>,
     other_wakes:array<vec4i,3>,
 }
 @group(0) @binding(32) var<uniform> lattice_view:LatticeView;
@@ -1752,7 +1753,7 @@ fn dry_interior(relative:vec3f)->bool {
 fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:bool) -> vec4f {
     let scale=length(direction);
     let ray=direction/scale;
-    if lattice_view.eye_fraction.w>.5 && !CAPTURE_DISTANCE && (native_view.source.w&5u)==0u {
+    if !CAPTURE_DISTANCE && (native_view.source.w&5u)==0u && hull_camera_wet() {
         return native_underwater(ray,scale,far);
     }
     var hit=lattice_miss(-1.);
@@ -1770,15 +1771,29 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
     if hit.t>far*scale {hit=lattice_miss(-1.);}
     let liquid=trace_supported_flow(ray,near*scale,select(far*scale,hit.t,hit.t>=0.));
     if liquid.t>=0. {hit=liquid;}
+    var carried=false;
+    var carried_normal=vec3f(0.);
+    if lattice_view.hold_origin.w!=0 && !CAPTURE_DISTANCE && (native_view.source.w&5u)==0u {
+        let outer=WaterSegment(select(far*scale,hit.t,hit.t>=0.),vec3f(0.),select(15u,hit.material,hit.t>=0.));
+        let cell_hit=hull_optical(vec3f(0.),ray,far*scale,false,outer);
+        if cell_hit.material==7u && dot(cell_hit.normal,cell_hit.normal)>.5 {
+            carried=true;
+            carried_normal=cell_hit.normal;
+            hit=LatticeHit(max(near*scale,cell_hit.distance),6u,7u,4u,.18);
+        } else if hit.material==7u && cell_hit.material!=7u {
+            // The opaque model pass owns the hull pigment and depth.
+            return vec4f(0.,0.,0.,-1.);
+        }
+    }
     if hit.t<0. {return vec4f(0.,0.,0.,hit.t);}
     let distance=hit.t/scale;
     if CAPTURE_DISTANCE || (native_view.source.w&1u)!=0u {
         return vec4f(0.,0.,0.,distance);
     }
     let relative=ray*hit.t;
-    if hit.material==7u && dry_interior(relative) {return vec4f(0.,0.,0.,-1.);}
+    if hit.material==7u && !carried && dry_interior(relative) {return vec4f(0.,0.,0.,-1.);}
     let p=view.eye.xyz+relative;
-    let face=rolling_normal(i32(hit.face&7u));
+    let face=select(rolling_normal(i32(hit.face&7u)),carried_normal,carried);
     let voxel=lattice_material_cell(relative,face);
     let material_center=(vec3f(voxel)+.5)*.0625;
     let local_cell=voxel.xz-lattice_view.origin.xy;

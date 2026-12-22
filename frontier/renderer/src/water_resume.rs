@@ -169,6 +169,7 @@ impl WaterVoxels {
         check(fingerprint(data) == word(&mut digest)?)?;
         let mut input = &data[8..];
         check(word(&mut input)? == seed && word(&mut input)? == voxel_size().to_bits())?;
+        self.published = None;
         self.time = f64::from_bits(word(&mut input)?);
         check((0.0..STEP).contains(&self.time))?;
         self.ticks = word(&mut input)?;

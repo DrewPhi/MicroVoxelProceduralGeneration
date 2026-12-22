@@ -20,7 +20,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recordings", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--hulls", action="store_true", help="Use the two 6.4 playable vessel demonstrations")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--review", action="store_true", help="Mining, throw, custom vessel, river and storm")
+    modes.add_argument("--hulls", action="store_true", help="Use the two 6.4 playable vessel demonstrations")
     args = parser.parse_args()
     clips = [
         ("hull-boarding", 0, 2, "Hinged oars"),
@@ -30,6 +32,16 @@ def main():
         ("hull-punt", 2, 4, "Breach   /   shift ballast"),
         ("hull-punt", 6, 5, "Patch and bail"),
     ] if args.hulls else CLIPS
+    if args.review:
+        clips = [
+            ("pick", 0, 4, "Mining"),
+            ("flat", 0, 3, "Flat throw"),
+            ("hull-punt", 0, 2, "Custom punt   /   load"),
+            ("hull-punt", 2, 4, "Breach   /   shift cargo"),
+            ("hull-punt", 6, 5, "Patch and bail"),
+            ("hull-river", 2, 5, "River crossing"),
+            ("beam", 0, 6, "Broadside storm"),
+        ]
     cmd = ["ffmpeg", "-v", "error", "-n", "-filter_complex_threads", "2"]
     filters = []
     builds = set()

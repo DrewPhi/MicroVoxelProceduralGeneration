@@ -99,19 +99,26 @@ pub(super) struct Landing {
     pub impulse: f64,
 }
 
+// The face solver visits columns in donor order, often far apart in
+// memory. Keep the inventory and connectivity in one eight-byte record.
+// Faces stay separate so checkpoints can restore their momentum directly.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Inventory {
+    depth: u16,
+    // Only the original depth can be sent during a transport step.
+    available: u16,
+    delta: i16,
+    neighbors: u8,
+    dirty_mark: bool,
+}
+
 pub(super) struct Spillway {
     origin: [i64; 2],
     size: [usize; 2],
     cols: Vec<Column>,
-    neighbors: Vec<u8>,
+    cells: Vec<Inventory>,
     faces: Vec<[Face; 2]>,
-    depth: Vec<u16>,
-    // Between steps this equals depth. During transport only the old
-    // inventory may be sent. Every debit also records a dirty column.
-    available: Vec<u16>,
-    delta: Vec<i16>,
     dirty: Vec<usize>,
-    dirty_mark: Vec<bool>,
     active: Vec<usize>,
     inlets: Vec<Inlet>,
     upper: u64,
@@ -261,13 +268,11 @@ impl Spillway {
             origin,
             size,
             cols,
-            neighbors,
+            cells: neighbors.into_iter().map(|neighbors| Inventory {
+                neighbors, ..Inventory::default()
+            }).collect(),
             faces: vec![[Face::default(); 2]; count],
-            depth: vec![0; count],
-            available: vec![0; count],
-            delta: vec![0; count],
             dirty: Vec::new(),
-            dirty_mark: vec![false; count],
             active: Vec::new(),
             inlets,
             upper: 0,
@@ -320,11 +325,11 @@ impl Spillway {
                 };
                 let c = self.cols[j];
                 let fill = stage - c.bottom;
-                if self.depth[j] != 0 || c.reservoir || !(1..=i32::from(c.room)).contains(&fill) {
+                if self.cells[j].depth != 0 || c.reservoir || !(1..=i32::from(c.room)).contains(&fill) {
                     continue;
                 }
-                self.depth[j] = fill as u16;
-                self.available[j] = fill as u16;
+                self.cells[j].depth = fill as u16;
+                self.cells[j].available = fill as u16;
                 self.backwater += fill as u64;
                 self.active.push(j);
                 frontier.push_back((j, stage));
@@ -345,7 +350,7 @@ impl Spillway {
     // connectivity mask only, including holes inside this rectangular bed.
     #[inline(always)]
     fn neighbor(&self, i: usize, dir: usize) -> usize {
-        if self.neighbors[i] & (1 << dir) == 0 {
+        if self.cells[i].neighbors & (1 << dir) == 0 {
             return OUTSIDE;
         }
         match dir {
@@ -381,11 +386,11 @@ impl Spillway {
     }
 
     fn change(&mut self, index: usize, amount: i16) {
-        if !self.dirty_mark[index] {
-            self.dirty_mark[index] = true;
+        if !self.cells[index].dirty_mark {
+            self.cells[index].dirty_mark = true;
             self.dirty.push(index);
         }
-        self.delta[index] += amount;
+        self.cells[index].delta += amount;
     }
 
     pub fn attach(&mut self, cell: Cell) -> bool {
@@ -393,17 +398,17 @@ impl Spillway {
             return false;
         };
         let c = self.cols[i];
-        if self.depth[i] >= c.room
+        if self.cells[i].depth >= c.room
             || cell.y < i64::from(c.bottom) - 1
-            || cell.y > i64::from(c.bottom) + i64::from(self.depth[i]) + 1
+            || cell.y > i64::from(c.bottom) + i64::from(self.cells[i].depth) + 1
         {
             return false;
         }
-        if self.depth[i] == 0 {
+        if self.cells[i].depth == 0 {
             self.active.push(i);
         }
-        self.depth[i] += 1;
-        self.available[i] = self.depth[i];
+        self.cells[i].depth += 1;
+        self.cells[i].available = self.cells[i].depth;
         self.film += 1;
         true
     }
@@ -430,6 +435,16 @@ impl Spillway {
 
     pub fn return_upstream(&mut self) {
         self.upper += 1;
+    }
+
+    fn clear_inventory(&mut self) {
+        for cell in &mut self.cells {
+            cell.depth = 0;
+            cell.available = 0;
+            cell.delta = 0;
+            cell.dirty_mark = false;
+        }
+        self.dirty.clear();
     }
 
     pub fn preserve_water(&mut self, mut old: Self) {
@@ -479,8 +494,7 @@ impl Spillway {
             }
         }
         self.landings = std::mem::take(&mut old.landings);
-        self.depth.fill(0);
-        self.available.fill(0);
+        self.clear_inventory();
         self.active.clear();
         self.film = 0;
         let mut displaced = Vec::new();
@@ -488,17 +502,17 @@ impl Spillway {
         // already owned by a cell that will be visited later in active order.
         for &i in &old.active {
             let blocked = (self.cols[i].bottom - old.cols[i].bottom).max(0);
-            let count = old.depth[i]
+            let count = old.cells[i].depth
                 .saturating_sub(blocked.min(i32::from(u16::MAX)) as u16)
                 .min(self.cols[i].room);
-            self.depth[i] = count;
-            self.available[i] = count;
+            self.cells[i].depth = count;
+            self.cells[i].available = count;
             if count != 0 {
                 self.active.push(i);
             }
             self.film += u64::from(count);
-            if old.depth[i] > count {
-                displaced.push((i, old.depth[i] - count));
+            if old.cells[i].depth > count {
+                displaced.push((i, old.cells[i].depth - count));
             }
         }
         // Contact displaces water through the faces open immediately before
@@ -506,7 +520,7 @@ impl Spillway {
         displaced.sort_unstable();
         for (i, units) in displaced {
             let low = old.cols[i].bottom;
-            let high = low + i32::from(old.depth[i]);
+            let high = low + i32::from(old.cells[i].depth);
             let mut outlets = [OUTSIDE; 5];
             outlets[0] = i;
             for dir in 0..4 {
@@ -514,24 +528,24 @@ impl Spillway {
             }
             for n in 0..units {
                 let best = outlets.iter().copied().filter(|&j| {
-                    if j == OUTSIDE || self.depth[j] >= self.cols[j].room {
+                    if j == OUTSIDE || self.cells[j].depth >= self.cols[j].room {
                         return false;
                     }
                     let c = self.cols[j];
                     // The old wetted interval must overlap an open face.
                     // Never push through a roof or teleport onto a tall dam.
                     c.bottom < high && c.bottom + i32::from(c.room) > low
-                }).min_by_key(|&j| (self.cols[j].bottom + i32::from(self.depth[j]), j));
+                }).min_by_key(|&j| (self.cols[j].bottom + i32::from(self.cells[j].depth), j));
                 let Some(j) = best else {
                     // Fully enclosed excess remains in the pressure store.
                     self.upper += u64::from(units - n);
                     break;
                 };
-                if self.depth[j] == 0 {
+                if self.cells[j].depth == 0 {
                     self.active.push(j);
                 }
-                self.depth[j] += 1;
-                self.available[j] = self.depth[j];
+                self.cells[j].depth += 1;
+                self.cells[j].available = self.cells[j].depth;
                 self.film += 1;
             }
         }
@@ -565,7 +579,7 @@ impl Spillway {
         let backwater = (self.upper as f64 * f64::from(edge).powi(2) / self.upper_area) as f32;
         let supply_fraction = if self.supply_limit.is_some() {
             let total_capacity = self.inlets.iter().filter(|f| !f.from_pool).map(|f| {
-                let receiver = self.cols[f.index].bottom + i32::from(self.depth[f.index]);
+                let receiver = self.cols[f.index].bottom + i32::from(self.cells[f.index].depth);
                 f.rate(f.head as f32 + backwater, receiver, edge) * seconds
             }).sum::<f32>();
             (budget as f32 / total_capacity.max(1.)).min(1.)
@@ -579,7 +593,7 @@ impl Spillway {
             let h = ((head - f.sill as f32) * edge).max(0.);
             let speed = (G * h).sqrt();
             let column = self.cols[f.index];
-            let depth = i32::from(self.depth[f.index]) + i32::from(self.delta[f.index]);
+            let depth = i32::from(self.cells[f.index].depth) + i32::from(self.cells[f.index].delta);
             let receiver = column.bottom + depth;
             let unsupported = f.unsupported(column.bottom);
             let limit = if unsupported {
@@ -638,11 +652,11 @@ impl Spillway {
         let incremental=crate::physics::enabled();
         if !incremental {
             for &i in &self.active {
-                self.available[i] = self.depth[i];
+                self.cells[i].available = self.cells[i].depth;
             }
         }
         #[cfg(test)]
-        debug_assert!(self.active.iter().all(|&i|self.depth[i]==self.available[i]));
+        debug_assert!(self.active.iter().all(|&i|self.cells[i].depth==self.cells[i].available));
         for n in 0..self.active.len() {
             let i = self.active[n];
             if FAST {
@@ -660,19 +674,19 @@ impl Spillway {
         }
         // Removing dry columns must preserve the exact iteration order.
         // Most steps change only a fraction of the active set.
-        if !incremental || self.dirty.iter().any(|&i| self.depth[i]>0 && self.depth[i] as i16+self.delta[i]<=0) {
-            self.active.retain(|&i| self.depth[i] as i16 + self.delta[i] > 0);
+        if !incremental || self.dirty.iter().any(|&i| self.cells[i].depth>0 && self.cells[i].depth as i16+self.cells[i].delta<=0) {
+            self.active.retain(|&i| self.cells[i].depth as i16 + self.cells[i].delta > 0);
         }
         for i in self.dirty.drain(..) {
-            let old = self.depth[i];
-            let new = (old as i16 + self.delta[i]) as u16;
+            let old = self.cells[i].depth;
+            let new = (old as i16 + self.cells[i].delta) as u16;
             if old == 0 && new != 0 {
                 self.active.push(i);
             }
-            self.depth[i] = new;
-            self.available[i] = new;
-            self.delta[i] = 0;
-            self.dirty_mark[i] = false;
+            self.cells[i].depth = new;
+            self.cells[i].available = new;
+            self.cells[i].delta = 0;
+            self.cells[i].dirty_mark = false;
         }
         self.outflow += std::mem::take(&mut self.pool);
     }
@@ -681,7 +695,7 @@ impl Spillway {
     fn face_step<const FAST: bool>(&mut self,i:usize,dir:usize,seconds:f32,cfl_speed:f32,edge:f32,
                  slots:&mut usize,drops:&mut Vec<Drop>) {
         let j = self.neighbor(i,dir);
-        if j == OUTSIDE || (dir & 1 != 0 && self.depth[j] != 0) {
+        if j == OUTSIDE || (dir & 1 != 0 && self.cells[j].depth != 0) {
             return;
         }
         let (lo, hi) = if dir & 1 == 0 { (i, j) } else { (j, i) };
@@ -689,12 +703,12 @@ impl Spillway {
         let a = self.cols[lo];
         let b = self.cols[hi];
         let ha = if !a.reservoir {
-            a.bottom + i32::from(self.depth[lo])
+            a.bottom + i32::from(self.cells[lo].depth)
         } else {
             a.head
         };
         let hb = if !b.reservoir {
-            b.bottom + i32::from(self.depth[hi])
+            b.bottom + i32::from(self.cells[hi].depth)
         } else {
             b.head
         };
@@ -716,12 +730,12 @@ impl Spillway {
         };
         let sender = self.cols[from];
         let receiver = self.cols[to];
-        let head = sender.bottom + i32::from(self.depth[from]);
-        if self.available[from] == 0 || sender.reservoir || head <= receiver.bottom {
+        let head = sender.bottom + i32::from(self.cells[from].depth);
+        if self.cells[from].available == 0 || sender.reservoir || head <= receiver.bottom {
             face.credit = 0.;
             return;
         }
-        let depth = i32::from(self.depth[from]).min(head - receiver.bottom) as f32;
+        let depth = i32::from(self.cells[from].depth).min(head - receiver.bottom) as f32;
         let total = face.credit + depth * speed.abs() * seconds / edge;
         // Sub-cell transfers accumulate without modifying either column.
         // The Courant limit caps total at 0.8 * MAX_DEPTH + one cell of
@@ -733,16 +747,16 @@ impl Spillway {
             }
             let whole = total as u16;
             face.credit = total - f32::from(whole);
-            whole.min(self.available[from])
+            whole.min(self.cells[from].available)
         } else {
             face.credit = total.fract();
-            let units = (total as u16).min(self.available[from]);
+            let units = (total as u16).min(self.cells[from].available);
             if units == 0 {
                 return;
             }
             units
         };
-        if sender.bottom - tail_head > i32::from(self.depth[from]).max(20)
+        if sender.bottom - tail_head > i32::from(self.cells[from].depth).max(20)
             && !receiver.reservoir
         {
             let units = units.min(*slots as u16);
@@ -761,20 +775,20 @@ impl Spillway {
             });
             *slots -= usize::from(units);
             self.change(from, -(units as i16));
-            self.available[from] -= units;
+            self.cells[from].available -= units;
             self.released += u64::from(units);
             self.film -= u64::from(units);
         } else if receiver.reservoir {
             if (ha - hb) as f32 * speed <= 0. {
                 return;
             }
-            let live_head = head + i32::from(self.delta[from]);
+            let live_head = head + i32::from(self.cells[from].delta);
             let units = units.min((live_head - receiver.head).max(0) as u16);
             if units == 0 {
                 return;
             }
             self.change(from, -(units as i16));
-            self.available[from] -= units;
+            self.cells[from].available -= units;
             self.film -= u64::from(units);
             let impulse = (speed * speed
                 + 2. * G * ((sender.bottom - receiver.head) as f32 * edge).max(0.))
@@ -785,8 +799,8 @@ impl Spillway {
                 f64::from(impulse),
             );
         } else {
-            let to_depth = i32::from(self.depth[to]) + i32::from(self.delta[to]);
-            let live_head = head + i32::from(self.delta[from]);
+            let to_depth = i32::from(self.cells[to].depth) + i32::from(self.cells[to].delta);
+            let live_head = head + i32::from(self.cells[from].delta);
             let difference = live_head - receiver.bottom - to_depth;
             // Each transferred cell lowers the donor and raises the
             // receiver. Use the staged levels to keep several incoming
@@ -802,14 +816,14 @@ impl Spillway {
             }
             self.change(from, -(n as i16));
             self.change(to, n as i16);
-            self.available[from] -= n;
+            self.cells[from].available -= n;
         }
     }
 
     pub fn contains(&self, cell: Cell) -> bool {
         self.index(cell).is_some_and(|i| {
             let bottom = i64::from(self.cols[i].bottom);
-            (bottom..bottom + i64::from(self.depth[i])).contains(&cell.y)
+            (bottom..bottom + i64::from(self.cells[i].depth)).contains(&cell.y)
         })
     }
 
@@ -831,7 +845,7 @@ impl Spillway {
     pub fn surface_at(&self, foot: Cell) -> Option<i64> {
         let i = self.index(foot)?;
         let bed = i64::from(self.cols[i].bottom);
-        let head = bed + i64::from(self.depth[i]);
+        let head = bed + i64::from(self.cells[i].depth);
         (head > bed && (bed..=head).contains(&foot.y)).then_some(head)
     }
 
@@ -855,7 +869,7 @@ impl Spillway {
             }
             let bed = self.cols[i].bottom;
             vertical[0] = vertical[0].min(bed);
-            vertical[1] = vertical[1].max(bed + i32::from(self.depth[i]));
+            vertical[1] = vertical[1].max(bed + i32::from(self.cells[i].depth));
         }
         if vertical[1] - vertical[0] >= i32::from(u16::MAX) { return None; }
         let origin: [i64; 2] = std::array::from_fn(|axis| {
@@ -875,7 +889,7 @@ impl Spillway {
             let x = ((i % row_stride) as i64 + crop[0]) as usize;
             let z = ((i / row_stride) as i64 + crop[1]) as usize;
             let bed = (self.cols[i].bottom - vertical[0]) as u32;
-            let depth = u32::from(self.depth[i]);
+            let depth = u32::from(self.cells[i].depth);
             if sparse {
                 let block = bounds + 3 * (x / 8 + z / 8 * (width / 8));
                 let mut ptr = (words[block + 2] >> 7) as usize;
@@ -906,17 +920,17 @@ impl Spillway {
         let depth_band = |depth: u16| depth.div_ceil(6).min(7) as u8;
         for &i in &self.active {
             let column = self.cols[i];
-            let top = column.bottom + i32::from(self.depth[i]);
+            let top = column.bottom + i32::from(self.cells[i].depth);
             let aeration =
                 self.pool_stage
                     .map_or(7, |stage| ((top - stage).max(0) / 2).min(7)) as u8;
-            let depth = depth_band(self.depth[i]);
+            let depth = depth_band(self.cells[i].depth);
             let optics = (aeration << 3) | depth;
             let end = (i / self.size[0] + 1) * self.size[0];
             let same_top = |j: usize| {
-                self.depth[j] != 0
-                    && self.cols[j].bottom + i32::from(self.depth[j]) == top
-                    && (aeration == 7 || depth_band(self.depth[j]) == depth)
+                self.cells[j].depth != 0
+                    && self.cols[j].bottom + i32::from(self.cells[j].depth) == top
+                    && (aeration == 7 || depth_band(self.cells[j].depth) == depth)
             };
             if i % self.size[0] == 0 || !same_top(i - 1) {
                 let mut width = 1;
@@ -940,7 +954,7 @@ impl Spillway {
                     column.bottom.max(if n.reservoir {
                         n.head
                     } else {
-                        n.bottom + i32::from(self.depth[j])
+                        n.bottom + i32::from(self.cells[j].depth)
                     })
                 };
                 if visible_bottom < top {
@@ -973,11 +987,11 @@ impl Spillway {
                     .into_iter()
                     .map(|j| {
                         let c = self.cols[j];
-                        if c.reservoir { c.head } else { c.bottom + i32::from(self.depth[j]) }
+                        if c.reservoir { c.head } else { c.bottom + i32::from(self.cells[j].depth) }
                     })
                     .max()
                     .unwrap();
-                Some(self.cols[i].bottom + i32::from(self.depth[i]) - surrounding)
+                Some(self.cols[i].bottom + i32::from(self.cells[i].depth) - surrounding)
             })
             .max()
             .unwrap_or(0)
@@ -994,7 +1008,7 @@ impl Spillway {
             let position = DVec3::from_array(self.cell(i, 0).center_m());
             cross.dot(position - start).abs() < reach.half_width * 0.55
         };
-        let surface = |i: usize| self.cols[i].bottom + i32::from(self.depth[i]);
+        let surface = |i: usize| self.cols[i].bottom + i32::from(self.cells[i].depth);
         let mut inlet = Vec::new();
         for face in self.inlets.iter().filter(|face| !face.from_pool && in_channel(face.index)) {
             inlet.push(face.head.abs_diff(surface(face.index)));
@@ -1028,7 +1042,7 @@ impl Spillway {
         for z in 0..h {
             for x in 0..w {
                 let world = Cell { x: map.origin[0] + x as i64, y: 0, z: map.origin[1] + z as i64 };
-                let depth = self.index(world).map_or(0, |i| self.depth[i]);
+                let depth = self.index(world).map_or(0, |i| self.cells[i].depth);
                 let word = words[offset + x + z * w];
                 assert_eq!(depth != 0, word != 0);
                 if depth == 0 { continue; }
@@ -1067,14 +1081,14 @@ mod tests {
         let mut s=Spillway::new(&World::from_fbm_terrain(terrain),reach).unwrap();
         let i=s.size[0]+1;
         s.cols[i]=Column{bottom:4,room:10,..Default::default()};
-        s.neighbors[i]=15;
-        s.depth[i]=6;
+        s.cells[i].neighbors=15;
+        s.cells[i].depth=6;
         s.faces[i][0].speed=2.;
         s.faces[i-1][0].speed=4.;
         s.faces[i][1].speed=-4.;
         s.faces[i-s.size[0]][1].speed=-2.;
         assert_eq!(s.foot_flow(s.cell(i,6)),Some((10,[3.,-3.])));
-        s.neighbors[i]=1;
+        s.cells[i].neighbors=1;
         assert_eq!(s.foot_flow(s.cell(i,6)),Some((10,[1.,0.])));
         assert_eq!(s.foot_flow(s.cell(i,3)),None);
         assert_eq!(s.foot_flow(s.cell(i,11)),None);
@@ -1095,12 +1109,12 @@ mod tests {
         let left = i - 1;
         let right = i + 1;
         let open = Column { bottom: 100, room: 8, ..Column::default() };
-        old.depth.fill(0);
+        old.clear_inventory();
         old.active = vec![i, right];
         old.cols[i] = open;
-        old.neighbors[i] = 15;
-        old.depth[i] = 7;
-        old.depth[right] = 3;
+        old.cells[i].neighbors = 15;
+        old.cells[i].depth = 7;
+        old.cells[right].depth = 3;
         old.film = 10;
         old.upper = 0;
         old.cols[right] = open;
@@ -1111,7 +1125,7 @@ mod tests {
         next.cols[i - old.size[0]] = Column {bottom: 92, ..open};
         next.preserve_water(old);
         assert_eq!((next.film, next.upper), (8, 2));
-        assert_eq!((next.depth[left], next.depth[i], next.depth[right]), (4, 0, 4));
+        assert_eq!((next.cells[left].depth, next.cells[i].depth, next.cells[right].depth), (4, 0, 4));
         assert_eq!(next.active, [right, left]);
         let mut bytes = Vec::new();
         next.encode_state(&mut bytes);

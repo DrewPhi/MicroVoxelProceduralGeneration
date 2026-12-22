@@ -78,7 +78,7 @@ impl Spillway {
         // Transport depends on active order as well as occupied depths.
         for &i in &self.active {
             out.extend((i as u32).to_le_bytes());
-            out.extend(self.depth[i].to_le_bytes());
+            out.extend(self.cells[i].depth.to_le_bytes());
         }
         for f in &self.inlets {
             out.extend(f.credit.to_le_bytes());
@@ -113,8 +113,7 @@ impl Spillway {
         }
         self.feed_credit = f64::from_bits(word(input)?);
         check((0.0..1.0).contains(&self.feed_credit))?;
-        self.depth.fill(0);
-        self.available.fill(0);
+        self.clear_inventory();
         self.active.clear();
         let count = word(input)?;
         check(count <= self.cols.len() as u64)?;
@@ -125,12 +124,12 @@ impl Spillway {
             input.read_exact(&mut depth)?;
             let i = u32::from_le_bytes(index) as usize;
             let d = u16::from_le_bytes(depth);
-            check(i < self.cols.len() && self.depth[i] == 0 && d > 0 && d <= self.cols[i].room)?;
+            check(i < self.cols.len() && self.cells[i].depth == 0 && d > 0 && d <= self.cols[i].room)?;
             self.active.push(i);
-            self.depth[i] = d;
-            self.available[i] = d;
+            self.cells[i].depth = d;
+            self.cells[i].available = d;
         }
-        check(self.depth.iter().map(|&d| u64::from(d)).sum::<u64>() == self.film)?;
+        check(self.cells.iter().map(|c| u64::from(c.depth)).sum::<u64>() == self.film)?;
         for f in &mut self.inlets {
             f.credit = scalar(input)?;
             check((0.0..1.0).contains(&f.credit))?;

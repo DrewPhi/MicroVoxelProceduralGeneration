@@ -96,7 +96,8 @@ fn rss_kib() -> u64 {
 #[test]
 #[ignore = "CPU load ramp, measure without other tests"]
 fn sleeper_capacity_and_recovery() {
-    for count in [0, 1, 100, 1024, 10_000] {
+    let mut saturation = None;
+    for count in [0, 1, 8, 32, 100, 128, 256, 512, 1024, 2048, 4096, 8192, 10_000] {
         let mut world = World::new(7);
         let mut scene = SettledBodies::default();
         let floors: Vec<_> = (0..count)
@@ -136,11 +137,20 @@ fn sleeper_capacity_and_recovery() {
         assert!(bodies.iter().all(|b| b.resting));
         let rev = scene.motion_revision;
         let mut warm = Vec::new();
+        let residual = debt;
+        if residual > 0. {
+            saturation.get_or_insert(count);
+        }
+        let mut recovery_ticks = 0;
         for i in 0..240 {
             let eye = DVec3::new(if i % 2 == 0 { 6000. } else { -25. }, 62.5, -25.);
             let frame = Instant::now();
             scene.advance_observed(&mut bodies, &world, STEP, Some(eye));
             warm.push(frame.elapsed().as_secs_f64() * 1000.);
+            if debt > 0. {
+                debt = (debt + warm[i] - STEP as f64 * 1000.).max(0.);
+                recovery_ticks += 1;
+            }
             assert_eq!(scene.motion_revision, rev);
             assert!(scene.awake.is_empty() && scene.water_motion.is_empty());
         }
@@ -166,10 +176,12 @@ fn sleeper_capacity_and_recovery() {
         }
         warm.sort_by(f64::total_cmp);
         cold.sort_by(f64::total_cmp);
-        eprintln!("sleep ramp bodies={count} build_ms={build:.3} settle_ticks={} cold_p95_ms={:.4} cold_max_ms={:.4} residual_ms={debt:.3} idle_p95_ms={:.4} one_edit_ms={recovery_ms:.4} exact_queries={exact} inline_bytes={} process_rss_kib={}",
+        eprintln!("sleep ramp bodies={count} build_ms={build:.3} settle_ticks={} cold_p95_ms={:.4} cold_max_ms={:.4} residual_ms={residual:.3} recovery_ticks={recovery_ticks} outstanding_ms={debt:.3} idle_p95_ms={:.4} one_edit_ms={recovery_ms:.4} exact_queries={exact} inline_bytes={} process_rss_kib={}",
             cold.len(), cold[cold.len()*95/100], cold.last().unwrap(), warm[warm.len()*95/100],
             std::mem::size_of::<FallingBody>(), rss_kib());
+        assert_eq!(debt, 0., "settled load never recovered at {count} bodies");
     }
+    eprintln!("first load carrying debt into idle {saturation:?}");
 }
 
 #[test]

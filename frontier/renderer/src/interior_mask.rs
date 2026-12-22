@@ -50,6 +50,11 @@ impl Interior {
                 .is_some_and(|(a, b, l, m)| self.bits[a][b][l] & m != 0)
     }
 
+    pub(super) fn with_optics(mut self) -> Self {
+        self.origin[3] = 1;
+        self
+    }
+
     pub(super) fn flooded_to(mut self, height: f32) -> Self {
         self.extent[3] = height.to_bits();
         self
