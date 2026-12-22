@@ -1239,7 +1239,11 @@ mod tests {
         let restored = water.flow_generation;
         assert_ne!(restored, second);
         assert_ne!(restored, first);
-        world.set(Cell { x: 1, y: 10000, z: 0 }, Material::Stone);
+        let edit = Cell { x: 1, y: 10000, z: 0 };
+        let revision = world.revision();
+        let material = if world.material(edit) == Material::Stone { Material::Air } else { Material::Stone };
+        world.set(edit, material);
+        assert_ne!(world.revision(), revision);
         water.advance_scene(&world, anchor, 0., &waves, true, true);
         assert_ne!(water.flow_generation, restored);
     }
