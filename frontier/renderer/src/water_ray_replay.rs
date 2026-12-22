@@ -297,23 +297,30 @@ fn river_and_excavated_water_interfaces_match_native_dda() {
 #[test]
 #[ignore = "compares live displaced water against hardware primary and transmitted rays"]
 fn displaced_voxels_match_both_gpu_interfaces() {
-    compare_displaced(false,false);
+    compare_displaced(false,1);
 }
 
 #[test]
 #[ignore = "requires Vulkan hardware and a native terrain window"]
 fn ocean_gpu_matches_occupancy_and_six_km_phases() {
-    compare_displaced(true,false);
+    compare_displaced(true,1);
 }
 
 #[test]
 #[ignore = "paired wake occupancy on the native GPU"]
 fn two_separated_wakes_match_cpu_interfaces() {
     assert!(crate::physics::enabled());
-    compare_displaced(true,true);
+    compare_displaced(true,2);
 }
 
-fn compare_displaced(ocean: bool,two:bool) {
+#[test]
+#[ignore = "highest packed wake slot on the native GPU"]
+fn four_separated_wakes_match_cpu_interfaces() {
+    assert!(crate::physics::enabled());
+    compare_displaced(true,4);
+}
+
+fn compare_displaced(ocean: bool,regions:usize) {
     use wgpu::util::DeviceExt;
 
     let terrain = FbmTerrain::new(
@@ -336,7 +343,7 @@ fn compare_displaced(ocean: bool,two:bool) {
         .visible_top;
     let edge = frontier_world::voxel_size();
     let p = DVec3::new(x, head as f64 * edge, z);
-    let eye = p + DVec3::new(if two {10.375} else {0.375}, 2.5, 0.375);
+    let eye = p + DVec3::new(if regions>1 {10.375} else {0.375}, 2.5, 0.375);
     let mut camera = Camera {
         position: eye,
         far: 300.,
@@ -359,11 +366,16 @@ fn compare_displaced(ocean: bool,two:bool) {
     for _ in 0..22 {
         water.advance(1. / 60.);
     }
-    if two {
+    if regions>1 {
+        if regions==4 {
+            for offset in [-DVec3::X, DVec3::Z] {
+                water.contact(&world,p+offset*10.,p.y,0.85,0.22);
+            }
+        }
         water.contact(&world,p+DVec3::X*10.,p.y,0.85,0.22);
         water.finish_replay_patch(&world);
         for _ in 0..22 {water.advance(1./60.);}
-        assert_eq!(water.regions().count(),2);
+        assert_eq!(water.regions().count(),regions);
     }
     let (_, bounds, offsets) = water.regions().last().unwrap().frame().expect("the impulse must move visible water");
     let mesh = mesh::Mesh {

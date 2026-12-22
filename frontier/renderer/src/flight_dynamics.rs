@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 pub(super) const STEP: f32 = crate::physics::seconds(crate::physics::VEHICLE);
 pub(super) use crate::physics::GRAVITY;
 pub(super) const EMPTY_MASS: f32 = 754.;
-pub(super) const SEA_LEVEL_DENSITY: f32 = 1.225;
+pub(super) use crate::physics::air::{density, SEA_LEVEL_DENSITY};
 const SECTIONS_PER_SIDE: usize = 8;
 pub(crate) const WING_SECTIONS: usize = 2 * SECTIONS_PER_SIDE;
 const SECTIONS: usize = WING_SECTIONS + 8 + 4;
@@ -271,10 +271,6 @@ fn sections(kind: ModelKind) -> &'static [Section; SECTIONS] {
     })
 }
 
-pub(super) fn density(altitude: f64) -> f32 {
-    SEA_LEVEL_DENSITY * (1. - 2.25577e-5 * (altitude as f32).clamp(-500., 11_000.)).powf(4.25588)
-}
-
 fn wrap(angle: f32) -> f32 {
     (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
 }
@@ -361,7 +357,7 @@ impl Dynamics {
         wind: impl Fn(DVec3) -> Vec3,
         dt: f32,
     ) -> Forces {
-        self.loads_in_air(origin, body, control, wind, dt, 1.)
+        self.loads_in_air(origin, body, control, wind, dt, 1., None)
     }
 
     pub fn loads_in_air(
@@ -372,8 +368,15 @@ impl Dynamics {
         wind: impl Fn(DVec3) -> Vec3,
         dt: f32,
         density_ratio: f32,
+        field: Option<super::Air<'_>>,
     ) -> Forces {
-        let rho = density(origin.y) * density_ratio;
+        let at = |p:Vec3| origin+(body*p).as_dvec3();
+        let base = density(origin.y) * density_ratio;
+        let rho_at = |point:Vec3| field.map_or(base, |frame| {
+            let p=at(point);
+            density(p.y)*frame.ratio(p)
+        });
+        let rho = rho_at(self.loading.center);
         let body_from_world = body.transpose();
         let v = body_from_world * self.velocity;
         let cg = self.loading.center;
@@ -390,7 +393,6 @@ impl Dynamics {
         let axial = air.z.max(0.);
         let turboprop = self.kind == ModelKind::Scout;
         let area = if turboprop { std::f32::consts::PI * scout::PROP_RADIUS.powi(2) } else { DISK_AREA };
-        let disk = 2. * rho * area;
         let mut loads = Forces::default();
         let mut slips = [0.; 2];
         self.engine_loads = [Forces::default(); 2];
@@ -407,7 +409,9 @@ impl Dynamics {
                 Vec3::new(0., -0.06, PROP_Z)
             };
             let node = if twin { ENGINES + i } else { NOSE };
-            let local_axial = if twin {
+            let rho = rho_at(mount);
+            let disk = 2. * rho * area;
+            let local_axial = if twin || field.is_some() {
                 (v + omega.cross(mount - cg)
                     - body_from_world * wind(origin + (body * mount).as_dvec3()))
                 .z
@@ -495,7 +499,7 @@ impl Dynamics {
             } else {
                 1.
             };
-            loads.apply(-0.5 * rho * area * flow.abs() * flow * scale, r);
+            loads.apply(-0.5 * rho_at(point) * area * flow.abs() * flow * scale, r);
         }
 
         self.wing_separation = [0.; 2];
@@ -523,7 +527,8 @@ impl Dynamics {
                 section.normal = Vec3::Z.cross(section.span);
             }
             let r = section.center - cg;
-            let local_wind = wind(origin + (body * section.center).as_dvec3());
+            let rho = rho_at(section.center);
+            let local_wind = wind(at(section.center));
             let mut flow = v + omega.cross(r) - body_from_world * local_wind;
             if twin && !matches!(section.surface, Surface::Fin) {
                 let local = usize::from(section.center.x < 0.);
@@ -607,7 +612,7 @@ impl Dynamics {
                     + section.incidence
                     + camber * DA62_FLAP_SEPARATION_SHIFT;
                 if sensor_flow.z > 0.
-                    && sensor_flow.length_squared() * rho / SEA_LEVEL_DENSITY > 64.
+                    && sensor_flow.length_squared() * rho_at(leading_edge) / SEA_LEVEL_DENSITY > 64.
                 {
                     stall_sensor = Some(sensor_aoa);
                 }

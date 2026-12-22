@@ -110,50 +110,62 @@ impl World {
         let mut candidates = changed.to_vec();
         candidates.sort_unstable_by_key(|c| (c.y, c.x, c.z));
         candidates.dedup();
-        let mut broken = Vec::new();
+        let mut rocks = Vec::new();
+        let mut plants = Vec::new();
+        let mut dirty = candidates.clone();
         let mut search = SupportSearch::default();
-        let mut tried = HashSet::new();
-        // Disjoint caps at the same level share no loaded columns. Across
-        // levels a broken lower joint changes the upper load path, so only
-        // evaluate the first failing horizon in this snapshot.
-        let mut failing_y = None;
         let mut searches = 0;
-        for &seed in &candidates {
-            if searches >= 8 || failing_y.is_some_and(|y| y != seed.y) {
-                break;
-            }
-            if tried.contains(&seed) || self.edits.get(&seed) != Some(&Material::Air) {
-                continue;
-            }
-            if !search
-                .column(self, seed.x, seed.z)
-                .iter()
-                .any(|s| s.bottom.checked_sub(1) == Some(seed.y))
-            {
-                continue;
-            }
-            searches += 1;
-            if let Some(failures) = self.failed_section(seed, &mut search, &mut tried) {
-                if !failures.is_empty() {
-                    failing_y = Some(seed.y);
+        // Disjoint caps at the same level share no loaded columns. Settle
+        // each failing horizon before considering the next one. A lower
+        // break may invalidate both the support map and the whole upper cap.
+        for layer in candidates.chunk_by(|a, b| a.y == b.y) {
+            let mut broken = Vec::new();
+            let mut tried = HashSet::new();
+            for &seed in layer {
+                if tried.contains(&seed) || self.edits.get(&seed) != Some(&Material::Air) {
+                    continue;
+                }
+                if searches == 8 {
+                    // Bound the lifetime of the column cache. A cache
+                    // boundary must never discard queued support checks.
+                    search = SupportSearch::default();
+                    searches = 0;
+                }
+                if !search
+                    .column(self, seed.x, seed.z)
+                    .iter()
+                    .any(|s| s.bottom.checked_sub(1) == Some(seed.y))
+                {
+                    continue;
+                }
+                searches += 1;
+                if let Some(failures) = self.failed_section(seed, &mut search, &mut tried) {
                     broken.extend(failures);
                 }
             }
+            if broken.is_empty() {
+                continue;
+            }
+            let chips = broken
+                .iter()
+                .map(|&p| TerrainPiece {
+                    runs: vec![(p, p.y, self.column(p.x, p.z).material_without_fluid(p.y))],
+                    count: 1,
+                })
+                .collect::<Vec<_>>();
+            self.set_batch(broken.iter().map(|&p| (p, Material::Air)));
+            dirty.extend(broken);
+            let (parts, foliage) = self.detach_packed(&dirty);
+            rocks.extend(parts);
+            rocks.extend(chips);
+            plants.extend(foliage);
+            dirty.clear();
+            search = SupportSearch::default();
+            searches = 0;
         }
-        if broken.is_empty() {
-            return self.detach_packed(changed);
+        if !dirty.is_empty() {
+            return self.detach_packed(&dirty);
         }
-        let chips = broken
-            .iter()
-            .map(|&p| TerrainPiece {
-                runs: vec![(p, p.y, self.column(p.x, p.z).material_without_fluid(p.y))],
-                count: 1,
-            })
-            .collect::<Vec<_>>();
-        self.set_batch(broken.iter().map(|&p| (p, Material::Air)));
-        candidates.extend(broken);
-        let (mut rocks, plants) = self.detach_packed(&candidates);
-        rocks.extend(chips);
         (rocks, plants)
     }
 }
@@ -249,6 +261,35 @@ mod tests {
             .map(TerrainPiece::runs)
             .eq(reverse.iter().map(TerrainPiece::runs)));
         assert!(w.terrain_edits().eq(copy.terrain_edits()));
+    }
+
+    #[test]
+    fn every_loaded_horizon_survives_worker_cache_rollover() {
+        let (mut w, c) = slab(false);
+        let template = w.terrain_edits().collect::<Vec<_>>();
+        // Nine at the first height, one higher. Previously only the first
+        // eight load paths were considered even after the worker drained.
+        let mut cuts = vec![c];
+        for i in 1..10 {
+            let shift = |p: Cell| Cell {
+                z: p.z + i * 20,
+                y: p.y + if i == 9 { 2 } else { 0 },
+                ..p
+            };
+            w.set_batch(template.iter().map(|&(p, m)| (shift(p), m)));
+            let seed = shift(c);
+            w.set(seed, Material::Stone);
+            w.set(seed, Material::Air);
+            cuts.push(seed);
+        }
+        cuts.reverse();
+        let (rocks, _) = w.excavate_loaded(&cuts);
+        assert_eq!(rocks.len(), 20);
+        assert_eq!(
+            rocks.iter().map(TerrainPiece::len).sum::<usize>(),
+            10 * (49 * 8 * 9 + 1)
+        );
+        assert!(w.excavate_loaded(&cuts).0.is_empty());
     }
 
     #[test]

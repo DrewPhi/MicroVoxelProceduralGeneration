@@ -156,7 +156,7 @@ struct View {
     flowing_water: [FlowView; crate::water_voxels::MAX_SOURCES],
     ocean: crate::ocean::Field,
     boat: crate::rowboat::HullMask,
-    second_wake:[i32;4],
+    other_wakes: [[i32;4]; crate::voxel_waves::REGIONS-1],
 }
 
 #[repr(C)]
@@ -1268,7 +1268,7 @@ pub(crate) struct NativeLattice {
     flow_frame: std::cell::Cell<Option<(u64, [crate::spillway::FlowMap; crate::water_voxels::MAX_SOURCES])>>,
     wave_frame: std::cell::Cell<Option<(u64, [f64; 2], f64, [f64; 2])>>,
     water_frame: std::cell::Cell<Option<(u64, crate::voxel_waves::Bounds)>>,
-    wake_keys:std::cell::Cell<[Option<(u64,crate::voxel_waves::Bounds)>;2]>,
+    wake_keys:std::cell::Cell<[Option<(u64,crate::voxel_waves::Bounds)>; crate::voxel_waves::REGIONS]>,
     wake_version:std::cell::Cell<u64>,
     pub(crate) ocean: std::cell::Cell<crate::ocean::Field>,
     pub(crate) boat: std::cell::Cell<crate::rowboat::HullMask>,
@@ -1511,7 +1511,7 @@ impl NativeLattice {
         };
         let wave_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("local native water surface"),
-            size: (2 * crate::voxel_waves::SIDE.pow(2)).max(crate::play_water::WAVE_SIDE.pow(2) * std::mem::size_of::<f32>()) as u64,
+            size: (crate::voxel_waves::REGIONS * crate::voxel_waves::SIDE.pow(2)).max(crate::play_water::WAVE_SIDE.pow(2) * std::mem::size_of::<f32>()) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2090,7 +2090,7 @@ impl NativeLattice {
 
     pub(crate) fn update_voxel_water(&self, queue: &wgpu::Queue, surface: Option<&crate::voxel_waves::Surface>) {
         let mut active=surface.into_iter().flat_map(|s|s.regions());
-        let slots=[active.next(), active.next()];
+        let slots: [_; crate::voxel_waves::REGIONS] = std::array::from_fn(|_| active.next());
         let keys=slots.map(|s|s.and_then(|r|r.frame()).map(|(g,b,_)|(g,b)));
         let previous=self.wake_keys.replace(keys);
         if previous==keys {return;}
@@ -2262,8 +2262,8 @@ impl NativeLattice {
                 (x - camera.position.x) as f32, (z - camera.position.z) as f32, stage as f32, 1.,
             ]),
             dirty_local: self.dirty_local.get().unwrap_or([0;4]),
-            second_wake:self.wake_keys.get()[1].map_or([0;4],|(_,b)|
-                [(b.origin[0]-x)as i32,(b.origin[1]-z)as i32,1,0]),
+            other_wakes:std::array::from_fn(|i| self.wake_keys.get()[i+1].map_or([0;4],|(_,b)|
+                [(b.origin[0]-x)as i32,(b.origin[1]-z)as i32,1,0])),
             water_bounds: self.water_frame.get().map_or([0;4], |(_, b)| {
                 let px=(b.origin[0]-x) as i32;
                 let pz=(b.origin[1]-z) as i32;

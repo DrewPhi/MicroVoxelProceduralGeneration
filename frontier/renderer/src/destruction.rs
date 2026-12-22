@@ -117,6 +117,8 @@ pub(crate) use fragment_water::{Samples, Exchange};
 #[path = "wreckage_contacts.rs"]
 mod wreckage_contacts;
 pub(crate) use wreckage_contacts::CellGroup;
+#[cfg(test)]
+pub(crate) use wreckage_contacts::test_hull;
 
 pub struct Shape {
     pub(crate) collision_points: Box<[CellGroup]>,
@@ -322,8 +324,22 @@ pub(crate) fn excavate_accounted(
     world: &mut World,
     impact: Impact,
     span: f32,
-    mut removed: impl FnMut(Cell),
+    removed: impl FnMut(Cell),
 ) -> (usize, f64) {
+    let (n, cost, _) = excavate_into(world,impact,span,removed,None);
+    (n,cost)
+}
+
+/// A shared world returns each connected bite to the native rigid solver.
+/// Standalone callers can still request an explicit export. Return cell
+/// count, fracture work and the kinetic energy carried away, respectively.
+pub(crate) fn excavate_into(
+    world: &mut World,
+    impact: Impact,
+    span: f32,
+    mut removed: impl FnMut(Cell),
+    mut ejecta: Option<&mut Vec<crate::falling_body::FallingBody>>,
+) -> (usize, f64, f64) {
     let mut spent = 0.;
     let edge = frontier_world::voxel_size();
     let material = impact.contact.hit.material;
@@ -339,7 +355,7 @@ pub(crate) fn excavate_accounted(
     // would silently reject affordable exposed lips and single cells.
     let minimum = if crate::physics::enabled() { 0.7 } else { 1. };
     if !work.is_finite() || work < toughness(material) * volume * minimum {
-        return (0, 0.);
+        return (0, 0., 0.);
     }
     let origin = impact.contact.hit.cell;
     let normal = impact.contact.normal;
@@ -348,6 +364,7 @@ pub(crate) fn excavate_accounted(
         Vec3::new((a.x - b.x) as f32, (a.y - b.y) as f32, (a.z - b.z) as f32) * edge as f32
     };
     let mut selected = Vec::new();
+    let mut native = Vec::new();
     // Neighbor support queries revisit the same cells. Mark consumed cells
     // locally while retaining the original priority and tie order.
     let mut sampled = HashMap::new();
@@ -374,6 +391,10 @@ pub(crate) fn excavate_accounted(
         }
         sampled.insert(cell, Material::Air);
         selected.push(cell);
+        if ejecta.is_some() {
+            let color = crate::mining::native_pigment(world, cell, material);
+            native.push(frontier_world::vegetation::PlantVoxel { cell, material, color });
+        }
         work -= cost;
         spent += f64::from(cost);
         if selected.len() == 192 {
@@ -389,12 +410,24 @@ pub(crate) fn excavate_accounted(
             }
         }
     }
+    let mut released = 0.;
+    if !native.is_empty() {
+        let mut piece = crate::falling_body::FallingBody::new(
+            frontier_world::tree_felling::DetachedVoxelBody {
+                pivot: origin, module: None, voxels: native,
+            }, Vec3::ZERO, world.seed(),
+        );
+        // Use only residual *terrain* work. The immobile ground takes
+        // the reaction. Do not charge moving-body bond work a second time.
+        released = piece.launch_spall(normal, impact.impulse, f64::from(budget) - spent, impact.energy);
+        ejecta.as_mut().unwrap().push(piece);
+    }
     let count = selected.len();
     world.set_batch(selected.into_iter().map(|c| {
         removed(c);
         (c, Material::Air)
     }));
-    (count, spent)
+    (count, spent, released)
 }
 
 fn neighbors(cell: Cell) -> [Cell; 6] {
@@ -427,6 +460,7 @@ fn neighbors(cell: Cell) -> [Cell; 6] {
 }
 
 pub struct Fragment {
+    pub(crate) runtime_id: u64,
     pub shape: Arc<Shape>,
     pub pose: Pose,
     pub velocity: Vec3,
@@ -471,6 +505,7 @@ impl Fragment {
             })
             .collect();
         Self {
+            runtime_id: crate::falling_body::next_body_id(),
             pose,
             velocity,
             angular,
@@ -498,7 +533,7 @@ impl Fragment {
         wind: &impl Fn(DVec3) -> Vec3,
     ) -> Option<Impact> {
         self.liquid_step(world,None,dt,&mut Exchange::default());
-        self.advance_sampled(world, dt, wind, &mut Clearance::default(), |c| {
+        self.advance_sampled(world, dt, wind, None, None, &mut Clearance::default(), |c| {
             let material = world.material(c);
             material.is_blocking().then_some(material)
         })
@@ -509,38 +544,50 @@ impl Fragment {
         world: &World,
         dt: f32,
         wind: &impl Fn(DVec3) -> Vec3,
+        air: Option<crate::aircraft::Air<'_>>,
+        surface: Option<&crate::voxel_waves::Surface>,
         clearance: &mut Clearance,
         sample: impl FnMut(Cell) -> Option<Material>,
     ) -> Option<Impact> {
-        let relative = wind(self.pose.center) - self.velocity;
-        self.velocity.y -= GRAVITY * dt;
-        // The projected cuboid faces provide drag area in the incident flow.
-        // Integrating quadratic damping analytically also handles light chips.
         let orientation = self.pose.orientation;
-        let body_speed = orientation.conjugate() * relative;
-        let size = self.shape.size;
-        let area = Vec3::new(size.y * size.z, size.x * size.z, size.x * size.y);
-        let decay = area * body_speed.abs() * (0.47 * dt / self.shape.mass);
-        let delta = body_speed - body_speed / (Vec3::ONE + decay);
-        self.velocity += orientation * delta;
-        let spin = orientation.conjugate() * self.angular;
-        let mut pressure = Vec3::ZERO;
-        for axis in 0..3 {
-            let face = axis * 2 + usize::from(body_speed[axis] >= 0.);
-            let mut impulse = Vec3::ZERO;
-            impulse[axis] = self.shape.mass * delta[axis];
-            pressure += self.shape.pressure_centers[face].cross(impulse);
-        }
-        let inverse_moment = Vec3::new(
-            self.shape.inverse_inertia.x_axis.x,
-            self.shape.inverse_inertia.y_axis.y,
-            self.shape.inverse_inertia.z_axis.z,
-        );
-        self.angular = orientation
-            * ((spin + self.shape.inverse_inertia * pressure)
-                / (Vec3::ONE
-                    + inverse_moment * spin.abs() * area * (size.length_squared() * 0.21 * dt)));
+        if let Some(air)=air.filter(|_| crate::physics::enabled()){
+            let shape=&self.shape;
+            air.drag(crate::medium::Water{world,surface},self.pose.center,orientation,
+                crate::physics::air::Projection{
+                    size:shape.size,centers:shape.pressure_centers,mass:shape.mass,
+                    inverse:shape.inverse_inertia,max_area:shape.wet.projected_limit(),
+                },&mut self.velocity,&mut self.angular,dt);
+            self.velocity.y -= GRAVITY * dt;
+        } else {
+            let relative = wind(self.pose.center) - self.velocity;
+            self.velocity.y -= GRAVITY * dt;
+            // The projected cuboid faces provide drag area in the incident flow.
+            // Integrating quadratic damping analytically also handles light chips.
+            let body_speed = orientation.conjugate() * relative;
+            let size = self.shape.size;
+            let area = Vec3::new(size.y * size.z, size.x * size.z, size.x * size.y);
+            let decay = area * body_speed.abs() * (0.47 * dt / self.shape.mass);
+            let delta = body_speed - body_speed / (Vec3::ONE + decay);
+            self.velocity += orientation * delta;
+            let spin = orientation.conjugate() * self.angular;
+            let mut pressure = Vec3::ZERO;
+            for axis in 0..3 {
+                let face = axis * 2 + usize::from(body_speed[axis] >= 0.);
+                let mut impulse = Vec3::ZERO;
+                impulse[axis] = self.shape.mass * delta[axis];
+                pressure += self.shape.pressure_centers[face].cross(impulse);
+            }
+            let inverse_moment = Vec3::new(
+                self.shape.inverse_inertia.x_axis.x,
+                self.shape.inverse_inertia.y_axis.y,
+                self.shape.inverse_inertia.z_axis.z,
+            );
+            self.angular = orientation
+                * ((spin + self.shape.inverse_inertia * pressure)
+                    / (Vec3::ONE
+                        + inverse_moment * spin.abs() * area * (size.length_squared() * 0.21 * dt)));
 
+        }
         let target = Pose {
             center: self.pose.center + self.velocity.as_dvec3() * f64::from(dt),
             orientation: (Quat::from_scaled_axis(self.angular * dt) * orientation).normalize(),
@@ -657,6 +704,8 @@ impl ImpactWork {
 #[derive(Default)]
 pub struct Scene {
     work: ImpactWork,
+    ejecta: Vec<crate::falling_body::FallingBody>,
+    ejecta_j: f64,
     pair_loss_j: f64,
     // Frame-local history is independent of the camera and liquid wake range.
     contact_starts: Vec<Pose>,
@@ -671,6 +720,9 @@ pub struct Scene {
 }
 
 impl Scene {
+    pub(crate) fn release_ejecta(&mut self, mining: &mut crate::mining::Mining) {
+        mining.receive_ejecta(&mut self.ejecta);
+    }
     pub fn interactive() -> Self {
         Self { support_cuts: Some(Vec::new()), ..Default::default() }
     }
@@ -703,9 +755,9 @@ impl Scene {
         format!(
             concat!("{{\"removed_terrain_cells\":{},\"fragments\":[{}],",
                 "\"secondary_contact_j\":{},\"secondary_excavation_j\":{},",
-                "\"secondary_joints_j\":{},\"secondary_heat_j\":{},\"wreckage_pair_loss_j\":{}}}"),
+                "\"terrain_ejection_j\":{},\"secondary_joints_j\":{},\"secondary_heat_j\":{},\"wreckage_pair_loss_j\":{}}}"),
             self.removed_cells, bodies.join(","), self.work.contact_j,
-            self.work.excavation_j, self.work.joints_j, self.work.heat_j, self.pair_loss_j
+            self.work.excavation_j, self.ejecta_j, self.work.joints_j, self.work.heat_j, self.pair_loss_j
         )
     }
 
@@ -715,9 +767,12 @@ impl Scene {
                 .iter()
                 .map(|p| p.distance(impact.contact.local))
                 .fold(0_f32, f32::max);
-            self.removed_cells += excavate(world, impact, span, |cell| {
+            let retain = self.support_cuts.is_some() && crate::shared_world::enabled();
+            let (count, _, launch) = excavate_into(world, impact, span, |cell| {
                 if let Some(cuts) = &mut self.support_cuts { cuts.push(cell); }
-            });
+            }, retain.then_some(&mut self.ejecta));
+            self.removed_cells += count;
+            self.ejecta_j += launch;
         }
         self.bodies.append(&mut damage.fragments);
     }
@@ -737,6 +792,29 @@ impl Scene {
         eye: DVec3,
         dt: f32,
         wind: impl Fn(DVec3) -> Vec3,
+        surface: Option<&crate::voxel_waves::Surface>,
+    ) {
+        self.advance_field(world,eye,dt,wind,None,surface);
+    }
+
+    pub(crate) fn advance_in_air(
+        &mut self,
+        world: &mut World,
+        eye: DVec3,
+        dt: f32,
+        air: crate::aircraft::Air<'_>,
+        surface: Option<&crate::voxel_waves::Surface>,
+    ) {
+        self.advance_field(world,eye,dt,|p|air.wind(p),Some(air),surface);
+    }
+
+    fn advance_field(
+        &mut self,
+        world: &mut World,
+        eye: DVec3,
+        dt: f32,
+        wind: impl Fn(DVec3) -> Vec3,
+        air: Option<crate::aircraft::Air<'_>>,
         surface: Option<&crate::voxel_waves::Surface>,
     ) {
         self.falling.clear();
@@ -782,21 +860,23 @@ impl Scene {
                     let old_shape = Arc::as_ptr(&body.shape);
                     let mut exchange = Exchange::default();
                     body.liquid_step(world,surface,tick,&mut exchange);
-                    let contact = body.advance_sampled(world, tick, &wind, &mut self.clearance, |cell| {
+                    let contact = body.advance_sampled(world, tick, &wind, air, surface, &mut self.clearance, |cell| {
                         self.collision_cells.blocking(world, cell)
                     });
                     if let Some(hit) = contact {
-                        let (removed, terrain_j) = excavate_accounted(world, hit, body.shape.size.max_element(),
+                        let retain = self.support_cuts.is_some() && crate::shared_world::enabled();
+                        let (removed, terrain_j, launch) = excavate_into(world, hit, body.shape.size.max_element(),
                             |cell| {
                                 self.collision_cells.mark_excavated(cell);
                                 if let Some(cuts) = &mut self.support_cuts { cuts.push(cell); }
-                            });
+                            }, retain.then_some(&mut self.ejecta));
+                        self.ejecta_j += launch;
                         self.removed_cells += removed;
-                        let mut remaining_j = (f64::from(hit.energy) - terrain_j).max(0.);
+                        let mut remaining_j = (f64::from(hit.energy) - terrain_j - launch).max(0.);
                         if hit.energy > 280. {
                             crate::aircraft_damage::fracture_fragment(body, hit, &mut remaining_j, &mut spawned);
                         }
-                        self.work.book(hit.energy, terrain_j, remaining_j);
+                        self.work.book(hit.energy, terrain_j, remaining_j + launch);
                         // Use actual motion around a contact. A one-point
                         // impulse can leave residual angular velocity while
                         // a small cubical shard is visibly staying in place.
@@ -822,7 +902,7 @@ impl Scene {
                             self.contact_starts[index] = body.pose;
                         }
                     } else if (before.center != body.pose.center || before.orientation != body.pose.orientation)
-                        && crate::play_water::near_eye(before.center, body.pose.center, body.shape.size.length(), eye)
+                        && (exchange.impulse != Vec3::ZERO || crate::play_water::near_eye(before.center, body.pose.center, body.shape.size.length(), eye))
                     {
                         self.falling.push((index, before, body.pose, tick, step_index, exchange));
                     }

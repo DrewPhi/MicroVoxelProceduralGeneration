@@ -30,6 +30,41 @@ impl StrikeLedger {
         self.dissipated_j += residual.max(0.);
         self.peak_excess_j = self.peak_excess_j.max(-residual);
     }
+    /// Work through the grip and subsequent collisions is a sum of local
+    /// transfers. A launched stone can later be a source for another
+    /// contact. This is not a measure of primary energy entering the world.
+    pub(super) fn report(&self, rigid: &crate::falling_body::impact::CollisionLedger) -> String {
+        let bonds = self.target_bonds_j + self.tool_bonds_j + rigid.bond_j + rigid.joint_j;
+        let motion = self.body_motion_j + self.ejection_j + rigid.launch_j + rigid.recoil_j;
+        let input = self.grip_loss_j + rigid.input_j;
+        let remainder =
+            input - bonds - motion - rigid.excavation_j - rigid.crush_j - self.dissipated_j;
+        format!(
+            concat!(
+                "{{\"contact_input_j\":{},\"bond_j\":{},\"motion_j\":{},",
+                "\"excavation_j\":{},\"crush_j\":{},\"grip_dissipation_j\":{},",
+                "\"unallocated_or_pending_j\":{},\"impact_retained_cells\":{},",
+                "\"impact_exported_cells\":{},\"splits\":{},\"peak_split_mass_error_kg\":{},",
+                "\"peak_split_linear_error_ns\":{},\"peak_split_angular_error_nms\":{},",
+                "\"peak_split_energy_error_j\":{}}}"
+            ),
+            input,
+            bonds,
+            motion,
+            rigid.excavation_j,
+            rigid.crush_j,
+            self.dissipated_j,
+            remainder,
+            rigid.retained_cells,
+            rigid.exported_cells,
+            rigid.splits,
+            rigid.peak_mass_error_kg,
+            rigid.peak_linear_error_ns,
+            rigid.peak_angular_error_nms,
+            rigid.peak_split_error_j
+        )
+    }
+
     #[cfg(test)]
     pub fn check(&self, mining: &super::Mining) {
         assert_eq!(self.contacts, mining.impacts);

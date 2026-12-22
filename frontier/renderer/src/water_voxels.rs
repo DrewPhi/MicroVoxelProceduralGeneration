@@ -264,6 +264,10 @@ impl WaterVoxels {
     }
 
     pub(crate) fn advance_with_columns(&mut self, world: &World, eye: DVec3, dt: f32, surface: &Surface, native: bool) {
+        self.advance_scene(world,eye,dt,surface,native,true);
+    }
+
+    pub(crate) fn advance_scene(&mut self, world:&World, eye:DVec3, dt:f32, surface:&Surface, native:bool, publish:bool) {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| {
             std::env::var_os("FRONTIER_WATER_VOXELS").is_none_or(|value| value != "0")
@@ -327,7 +331,9 @@ impl WaterVoxels {
             self.flow_maps = Default::default();
             return;
         }
-        self.time += f64::from(dt).clamp(0., 0.10);
+        self.time += if dt == crate::physics::SceneTime::DT {
+            crate::physics::VEHICLE as f64 / crate::physics::HZ as f64
+        } else { f64::from(dt).clamp(0., 0.10) };
         // A viewer-local wave patch must never alter pinned parcel paths.
         let surface = if self.pinned == 0 {
             surface.regions().next().map(|_| surface)
@@ -338,6 +344,9 @@ impl WaterVoxels {
             self.time -= STEP;
             self.step(world, eye, surface);
         }
+        // All substeps emit landings and update the authoritative fluid.
+        // Pack columns and draw lists once at the presentation boundary.
+        if !publish { return; }
 
         self.render_cells.clear();
         self.runs.clear();

@@ -237,7 +237,7 @@ fn local_box(grids: &Grids, center: Vec3) -> [Vec3; 2] {
     ]
 }
 
-fn next_body_id() -> u64 {
+pub(crate) fn next_body_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -689,7 +689,7 @@ impl FallingBody {
         if self.revision != Some(world.revision()) {
             cells.invalidate();
         }
-        self.advance_near(world, dt, &[], 0, &mut cells, &mut Vec::new(), None);
+        self.advance_near(world, dt, &[], 0, &mut cells, &mut Vec::new(), None, None);
         self.isolated_cells = cells;
     }
 
@@ -702,6 +702,7 @@ impl FallingBody {
         cells: &mut destruction::CollisionCells,
         impacts: &mut Vec<impact::CollisionWork>,
         surface: Option<&crate::voxel_waves::Surface>,
+        air: Option<crate::aircraft::Air<'_>>,
     ) {
         self.immersion.hydro.clear();
         let wave = self.resting && self.touched_by_wave(surface);
@@ -744,6 +745,23 @@ impl FallingBody {
         let steps = crate::physics::steps(&mut self.timeline, dt, crate::physics::BODY, &mut self.clock, f32::INFINITY);
         for _ in 0..steps {
             if self.resting { break; }
+            if let Some(air) = air.filter(|_| crate::physics::enabled()) {
+                let [offset, half] = self.local_box;
+                let centers = std::array::from_fn(|i| {
+                    let axis = i / 2;
+                    let mut c = offset;
+                    c[axis] += if i % 2 == 0 { half[axis] } else { -half[axis] };
+                    c
+                });
+                air.drag(
+                    crate::medium::Water { world, surface }, self.center, self.rotation,
+                    crate::physics::air::Projection {
+                        size: half * 2., centers, mass: self.mass,
+                        inverse: self.inertia.world_inverse(Quat::IDENTITY).as_mat3() * self.mass.recip(),
+                        max_area: self.immersion.volume / voxel_size() as f32,
+                    }, &mut self.velocity, &mut self.angular, STEP,
+                );
+            }
             self.apply_water_forces(world, surface);
             let n = self.water_steps(world, surface);
             if n == 0 {

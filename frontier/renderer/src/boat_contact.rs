@@ -1,7 +1,7 @@
 //! Couple detached objects and the vessel at the actual solid hull cells.
 //! Water displacement samples inside an open hold are not collision geometry.
 use super::*;
-use crate::{destruction::Pose, falling_body::FallingBody, physics::contact::Exchange};
+use crate::{destruction::Pose, falling_body::FallingBody};
 
 use crate::falling_body::sweep;
 
@@ -37,7 +37,12 @@ impl Boat {
             .collect()
     }
 
-    fn first_contact(&self, body: &FallingBody, start: Pose, old: Pose) -> Option<sweep::Hit> {
+    pub(crate) fn first_contact(
+        &self,
+        body: &FallingBody,
+        start: Pose,
+        old: Pose,
+    ) -> Option<sweep::Hit> {
         let radius = self.shell.as_ref().map_or(2.1, |s| s.radius + E);
         let (center, orientation) = body.world_pose();
         let span = f64::from(radius + body.contact_radius());
@@ -85,70 +90,30 @@ impl Boat {
             })
     }
 
-    pub(crate) fn sweep_contacts(
+    pub(crate) fn saved_spin(&self) -> Vec3 {
+        self.omega
+    }
+
+    pub(crate) fn restore_pose(&mut self, pose: Pose, spin: Vec3) {
+        self.center = pose.center;
+        self.rot = pose.orientation;
+        self.omega = spin;
+    }
+
+    pub(crate) fn apply_node(&mut self, node: physics::contact::graph::Node) {
+        debug_assert_eq!(self.runtime_id, node.id);
+        self.vel = node.velocity.as_vec3();
+        self.omega = self.rot.conjugate() * node.spin.as_vec3();
+    }
+
+    #[cfg(test)]
+    fn sweep_contacts(
         &mut self,
         bodies: &mut [FallingBody],
         candidates: &[(usize, Pose)],
         start: Pose,
     ) -> Vec<(usize, DVec3)> {
-        let mut touched = Vec::new();
-        if !physics::enabled() {
-            return touched;
-        }
-        let mut events: Vec<_> = candidates
-            .iter()
-            .filter_map(|&(i, old)| {
-                let b = bodies.get(i)?;
-                Some((i, old, self.first_contact(b, start, old)?))
-            })
-            .collect();
-        events.sort_unstable_by(|a, b| {
-            a.2.t
-                .total_cmp(&b.2.t)
-                .then_with(|| bodies[a.0].id.cmp(&bodies[b.0].id))
-        });
-        let mut shortened = false;
-        for (i, old, hit) in events {
-            let body = &mut bodies[i];
-            let hit = if shortened {
-                let Some(hit) = self.first_contact(body, start, old) else {
-                    continue;
-                };
-                hit
-            } else {
-                hit
-            };
-            let after = self.contact_pose();
-            let (center, orientation) = body.world_pose();
-            let end = Pose {
-                center,
-                orientation,
-            };
-            let saved = if hit.t < 1. {
-                let spin = self.omega;
-                self.rewind_pose(start, hit.t);
-                Some((spin, body.rewind_contact(old, hit.t)))
-            } else {
-                None
-            };
-            let boat = self.contact_site(hit.point);
-            let other = body.contact_site(hit.point);
-            let j = Exchange::stop(boat, other, hit.normal, 0.48).impulse;
-            if j.length_squared() < 1e-18 {
-                if let Some((spin, old_spin)) = saved {
-                    self.center = after.center;
-                    self.rot = after.orientation;
-                    self.omega = spin;
-                    body.restore_contact(end, old_spin);
-                }
-                continue;
-            }
-            self.contact_reaction(boat, j);
-            body.contact_reaction(other, -j);
-            shortened |= hit.t < 1.;
-            touched.push((i, center));
-        }
-        touched
+        crate::destruction::test_hull(self, bodies, start, candidates)
     }
 }
 
@@ -370,5 +335,61 @@ mod tests {
             "{momentum:?} vs {after:?}"
         );
         assert!(remaining < energy);
+    }
+    #[test]
+    fn loaded_hull_receives_both_rock_and_aircraft_impulses() {
+        if !physics::enabled() {
+            return;
+        }
+        use crate::{
+            destruction::{Fragment, Scene},
+            mining::Mining,
+        };
+        let (mut boat, pieces) = Boat::configured(false, true);
+        boat.rot = Quat::IDENTITY;
+        let mut models = Mining::default();
+        models.ingest_detached(pieces, Vec3::ZERO, 7);
+        let grid = &mut models.detached[0];
+        let (p, q) = boat.poses()[0];
+        grid.set_model_pose(p, q);
+        let mut rocks = [stone(
+            &boat,
+            Vec3::new(0., -0.95 * E, -4. * E),
+            Vec3::Y * 6.,
+        )];
+        let mut scene = Scene::interactive();
+        scene.bodies.push(Fragment::voxel(
+            Pose {
+                center: p + DVec3::new(0., -0.95, 4.) * f64::from(E),
+                orientation: q,
+            },
+            Vec3::Y * 8.,
+            Vec3::ZERO,
+            E,
+            2.,
+            [0.3; 3],
+        ));
+        let sum = |nodes: [physics::contact::graph::Node; 3]| {
+            let mut momentum = DVec3::ZERO;
+            let mut energy = 0.;
+            for node in nodes {
+                momentum += node.velocity / node.inverse_mass;
+                energy += node.velocity.length_squared() / node.inverse_mass
+                    + node.spin.dot(node.inverse_inertia.inverse() * node.spin);
+            }
+            (momentum, energy * 0.5)
+        };
+        let before = sum([boat.node(), rocks[0].node(), scene.bodies[0].node()]);
+        let start = boat.contact_pose();
+        scene.resolve_actors(
+            &mut rocks,
+            &mut Default::default(),
+            Some((&mut boat, start, grid)),
+        );
+        let after = sum([boat.node(), rocks[0].node(), scene.bodies[0].node()]);
+        assert!(boat.vel.y > 0.);
+        assert!(rocks[0].node().velocity.y < 5.);
+        assert!(scene.bodies[0].velocity.y < 7.);
+        assert!(before.0.distance(after.0) < 1e-4 && before.1 >= after.1);
     }
 }

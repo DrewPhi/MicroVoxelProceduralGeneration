@@ -41,26 +41,42 @@ struct LatticeView {
     hold_origin:vec4i,
     hold_extent:vec4u,
     hold_bits:array<vec4u,96>,
-    second_wake:vec4i,
+    other_wakes:array<vec4i,3>,
 }
 @group(0) @binding(32) var<uniform> lattice_view:LatticeView;
-@group(0) @binding(59) var<uniform> water_surface_cells: array<vec4u,2048>;
+@group(0) @binding(59) var<uniform> water_surface_cells: array<vec4u,4096>;
 
 fn voxel_water_overlap(lo:vec2i,hi:vec2i) -> bool {
     let b=lattice_view.water_bounds;
-    return b.x<b.z && all(lo<b.zw) && all(hi>b.xy);
+    if !(b.x<b.z && all(lo<b.zw) && all(hi>b.xy)) {return false;}
+    // Reject empty space between distant surveys without visiting voxels.
+    let first=lattice_view.water_origin.xy;
+    if all(lo<first+128) && all(hi>first) {return true;}
+    for (var i=0u;i<3u;i++) {
+        let region=lattice_view.other_wakes[i];
+        if region.z==0 {break;}
+        if all(lo<region.xy+128) && all(hi>region.xy) {return true;}
+    }
+    return false;
+}
+
+// Common slot lookup for native occupancy and the reflected-light slope.
+fn wake_location(cell:vec2i) -> vec3i {
+    var xy=cell-lattice_view.water_origin.xy;
+    if all(vec2u(xy)<vec2u(128u)) {return vec3i(xy,0);}
+    for (var i=0u;i<3u;i++) {
+        let region=lattice_view.other_wakes[i];
+        if region.z==0 {break;}
+        xy=cell-region.xy;
+        if all(vec2u(xy)<vec2u(128u)) {return vec3i(xy,i32(i+1u));}
+    }
+    return vec3i(-1);
 }
 
 fn water_sample(cell:vec2i) -> i32 {
-    var xy=cell-lattice_view.water_origin.xy;
-    var offset=0u;
-    if any(vec2u(xy)>=vec2u(128u)) {
-        if lattice_view.second_wake.z==0 {return 0;}
-        xy=cell-lattice_view.second_wake.xy;
-        if any(vec2u(xy)>=vec2u(128u)) {return 0;}
-        offset=16384u;
-    }
-    let addr=offset+u32(xy.x+128*xy.y);
+    let loc=wake_location(cell);
+    if loc.z<0 {return 0;}
+    let addr=u32(loc.x+128*loc.y+16384*loc.z);
     let leaf=water_surface_cells[addr>>4u][(addr>>2u)&3u];
     let shift=(addr&3u)*8u;
     return (i32(leaf<<(24u-shift)))>>24u;

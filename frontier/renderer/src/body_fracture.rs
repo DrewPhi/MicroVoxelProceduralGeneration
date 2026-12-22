@@ -66,6 +66,20 @@ impl FallingBody {
         self.velocity + self.angular.cross((point - self.center).as_vec3())
     }
 
+    pub(crate) fn terrain_columns(&self) -> (Cell,i64,i64) {
+        let (origin,rotation)=self.model_pose();
+        debug_assert_eq!(rotation,Quat::IDENTITY);
+        let base=Cell::from_meters(origin.to_array());
+        let [center,half]=self.local_box;
+        let mid=base.x + ((self.center_local.x + center.x) / voxel_size() as f32).round() as i64;
+        let reach=(half.x / voxel_size() as f32).ceil() as i64;
+        (base,mid-reach,mid+reach)
+    }
+
+    pub(crate) fn inherit_face(&mut self, ends:[Cell;2]) {
+        Arc::make_mut(&mut self.cracks).insert(key(coord(ends[0]),coord(ends[1])));
+    }
+
     pub(crate) fn cracked(&self, at: Cell) -> bool {
         let p = coord(at);
         AXES.iter().any(|&d| self.cracks.contains(&key(p, p + d)))
@@ -338,6 +352,11 @@ impl Source {
                 .map(|i| (n, i))
         })
     }
+    fn prepare(&self, joint: Option<rock_runs::Joint>) -> Prepared {
+        let priced = joint.and_then(|j|j.price(self.stone.as_deref()?,&self.cracks));
+        Prepared { pieces:self.split(priced), joint:priced }
+    }
+
     fn split(&self, joint: Option<rock_runs::Joint>) -> Vec<FallingBody> {
         if let Some(spans) = &self.stone {
             return rock_runs::split(spans, &self.cracks, self.direction, joint);
@@ -461,11 +480,16 @@ impl Source {
     }
 }
 
+struct Prepared {
+    pieces: Vec<FallingBody>,
+    joint: Option<rock_runs::Joint>,
+}
+
 struct Pending {
     joint: Option<rock_runs::Joint>,
     id: u64,
     cracks: Arc<HashSet<[IVec3; 2]>>,
-    worker: JoinHandle<Vec<FallingBody>>,
+    worker: JoinHandle<Prepared>,
 }
 
 #[derive(Default)]
@@ -513,12 +537,17 @@ impl Fractures {
         {
             let job = self.worker.take().unwrap();
             if let Some(i) = bodies.iter().position(|b| b.id == job.id) {
-                let pieces = job
+                let prepared = job
                     .worker
                     .join()
-                    .unwrap_or_else(|_| Source::read(&bodies[i]).split(job.joint));
-                if Arc::ptr_eq(&job.cracks, &bodies[i].cracks) {
-                    changed |= self.install(bodies, i, pieces, job.joint);
+                    .unwrap_or_else(|_| Source::read(&bodies[i]).prepare(job.joint));
+                // A later stronger fault may arrive with no new local cracks.
+                // Never consume the parent under that pending transaction.
+                let superseded = self.pending.iter().any(|(id, joint)| {
+                    *id == job.id && joint.is_some_and(|j|job.joint.is_none_or(|q|j.work>q.work))
+                });
+                if !superseded && Arc::ptr_eq(&job.cracks, &bodies[i].cracks) {
+                    changed |= self.install(bodies, i, prepared);
                 } else {
                     self.queue_contact(job.id, job.joint);
                 }
@@ -533,12 +562,12 @@ impl Fractures {
             };
             let source = Source::read(&bodies[i]);
             if source.grids.cells.len() <= 2048 || wait {
-                changed |= self.install(bodies, i, source.split(joint), joint);
+                changed |= self.install(bodies, i, source.prepare(joint));
             } else {
                 let cracks = source.cracks.clone();
                 match thread::Builder::new()
                     .name("frontier-fracture-body".into())
-                    .spawn(move || source.split(joint))
+                    .spawn(move || source.prepare(joint))
                 {
                     Ok(worker) => {
                         self.worker = Some(Pending {
@@ -550,7 +579,7 @@ impl Fractures {
                     }
                     Err(_) => {
                         changed |=
-                            self.install(bodies, i, Source::read(&bodies[i]).split(joint), joint)
+                            self.install(bodies, i, Source::read(&bodies[i]).prepare(joint))
                     }
                 }
             }
@@ -600,9 +629,9 @@ impl Fractures {
         &mut self,
         bodies: &mut Vec<FallingBody>,
         index: usize,
-        mut pieces: Vec<FallingBody>,
-        joint: Option<rock_runs::Joint>,
+        prepared: Prepared,
     ) -> bool {
+        let Prepared {mut pieces, joint}=prepared;
         if pieces.is_empty() {
             return false;
         }
@@ -617,12 +646,15 @@ impl Fractures {
             piece.clock = parent.clock;
             piece.timeline = parent.timeline;
         }
+        let mut recoil = 0.;
         if let Some(joint) = joint {
-            self.ledger.joint_j += f64::from(joint.work) - f64::from(joint.surplus);
+            self.ledger.joint_j += joint.cost;
             if crate::woodland_volume::render_option("FRONTIER_JOINT_RECOIL", false) {
-                self.ledger.recoil_j += Self::separate(&mut pieces, parent.mass, joint.surplus);
+                recoil = Self::separate(&mut pieces, parent.mass, (f64::from(joint.work)-joint.cost) as f32);
+                self.ledger.recoil_j += recoil;
             }
         }
+        self.ledger.split(parent, &pieces, recoil);
         let mut iter = pieces.into_iter();
         bodies[index] = iter.next().unwrap();
         bodies.extend(iter);
@@ -881,6 +913,11 @@ mod tests {
         jobs.finish(&mut bodies);
         assert_eq!(bodies.len(), 2);
         assert_eq!(geometry(&bodies), geometry(std::slice::from_ref(&body)));
+        assert_eq!(jobs.ledger.splits,1);
+        assert!(jobs.ledger.peak_mass_error_kg<1e-6);
+        assert!(jobs.ledger.peak_linear_error_ns<1e-5);
+        assert!(jobs.ledger.peak_angular_error_nms<1e-5);
+        assert!(jobs.ledger.peak_split_error_j<1e-5);
         let mass = bodies.iter().map(|b| b.mass).sum::<f32>();
         let momentum = bodies.iter().map(|b| b.mass * b.velocity).sum::<Vec3>();
         let energy = bodies.iter().map(FallingBody::kinetic_energy).sum::<f32>();

@@ -1,15 +1,18 @@
 //! Storage and carried mass for a vented compartment. Build from the
 //! actual interior cell centres. Each horizontal layer has its own inertia
-//! and displaced volume. Assume hydrostatic equilibrium in the local up
-//! direction. This model does not resolve transient sloshing.
+//! and displaced volume. Native compartments can advance two damped
+//! free-surface modes and integrate the tilted load over vertical runs.
 use crate::{liquid::Compartment, Mass};
 use glam::{DVec3, IVec3};
 #[path = "compartments.rs"]
 mod compartments;
+#[path = "hold_slosh.rs"]
+mod slosh;
 use std::collections::BTreeMap;
 
 pub struct Hold {
     pub fluid: Compartment,
+    surface: slosh::Surface,
     layers: Vec<(f64, Mass)>,
     cells: Vec<IVec3>,
     ports: Vec<IVec3>,
@@ -41,6 +44,7 @@ impl Hold {
             .collect();
         Some(Self {
             fluid: Compartment::new(f64::from(count) * edge.powi(3), 0.)?,
+            surface: Default::default(),
             layers,
             cells: Vec::new(),
             ports: Vec::new(),
@@ -69,7 +73,7 @@ impl Hold {
             dt,
             self.ports.iter().map(|p| {
                 let local = p.as_dvec3() * self.edge;
-                (local.y, sample(local))
+                (local.y - self.rise(local), sample(local))
             }),
         );
         self.fluid.exchange(volume)
@@ -80,7 +84,7 @@ impl Hold {
             return 0.;
         }
         let level = if self.fluid.water() > 0. {
-            self.payload().1
+            self.waterline()
         } else {
             f64::NEG_INFINITY
         };
@@ -100,7 +104,7 @@ impl Hold {
     /// Return water mass, centre and inertia, plus height of the liquid
     /// relative to the design origin. A partially filled layer occupies
     /// the lower part of every cell, including its reduced intrinsic moment.
-    pub fn payload(&self) -> (Mass, f64) {
+    fn level_payload(&self) -> (Mass, f64) {
         let mut payload = Mass::point(0., DVec3::ZERO);
         let mut remaining = self.fluid.water() * self.density;
         let mut height = self.layers[0].0;

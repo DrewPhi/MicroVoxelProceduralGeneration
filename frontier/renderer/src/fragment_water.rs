@@ -13,6 +13,10 @@ pub(crate) struct Samples {
     edge: f32,
 }
 impl Samples {
+    pub(super) fn projected_limit(&self) -> f32 {
+        self.volume / self.edge
+    }
+
     pub(crate) fn new(count: usize, edge: f32, point: impl Fn(usize) -> Vec3) -> Self {
         Self::bounded(count, edge, point, 48)
     }

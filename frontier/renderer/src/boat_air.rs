@@ -41,7 +41,12 @@ impl Air {
         let height = waterline(hold) / f64::from(E);
         hold.ports()
             .iter()
-            .map(|p| (height - f64::from(p.y) + 0.5).clamp(0., 1.) * f64::from(E).powi(3))
+            .map(|p| {
+                (height + hold.rise(p.as_dvec3() * f64::from(E)) / f64::from(E) - f64::from(p.y)
+                    + 0.5)
+                    .clamp(0., 1.)
+                    * f64::from(E).powi(3)
+            })
             .sum()
     }
 
@@ -97,7 +102,7 @@ impl Air {
         self.faces.clear();
         self.faces.extend(hold.ports().iter().map(|p| {
             let q = p.as_dvec3() * f64::from(E);
-            (q.y, sample(q).max(0.))
+            (q.y - hold.rise(q), sample(q).max(0.))
         }));
         self.equilibrate(hold);
         let initial = hold.fluid;
@@ -131,7 +136,7 @@ fn waterline(hold: &Hold) -> f64 {
     if hold.fluid.water() == 0. {
         f64::NEG_INFINITY
     } else {
-        hold.payload().1
+        hold.waterline()
     }
 }
 
@@ -172,8 +177,8 @@ port 0 0 0 0 0 0
     }
 
     fn flood(boat: &mut Boat, depth: f64, n: usize) {
-        let hold = boat.hull.hold.as_mut().unwrap();
-        let air = boat.air.as_mut().unwrap();
+        let hold = boat.hull.holds.first_mut().unwrap();
+        let air = boat.hull.air[0].as_mut().unwrap();
         for _ in 0..n {
             air.exchange(hold, f64::from(DT), |p| depth - p.y);
         }
@@ -183,11 +188,11 @@ port 0 0 0 0 0 0
     #[test]
     fn compressed_air_reaches_hydrostatic_balance_and_replays() {
         let (mut boat, mut models) = tank(false);
-        let gas = boat.air.as_ref().unwrap().reference;
+        let gas = boat.hull.air[0].as_ref().unwrap().reference;
         for depth in [0.2, 1., 5., 0.5] {
             flood(&mut boat, depth, 480);
-            let hold = boat.hull.hold.as_ref().unwrap();
-            let air = boat.air.as_ref().unwrap();
+            let hold = boat.hull.holds.first().unwrap();
+            let air = boat.hull.air[0].as_ref().unwrap();
             let pressure = air.pressure(hold);
             assert_eq!(air.reference, gas);
             assert!((pressure + waterline(hold) - depth).abs() < 1e-6);
@@ -202,7 +207,7 @@ port 0 0 0 0 0 0
         // preserve the mass as well as the gas's compressed volume.
         let water = boat.carried_water();
         boat.refit(Layout::default(), &mut models);
-        assert_eq!(boat.air.as_ref().unwrap().reference, gas);
+        assert_eq!(boat.hull.air[0].as_ref().unwrap().reference, gas);
         assert_eq!(boat.refit_overflow, f64::from(E).powi(3));
         assert_eq!(water, boat.carried_water() + boat.refit_overflow);
         let mut ocean = Ocean::default();
@@ -217,11 +222,10 @@ port 0 0 0 0 0 0
         let old = recheck(saved[16..saved.len() - 8].to_vec());
         let legacy = Boat::decode(&old).unwrap().0;
         assert_eq!(
-            legacy
-                .air
+            legacy.hull.air[0]
                 .as_ref()
                 .unwrap()
-                .pressure(legacy.hull.hold.as_ref().unwrap()),
+                .pressure(legacy.hull.holds.first().unwrap()),
             0.
         );
         let mut bad = saved[..saved.len() - 8].to_vec();
@@ -248,15 +252,15 @@ port 0 0 0 0 0 0
         // Submerge both holes briefly enough that the upper opening
         // remains above the interior waterline.
         flood(&mut boat, 1., 20);
-        let hold = boat.hull.hold.as_ref().unwrap();
-        assert!(boat.air.as_ref().unwrap().pressure(hold) > 0.);
+        let hold = boat.hull.holds.first().unwrap();
+        assert!(boat.hull.air[0].as_ref().unwrap().pressure(hold) > 0.);
         assert!(waterline(hold) < 5. * f64::from(E));
-        let old = boat.air.as_ref().unwrap().reference;
+        let old = boat.hull.air[0].as_ref().unwrap().reference;
         flood(&mut boat, 0.20, 1);
-        assert!(boat.air.as_ref().unwrap().reference < old);
+        assert!(boat.hull.air[0].as_ref().unwrap().reference < old);
         flood(&mut boat, 0.20, 4800);
-        let hold = boat.hull.hold.as_ref().unwrap();
-        assert!(boat.air.as_ref().unwrap().pressure(hold).abs() < 1e-8);
+        let hold = boat.hull.holds.first().unwrap();
+        assert!(boat.hull.air[0].as_ref().unwrap().pressure(hold).abs() < 1e-8);
         assert!((waterline(hold) - 0.2).abs() < 1e-4);
         assert!(boat.flood > 0.6);
     }

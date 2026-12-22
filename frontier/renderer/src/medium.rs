@@ -14,7 +14,22 @@ pub(crate) struct Water<'a> {
 }
 
 impl Water<'_> {
+    fn dry_inside(self, p: DVec3) -> bool {
+        self.surface
+            .and_then(|s| s.dry_hull.as_ref())
+            .is_some_and(|m| m.contains(p))
+    }
+
     pub fn wet(self, c: Cell) -> bool {
+        if self.surface.is_some_and(|s| s.dry_hull.is_some())
+            && self.dry_inside(DVec3::from_array(c.center_m()))
+        {
+            return false;
+        }
+        self.exterior_wet(c)
+    }
+
+    fn exterior_wet(self, c: Cell) -> bool {
         self.surface.map_or_else(
             || self.world.contains_water(c),
             |s| s.is_water(self.world, c),
@@ -46,7 +61,9 @@ impl Water<'_> {
             let [x, z] = crate::play_water::surface_flow(self.world, p, Some(stage)).velocity_mps;
             Vec3::new(x as f32, 0., z as f32)
         };
-        base + self.surface.filter(|_| crate::physics::enabled())
+        base + self
+            .surface
+            .filter(|_| crate::physics::enabled())
             .map_or(Vec3::ZERO, |s| s.wake_current(p, stage))
     }
 
@@ -68,7 +85,8 @@ impl Water<'_> {
     /// column or cross a solid shelf to obtain a stage for deep samples.
     pub fn liquid(self, p: DVec3) -> Option<Liquid> {
         let c = Cell::from_meters(p.to_array());
-        if !self.wet(c) {
+        // Use the actual contact position at rotated compartment walls.
+        if self.dry_inside(p) || !self.exterior_wet(c) {
             return None;
         }
         let top = self.exposed(c, (0.125 / voxel_size()).ceil() as i64);
@@ -103,6 +121,14 @@ pub(crate) fn character(
         return FootWater::default();
     };
     let feet = eye.y - crate::walking::EYE_HEIGHT;
+    if water
+        .motion
+        .dry_hull
+        .as_ref()
+        .is_some_and(|m| m.contains(eye.with_y(feet + voxel_size() * 0.5)))
+    {
+        return FootWater::default();
+    }
     let base = crate::play_water::surface(world, eye, feet);
     if crate::physics::enabled() {
         if let Some((head, current)) = water.voxels.foot_flow(eye, feet) {
@@ -120,7 +146,11 @@ pub(crate) fn character(
             surface,
             wake_stage,
             current: wake_stage.map_or([0.; 2], |stage| {
-                let flow = Water { world, surface: Some(&water.motion) }.current(eye, stage);
+                let flow = Water {
+                    world,
+                    surface: Some(&water.motion),
+                }
+                .current(eye, stage);
                 [f64::from(flow.x), f64::from(flow.z)]
             }),
         };

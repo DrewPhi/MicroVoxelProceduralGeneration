@@ -758,6 +758,7 @@ impl FragmentStructure {
         }
         let world_center = origin + (orientation * center).as_dvec3();
         destruction::Fragment {
+            runtime_id: crate::falling_body::next_body_id(),
             pose: destruction::Pose {
                 center: world_center,
                 orientation,

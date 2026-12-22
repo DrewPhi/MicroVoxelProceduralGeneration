@@ -89,6 +89,7 @@ pub(crate) struct SettledBodies {
     work: Vec<usize>,
     water_motion: Vec<(usize, Pose, Pose, usize, Vec3, Option<DVec3>)>,
     collisions: Vec<moving::Event>,
+    batch: moving::Batch,
     pub(crate) impacts: Vec<impact::CollisionWork>,
     epoch: u64,
     collision_cells: destruction::CollisionCells,
@@ -284,6 +285,18 @@ impl SettledBodies {
         eye: Option<DVec3>,
         surface: Option<&crate::voxel_waves::Surface>,
     ) {
+        self.advance_in_air(bodies, world, dt, eye, surface, None);
+    }
+
+    pub(crate) fn advance_in_air(
+        &mut self,
+        bodies: &mut [FallingBody],
+        world: &World,
+        dt: f32,
+        eye: Option<DVec3>,
+        surface: Option<&crate::voxel_waves::Surface>,
+        air: Option<crate::aircraft::Air<'_>>,
+    ) {
         self.water_motion.clear();
         self.impacts.clear();
         if bodies.is_empty() && self.ids.is_empty() {
@@ -295,7 +308,7 @@ impl SettledBodies {
         }
         let substeps = (dt / STEP).ceil().max(1.) as usize;
         for step in 0..substeps {
-            self.advance_one(bodies, world, dt / substeps as f32, eye, step, surface);
+            self.advance_one(bodies, world, dt / substeps as f32, eye, step, surface, air);
         }
     }
 
@@ -307,6 +320,7 @@ impl SettledBodies {
         eye: Option<DVec3>,
         step: usize,
         surface: Option<&crate::voxel_waves::Surface>,
+        air: Option<crate::aircraft::Air<'_>>,
     ) {
         if bodies.len() < self.ids.len()
             || self
@@ -410,7 +424,7 @@ impl SettledBodies {
                 })
                 .collect();
             let before = moving::State::from_body(body);
-            body.advance_near(world, dt, &nearby, self.epoch, &mut self.collision_cells, &mut self.impacts, surface);
+            body.advance_near(world, dt, &nearby, self.epoch, &mut self.collision_cells, &mut self.impacts, surface, air);
             if !was_resting || !body.resting {
                 if self.track_actors && dt > 0. && (step == 0 || was_resting) {
                     self.starts.push((i, body.id, before.pose()));
@@ -440,7 +454,7 @@ impl SettledBodies {
             }
         }
         self.work = work;
-        moving::collide(bodies, &mut self.awake, &mut self.collisions, &mut self.impacts);
+        moving::collide(bodies, &mut self.awake, &mut self.collisions, &mut self.impacts, &mut self.batch);
         if let Some(eye) = eye {
             for t in &self.awake {
                 let body = &bodies[t.index];
@@ -448,8 +462,9 @@ impl SettledBodies {
                 if after != t.before {
                     let from = t.before.pose();
                     let to = after.pose();
-                    if crate::play_water::near_eye(from.center, to.center, body.radius, eye) {
-                        self.water_motion.push((t.index, from, to, step, body.immersion.hydro.reaction + body.immersion.hydro.drag, body.immersion.hydro.contact()));
+                    let reaction = body.immersion.hydro.reaction + body.immersion.hydro.drag;
+                    if reaction != Vec3::ZERO || crate::play_water::near_eye(from.center, to.center, body.radius, eye) {
+                        self.water_motion.push((t.index, from, to, step, reaction, body.immersion.hydro.contact()));
                     }
                 }
             }

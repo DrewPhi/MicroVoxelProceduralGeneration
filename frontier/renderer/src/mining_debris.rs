@@ -244,7 +244,7 @@ impl Debris {
         clearance: &mut destruction::Clearance,
         cells: &mut destruction::CollisionCells,
     ) {
-        self.advance_with_surface(pieces, world, dt, clearance, cells, None);
+        self.advance_with_surface(pieces, world, dt, clearance, cells, None, None);
     }
     pub(super) fn advance_with_surface(
         &mut self,
@@ -254,6 +254,7 @@ impl Debris {
         clearance: &mut destruction::Clearance,
         cells: &mut destruction::CollisionCells,
         surface: Option<&crate::voxel_waves::Surface>,
+        air: Option<crate::aircraft::Air<'_>>,
     ) {
         // Index restored chips before checking supports. A cut can occur
         // after loading a save but before the first simulation step.
@@ -333,7 +334,7 @@ impl Debris {
             chip.previous = chip.body.pose;
             chip.exchange = Default::default();
             for _ in 0..count {
-                chip.tick(world, dt / count as f32, clearance, cells, surface);
+                chip.tick(world, dt / count as f32, clearance, cells, surface, air);
             }
             if chip.quiet >= 0.4 && chip.buoyant() && chip.lifted(water) {
                 chip.quiet = 0.;

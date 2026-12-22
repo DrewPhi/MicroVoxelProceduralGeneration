@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     falling_body::{contacts::SettledBodies, sweep, FallingBody},
-    physics::contact::{Exchange as ContactExchange, Site},
+
 };
 use glam::Mat4;
 
@@ -126,116 +126,28 @@ impl Fragment {
             })
     }
 
-    fn pair_site(&self, point: DVec3) -> Site {
-        let arm = point - self.pose.center;
+    pub(crate) fn node(&self) -> crate::physics::contact::graph::Node {
         let axes = glam::DMat3::from_quat(self.pose.orientation.as_dquat());
-        Site {
-            arm,
-            velocity: self.velocity.as_dvec3() + self.angular.as_dvec3().cross(arm),
+        crate::physics::contact::graph::Node {
+            id: self.runtime_id,
+            center: self.pose.center,
+            velocity: self.velocity.as_dvec3(),
+            spin: self.angular.as_dvec3(),
             inverse_mass: f64::from(self.shape.mass).recip(),
             inverse_inertia: axes * self.shape.inverse_inertia.as_dmat3() * axes.transpose(),
         }
     }
-}
 
-impl Scene {
-    pub(crate) fn contact_bodies(
-        &mut self,
-        bodies: &mut [FallingBody],
-        contacts: &mut SettledBodies,
-    ) {
-        if !crate::physics::enabled() || bodies.is_empty() {
-            return;
-        }
-        let mut events = Vec::new();
-        for (slot, part) in self.bodies.iter().enumerate() {
-            let from = self.contact_starts.get(slot).copied().unwrap_or(part.pose);
-            let radius = part
-                .shape
-                .collision_points
-                .iter()
-                .map(|g| g.radius)
-                .fold(part.shape.size.length() * 0.5, f32::max);
-            for (index, old) in
-                contacts.swept_candidates(bodies, from.center, part.pose.center, radius)
-            {
-                let body = &bodies[index];
-                if body.sleeping() && part.sleep >= 1.2 {
-                    continue;
-                }
-                if let Some(hit) = part.first_hit(body, from, old) {
-                    events.push((hit, slot, index, from, old));
-                }
-            }
-        }
-        // Process first entry globally so storage order cannot choose the
-        // wrong shield. Recheck paths shortened by an earlier reaction.
-        events.sort_unstable_by(|a, b| {
-            a.0.t
-                .total_cmp(&b.0.t)
-                .then_with(|| (a.1, bodies[a.2].id).cmp(&(b.1, bodies[b.2].id)))
-        });
-        let mut changed = false;
-        for (hit, slot, index, from, old) in events {
-            let part = &mut self.bodies[slot];
-            let body = &mut bodies[index];
-            let hit = if changed {
-                let Some(h) = part.first_hit(body, from, old) else {
-                    continue;
-                };
-                h
-            } else {
-                hit
-            };
-            let end = part.pose;
-            let (center, orientation) = body.world_pose();
-            let saved = if hit.t < 1. {
-                let angular = part.angular;
-                let inverse = part.shape.inverse_inertia.as_dmat3();
-                let mass = crate::physics::Rotation {
-                    tensor: inverse.inverse(),
-                    inverse,
-                };
-                (part.pose.orientation, part.angular) = crate::falling_body::rigid_rotation::rewind(
-                    mass,
-                    from.orientation,
-                    end.orientation,
-                    angular,
-                    hit.t as f32,
-                );
-                part.pose.center = from.center.lerp(end.center, hit.t);
-                Some((angular, body.rewind_contact(old, hit.t)))
-            } else {
-                None
-            };
-            let a = part.pair_site(hit.point);
-            let b = body.contact_site(hit.point);
-            let exchange = ContactExchange::stop(a, b, hit.normal, 0.53);
-            if exchange.impulse.length_squared() < 1e-18 {
-                if let Some((spin, other)) = saved {
-                    part.pose = end;
-                    part.angular = spin;
-                    body.restore_contact(
-                        Pose {
-                            center,
-                            orientation,
-                        },
-                        other,
-                    );
-                }
-                continue;
-            }
-            changed |= hit.t < 1.;
-            part.velocity += (exchange.impulse * a.inverse_mass).as_vec3();
-            part.angular += (a.inverse_inertia * a.arm.cross(exchange.impulse)).as_vec3();
-            part.sleep = 0.;
-            body.contact_reaction(b, -exchange.impulse);
-            contacts.wake_at(index, body, center);
-            self.pair_loss_j += exchange.loss;
-        }
-        self.contact_starts.clear();
+    #[cfg(test)]
+    fn pair_site(&self, point: DVec3) -> crate::physics::contact::Site {
+        self.node().site(point)
     }
 }
+
+#[path = "actor_contacts.rs"]
+mod actors;
+#[cfg(test)]
+pub(crate) use actors::test_hull;
 
 #[cfg(test)]
 mod tests {
@@ -318,7 +230,7 @@ mod tests {
                 )
             };
             let before = measure(&scene.bodies[0], &bodies[0]);
-            scene.contact_bodies(&mut bodies, &mut SettledBodies::default());
+            scene.resolve_actors(&mut bodies, &mut SettledBodies::default(), None);
             let after = measure(&scene.bodies[0], &bodies[0]);
             assert!(scene.pair_loss_j > 0.);
             assert_eq!(scene.bodies[0].sleep, 0.);
@@ -375,7 +287,7 @@ mod tests {
             index.track_actors(true);
             index.advance(&mut rocks, &world, 1. / 30.);
             assert!(rocks[0].world_pose().0.z > origin.z + 1.5);
-            scene.contact_bodies(&mut rocks, &mut index);
+            scene.resolve_actors(&mut rocks, &mut index, None);
             assert_eq!(scene.bodies[0].velocity, Vec3::ZERO);
             if through_gap {
                 assert_eq!(scene.pair_loss_j, 0.);

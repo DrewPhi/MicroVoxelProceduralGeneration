@@ -17,15 +17,20 @@ impl Motion {
         }
     }
 
-    pub(super) fn site(self, body: &FallingBody, pose: Pose, point: DVec3) -> Site {
-        let arm = point - pose.center;
+    pub(super) fn node(self, body: &FallingBody, pose: Pose) -> crate::physics::contact::graph::Node {
         let inverse_mass = f64::from(body.mass).recip();
-        Site {
-            arm,
-            velocity: self.velocity.as_dvec3() + self.angular.as_dvec3().cross(arm),
+        crate::physics::contact::graph::Node {
+            id: body.id,
+            center: pose.center,
+            velocity: self.velocity.as_dvec3(),
+            spin: self.angular.as_dvec3(),
             inverse_mass,
             inverse_inertia: body.inertia.world_inverse(pose.orientation) * inverse_mass,
         }
+    }
+
+    pub(super) fn site(self, body: &FallingBody, pose: Pose, point: DVec3) -> Site {
+        self.node(body,pose).site(point)
     }
 
     pub(super) fn receive(self, site: Site, j: DVec3) -> Self {
@@ -333,6 +338,10 @@ impl FallingBody {
 
     pub(crate) fn contact_radius(&self) -> f32 {
         self.radius
+    }
+
+    pub(crate) fn node(&self) -> crate::physics::contact::graph::Node {
+        Motion::of(self).node(self, Pose { center: self.center, orientation: self.rotation })
     }
 
     pub(crate) fn contact_site(&self, point: DVec3) -> Site {

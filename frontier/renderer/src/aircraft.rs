@@ -9,6 +9,12 @@ use glam::{DVec3, Mat3, Quat, Vec3};
 
 #[path = "airframe.rs"]
 pub(super) mod airframe;
+#[path = "parked_impacts.rs"]
+pub(crate) mod parked_impacts;
+pub(crate) use parked_impacts::advance_parked;
+#[path = "aircraft_air.rs"]
+mod aircraft_air;
+pub(crate) use aircraft_air::Air;
 #[path = "flight_dynamics.rs"]
 mod dynamics;
 #[path = "aircraft_water.rs"]
@@ -339,6 +345,7 @@ fn da62_engine_rate(power: f32) -> f32 {
 const FUEL_CUTOFF: f32 = 0.075;
 
 pub(crate) struct Aircraft {
+    runtime_id: u64,
     wet_nodes: [Forces; aircraft_damage::COUNT],
     dynamics: Dynamics,
     gear: f32,
@@ -383,9 +390,25 @@ pub(crate) struct Aircraft {
     hold: Option<FlightHold>,
 }
 
+impl Aircraft {
+    pub(crate) fn node(&self, pose: Camera) -> crate::physics::contact::graph::Node {
+        let axes = axes(pose).as_dmat3();
+        let mass = &self.dynamics.loading;
+        crate::physics::contact::graph::Node {
+            id: self.runtime_id,
+            center: pose.position + axes * mass.center.as_dvec3(),
+            velocity: self.dynamics.velocity.as_dvec3(),
+            spin: axes * self.dynamics.angular_velocity.as_dvec3(),
+            inverse_mass: f64::from(mass.mass).recip(),
+            inverse_inertia: axes * mass.inverse_inertia.as_dmat3() * axes.transpose(),
+        }
+    }
+}
+
 impl Default for Aircraft {
     fn default() -> Self {
         Self {
+            runtime_id: crate::falling_body::next_body_id(),
             wet_nodes: [Forces::default(); aircraft_damage::COUNT],
             dynamics: Dynamics::default(),
             gear: 0.,
@@ -598,7 +621,6 @@ impl Aircraft {
         let axes = axes(camera);
         let cg = self.dynamics.loading.center;
         let omega = self.dynamics.angular_velocity;
-        let mass = self.dynamics.loading.mass;
         let mut loads = [Load::default(); aircraft_damage::COUNT];
         for (i, node) in asset
             .structure
@@ -654,15 +676,33 @@ impl Aircraft {
             node.force += water.force;
             node.moment += water.moment;
         }
+        self.apply_structural_loads(pose, &loads, None);
+    }
+
+    fn apply_structural_loads(
+        &mut self, pose: Presentation,
+        loads: &[frontier_runtime::structure::Load; aircraft_damage::COUNT],
+        impact_budget: Option<f64>,
+    ) {
+        let Some(damage) = &mut self.damage else { return };
+        let kind = pose.kind;
+        let asset = aircraft_damage::asset_for(kind);
+        let axes = axes(pose.pose);
+        let cg = self.dynamics.loading.center;
+        let omega = self.dynamics.angular_velocity;
+        let mass = self.dynamics.loading.mass;
         let mut components = Vec::new();
-        let changed = damage.structure.solve_in_order(
-            &asset.structure,
-            damage.active,
-            &loads,
-            STEP,
-            &mut components,
-            asset.order.iter().copied(),
-        );
+        let changed = if let Some(mut work) = impact_budget {
+            damage.structure.solve_impact(
+                &asset.structure, damage.active, loads, STEP,
+                &mut components, asset.order.iter().copied(), &mut work,
+            )
+        } else {
+            damage.structure.solve_in_order(
+                &asset.structure, damage.active, loads, STEP,
+                &mut components, asset.order.iter().copied(),
+            )
+        };
         let target = aircraft_damage::wing_flex(kind, &damage.structure, damage.active);
         let flex = &mut self.dynamics.wing_flex;
         for (tip, target) in flex.iter_mut().zip(target) {
@@ -1256,6 +1296,9 @@ impl Aircraft {
     }
 
     pub(crate) fn can_board_here(&self, world: &World, pose: Camera, eye: DVec3) -> bool {
+        if crate::shared_world::enabled() && (!self.grounded || self.dynamics.velocity.length() > 0.35) {
+            return false;
+        }
         [-1., 1.].into_iter().any(|side| {
             let door = pose.position
                 + (axes(pose)
@@ -1422,6 +1465,33 @@ impl Aircraft {
         dt: f32,
         wind: impl Fn(DVec3) -> Vec3,
         density_ratio: f32,
+        water: Option<&mut crate::voxel_waves::Surface>,
+    ) -> bool {
+        self.advance_field(camera,world,input,dt,wind,density_ratio,None,water)
+    }
+
+    pub(crate) fn advance_in_air(
+        &mut self,
+        camera: &mut Camera,
+        world: &World,
+        input: FlightInput,
+        dt: f32,
+        air: Air<'_>,
+        water: Option<&mut crate::voxel_waves::Surface>,
+    ) -> bool {
+        let ratio=air.ratio(self.exterior_pose().unwrap_or(*camera).position);
+        self.advance_field(camera,world,input,dt,|p|air.wind(p),ratio,crate::physics::enabled().then_some(air),water)
+    }
+
+    fn advance_field(
+        &mut self,
+        camera: &mut Camera,
+        world: &World,
+        input: FlightInput,
+        dt: f32,
+        wind: impl Fn(DVec3) -> Vec3,
+        density_ratio: f32,
+        field: Option<Air<'_>>,
         mut water: Option<&mut crate::voxel_waves::Surface>,
     ) -> bool {
         let chase = if let Some(pilot) = self.pilot.take() {
@@ -1444,7 +1514,7 @@ impl Aircraft {
         self.sampled_wind = wind(camera.position);
         let steps = crate::physics::steps(&mut self.timeline, dt, crate::physics::VEHICLE, &mut self.time_pending, f32::INFINITY);
         for _ in 0..steps {
-            if !self.step_in_air(camera, world, input, &wind, density_ratio, water.as_deref_mut()) {
+            if !self.step_in_air(camera, world, input, &wind, density_ratio, field, water.as_deref_mut()) {
                 return false;
             }
         }
@@ -1462,7 +1532,7 @@ impl Aircraft {
         input: FlightInput,
         wind: impl Fn(DVec3) -> Vec3,
     ) -> bool {
-        self.step_in_air(camera, world, input, wind, 1., None)
+        self.step_in_air(camera, world, input, wind, 1., None, None)
     }
 
     fn step_in_air(
@@ -1472,6 +1542,7 @@ impl Aircraft {
         input: FlightInput,
         wind: impl Fn(DVec3) -> Vec3,
         density_ratio: f32,
+        field: Option<Air<'_>>,
         water: Option<&mut crate::voxel_waves::Surface>,
     ) -> bool {
         let bank = input.roll;
@@ -1567,7 +1638,7 @@ impl Aircraft {
         };
         let mut loads =
             self.dynamics
-                .loads_in_air(start.position, body, deflection, wind, STEP, density_ratio);
+                .loads_in_air(start.position, body, deflection, wind, STEP, density_ratio, field);
         if crate::physics::enabled() {
             self.water_loads(world, water, start, body, &mut loads);
         }

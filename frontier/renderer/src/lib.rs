@@ -2260,6 +2260,7 @@ struct Viewer {
     pointer: Option<winit::dpi::PhysicalPosition<f64>>,
     minimized: bool,
     last_frame: Instant,
+    scene_time: physics::SceneTime,
     presentation: physics::Presentation,
     fps_start: Instant,
     frames: u32,
@@ -2669,7 +2670,7 @@ impl Viewer {
                             Material::Air
                         },
                     );
-                    self.mining.get_or_insert_with(Default::default).support.request(
+                    self.mining.get_or_insert_with(Default::default).terrain_changed(
                         &self.world, vec![cell], Vec3::ZERO);
                 }
             }
@@ -2985,6 +2986,10 @@ impl Viewer {
                 }
                 return;
             }
+            if shared && self.aircraft.is_none() && key == KeyCode::KeyG {
+                if self.grabbed && !repeat { self.stand_or_sit(); }
+                return;
+            }
             if shared && (key == KeyCode::F7 || (key == KeyCode::KeyV && self.aircraft.is_some())) {
                 if self.grabbed && !repeat && !seated {
                     if self.aircraft.is_some() || self.parked_aircraft.is_some() {
@@ -3002,6 +3007,7 @@ impl Viewer {
                 return;
             }
             if key == KeyCode::F6 && !repeat && physics::enabled() {
+                if shared { self.inspect_scene(); }
                 if let Some(mining) = &mut self.mining {
                     mining.inspect_target(&self.world, self.camera);
                 }
@@ -3083,7 +3089,7 @@ impl Viewer {
                     &mut self.world, self.camera.position.to_array(),
                     self.camera.direction().as_dvec3().to_array());
                 if !changed.is_empty() {
-                    self.mining.get_or_insert_with(Default::default).support.request(
+                    self.mining.get_or_insert_with(Default::default).terrain_changed(
                         &self.world, changed, Vec3::ZERO);
                 }
             }
@@ -3204,83 +3210,13 @@ impl Viewer {
         }
     }
 
-    fn render(&mut self) -> Result<()> {
-        if self.minimized {
-            return Ok(());
+    fn advance_scene(&mut self, dt: f32, now: Instant,
+        weather_frame: Option<&world_weather::Frame>, weather_fraction: f32,
+        last: bool) -> Result<()> {
+        let air = aircraft::Air { frame: weather_frame, fraction: weather_fraction, fallback: self.flight_wind };
+        if let Some(water) = &mut self.play_water {
+            water.motion.dry_hull = self.rowing.as_ref().and_then(|(b,_)| b.dry_hull());
         }
-        self.poll_edit();
-        if self.adaptive_route_started {
-            self.drive_edit_test();
-        }
-        if self.pending_teleport.is_none()
-            && self.route_started.elapsed().as_secs_f64() >= self.next_teleport_seconds
-        {
-            if let Some(destination) = self.teleport_destinations.pop_front() {
-                self.begin_teleport(destination)?;
-            }
-        }
-        let now = Instant::now();
-        let interval = now.duration_since(self.last_frame);
-        let measure_interval = self.adaptive_route_started
-            && self.total_frames > self.warmup + self.route_frame_origin;
-        self.draw_encode_frames
-            .record_interval(measure_interval, interval.as_secs_f64() * 1000.);
-        if measure_interval {
-            self.stats.record(interval.as_secs_f64() * 1000.);
-        }
-        // A frame-clock route alone does not fix the walking integrator.
-        // Keep measured presentation intervals real in either mode.
-        if self.control_trace.is_some() && !self.begin_trace_tick()? {
-            return Ok(());
-        }
-        let fixed_step = self.fixed_replay || self.benchmark_flight;
-        let simulation_seconds = if self.control_trace.is_some() {
-            1. / 30.
-        } else if fixed_step {
-            self.route_step
-        } else if physics::enabled() {
-            self.presentation.advance(interval).as_secs_f64()
-        } else {
-            interval.as_secs_f64().min(0.1)
-        };
-        let dt = simulation_seconds as f32;
-        self.last_frame = now;
-        if self.player_edit.enabled {
-            self.retry_queued_player_action();
-            if !self.grabbed || self.pending_teleport.is_some() {
-                self.player_edit.cancel();
-            }
-            self.player_edit.update(
-                &self.world,
-                self.camera,
-                self.gpu.as_ref().and_then(|g| g.naadf.as_ref()),
-            );
-            if let (Some(ui), Some(live)) = (&mut self.settings_ui, &self.live_water) {
-                ui.set_player_overlay(self.player_edit.overlay(
-                    live.inventory(),
-                    self.camera,
-                    self.width as f32 / self.height.max(1) as f32,
-                ));
-            }
-        }
-        let forecast = (self.fixed_replay || self.control_trace.is_some()) && physics::enabled()
-            && self.visual_settings.time_speed > 0.
-            && self.world_weather.as_ref().is_some_and(|weather| weather.replay_allowed);
-        let weather_frame = if forecast {
-            Some(self.world_weather.as_mut().unwrap()
-                .replay_frame(&self.weather_clock, self.camera.position)?)
-        } else {
-            self.world_weather.as_ref().map(|weather| weather.frame())
-        };
-        self.weather_clock.tick(
-            if fixed_step || physics::enabled() { simulation_seconds } else { interval.as_secs_f64().min(0.25) },
-            self.visual_settings.time_speed,
-            self.visual_settings.day_length,
-            weather_frame.as_ref().map(|frame| frame.current.time),
-        );
-        let weather_fraction = weather_frame
-            .as_ref()
-            .map_or(0., |frame| frame.fraction(self.weather_clock.seconds));
         if let Some(water) = self.play_water.as_mut().filter(|_| play_water::physical_surface(&self.world)) {
             static OCEAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *OCEAN.get_or_init(|| std::env::var_os("FRONTIER_OCEAN").is_none_or(|v| v != "0")) {
@@ -3295,26 +3231,10 @@ impl Viewer {
                 }
             }
         }
-        self.update_visual_ui(
-            interval.as_secs_f64() * 1000.,
-            weather_frame.as_deref(),
-            weather_fraction,
-        )?;
-        self.visual_settings.celestial = self.visual_settings.day_night.then(|| {
-            weather_frame.as_ref().map_or_else(
-                || celestial::Light::at(self.weather_clock.solar_day()),
-                |frame| frame.sky_light(&self.weather_clock),
-            )
-        });
-        if let (Some(weather), Some(frame)) = (self.world_weather.as_mut().filter(|_| !forecast), &weather_frame) {
-            weather.request_step(
-                frame,
-                &self.weather_clock,
-                self.visual_settings.time_speed,
-                self.camera.position,
-            );
+        if physics::enabled() {
+            aircraft::advance_parked(&mut self.parked_aircraft, &mut self.world,
+                &mut self.destruction, dt, air, self.play_water.as_mut().map(|w| &mut w.motion));
         }
-        self.update_resource_throughput(interval.as_secs_f64() * 1000.)?;
         let watching_weather = self
             .settings_ui
             .as_ref()
@@ -3350,16 +3270,13 @@ impl Viewer {
                     brake: self.keys.contains(&KeyCode::Space),
                     keyboard: true,
                 };
-                let flying = if let Some(frame) = &weather_frame {
-                    let position = plane.exterior_pose().unwrap_or(self.camera).position;
-                    let density = frame.density_ratio(position, weather_fraction);
-                    plane.advance_coupled(
+                let flying = if physics::enabled() || weather_frame.is_some() {
+                    plane.advance_in_air(
                         &mut self.camera,
                         &self.world,
                         controls,
                         dt,
-                        |position| frame.interpolate_wind(position, weather_fraction),
-                        density,
+                        air,
                         self.play_water.as_mut().map(|water| &mut water.motion),
                     )
                 } else {
@@ -3511,14 +3428,13 @@ impl Viewer {
             }
             self.destruction.receive(&mut self.world, damage);
         }
-        self.destruction
-            .advance_with_surface(&mut self.world, self.camera.position, dt, |p| {
-                weather_frame.as_ref().map_or(self.flight_wind, |frame| {
-                    frame.interpolate_wind(p, weather_fraction)
-                })
-            }, self.play_water.as_ref().map(|water| &water.motion));
+        self.destruction.advance_in_air(&mut self.world, self.camera.position, dt, air,
+            self.play_water.as_ref().map(|water| &water.motion));
+        if let Some(mining) = self.mining.as_mut() {
+            self.destruction.release_ejecta(mining);
+        }
         if let Some(cuts) = self.destruction.support_cuts.as_mut().filter(|c| !c.is_empty()) {
-            self.mining.get_or_insert_with(Default::default).support.request(
+            self.mining.get_or_insert_with(Default::default).terrain_changed(
                 &self.world, std::mem::take(cuts), Vec3::ZERO);
         }
         let pose = self.route.pose_at(
@@ -3612,7 +3528,7 @@ impl Viewer {
             let bodies = live.take_released_bodies();
             self.receive_structural_bodies(bodies);
         }
-        if !self.benchmark_input_lock {
+        if last && !self.benchmark_input_lock {
             let jolt = self
                 .aircraft
                 .as_mut()
@@ -3624,7 +3540,7 @@ impl Viewer {
         }
         if let (Some(weather), Some(plane)) = (
             &mut self.world_weather,
-            self.aircraft.as_ref().filter(|plane| plane.shows_weather()),
+            self.aircraft.as_ref().filter(|plane| last && plane.shows_weather()),
         ) {
             let pose = plane.exterior_pose().unwrap_or(self.camera);
             weather.request_instrument(frontier_runtime::weather::radar::Request {
@@ -3647,12 +3563,17 @@ impl Viewer {
                     water.motion.observe(&self.world);
                     (water.motion.ocean.field.limit()>0 || water.motion.regions().next().is_some()).then_some(&water.motion)
                 });
-            mining.track_wreckage(!self.destruction.bodies.is_empty());
-            mining.advance_in_scene(&mut self.world, self.camera, mining_active, dt, surface, self.rowing.as_mut());
+            mining.track_wreckage(!self.destruction.bodies.is_empty() || self.parked_aircraft.is_some());
+            mining.advance_in_scene(&mut self.world, self.camera, mining_active, dt, surface, self.rowing.as_mut(), Some(air));
             if physics::enabled() && dt > 0. {
-                mining.wreckage_contact(&mut self.destruction);
+                if let Some((plane,pose)) = self.parked_aircraft.as_mut().filter(|_|shared_world::enabled()) {
+                    plane.strike_parked(*pose, &mut mining.detached, &mut mining.contacts, &mut self.destruction);
+                }
+                if self.rowing.is_none() {
+                    self.destruction.resolve_actors(&mut mining.detached,&mut mining.contacts,None);
+                }
             }
-            if let Some(ui) = &mut self.settings_ui {
+            if let Some(ui) = self.settings_ui.as_mut().filter(|_| last) {
                 ui.set_mining_overlay(mining.overlay(
                     &self.world,
                     self.camera,
@@ -3699,7 +3620,7 @@ impl Viewer {
             let native = self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref())
                 .is_some_and(|rolling| rolling.lattice.is_some());
             let bed = water.rubble.update(&self.world, self.mining.as_ref(), &water.voxels);
-            water.voxels.advance_with_columns(bed, self.camera.position, dt, &water.motion, native);
+            water.voxels.advance_scene(bed, self.camera.position, dt, &water.motion, native, last);
             water.voxels.apply_landings(&self.world, &mut water.motion, self.camera.position, dt);
         }
         if let Some((boat, models)) = &mut self.rowing {
@@ -3730,7 +3651,8 @@ impl Viewer {
                 let before = boat.contact_pose();
                 boat.advance_on(&self.world, water, wind, dt, drive);
                 if let Some(mining) = &mut self.mining {
-                    mining.vessel_contact(boat, before);
+                    let vessel = models.detached.first_mut().map(|grid| (&mut *boat, before, grid));
+                    self.destruction.resolve_actors(&mut mining.detached, &mut mining.contacts, vessel);
                 }
                 if !boat.aboard() && self.visual_settings.walking {
                     boat.sweep_swimmer(before, &mut self.walking);
@@ -3755,6 +3677,119 @@ impl Viewer {
                 self.camera.position = focus - self.camera.direction().as_dvec3() * 4.8;
             }
         }
+        Ok(())
+    }
+
+    fn render(&mut self) -> Result<()> {
+        if self.minimized {
+            return Ok(());
+        }
+        self.poll_edit();
+        if self.adaptive_route_started {
+            self.drive_edit_test();
+        }
+        if self.pending_teleport.is_none()
+            && self.route_started.elapsed().as_secs_f64() >= self.next_teleport_seconds
+        {
+            if let Some(destination) = self.teleport_destinations.pop_front() {
+                self.begin_teleport(destination)?;
+            }
+        }
+        let now = Instant::now();
+        let interval = now.duration_since(self.last_frame);
+        let measure_interval = self.adaptive_route_started
+            && self.total_frames > self.warmup + self.route_frame_origin;
+        self.draw_encode_frames
+            .record_interval(measure_interval, interval.as_secs_f64() * 1000.);
+        if measure_interval {
+            self.stats.record(interval.as_secs_f64() * 1000.);
+        }
+        // A frame-clock route alone does not fix the walking integrator.
+        // Keep measured presentation intervals real in either mode.
+        if self.control_trace.is_some() && !self.begin_trace_tick()? {
+            return Ok(());
+        }
+        let fixed_step = self.fixed_replay || self.benchmark_flight;
+        // One shared deadline for character, vehicles, fracture and fluid.
+        // Scripted standalone comparisons retain their original cadence.
+        let shared = shared_world::enabled() && !fixed_step;
+        let (steps, dt, simulation_seconds) = if shared {
+            let count = if self.control_trace.is_some() {
+                self.scene_time.advance_ticks(physics::HZ / 30)
+            } else {
+                self.scene_time.advance(interval)
+            };
+            (count, physics::SceneTime::DT,
+             count as f64 * physics::VEHICLE as f64 / physics::HZ as f64)
+        } else {
+            let secs = if fixed_step { self.route_step }
+                else if physics::enabled() { self.presentation.advance(interval).as_secs_f64() }
+                else { interval.as_secs_f64().min(0.1) };
+            (1, secs as f32, secs)
+        };
+        self.last_frame = now;
+        if shared_world::enabled() { self.sync_carried_load(); }
+        if self.player_edit.enabled {
+            self.retry_queued_player_action();
+            if !self.grabbed || self.pending_teleport.is_some() {
+                self.player_edit.cancel();
+            }
+            self.player_edit.update(
+                &self.world,
+                self.camera,
+                self.gpu.as_ref().and_then(|g| g.naadf.as_ref()),
+            );
+            if let (Some(ui), Some(live)) = (&mut self.settings_ui, &self.live_water) {
+                ui.set_player_overlay(self.player_edit.overlay(
+                    live.inventory(),
+                    self.camera,
+                    self.width as f32 / self.height.max(1) as f32,
+                ));
+            }
+        }
+        let forecast = (self.fixed_replay || self.control_trace.is_some()) && physics::enabled()
+            && self.visual_settings.time_speed > 0.
+            && self.world_weather.as_ref().is_some_and(|weather| weather.replay_allowed);
+        let weather_frame = if forecast {
+            Some(self.world_weather.as_mut().unwrap()
+                .replay_frame(&self.weather_clock, self.camera.position)?)
+        } else {
+            self.world_weather.as_ref().map(|weather| weather.frame())
+        };
+        self.weather_clock.tick(
+            if fixed_step || physics::enabled() { simulation_seconds } else { interval.as_secs_f64().min(0.25) },
+            self.visual_settings.time_speed,
+            self.visual_settings.day_length,
+            weather_frame.as_ref().map(|frame| frame.current.time),
+        );
+        let weather_fraction = weather_frame
+            .as_ref()
+            .map_or(0., |frame| frame.fraction(self.weather_clock.seconds));
+        self.update_visual_ui(
+            interval.as_secs_f64() * 1000.,
+            weather_frame.as_deref(),
+            weather_fraction,
+        )?;
+        self.visual_settings.celestial = self.visual_settings.day_night.then(|| {
+            weather_frame.as_ref().map_or_else(
+                || celestial::Light::at(self.weather_clock.solar_day()),
+                |frame| frame.sky_light(&self.weather_clock),
+            )
+        });
+        if let (Some(weather), Some(frame)) = (self.world_weather.as_mut().filter(|_| !forecast), &weather_frame) {
+            weather.request_step(
+                frame,
+                &self.weather_clock,
+                self.visual_settings.time_speed,
+                self.camera.position,
+            );
+        }
+        self.update_resource_throughput(interval.as_secs_f64() * 1000.)?;
+        for step in 0..steps {
+            let last = step + 1 == steps;
+            self.advance_scene(dt, now, weather_frame.as_deref(), weather_fraction, last)?;
+        }
+        let mining_active = self.can_mine() || self.pick_replay;
         if self.control_trace.is_some() {
             self.finish_trace_tick()?;
         }
@@ -5716,6 +5751,7 @@ pub fn run() -> Result<()> {
         pointer: None,
         minimized: false,
         last_frame: now,
+        scene_time: Default::default(),
         presentation: Default::default(),
         fps_start: now,
         frames: 0,

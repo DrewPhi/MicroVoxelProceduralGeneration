@@ -119,6 +119,48 @@ impl ImpactSupport {
         }
     }
 
+    // Live polling and checkpoint barriers must use identical publication
+    // rules. Keep all cut records in submission order on a retry, even
+    // when a checkpoint fails before its caller can write a file.
+    fn complete(
+        &mut self,
+        job: Job,
+        world: &mut World,
+        bodies: &mut Vec<FallingBody>,
+    ) -> crate::Result<()> {
+        let result = job.handle.join();
+        if !world.shares_terrain_source_lineage(&job.source) {
+            // A replaced scene owns its own support queue.
+            return Ok(());
+        }
+        let interrupted = result.is_err();
+        if let Ok(mut ready) = result {
+            #[cfg(test)]
+            for (total, ms) in self.times_ms.iter_mut().zip(ready.times_ms) {
+                *total += ms;
+            }
+            if ready.bodies.is_empty() {
+                // A former negative result proves nothing after a supporting
+                // column disappeared. Fluid-only changes do not matter.
+                if world.shares_source_lineage(&job.source)
+                    && world.shares_terrain_edits(&job.source)
+                {
+                    return Ok(());
+                }
+            } else if world.publish_support_result(&job.source, ready.world) {
+                bodies.append(&mut ready.bodies);
+                return Ok(());
+            }
+        }
+        let mut retry = Arc::into_inner(job.cuts).expect("joined support job");
+        retry.append(&mut self.pending);
+        self.pending = retry;
+        if interrupted {
+            return Err("support worker interrupted, cuts retained for retry".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn poll(&mut self, world: &mut World, bodies: &mut Vec<FallingBody>) {
         if self
             .worker
@@ -126,30 +168,8 @@ impl ImpactSupport {
             .is_some_and(|job| job.handle.is_finished())
         {
             let job = self.worker.take().unwrap();
-            let retry = match job.handle.join() {
-                Ok(mut ready) => {
-                    #[cfg(test)]
-                    for (total, ms) in self.times_ms.iter_mut().zip(ready.times_ms) {
-                        *total += ms;
-                    }
-                    if ready.bodies.is_empty() {
-                        false
-                    } else if world.publish_support_result(&job.source, ready.world) {
-                        bodies.append(&mut ready.bodies);
-                        false
-                    } else {
-                        world.shares_terrain_source_lineage(&job.source)
-                    }
-                }
-                Err(_) => {
-                    eprintln!("Structural support worker interrupted. Rechecking affected cells.");
-                    world.shares_terrain_source_lineage(&job.source)
-                }
-            };
-            if retry {
-                let mut previous = Arc::into_inner(job.cuts).unwrap();
-                previous.append(&mut self.pending);
-                self.pending = previous;
+            if let Err(error) = self.complete(job, world, bodies) {
+                eprintln!("{error}");
             }
         }
         self.start(world);
@@ -160,32 +180,13 @@ impl ImpactSupport {
         world: &mut World,
         bodies: &mut Vec<FallingBody>,
     ) -> crate::Result<()> {
-        // No new input arrives during checkpointing. Join the current snapshot,
-        // then run any stale or queued cuts against the latest one before save.
-        while self.worker.is_some() || !self.pending.is_empty() {
+        while self.active() {
             self.start(world);
             let job = self
                 .worker
                 .take()
                 .ok_or("failed to start the checkpoint support worker")?;
-            let mut result = job
-                .handle
-                .join()
-                .map_err(|_| "checkpoint support worker interrupted")?;
-            #[cfg(test)]
-            for (total, ms) in self.times_ms.iter_mut().zip(result.times_ms) {
-                *total += ms;
-            }
-            if result.bodies.is_empty() {
-                continue;
-            }
-            if world.publish_support_result(&job.source, result.world) {
-                bodies.append(&mut result.bodies);
-            } else if world.shares_terrain_source_lineage(&job.source) {
-                let mut stale = Arc::into_inner(job.cuts).unwrap();
-                stale.append(&mut self.pending);
-                self.pending = stale;
-            }
+            self.complete(job, world, bodies)?;
         }
         Ok(())
     }
@@ -239,6 +240,47 @@ mod tests {
             .all(|b| b.grids.cells.iter().filter(|&&v| v != 0).count() == 8));
         for c in bases {
             assert!((c.y..=c.y + 8).all(|y| w.material(Cell { y, ..c }) == Material::Air));
+        }
+    }
+
+    #[test]
+    fn checkpoint_retries_empty_result_and_preserves_interrupted_work() {
+        for interrupted in [false, true] {
+            let mut world = World::new(7);
+            let c = Cell {
+                x: 19,
+                y: 512,
+                z: -8,
+            };
+            let ground = world.column(c.x, c.z).ground_height_cells();
+            world.set_batch((ground - 1..=c.y + 5).map(|y| (Cell { y, ..c }, Material::Stone)));
+            // First search sees the intact footing. Delay publication until
+            // an edit invalidates its negative result.
+            let mut support = ImpactSupport::default();
+            if interrupted {
+                support.worker = Some(Job {
+                    source: world.clone(),
+                    cuts: Arc::new(vec![Cut {
+                        cells: vec![c],
+                        impulse: Vec3::ZERO,
+                    }]),
+                    handle: thread::spawn(|| panic!("interrupted test worker")),
+                });
+            } else {
+                support.request(&world, vec![c], Vec3::ZERO);
+            }
+            world.set(c, Material::Air);
+            let mut pieces = Vec::new();
+            if interrupted {
+                assert!(support.finish(&mut world, &mut pieces).is_err());
+                assert!(support.active() && pieces.is_empty());
+            }
+            support.finish(&mut world, &mut pieces).unwrap();
+            support.finish(&mut world, &mut pieces).unwrap();
+            assert_eq!(pieces.len(), 1);
+            assert_eq!(pieces[0].grids.cells.iter().filter(|&&w| w != 0).count(), 5);
+            assert_eq!(world.material(Cell { y: c.y + 1, ..c }), Material::Air);
+            assert!(!support.active());
         }
     }
 

@@ -41,6 +41,15 @@ impl Interior {
         Some((i / 4096, i / 128 % 32, i / 32 % 4, 1 << (i % 32)))
     }
 
+    // Mirrors dry_interior in native_lattice.wgsl. The packed mask uses
+    // cell centres at integer local coordinates and half-open boundaries.
+    pub(super) fn dry(&self, local: glam::Vec3) -> bool {
+        local.y > f32::from_bits(self.extent[3])
+            && self
+                .index((local + glam::Vec3::splat(0.5)).floor().as_ivec3())
+                .is_some_and(|(a, b, l, m)| self.bits[a][b][l] & m != 0)
+    }
+
     pub(super) fn flooded_to(mut self, height: f32) -> Self {
         self.extent[3] = height.to_bits();
         self

@@ -54,7 +54,7 @@ impl PlayerView<'_> {
 
 impl Player {
     pub(crate) fn read_fleet(&mut self, src: &mut &[u8], world: &World) -> Result<()> {
-        if src.starts_with(b"FVFLEET1") {
+        if crate::shared_world::has_fleet(src) {
             self.fleet = Some(Box::new(crate::shared_world::Fleet::read(
                 src,
                 world,
@@ -180,6 +180,7 @@ impl Viewer {
             water.motion.invalidate_uploads(&old.motion);
         }
         if let Some(fleet) = player.as_mut().and_then(|p| p.fleet.take()) {
+            self.scene_time = fleet.time;
             self.rowing = Some(fleet.rowing);
             self.aircraft = fleet.flying;
             self.parked_aircraft = fleet.parked;
@@ -258,6 +259,7 @@ impl Viewer {
             player,
             if crate::shared_world::enabled() {
                 Some(crate::shared_world::View {
+                    time: self.scene_time,
                     boat: &self.rowing.as_ref().ok_or("Missing shared vessel")?.0,
                     flying: self.aircraft.as_ref(),
                     parked: self.parked_aircraft.as_ref(),
@@ -572,7 +574,10 @@ mod shared_tests {
             if mode == 1 {
                 boat.disembark(boat.exit_eye(1.)).unwrap();
             }
+            let mut time = crate::physics::SceneTime::default();
+            time.advance(std::time::Duration::from_millis(253));
             let fleet = View {
+                time,
                 boat: &boat,
                 flying: (mode == 2).then_some(&parked.0),
                 parked: (mode == 3).then_some(&parked),
@@ -601,6 +606,7 @@ mod shared_tests {
             assert_eq!(loaded.material(edit), Material::Stone);
             let mut player = player.unwrap();
             let mut next = player.fleet.take().unwrap();
+            assert_eq!(next.time, time);
             assert_eq!(next.rowing.0.aboard(), mode == 0);
             assert_eq!(next.flying.is_some(), mode == 2);
             assert_eq!(next.parked.is_some(), mode == 3);
@@ -610,6 +616,7 @@ mod shared_tests {
             );
             let mut raw = Vec::new();
             View {
+                time: next.time,
                 boat: &next.rowing.0,
                 flying: next.flying.as_ref(),
                 parked: next.parked.as_ref(),
@@ -622,6 +629,12 @@ mod shared_tests {
                 Fleet::read(&mut &raw[..raw.len() - 1], &loaded, camera, player.walking).is_err()
             );
             assert!(Fleet::read(&mut &raw[..], &base, camera, player.walking).is_err());
+            let mut legacy = b"FVFLEET1".to_vec();
+            legacy.extend(&raw[32..]);
+            let old = Fleet::read(&mut &legacy[..], &loaded, camera, player.walking).unwrap();
+            assert_eq!(old.time, Default::default());
+            raw[8] |= 1;
+            assert!(Fleet::read(&mut &raw[..], &loaded, camera, player.walking).is_err());
             for _ in 0..12 {
                 boat.advance_on(&world, &water.motion, Vec3::ZERO, 1. / 60., [0.; 2]);
                 next.rowing

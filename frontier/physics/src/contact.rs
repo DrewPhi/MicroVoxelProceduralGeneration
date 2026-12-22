@@ -1,6 +1,9 @@
 //! Contact at one world-space point. Arm is measured from each mass centre.
 //! Inverse inertia is in world axes, kg^-1 m^-2. A stationary boundary can
 //! move at a prescribed velocity but contributes zero inverse mass.
+#[path = "constraint_graph.rs"]
+pub mod graph;
+
 use glam::{DMat3, DVec3};
 
 #[derive(Clone, Copy, Debug)]

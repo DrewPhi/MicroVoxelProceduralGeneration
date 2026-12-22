@@ -1,6 +1,7 @@
 //! Common SI conventions. Keep 6.3 gameplay calibrations explicit while comparing
 //! against the frozen binary. No render or terrain resource belongs to this module.
 use glam::{DMat3, DVec3, Vec3};
+pub mod air;
 pub mod contact;
 pub mod hinge;
 mod hold;
@@ -8,7 +9,7 @@ pub mod liquid;
 mod mass;
 mod presentation;
 pub use hold::Hold;
-pub use presentation::Presentation;
+pub use presentation::{Presentation, SceneTime};
 mod rotation;
 pub use mass::Mass;
 pub use rotation::{point_inertia, Rotation};
@@ -41,7 +42,11 @@ impl Clock {
 
     /// Workers accrue time even while the previous request is in flight.
     pub fn accrue(&mut self, seconds: f32) {
-        if seconds.is_finite() && seconds > 0. {
+        // A 120 Hz scene slice represents exactly six integer deadlines.
+        // Counting the rounded f32 as elapsed time adds phantom ticks on long runs.
+        if seconds == SceneTime::DT {
+            self.debt = self.debt.saturating_add(VEHICLE);
+        } else if seconds.is_finite() && seconds > 0. {
             let ticks = seconds as f64 * HZ as f64 + self.fraction;
             self.fraction = ticks.fract();
             self.debt = self.debt.saturating_add(ticks as u64);

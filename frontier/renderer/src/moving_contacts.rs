@@ -1,6 +1,9 @@
 //! Relative-motion sweeps between airborne native bodies. Sweep-and-prune uses
 //! a conservative interval over each body's entire motion within the fixed tick.
 use super::*;
+#[path="moving_islands.rs"]
+mod islands;
+pub(super) use islands::Batch;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct State {
@@ -251,6 +254,7 @@ fn impact(a: &mut FallingBody, pa: State, b: &mut FallingBody, pb: State, hit: H
     ))
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Event {
     a: Travel,
     b: Travel,
@@ -301,6 +305,7 @@ pub(super) fn collide(
     active: &mut [Travel],
     events: &mut Vec<Event>,
     impacts: &mut Vec<impact::CollisionWork>,
+    batch: &mut Batch,
 ) {
     if active.len() < 2 {
         return;
@@ -351,25 +356,42 @@ pub(super) fn collide(
                 .cmp(&(bodies[b.a.index].id, bodies[b.b.index].id))
         })
     });
-    for e in events.iter() {
-        let (a, b) = if e.a.index < e.b.index {
-            let (l, r) = bodies.split_at_mut(e.b.index);
-            (&mut l[e.a.index], &mut r[0])
+    let mut pending = events.as_slice();
+    while let Some(first) = pending.first() {
+        // Compare each event with the first, not the previous, so a series
+        // of nearly equal times cannot accumulate into one long interval.
+        let end = first.hit.fraction + 1e-6;
+        let count = pending.iter().take_while(|next| next.hit.fraction <= end).count().max(1);
+        let (group, tail) = pending.split_at(count);
+        pending = tail;
+        if count > 1 && crate::physics::enabled() {
+            batch.resolve(bodies, group, impacts);
         } else {
-            let (l, r) = bodies.split_at_mut(e.a.index);
-            (&mut r[0], &mut l[e.b.index])
-        };
-        // An earlier collision may have shortened either trajectory. Recheck
-        // that pair's native surfaces before using its original time of impact.
-        let hit = if State::from_body(a) == e.after_a && State::from_body(b) == e.after_b {
-            Some(e.hit)
-        } else {
-            contact(a, e.a.before, b, e.b.before)
-        };
-        if let Some(h) = hit {
-            if let Some(work) = impact(a, e.a.before, b, e.b.before, h) {
-                impacts.push(work);
+            for e in group {
+                resolve_pair(bodies, e, impacts);
             }
+        }
+    }
+}
+
+fn resolve_pair(bodies:&mut [FallingBody], e:&Event, impacts:&mut Vec<impact::CollisionWork>) {
+    let (a, b) = if e.a.index < e.b.index {
+        let (l, r) = bodies.split_at_mut(e.b.index);
+        (&mut l[e.a.index], &mut r[0])
+    } else {
+        let (l, r) = bodies.split_at_mut(e.a.index);
+        (&mut r[0], &mut l[e.b.index])
+    };
+    // An earlier collision may have shortened either trajectory. Recheck
+    // that pair's native surfaces before using its original time of impact.
+    let hit = if State::from_body(a) == e.after_a && State::from_body(b) == e.after_b {
+        Some(e.hit)
+    } else {
+        contact(a, e.a.before, b, e.b.before)
+    };
+    if let Some(h) = hit {
+        if let Some(work) = impact(a, e.a.before, b, e.b.before, h) {
+            impacts.push(work);
         }
     }
 }
@@ -391,6 +413,45 @@ mod tests {
             Vec3::ZERO,
             7,
         )
+    }
+
+    #[test]
+    fn airborne_stone_and_wreckage_share_air() {
+        if !crate::physics::enabled() { return; }
+        let world = World::new(7);
+        let mut stones = [block(Cell{x: 7, y: 9200, z: 0}, Material::Stone)];
+        let b = &stones[0];
+        let p = State::from_body(b).pose();
+        let mut fragment = destruction::Fragment::voxel(
+            p, b.velocity, b.angular, voxel_size() as f32, b.mass, [1.; 3],
+        );
+        let air = crate::aircraft::Air { frame: None, fraction: 0., fallback: Vec3::X * 17. };
+        let mut contacts = contacts::SettledBodies::default();
+        contacts.advance_in_air(&mut stones, &world, STEP, None, None, Some(air));
+        fragment.advance_sampled(
+            &world, STEP, &|_|Vec3::ZERO, Some(air), None,
+            &mut destruction::Clearance::default(), |_|None,
+        );
+        let v = stones[0].velocity.x;
+        assert!(v>0. && (fragment.velocity.x-v).abs()<1e-6, "{v} vs {}", fragment.velocity.x);
+    }
+
+    #[test]
+    fn simultaneous_native_squeeze_has_no_preferred_side() {
+        if !crate::physics::enabled() {return}
+        let trial = |reverse:bool|{
+            let mut bodies = [-3,0,3].map(|x|block(Cell{x,y:900,z:0},Material::Stone));
+            bodies[0].velocity.x=24.;
+            bodies[2].velocity.x=-24.;
+            if reverse{bodies.reverse()}
+            let mut scene = contacts::SettledBodies::default();
+            scene.advance(&mut bodies,&World::new(7),STEP);
+            if reverse{bodies.reverse()}
+            assert_eq!(scene.impacts.len(),2);
+            assert!(bodies.iter().all(|b|b.velocity.x.abs()<0.0001),"{:?}",bodies.each_ref().map(|b|b.velocity));
+            bodies.map(|b|(b.center,b.velocity))
+        };
+        assert_eq!(trial(true),trial(false));
     }
 
     #[test]

@@ -82,13 +82,47 @@ pub(super) struct Joint {
     center: i32,
     slope: i32,
     pub work: f32,
-    pub surplus: f32,
+    pub cost: f64,
 }
 
 impl Joint {
     fn side(self, x: i32, z: i32) -> bool {
         let (p, q) = if self.along_x { (x, z) } else { (z, x) };
         p >= self.at + (self.slope * (q - self.center)).div_euclid(4)
+    }
+
+    fn face_cost() -> f64 {
+        // Triangular traction over a half-cell opening.
+        frontier_world::mechanics::joint_strength(Material::Stone).1 * voxel_size().powi(3) * 0.25
+    }
+
+    pub(super) fn price(mut self, spans: &[Span], cracks: &HashSet<[IVec3; 2]>) -> Option<Self> {
+        // Count interval intersections on opposite sides of the fault.
+        // Binary searches run only at the fault, not at every column.
+        // Existing cracks are canonical occupied neighbor pairs.
+        let mut faces = 0u64;
+        for &s in spans {
+            let side = self.side(s.x, s.z);
+            for (x, z) in [(s.x + 1, s.z), (s.x, s.z + 1)] {
+                if side == self.side(x, z) {
+                    continue;
+                }
+                let i = spans.partition_point(|q| (q.x, q.z, q.high) < (x, z, s.low));
+                for q in &spans[i..] {
+                    if (q.x, q.z) != (x, z) || q.low > s.high {
+                        break;
+                    }
+                    faces += (q.high.min(s.high) - q.low.max(s.low) + 1) as u64;
+                }
+            }
+        }
+        let prior = cracks
+            .iter()
+            .filter(|[a, b]| self.side(a.x, a.z) != self.side(b.x, b.z))
+            .count();
+        let fresh = faces.checked_sub(prior as u64)?;
+        self.cost = fresh as f64 * Self::face_cost();
+        (fresh > 0 && self.cost <= f64::from(self.work)).then_some(self)
     }
 
     pub(super) fn from_contact(
@@ -127,11 +161,9 @@ impl Joint {
         if moment * 6. <= strength * width * depth * depth {
             return None;
         }
-        // Charge a triangular traction law over a half-cell opening.
-        // Each transverse row has one crossing and at most one side step.
-        // The bounding section therefore overcharges holes and old cracks.
-        let required = strength * (edge * 0.25) * (2. * width * depth);
-        if remaining < required {
+        // At least one intact face must be paid for. The worker prices
+        // the actual cut against the same snapshots it will partition.
+        if f64::from(remaining) < Self::face_cost() {
             return None;
         }
         let at = ((p[axis] + center[axis]) * 0.5 / edge).round() as i32;
@@ -141,7 +173,7 @@ impl Joint {
             center: (center[other] / edge).round() as i32,
             slope: if p[other] < center[other] { -1 } else { 1 },
             work: remaining,
-            surplus: remaining - required,
+            cost: 0.,
         })
     }
 }
@@ -350,6 +382,42 @@ mod tests {
         assert_eq!(chunks[1].cracks.as_ref(), &HashSet::from([internal]));
         assert_eq!(chunks[0].grids.cells.len(), 4);
         assert_eq!(chunks[1].grids.cells.len(), 8);
+    }
+
+    #[test]
+    fn sparse_joint_only_charges_intact_crossings() {
+        let spans = [
+            Span {
+                x: 0,
+                z: 0,
+                low: 0,
+                high: 8,
+            },
+            Span {
+                x: 1,
+                z: 0,
+                low: 0,
+                high: 1,
+            },
+            Span {
+                x: 1,
+                z: 0,
+                low: 6,
+                high: 8,
+            },
+        ];
+        let cracks = HashSet::from([[IVec3::ZERO, IVec3::X]]);
+        let cost = Joint::face_cost();
+        let job = Joint {
+            along_x: true,
+            at: 1,
+            center: 0,
+            slope: 0,
+            work: (4. * cost) as f32,
+            cost: 0.,
+        };
+        assert!(job.price(&spans, &HashSet::new()).is_none());
+        assert_eq!(job.price(&spans, &cracks).unwrap().cost, 4. * cost);
     }
 
     #[test]

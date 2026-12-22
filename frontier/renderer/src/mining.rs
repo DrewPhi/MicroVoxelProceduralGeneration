@@ -25,6 +25,8 @@ mod quarry_saw;
 mod salvage;
 #[path = "mining_session.rs"]
 pub(crate) mod session;
+#[path = "mining_transfer.rs"]
+mod transfer;
 #[path = "mining_work.rs"]
 mod work;
 
@@ -60,7 +62,11 @@ fn center(cell: Cell) -> DVec3 {
 fn pigment(world: &World, cell: Cell, material: Material) -> Rgb {
     // The terrain's base pigment is linear. Use the same sRGB palette space as
     // the authored tool, including the authored tint of wood when available.
-    let base = if material == Material::Wood
+    linear_rgb(native_pigment(world, cell, material))
+}
+
+pub(crate) fn native_pigment(world: &World, cell: Cell, material: Material) -> [f32; 3] {
+    if material == Material::Wood
         && world.column(cell.x, cell.z).material_without_fluid(cell.y) == Material::Air
     {
         world
@@ -68,8 +74,7 @@ fn pigment(world: &World, cell: Cell, material: Material) -> Rgb {
             .map_or_else(|| material.color(), |p| p.color)
     } else {
         material.color()
-    };
-    linear_rgb(base)
+    }
 }
 
 pub(crate) fn linear_rgb(base: [f32; 3]) -> Rgb {
@@ -465,6 +470,7 @@ impl Loose {
         let (probes, min, max) = debris::chip_probes(&voxels, local_center, edge);
         let arm = rotation * local_center;
         let body = Fragment {
+            runtime_id: crate::falling_body::next_body_id(),
             shape: Arc::new(destruction::Shape {
                 collision_points: Box::default(),
                 wet: destruction::Samples::chip(voxels.len(),edge,|i|voxels[i].cell.as_vec3()*edge-local_center),
@@ -474,7 +480,12 @@ impl Loose {
                 size: max - min + edge,
                 mass,
                 inverse_inertia: inverse,
-                pressure_centers: [Vec3::ZERO; 6],
+                pressure_centers: if !crate::physics::enabled(){[Vec3::ZERO;6]}else{std::array::from_fn(|i| {
+                    let mut p = (min+max)*0.5;
+                    let axis=i/2;
+                    p[axis] = if i%2==0 {max[axis]+edge*0.5} else {min[axis]-edge*0.5};
+                    p
+                })},
             }),
             pose: destruction::Pose {
                 center: origin + arm.as_dvec3(),
@@ -506,6 +517,7 @@ impl Loose {
         clearance: &mut destruction::Clearance,
         cells: &mut destruction::CollisionCells,
         surface: Option<&crate::voxel_waves::Surface>,
+        air: Option<crate::aircraft::Air<'_>>,
     ) {
         if self.quiet >= 0.4 {
             return;
@@ -514,7 +526,7 @@ impl Loose {
         let before = self.body.pose.center;
         let collision = self
             .body
-            .advance_sampled(world, dt, &|_| Vec3::ZERO, clearance, |c| {
+            .advance_sampled(world, dt, &|_| Vec3::ZERO, air, surface, clearance, |c| {
                 cells.blocking(world, c)
             });
         if let Some(hit) = collision {
@@ -557,7 +569,7 @@ pub struct Mining {
     aim_signature: Option<(DVec3, Vec3, u64, u64, usize)>,
     fractures: Vec<Loose>,
     pub(crate) detached: Vec<crate::falling_body::FallingBody>,
-    contacts: crate::falling_body::contacts::SettledBodies,
+    pub(crate) contacts: crate::falling_body::contacts::SettledBodies,
     track_wreckage: bool,
     body_fractures: crate::falling_body::fracture::Fractures,
     fracture_clearance: destruction::Clearance,
@@ -583,19 +595,8 @@ impl Mining {
         }
     }
 
-    pub(crate) fn vessel_contact(&mut self, boat: &mut crate::rowboat::Boat, before: crate::destruction::Pose) {
-        let candidates = self.contacts.vessel_candidates(&self.detached, before.center, boat.position());
-        for (i, indexed_center) in boat.sweep_contacts(&mut self.detached, &candidates, before) {
-            self.contacts.wake_at(i, &self.detached[i], indexed_center);
-        }
-    }
-
     pub(crate) fn track_wreckage(&mut self, active: bool) {
         self.track_wreckage = active;
-    }
-
-    pub(crate) fn wreckage_contact(&mut self, scene: &mut crate::destruction::Scene) {
-        scene.contact_bodies(&mut self.detached, &mut self.contacts);
     }
 
     pub(crate) fn settled_material(&self, cell: Cell) -> Option<Material> {
@@ -608,11 +609,13 @@ impl Mining {
         impulse: Vec3,
         world_seed: u64,
     ) {
+        let previous = self.detached.len();
         self.detached.extend(
             pieces
                 .into_iter()
                 .map(|piece| crate::falling_body::FallingBody::new(piece, impulse, world_seed)),
         );
+        self.transfer_faces(previous);
     }
 
     fn profile_physics() -> Option<std::time::Instant> {
@@ -627,7 +630,11 @@ impl Mining {
 
     pub(crate) fn finish_pending(&mut self, world: &mut World) -> crate::Result<()> {
         let start = Self::profile_physics();
-        self.support.finish(world, &mut self.detached)?;
+        let previous = self.detached.len();
+        let drained = self.support.finish(world, &mut self.detached);
+        // Earlier jobs may have published even if a later worker failed.
+        self.transfer_faces(previous);
+        drained?;
         let support = Self::profile_physics();
         self.body_fractures.finish(&mut self.detached);
         let split = Self::profile_physics();
@@ -661,7 +668,7 @@ impl Mining {
                 "{{\"impacts\":{},\"detached_voxels\":{},\"loose_pieces\":{},",
                 "\"active_loose_pieces\":{},\"terrain_cracks\":{},",
                 "\"rigid_bodies\":{},\"sleeping_bodies\":{},",
-                "\"body_words\":{},\"body_upload_words\":{}}}"
+                "\"body_words\":{},\"body_upload_words\":{},\"session_work\":{}}}"
             ),
             self.impacts,
             self.mined,
@@ -671,7 +678,8 @@ impl Mining {
             self.detached.len(),
             sleeping,
             cpu_words,
-            gpu_words
+            gpu_words,
+            self.ledger.report(&self.body_fractures.ledger)
         )
     }
 
@@ -714,6 +722,10 @@ impl Mining {
         self.held.map(|start| {
             (now.saturating_duration_since(start).as_secs_f32() / CHARGE_SECONDS).min(1.)
         })
+    }
+
+    pub(crate) fn chip_nodes(&self) -> impl Iterator<Item=crate::physics::contact::graph::Node> + '_ {
+        self.fractures.iter().map(|piece|piece.body.node())
     }
 
     pub(crate) fn inspect_target(&mut self, world: &World, camera: Camera) {
@@ -876,15 +888,7 @@ impl Mining {
     fn remove_terrain(&mut self, world: &mut World, removed: Vec<Cell>, impulse: Vec3) {
         self.mined += removed.len();
         world.set_batch(removed.iter().map(|&c| (c, Material::Air)));
-        self.debris.wake_near(&mut self.fractures, &removed);
-        // Only six adjacent face keys can reference a removed voxel.
-        for &c in &removed {
-            for direction in [IVec3::X, IVec3::Y, IVec3::Z] {
-                self.broken_faces.remove(&[c, offset(c, direction)]);
-                self.broken_faces.remove(&[offset(c, -direction), c]);
-            }
-        }
-        self.support.request(world, removed, impulse);
+        self.terrain_changed(world, removed, impulse);
     }
 
     fn break_terrain(
@@ -1206,7 +1210,7 @@ impl Mining {
         dt: f32,
         surface: Option<&crate::voxel_waves::Surface>,
     ) {
-        self.advance_in_scene(world, camera, active, dt, surface, None)
+        self.advance_in_scene(world, camera, active, dt, surface, None, None)
     }
 
     pub(crate) fn advance_in_scene(
@@ -1217,6 +1221,7 @@ impl Mining {
         dt: f32,
         surface: Option<&crate::voxel_waves::Surface>,
         mut vessel: Option<&mut (crate::rowboat::Boat, Mining)>,
+        air: Option<crate::aircraft::Air<'_>>,
     ) {
         if !active {
             self.cancel();
@@ -1260,7 +1265,9 @@ impl Mining {
                 }, 0.));
             }
         }
+        let previous = self.detached.len();
         self.support.poll(world, &mut self.detached);
+        self.transfer_faces(previous);
         if self.body_fractures.drive(&mut self.detached, false) {
             self.contacts.edited();
             self.aim_signature = None;
@@ -1268,24 +1275,28 @@ impl Mining {
         let start = Self::profile_physics();
         let wrecks = std::mem::take(&mut self.track_wreckage);
         self.contacts.track_actors((vessel.is_some() || wrecks) && crate::physics::enabled());
-        self.contacts.advance_with_surface(&mut self.detached, world, dt, Some(camera.position), surface);
+        self.contacts.advance_in_air(&mut self.detached, world, dt, Some(camera.position), surface, air);
         let contact = Self::profile_physics();
         let count = self.contacts.impacts.len();
-        let cuts = crate::falling_body::impact::apply(
+        let mut ejecta = Vec::new();
+        let cuts = crate::falling_body::impact::apply_into(
             &mut self.contacts.impacts,
             world,
             &mut self.detached,
             &mut self.body_fractures,
+            crate::shared_world::enabled().then_some(&mut ejecta),
         );
+        // Keep the current sweep indices stable. Appended bodies are
+        // indexed on the next rigid tick, like newly unsupported terrain.
+        self.receive_ejecta(&mut ejecta);
         if let (Some(t), Some(a)) = (start, contact) {
             eprintln!("physics_tick bodies={} contacts_us={} impacts={} damage_us={} cuts={}",
                 self.detached.len(), (a-t).as_micros(), count, a.elapsed().as_micros(), cuts.len());
         }
         if !cuts.is_empty() {
-            self.support.request(world, cuts, Vec3::ZERO);
-            self.aim_signature = None;
+            self.terrain_changed(world, cuts, Vec3::ZERO);
         }
-        self.debris.advance_with_surface(&mut self.fractures, world, dt, &mut self.fracture_clearance, &mut self.fracture_cells, surface);
+        self.debris.advance_with_surface(&mut self.fractures, world, dt, &mut self.fracture_clearance, &mut self.fracture_cells, surface, air);
         if active {
             self.aim_at(world, camera);
         }
@@ -1517,7 +1528,7 @@ mod tests {
         mining.press(now);
         mining.release(&mut world,camera,now+Duration::from_millis(700));
         for _ in 0..90 {
-            mining.advance_in_scene(&mut world,camera,true,1./120.,None,Some(&mut vessel));
+            mining.advance_in_scene(&mut world,camera,true,1./120.,None,Some(&mut vessel),None);
         }
         assert!(mining.impacts>0);
         assert_eq!(world.revision(),revision);

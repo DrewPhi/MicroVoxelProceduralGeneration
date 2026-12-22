@@ -1,4 +1,4 @@
-//! Two sparse native wave regions. Keep independent basins when the wakes
+//! Sparse native wave regions. Keep independent basins when the wakes
 //! are far apart. Coalesce into a single solver on overlap. The analytical
 //! field is shared, never copied or advanced per region.
 use super::*;
@@ -29,80 +29,128 @@ impl Bounds {
 impl Surface {
     pub(crate) fn regions(&self) -> impl Iterator<Item = &Self> {
         std::iter::once(self)
-            .chain(self.secondary.as_deref())
+            .chain(&self.satellites)
             .filter(|s| s.bounds.is_some())
     }
 
     pub(super) fn patch_at(&self, c: Cell) -> Option<&Patch> {
+        std::iter::once(self)
+            .chain(&self.satellites)
+            .filter_map(|s| s.patch.as_ref())
+            .find(|p| p.index([c.x, c.z]).is_some())
+    }
+
+    fn anchor(&self) -> Option<[i64; 2]> {
         self.patch
             .as_ref()
-            .filter(|p| p.index([c.x, c.z]).is_some())
-            .or_else(|| self.secondary.as_ref()?.patch.as_ref())
+            .map(|p| p.origin)
+            .or_else(|| self.impulses.first().map(|p| origin(p.point)))
     }
 
     pub(super) fn second_deposit(&mut self, world: &World, input: Impulse) -> bool {
         if !crate::physics::enabled() {
             return false;
         }
-        let Some(first) = self
-            .patch
-            .as_ref()
-            .map(|p| p.origin)
-            .or_else(|| self.impulses.first().map(|p| origin(p.point)))
-        else {
+        let Some(first) = self.anchor() else {
             return false;
         };
         let here = origin(input.point);
-        let in_second = self
-            .secondary
+        // Route to an existing survey (including one still being built)
+        // before allocating a worker. Do not evict the player for debris.
+        if self
+            .patch
             .as_ref()
-            .and_then(|s| s.patch.as_ref())
-            .is_some_and(|p| p.fits(input.point, input.stage, 7));
-        if !in_second && !apart(first, here) {
+            .is_some_and(|p| p.fits(input.point, input.stage, 7))
+        {
             return false;
         }
-        // The wake cache is local. A teleport is a new primary survey.
-        if (0..2).any(|i| first[i].abs_diff(here[i]) > 1024) {
+        if let Some(r) = self.satellites.iter_mut().find(|s| {
+            s.patch
+                .as_ref()
+                .is_some_and(|p| p.fits(input.point, input.stage, 7))
+        }) {
+            r.deposit_here(world, input);
+            return true;
+        }
+        if !apart(first, here) {
             return false;
         }
-        let second = self.secondary.get_or_insert_with(Default::default);
-        second.deposit_here(world, input);
+        let nearby = self
+            .satellites
+            .iter()
+            .position(|s| s.anchor().is_some_and(|a| !apart(a, here)));
+        let i = if let Some(i) = nearby {
+            i
+        } else if self.satellites.len() < REGIONS - 1 {
+            self.satellites.push(Self::default());
+            self.satellites.len() - 1
+        } else {
+            // Recycle the oldest quiet survey only. A distant contact never
+            // cancels another worker or drops its unapplied impulses.
+            let Some((i, _)) = self
+                .satellites
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.pending.is_none() && s.impulses.is_empty() && s.age()>=0.5)
+                .max_by(|(_, a), (_, b)| a.age().total_cmp(&b.age()))
+            else {
+                return true;
+            };
+            self.satellites[i] = Self::default();
+            i
+        };
+        self.satellites[i].deposit_here(world, input);
+        true
+    }
+
+    fn age(&self) -> f32 {
+        self.patch.as_ref().map_or(LIFE, |p| p.age)
+    }
+
+    fn merge(&mut self, other: &Self) -> bool {
+        let (Some(primary), Some(other)) = (&mut self.patch, &other.patch) else {
+            return false;
+        };
+        if apart(primary.origin, other.origin) {
+            return false;
+        }
+        primary.inherit(other);
+        self.positions.clone_from(&primary.occupied);
+        self.bounds = primary.bounds();
+        self.generation = self.generation.wrapping_add(1);
         true
     }
 
     pub(super) fn observe_regions(&mut self, world: &World, wait: bool) {
         self.observe_inner(world, wait);
-        let Some(second) = &mut self.secondary else {
-            return;
-        };
-        second.observe_inner(world, wait);
-        let (Some(primary), Some(other)) = (&mut self.patch, &second.patch) else {
-            return;
-        };
-        if apart(primary.origin, other.origin) {
+        if self.satellites.is_empty() {
             return;
         }
-        // Neither the CPU nor the GPU may sum coincident water columns.
-        // Import occupied heights and continuous velocities in the overlap.
-        primary.inherit(other);
-        self.positions.clone_from(&primary.occupied);
-        self.bounds = primary.bounds();
-        self.generation = self.generation.wrapping_add(1);
-        self.secondary = None;
+        let mut regions = std::mem::take(&mut self.satellites);
+        let mut i = 0;
+        while i < regions.len() {
+            regions[i].observe_inner(world, wait);
+            let (prior, tail) = regions.split_at_mut(i);
+            let s = &tail[0];
+            if s.pending.is_none()
+                && s.impulses.is_empty()
+                && (self.merge(s) || prior.iter_mut().any(|r| r.merge(s)))
+            {
+                regions.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.satellites = regions;
     }
 
     pub(super) fn advance_secondary(&mut self, dt: f32) {
-        if let Some(second) = &mut self.secondary {
-            let previous = second.transfers;
-            second.advance(dt);
-            self.transfers += second.transfers - previous;
-            if second.pending.is_none()
-                && second.impulses.is_empty()
-                && second.patch.as_ref().is_none_or(|p| p.age >= LIFE)
-            {
-                self.secondary = None;
-            }
-        }
+        self.satellites.retain_mut(|s| {
+            let previous = s.transfers;
+            s.advance(dt);
+            self.transfers += s.transfers - previous;
+            s.pending.is_some() || !s.impulses.is_empty() || s.age() < LIFE
+        });
     }
 }
 
@@ -151,7 +199,7 @@ mod tests {
         }
         s.track(&world, (q + p) * 0.5, 0.);
         s.finish_replay_patch(&world);
-        assert!(s.secondary.is_none());
+        assert!(s.satellites.is_empty());
         for _ in 0..8 {
             s.advance(1. / 60.);
         }

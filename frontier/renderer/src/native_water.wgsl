@@ -727,18 +727,17 @@ fn native_water_color(ray:vec3f,position:vec3f,center:vec3f,face:vec3f,hit:Latti
     }
     // Tilt reflected light with the pressure wave even while it is
     // smaller than one cell. Geometry and refraction retain the voxel face.
-    var wake_cell=cell-lattice_view.water_origin.xy;
-    if lattice_view.second_wake.z!=0 && any(vec2u(wake_cell)>=vec2u(128u)) {
-        wake_cell=cell-lattice_view.second_wake.xy;
-    }
-    if geometric && face.y>.5 && lattice_view.water_bounds.x<lattice_view.water_bounds.z && all(vec2u(wake_cell)<vec2u(128u)) {
-        let x=vec2i(1,0);
-        let z=vec2i(0,1);
-        let slope=.5*vec2f(wake_height(cell+x)-wake_height(cell-x),
-                           wake_height(cell+z)-wake_height(cell-z));
-        let edge=min(wake_cell,127-wake_cell);
-        let weight=smoothstep(0.,10.,f32(min(edge.x,edge.y)));
-        light_normal=normalize(light_normal-vec3f(slope.x,0.,slope.y)*weight);
+    if geometric && face.y>.5 && voxel_water_overlap(cell,cell+1) {
+        let wake_cell=wake_location(cell).xy;
+        if all(vec2u(wake_cell)<vec2u(128u)) {
+            let x=vec2i(1,0);
+            let z=vec2i(0,1);
+            let slope=.5*vec2f(wake_height(cell+x)-wake_height(cell-x),
+                               wake_height(cell+z)-wake_height(cell-z));
+            let edge=min(wake_cell,127-wake_cell);
+            let weight=smoothstep(0.,10.,f32(min(edge.x,edge.y)));
+            light_normal=normalize(light_normal-vec3f(slope.x,0.,slope.y)*weight);
+        }
     }
     let incident=max(0.,-dot(ray,light_normal));
     let transmitted=max(0.,-dot(path,normal));

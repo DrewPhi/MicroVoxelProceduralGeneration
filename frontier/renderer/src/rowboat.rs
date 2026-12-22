@@ -8,10 +8,10 @@ use std::f32::consts::TAU;
 mod boat_air;
 #[path = "boat_bank.rs"]
 mod boat_bank;
-#[path = "boat_contact.rs"]
-mod boat_contact;
 #[path = "boat_boarding.rs"]
 mod boat_boarding;
+#[path = "boat_contact.rs"]
+mod boat_contact;
 #[path = "boat_river.rs"]
 mod boat_river;
 #[path = "boat_save.rs"]
@@ -45,6 +45,7 @@ struct Sample {
     arm: Vec3,
     solid: bool,
     rim: bool,
+    receivers: [u16; 4],
 }
 // One packed word per longitudinal slice: floor height, five half widths,
 // then the waterline inside the hull. Width is constant above layer four.
@@ -67,7 +68,9 @@ pub(crate) struct Layout {
 
 struct Hull {
     dry: physics::Mass,
-    hold: Option<physics::Hold>,
+    holds: Vec<physics::Hold>,
+    air: Vec<Option<boat_air::Air>>,
+    ingress: Vec<f32>,
     sections: Sections,
     interior: Interior,
     air_volume: f32,
@@ -218,31 +221,44 @@ impl Geometry {
         }
         let moment = |r: Vec3| Vec3::splat(r.length_squared() + E * E / 6.) - r * r;
         let mut inertia = load * (moment(seat - com) + Vec3::new(0.08, 0.045, 0.06));
-        let (hold, interior) = if trial {
+        let mut rooms = std::collections::HashMap::new();
+        let (holds, interior) = if trial {
             let solids = voxels
                 .iter()
                 .map(|v| IVec3::new(v.cell.x as i32, v.cell.y as i32, v.cell.z as i32));
-            let mut holds =
-                physics::Hold::discover(solids, lids, openings, f64::from(E), f64::from(RHO))?;
-            if holds.len() != 1 {
-                return None;
+            let holds = physics::Hold::discover(
+                solids,
+                lids.iter().copied(),
+                openings,
+                f64::from(E),
+                f64::from(RHO),
+            )?;
+            for (i, h) in holds.iter().enumerate() {
+                for &p in h.native_cells() {
+                    rooms.insert(p, i);
+                    points.push((p.as_vec3() * E, false, false));
+                }
             }
-            let hold = holds.pop()?;
-            let grid = Interior::build(hold.native_cells().iter().copied())?;
-            // Preserve the native scan order for reproducible torque sums.
-            points.extend(
-                hold.native_cells()
-                    .iter()
-                    .map(|p| (p.as_vec3() * E, false, false)),
-            );
+            let grid = Interior::build(rooms.keys().copied())?;
             points.sort_unstable_by_key(|(p, _, _)| {
                 let cell = (*p / E).as_ivec3();
                 (cell.z, cell.y, cell.x)
             });
-            (Some(hold), grid)
+            (holds, grid)
         } else {
-            (None, Interior::default())
+            (Vec::new(), Interior::default())
         };
+        let mut vented = vec![false; holds.len()];
+        for p in lids {
+            if let Some(&i) = rooms.get(&(p - IVec3::Y)) {
+                vented[i] = true;
+            }
+        }
+        let air = holds
+            .iter()
+            .zip(vented.iter().copied())
+            .map(|(h, v)| (!v).then(|| boat_air::Air::ambient(h)))
+            .collect();
         let air_volume = (points.len() - voxels.len()) as f32 * E.powi(3);
         let samples = points
             .into_iter()
@@ -251,7 +267,28 @@ impl Geometry {
                 if solid {
                     inertia += moment(arm) * plank;
                 }
-                Sample { arm, solid, rim }
+                let mut receivers = [u16::MAX; 4];
+                if rim && trial {
+                    if holds.len() == 1 {
+                        receivers[0] = 0;
+                    } else {
+                        let p = (v / E).as_ivec3();
+                        for d in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
+                            if let Some(&i) = rooms.get(&(p + d)) {
+                                if vented[i] && !receivers.contains(&(i as u16)) {
+                                    *receivers.iter_mut().find(|n| **n == u16::MAX).unwrap() =
+                                        i as u16;
+                                }
+                            }
+                        }
+                    }
+                }
+                Sample {
+                    arm,
+                    solid,
+                    rim,
+                    receivers,
+                }
             })
             .collect();
         let tensor = exact.map_or_else(
@@ -265,7 +302,9 @@ impl Geometry {
         );
         Some((
             Hull {
-                hold,
+                ingress: vec![0.; holds.len()],
+                holds,
+                air,
                 dry: exact.unwrap_or(physics::Mass {
                     kg: f64::from(mass),
                     center: com.as_dvec3(),
@@ -314,11 +353,43 @@ fn level(field: &Field, p: DVec3) -> f32 {
     field.delta(c.x, c.z, 1000) as f32 * E
 }
 
+// A transient snapshot of the same native mask sent to the display.
+// The hull's own displacement still queries the undisturbed exterior.
+pub(crate) struct DryHull {
+    pivot: DVec3,
+    inverse: Quat,
+    interior: Interior,
+}
+impl DryHull {
+    pub(crate) fn contains(&self, point: DVec3) -> bool {
+        let d = point - self.pivot;
+        // A supported custom hull spans [-10,10] × [0,9] × [-26,26].
+        if d.length_squared() > 4. {
+            return false;
+        }
+        self.interior.dry((self.inverse * d.as_vec3()) / E)
+    }
+}
+impl Boat {
+    pub(crate) fn dry_hull(&self) -> Option<DryHull> {
+        if !self.initialized || !self.trial() || self.flood >= 1. {
+            return None;
+        }
+        let (pivot, rot) = self.poses()[0];
+        Some(DryHull {
+            pivot,
+            inverse: rot.conjugate(),
+            interior: self.mask(pivot).interior,
+        })
+    }
+}
+
 pub(crate) struct Boat {
-    air: Option<boat_air::Air>,
+    runtime_id: u64,
     shell: Option<Arc<boat_shell::Shell>>,
     hull: Hull,
     ashore_spin: Option<DVec3>,
+    carried_kg: f64,
     pub layout: Layout,
     pub bail: bool,
     pub moored: bool,
@@ -374,13 +445,11 @@ impl Boat {
         let rot = Quat::from_rotation_y(24f32.atan2(-84.) + if broadside { TAU / 4. } else { 0. });
         (
             Self {
-                air: shell
-                    .as_ref()
-                    .filter(|s| s.sealed())
-                    .map(|_| boat_air::Air::ambient(hull.hold.as_ref().unwrap())),
+                runtime_id: crate::falling_body::next_body_id(),
                 hull,
                 shell,
                 ashore_spin: None,
+                carried_kg: 0.,
                 layout: Layout::default(),
                 bail: false,
                 moored: false,
@@ -429,7 +498,7 @@ impl Boat {
         self.center
     }
     pub fn trial(&self) -> bool {
-        self.hull.hold.is_some()
+        !self.hull.holds.is_empty()
     }
 
     pub fn reset(&mut self, models: &mut crate::mining::Mining) {
@@ -437,6 +506,7 @@ impl Boat {
         let (mut boat, pieces) = Self::configured_shell(side, self.trial(), self.shell.clone());
         boat.oars = self.oars.is_some().then(oar_hinge::pair);
         boat.set_launch(self.start, self.start_rot);
+        boat.set_carried_kg(self.carried_kg);
         *self = boat;
         models.detached.clear();
         models.ingest_detached(pieces, Vec3::ZERO, if self.stage() > 0. { 19 } else { 7 });
@@ -455,22 +525,37 @@ impl Boat {
             || hull(layout, true),
             |s| s.build(layout).expect("validated refit layout"),
         );
-        let stored = self.hull.hold.as_ref().unwrap().fluid.water();
-        // A patch or ballast may displace carried water. The trial samples
-        // an open reservoir in both ocean and channel scenes. Credit that
-        // boundary once, independently of the finite waterfall parcel pool.
-        // Expanding the hold later must not pull this water back on board.
-        let patch = if self.air.is_some() && self.layout.breach && !layout.breach {
-            boat_air::Air::patch_displacement(self.hull.hold.as_ref().unwrap())
-        } else {
-            0.
-        };
-        let retained = next.hold.as_mut().unwrap().fluid.exchange(stored - patch);
-        self.refit_overflow += stored - retained;
-        // Moving cargo requires opening the hatch, which vents the gas.
-        // Cutting/patching a port alone preserves the gas inventory.
-        if self.air.is_some() && self.layout.cargo != layout.cargo {
-            self.air = Some(boat_air::Air::ambient(next.hold.as_ref().unwrap()));
+        // Refits may change native ordering when an end port is opened.
+        // Match by permanent interior cells, never by position in the list.
+        let mapping = self.shell.as_ref().map_or_else(
+            || vec![0],
+            |shell| {
+                shell
+                    .match_rooms(&self.hull, &next)
+                    .expect("validated compartment topology")
+            },
+        );
+        for (i, j) in mapping.into_iter().enumerate() {
+            let old = &self.hull.holds[i];
+            let new = &mut next.holds[j];
+            let stored = old.fluid.water();
+            let patch = if self.hull.air[i].is_some() && self.layout.breach && !layout.breach {
+                boat_air::Air::patch_displacement(old)
+            } else {
+                0.
+            };
+            let retained = new.fluid.exchange((stored - patch).max(0.));
+            self.refit_overflow += stored - retained;
+            if retained > 0. && new.fluid.fraction() < 1. {
+                new.restore_motion(old.motion());
+            }
+            if let Some(gas) = &mut next.air[j] {
+                if self.layout.cargo != layout.cargo {
+                    *gas = boat_air::Air::ambient(new);
+                } else {
+                    gas.reference = self.hull.air[i].as_ref().unwrap().reference;
+                }
+            }
         }
         self.layout = layout;
         let old = self.hull.com;
@@ -484,12 +569,17 @@ impl Boat {
     }
 
     fn update_payload(&mut self, old: Vec3) {
-        let hold = self.hull.hold.as_ref().unwrap();
-        let payload = hold.payload().0;
+        let payload = self
+            .hull
+            .holds
+            .iter()
+            .map(|h| h.payload().0)
+            .reduce(physics::Mass::join)
+            .unwrap();
         // Sample arms and terrain probes stay relative to the original
         // seated dry frame, even as water enters the unattended hull.
         let dry = if self.aboard() {
-            self.hull.dry
+            self.hull.dry.join(self.pack())
         } else {
             self.hull
                 .dry
@@ -509,7 +599,8 @@ impl Boat {
             mass.inertia.y_axis.y as f32,
             mass.inertia.z_axis.z as f32,
         );
-        self.flood = hold.fluid.fraction() as f32;
+        let cells: usize = self.hull.holds.iter().map(|h| h.native_cells().len()).sum();
+        self.flood = (self.carried_water() / (cells as f64 * f64::from(E).powi(3))) as f32;
     }
     pub fn mask(&self, eye: DVec3) -> HullMask {
         if self.flood >= 1. {
@@ -520,7 +611,25 @@ impl Boat {
             let d = (self.rot * axis) / E;
             d.extend(d.dot(offset)).to_array()
         });
-        if let Some(hold) = &self.hull.hold {
+        if let Some(hold) = self.hull.holds.first() {
+            if self.flood>0. && (self.hull.holds.len() > 1 || hold.motion() != [0.; 4]) {
+                // Compose independent tilted surfaces into the existing
+                // native dry-cell mask. Never mark solid walls dry.
+                let dry = self.hull.holds.iter().flat_map(|h| {
+                    let level = h.waterline();
+                    h.native_cells().iter().copied().filter(move |p| {
+                        let q = p.as_dvec3() * f64::from(E);
+                        q.y > level + h.rise(q)
+                    })
+                });
+                return HullMask {
+                    rows,
+                    sections: Sections::default(),
+                    interior: Interior::build(dry)
+                        .unwrap_or_default()
+                        .flooded_to(f32::MIN),
+                };
+            }
             let height = if hold.fluid.water() == 0. {
                 f32::MIN
             } else {
@@ -691,6 +800,7 @@ impl Boat {
         let mut volume = 0.;
         let mut first = Vec3::ZERO;
         let mut ingress = 0.;
+        self.hull.ingress.fill(0.);
         let shift = self.hull.dry.center.as_vec3() - self.hull.com;
         let carried = self.trial();
         for s in &self.hull.samples {
@@ -698,7 +808,15 @@ impl Boat {
             let p = self.center + (self.rot * arm).as_dvec3();
             let head = sample(p) - p.y as f32;
             if s.rim && head > 0. {
-                ingress += E * head * (2. * G * head).sqrt() * 0.58;
+                let flow = E * head * (2. * G * head).sqrt() * 0.58;
+                if carried {
+                    let count = s.receivers.iter().take_while(|i| **i != u16::MAX).count();
+                    for &i in &s.receivers[..count] {
+                        self.hull.ingress[i as usize] += flow / count as f32;
+                    }
+                } else {
+                    ingress += flow;
+                }
             }
             let share = (head / E + 0.5).clamp(0., 1.)
                 * if s.solid || carried {
@@ -786,11 +904,18 @@ impl Boat {
             };
             self.stroke[i] += (input - self.stroke[i]).clamp(-3. * DT, 3. * DT);
             let (pin, r) = self.blade(i);
-            let tip = Vec3::X * if i == 0 { -21. * E } else { 21. * E };
+            let (tip, area) = if let Some(oars) = &self.oars {
+                oars[i].immersed(|q| {
+                    let p = self.center + (self.rot * (pin + r * q)).as_dvec3();
+                    (sample(p) - p.y as f32) / E + 0.5
+                })
+            } else {
+                (Vec3::X * if i == 0 { -21. * E } else { 21. * E }, 0.)
+            };
             let arm = pin + r * tip;
             let p = self.center + (self.rot * arm).as_dvec3();
             let velocity = inv * (self.vel - incident(p));
-            let wet = ((sample(p) - p.y as f32) / (3. * E) + 0.5).clamp(0., 1.);
+
             if let Some(oars) = &mut self.oars {
                 let desired = if self.capsize.is_some() {
                     0.
@@ -804,7 +929,7 @@ impl Boat {
                     r,
                     tip,
                     velocity + self.omega.cross(arm),
-                    wet,
+                    area,
                     desired,
                     &mut loads,
                 );
@@ -812,6 +937,7 @@ impl Boat {
                 self.wake[i + 1].1 -= self.rot * j;
                 continue;
             }
+            let wet = ((sample(p) - p.y as f32) / (3. * E) + 0.5).clamp(0., 1.);
             let speed = velocity + self.omega.cross(arm) + (r * tip - previous[i].1 * tip) / DT;
             let normal = r * Vec3::Z;
             let vn = speed.dot(normal);
@@ -838,26 +964,34 @@ impl Boat {
         }
         // Exchange at the tick boundary. A filled hold adds carried mass.
         // The alternative lost-buoyancy model above is disabled in this case.
-        if let Some(hold) = &mut self.hull.hold {
+        let mut changed = false;
+        let mut bail = if self.bail && self.ashore_spin.is_none() {
+            0.018 * f64::from(DT)
+        } else {
+            0.
+        };
+        let down = (-up * G - loads.force / self.hull.mass).as_dvec3();
+        for (i, hold) in self.hull.holds.iter_mut().enumerate() {
             let previous = hold.fluid.water();
-            hold.fluid.exchange(f64::from(ingress * DT));
+            hold.fluid.exchange(f64::from(self.hull.ingress[i] * DT));
             if !hold.ports().is_empty() {
                 let head = |hole: DVec3| {
                     let p = self.center + (self.rot * (hole.as_vec3() - self.hull.com)).as_dvec3();
                     f64::from(sample(p)) - p.y
                 };
-                if let Some(air) = &mut self.air {
+                if let Some(air) = &mut self.hull.air[i] {
                     air.exchange(hold, f64::from(DT), head);
                 } else {
                     hold.exchange_ports(f64::from(DT), head);
                 }
             }
-            if self.bail && self.ashore_spin.is_none() {
-                hold.fluid.exchange(-0.018 * f64::from(DT));
+            if bail > 0. {
+                bail += hold.fluid.exchange(-bail);
             }
-            if hold.fluid.water() != previous {
-                self.update_payload(self.hull.com);
-            }
+            changed |= hold.advance_surface(down, f64::from(DT)) || hold.fluid.water() != previous;
+        }
+        if changed {
+            self.update_payload(self.hull.com);
         }
         self.peak_roll = self.peak_roll.max(up.x.atan2(up.y).abs().to_degrees());
         self.peak_pitch = self
@@ -908,7 +1042,7 @@ impl Boat {
         }
     }
     pub fn carried_water(&self) -> f64 {
-        self.hull.hold.as_ref().map_or(0., |h| h.fluid.water())
+        self.hull.holds.iter().map(|h| h.fluid.water()).sum()
     }
 
     pub fn summary(&self) -> String {
@@ -965,7 +1099,7 @@ mod tests {
             },
             &mut models,
         );
-        boat.hull.hold.as_mut().unwrap().fluid.exchange(10.);
+        boat.hull.holds.first_mut().unwrap().fluid.exchange(10.);
         boat.update_payload(boat.hull.com);
         let full = boat.carried_water();
         let edge3 = f64::from(E).powi(3);
@@ -1006,12 +1140,22 @@ mod tests {
 
     #[test]
     fn incident_wake_drifts_a_passive_hull_and_receives_drag() {
-        if !physics::enabled() { return; }
-        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain, World};
+        if !physics::enabled() {
+            return;
+        }
         use crate::voxel_waves::Surface;
-        let world = World::from_fbm_terrain(FbmTerrain::new(7, FbmParams {
-            recipe: FbmRecipe::Eroded, ..Default::default()
-        }).unwrap().with_native_detail());
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain, World};
+        let world = World::from_fbm_terrain(
+            FbmTerrain::new(
+                7,
+                FbmParams {
+                    recipe: FbmRecipe::Eroded,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .with_native_detail(),
+        );
         let mut water = Surface::default();
         let mut boat = Boat::configured(false, false).0;
         let mut still = Boat::configured(false, false).0;
@@ -1183,7 +1327,7 @@ pub(crate) fn mask_probe(
     boat.hull = hull;
     boat.center = eye + DVec3::new(3., -2., 1.);
     boat.rot = Quat::from_rotation_x(0.22) * Quat::from_rotation_z(-0.41);
-    let hold = boat.hull.hold.as_mut().unwrap();
+    let hold = boat.hull.holds.first_mut().unwrap();
     hold.fluid.exchange(0.31);
     let level = hold.payload().1 as f32;
     let origin = (boat.poses()[0].0 - eye).as_vec3();

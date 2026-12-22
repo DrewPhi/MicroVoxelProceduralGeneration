@@ -10,6 +10,10 @@ use std::{io::Read, path::Path};
 // 07 embeds the bounded source ahead of a normal trial record. A
 // checkpoint never follows a filesystem path or trusts cached topology.
 // 08 preserves the amount of trapped air across venting and patching.
+// 09 stores four surface coordinates per compartment followed by water
+// and gas for rooms after the first. Earlier fields retain room zero.
+const PACK: &[u8; 8] = b"FVLOAD01";
+const ROOMS: &[u8; 8] = b"FVHULL09";
 const AIR: &[u8; 8] = b"FVHULL08";
 const SHELL: &[u8; 8] = b"FVHULL07";
 const HINGES: &[u8; 8] = b"FVHULL06";
@@ -43,9 +47,9 @@ impl Boat {
     }
 
     fn encode_record(&self, ocean: Option<&Ocean>) -> Result<Vec<u8>> {
-        let hold = self.hull.hold.as_ref().ok_or("No trial hold")?;
+        let hold = self.hull.holds.first().ok_or("No trial hold")?;
         let mut out = Vec::new();
-        if let Some(air) = &self.air {
+        if let Some(air) = &self.hull.air[0] {
             out.extend(AIR);
             out.extend(air.reference.to_le_bytes());
         }
@@ -53,6 +57,28 @@ impl Boat {
             out.extend(SHELL);
             out.extend((shell.source.len() as u32).to_le_bytes());
             out.extend(shell.source.as_bytes());
+        }
+        if self.carried_kg > 0. {
+            out.extend(PACK);
+            out.extend(self.carried_kg.to_le_bytes());
+        }
+        if self.hull.holds.len() > 1 || hold.motion() != [0.; 4] {
+            out.extend(ROOMS);
+            out.extend((self.hull.holds.len() as u16).to_le_bytes());
+            for (i, h) in self.hull.holds.iter().enumerate() {
+                for x in h.motion() {
+                    out.extend(x.to_le_bytes());
+                }
+                if i > 0 {
+                    out.extend(h.fluid.water().to_le_bytes());
+                    out.extend(
+                        self.hull.air[i]
+                            .as_ref()
+                            .map_or(-1., |a| a.reference)
+                            .to_le_bytes(),
+                    );
+                }
+            }
         }
         if let Some(oars) = &self.oars {
             out.extend(HINGES);
@@ -106,9 +132,13 @@ impl Boat {
         if let Some(ocean) = ocean {
             ocean.write_state(&mut out);
         } else if let Some(spin) = self.ashore_spin {
-            if !spin.is_finite() { return Err("Invalid passenger spin".into()); }
+            if !spin.is_finite() {
+                return Err("Invalid passenger spin".into());
+            }
             out.push(1);
-            for v in spin.to_array() { out.extend(v.to_le_bytes()); }
+            for v in spin.to_array() {
+                out.extend(v.to_le_bytes());
+            }
         } else {
             out.push(0);
         }
@@ -126,7 +156,7 @@ impl Boat {
 
     pub(crate) fn from_world_record(bytes: &[u8], seed: u64) -> Result<(Self, Mining)> {
         let (boat, mut models, _) = Self::decode_record(bytes, oar_hinge::enabled(), true)?;
-        if seed != if boat.stage() > 0. {19} else {7} {
+        if seed != if boat.stage() > 0. { 19 } else { 7 } {
             return Err("Vessel launch differs from world seed".into());
         }
         for (model, (pivot, rotation)) in models.detached.iter_mut().zip(boat.poses()) {
@@ -135,7 +165,11 @@ impl Boat {
         Ok((boat, models))
     }
 
-    fn decode_record(bytes: &[u8], allow_hinges: bool, shared: bool) -> Result<(Self, Mining, Ocean)> {
+    fn decode_record(
+        bytes: &[u8],
+        allow_hinges: bool,
+        shared: bool,
+    ) -> Result<(Self, Mining, Ocean)> {
         let (payload, check) = bytes
             .split_at_checked(bytes.len().saturating_sub(8))
             .ok_or("Missing trial state")?;
@@ -165,6 +199,31 @@ impl Boat {
                 data,
                 Some(boat_shell::Shell::parse(std::str::from_utf8(source)?)?),
             )
+        } else {
+            (payload, None)
+        };
+        let (payload, carried) = if let Some(mut body) = payload.strip_prefix(PACK) {
+            let mut b = [0; 8];
+            body.read_exact(&mut b)?;
+            let kg = f64::from_le_bytes(b);
+            if !(0. ..=1024.).contains(&kg) {
+                return Err("Invalid passenger payload".into());
+            }
+            (body, kg)
+        } else {
+            (payload, 0.)
+        };
+        let (payload, rooms) = if let Some(mut body) = payload.strip_prefix(ROOMS) {
+            let mut buf = [0; 2];
+            body.read_exact(&mut buf)?;
+            let count = u16::from_le_bytes(buf) as usize;
+            if count == 0 {
+                return Err("Empty compartment list".into());
+            }
+            let (states, body) = body
+                .split_at_checked(count * 48 - 16)
+                .ok_or("Missing compartment state")?;
+            (body, Some((count, states)))
         } else {
             (payload, None)
         };
@@ -259,19 +318,53 @@ impl Boat {
             || tick % physics::VEHICLE != 0
             || stored < 0.
             || !stored.is_finite()
-            || boat.hull.hold.as_mut().unwrap().fluid.exchange(stored) != stored
+            || boat.hull.holds.first_mut().unwrap().fluid.exchange(stored) != stored
         {
             return Err("Invalid boat mass or time".into());
         }
         if let Some(volume) = gas {
-            boat.air
+            boat.hull.air[0]
                 .as_mut()
                 .ok_or("Gas inventory requires a closed tank")?
                 .reference = volume;
-        } else if boat.air.is_some() {
+        } else if boat.hull.air[0].is_some() {
             // 07 treated all tanks as vented, including on resume.
-            boat.air = Some(boat_air::Air::ambient(boat.hull.hold.as_ref().unwrap()));
+            boat.hull.air[0] = Some(boat_air::Air::ambient(boat.hull.holds.first().unwrap()));
         }
+        if let Some((count, mut states)) = rooms {
+            if count != boat.hull.holds.len() {
+                return Err("Compartment count changed".into());
+            }
+            let mut scalar = || -> std::io::Result<f64> {
+                let mut b = [0; 8];
+                states.read_exact(&mut b)?;
+                Ok(f64::from_le_bytes(b))
+            };
+            for (i, h) in boat.hull.holds.iter_mut().enumerate() {
+                if !h.restore_motion([scalar()?, scalar()?, scalar()?, scalar()?]) {
+                    return Err("Invalid liquid motion".into());
+                }
+                if i > 0 {
+                    let v = scalar()?;
+                    if v < 0. || !v.is_finite() || h.fluid.exchange(v) != v {
+                        return Err("Invalid water volume".into());
+                    }
+                    let gas = scalar()?;
+                    match &mut boat.hull.air[i] {
+                        Some(a)
+                            if (0. ..=21. * 10. * 53. * f64::from(E).powi(3)).contains(&gas) =>
+                        {
+                            a.reference = gas
+                        }
+                        None if gas == -1. => (),
+                        _ => return Err("Invalid gas inventory".into()),
+                    }
+                }
+            }
+        } else if boat.hull.holds.len() != 1 {
+            return Err("Missing compartment inventory".into());
+        }
+        boat.carried_kg = carried;
         boat.timeline = physics::Clock {
             tick,
             debt,
@@ -310,7 +403,7 @@ impl Boat {
                 1 => {
                     let mut spin = DVec3::ZERO;
                     for i in 0..3 {
-                        let mut b = [0;8];
+                        let mut b = [0; 8];
                         data.read_exact(&mut b)?;
                         spin[i] = f64::from_le_bytes(b);
                     }

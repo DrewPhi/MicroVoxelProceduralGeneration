@@ -250,7 +250,7 @@ macro_rules! plane_record {
         impl Field for Aircraft{
             fn write_field(&self,out:&mut Vec<u8>){$(self.$name.write_field(out);)+}
             fn read_field(src:&mut &[u8])->Result<Self>{
-                Ok(Self { $($name: Field::read_field(src)?,)+ cockpit_drag:None })
+                Ok(Self { $($name: Field::read_field(src)?,)+ runtime_id:crate::falling_body::next_body_id(), cockpit_drag:None })
             }
         }
     }

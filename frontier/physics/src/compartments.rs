@@ -171,6 +171,7 @@ impl Hold {
                 cells.sort_unstable_by_key(order);
                 let mut hold =
                     Self::build(cells.iter().map(|p| p.as_dvec3() * edge), edge, density)?;
+                hold.surface = slosh::Surface::build(&cells, edge);
                 hold.cells = cells;
                 hold.ports = ports;
                 Some(hold)

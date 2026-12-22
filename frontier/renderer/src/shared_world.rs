@@ -11,7 +11,12 @@ use crate::{
 use frontier_world::World;
 use std::io::Read;
 
-const MAGIC: &[u8; 8] = b"FVFLEET1";
+const LEGACY: &[u8; 8] = b"FVFLEET1";
+const MAGIC: &[u8; 8] = b"FVFLEET2";
+
+pub(crate) fn has_fleet(src: &[u8]) -> bool {
+    src.starts_with(MAGIC) || src.starts_with(LEGACY)
+}
 const MAX_RECORD: usize = 1 << 20;
 
 pub(crate) fn enabled() -> bool {
@@ -24,6 +29,7 @@ pub(crate) struct View<'a> {
     pub flying: Option<&'a Aircraft>,
     pub parked: Option<&'a (Aircraft, Camera)>,
     pub camera: Camera,
+    pub time: crate::physics::SceneTime,
     pub debris: &'a Scene,
 }
 
@@ -31,6 +37,7 @@ pub(crate) struct Fleet {
     pub rowing: (Boat, Mining),
     pub flying: Option<Aircraft>,
     pub parked: Option<(Aircraft, Camera)>,
+    pub time: crate::physics::SceneTime,
     pub debris: Scene,
 }
 
@@ -46,6 +53,9 @@ impl View<'_> {
     pub(crate) fn write(&self, world: &World, dst: &mut Vec<u8>) -> Result<()> {
         check(crate::physics::enabled())?;
         dst.extend(MAGIC);
+        let (tick, pending) = self.time.parts();
+        dst.extend(tick.to_le_bytes());
+        dst.extend(pending.to_le_bytes());
         dst.extend(terrain_key(world).to_le_bytes());
         let mut append = |bytes: Vec<u8>| -> Result<()> {
             check(bytes.len() <= MAX_RECORD)?;
@@ -76,9 +86,20 @@ impl Fleet {
         camera: Camera,
         walking: bool,
     ) -> Result<Self> {
-        let mut p = src
-            .strip_prefix(MAGIC)
-            .ok_or("Missing shared vehicle checkpoint")?;
+        let (time, mut p) = if let Some(mut p) = src.strip_prefix(MAGIC) {
+            let tick = word(&mut p)?;
+            let mut bytes = [0; 16];
+            p.read_exact(&mut bytes)?;
+            let time = crate::physics::SceneTime::restore(tick, u128::from_le_bytes(bytes))
+                .ok_or("Invalid shared scene time")?;
+            (time, p)
+        } else {
+            (
+                Default::default(),
+                src.strip_prefix(LEGACY)
+                    .ok_or("Missing shared vehicle checkpoint")?,
+            )
+        };
         if word(&mut p)? != terrain_key(world) {
             return Err("Terrain, edits or runway differ from the shared checkpoint".into());
         }
@@ -109,6 +130,7 @@ impl Fleet {
         check(debris.support_cuts.is_some())?;
         *src = p;
         Ok(Self {
+            time,
             rowing,
             flying,
             parked,
@@ -204,7 +226,12 @@ impl crate::Viewer {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Reach<'a> {
     boat: Option<&'a Mining>,
-    aircraft: Option<(crate::aircraft_model::ModelKind, glam::DVec3, glam::Mat3)>,
+    aircraft: Option<(
+        crate::aircraft_model::ModelKind,
+        u64,
+        glam::DVec3,
+        glam::Mat3,
+    )>,
 }
 
 impl<'a> Reach<'a> {
@@ -222,6 +249,7 @@ impl<'a> Reach<'a> {
                 .map(|(plane, pose)| {
                     (
                         plane.kind(),
+                        plane.attached(),
                         pose.position,
                         crate::aircraft::axes(*pose).transpose(),
                     )
@@ -230,9 +258,10 @@ impl<'a> Reach<'a> {
     }
 
     pub(crate) fn parked_solid(self, cell: frontier_world::Cell) -> bool {
-        self.aircraft.is_some_and(|(kind, origin, inverse)| {
+        self.aircraft.is_some_and(|(kind, mask, origin, inverse)| {
             let local = inverse * (glam::DVec3::from_array(cell.center_m()) - origin).as_vec3();
             crate::aircraft::parked_solid(kind, local)
+                && crate::aircraft::parked_impacts::present(kind, mask, local)
         })
     }
 
@@ -252,5 +281,85 @@ impl<'a> Reach<'a> {
                 },
             )
             .is_some()
+    }
+}
+
+/// Inspect physical owners only. Render grids attached to the vessel, carried
+/// fragments and intact aircraft stations already contribute through a parent.
+impl crate::Viewer {
+    pub(super) fn inspect_scene(&self) {
+        use crate::physics::contact::graph::Node;
+        let mut sums = [Totals::default(); 5];
+        let mut ids = std::collections::HashSet::new();
+        let mut visit = |group: usize, body: Node| {
+            if !ids.insert(body.id) {
+                eprintln!("Duplicate physical owner {}", body.id);
+                return;
+            }
+            sums[group].add(body);
+        };
+        if let Some((boat, _)) = &self.rowing {
+            visit(0, boat.node());
+        }
+        if let Some(p) = &self.aircraft {
+            visit(1, p.node(self.camera));
+        }
+        if let Some((p, pose)) = &self.parked_aircraft {
+            visit(1, p.node(*pose));
+        }
+        if let Some(m) = &self.mining {
+            for b in &m.detached {
+                visit(2, b.node());
+            }
+            for b in m.chip_nodes() {
+                visit(3, b);
+            }
+        }
+        for b in &self.destruction.bodies {
+            visit(4, b.node());
+        }
+        eprintln!(
+            "Scene tick {}  pending {:.3} ms",
+            self.scene_time.tick(),
+            self.scene_time.pending_seconds() * 1000.
+        );
+        for (label, sum) in [
+            "hull and load",
+            "aircraft",
+            "detached solids",
+            "loose chips",
+            "wreckage",
+        ]
+        .into_iter()
+        .zip(sums)
+        {
+            if sum.count > 0 {
+                eprintln!(
+                    "  {label}  {} bodies  {:.3} kg  momentum {:.3?} kg m/s  kinetic {:.3} J",
+                    sum.count,
+                    sum.mass,
+                    sum.momentum.to_array(),
+                    sum.kinetic
+                );
+            }
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Totals {
+    count: usize,
+    mass: f64,
+    momentum: glam::DVec3,
+    kinetic: f64,
+}
+impl Totals {
+    fn add(&mut self, b: crate::physics::contact::graph::Node) {
+        let m = b.inverse_mass.recip();
+        self.count += 1;
+        self.mass += m;
+        self.momentum += b.velocity * m;
+        self.kinetic += 0.5
+            * (b.velocity.length_squared() * m + b.spin.dot(b.inverse_inertia.inverse() * b.spin));
     }
 }

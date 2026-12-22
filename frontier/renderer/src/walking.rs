@@ -221,6 +221,8 @@ impl WalkingCamera {
             Some((b, hull)) => (Some(b), Some(hull)),
             None => (None, None),
         };
+        let factor = boat.as_ref().map_or(1., |b| b.walk_speed_factor());
+        let horizontal = horizontal.map(|v| v * factor);
         let mut solid = |c| {
             *samples.entry(c).or_insert_with(|| {
                 collider.as_ref().and_then(|h| h.material(c))
@@ -272,11 +274,16 @@ impl WalkingCamera {
             // enough knee bend to clear a beam until we leave its footprint.
             self.crouch -= sweep(eye, self.crouch, 1, rise, &mut solid);
         }
-        let probe = sweep(eye, self.crouch, 1, -0.002, &mut solid);
+        let (probe, support) = sweep_hit(eye, self.crouch, 1, -0.002, &mut solid);
+        let supports = |cell: Option<Cell>| {
+            cell.and_then(|c| collider.as_ref()?.material(c)).is_some_and(|m| m.is_blocking())
+        };
+        let mut on_deck = supports(support) && self.vertical_velocity <= 0.;
         self.grounded = self.vertical_velocity <= 0. && probe > -0.002 + EPS;
         self.wet_fraction = immersion(self.water_height, eye[1]);
         if self.grounded && jump_held && !self.jump_was_held && self.wet_fraction < 0.55 {
             self.vertical_velocity = JUMP_SPEED;
+            on_deck = false;
             self.grounded = false;
         }
         self.jump_was_held = jump_held;
@@ -305,9 +312,12 @@ impl WalkingCamera {
                 // Seat momentum persists in air. Drag acts relative to
                 // the surrounding current, and foot contact brakes drift.
                 let coast = &mut self.inherited[axis / 2];
-                let delta = (velocity / resistance + drift + *coast) * sub_dt;
+                // A supported walker accelerates via sole friction. Do not
+                // prescribe ground-relative speed on top of a moving deck.
+                let commanded = if on_deck { 0. } else { velocity / resistance };
+                let delta = (commanded + drift + *coast) * sub_dt;
                 if *coast != 0. {
-                    let drag = if self.grounded { 12. } else { 5.2 * wet };
+                    let drag = if self.grounded && !on_deck { 12. } else { 5.2 * wet };
                     *coast /= 1. + drag * sub_dt;
                     if coast.abs() < 1e-6 {
                         *coast = 0.;
@@ -363,18 +373,33 @@ impl WalkingCamera {
             eye[1] += allowed;
             self.grounded = vertical < 0. && (allowed - vertical).abs() > EPS;
             if (allowed - vertical).abs() > EPS {
-                if let Some(change) = contact(hit, 1, self.vertical_velocity, tangent) {
+                let drive = if on_deck && vertical < 0. {
+                    DVec3::new(horizontal[0], 0., horizontal[1]) / resistance
+                } else { DVec3::ZERO };
+                // A flat deck supports the centre of the foot. Resolving
+                // every standing load at the first swept corner produces
+                // a spurious heel torque. At edges keep the real contact.
+                let support = if vertical < 0. && supports(hit) {
+                    let mut center = Cell::from_meters(eye);
+                    center.y = hit.unwrap().y;
+                    if supports(Some(center)) { Some(center) } else { hit }
+                } else { hit };
+                if let Some(change) = contact(support, 1, self.vertical_velocity, tangent - drive) {
                     for i in [0, 2] {
                         self.inherited[i / 2] += change[i];
                         post[i / 2] = Some(tangent[i] + change[i]);
                     }
                     self.vertical_velocity += change.y;
                     if self.vertical_velocity.abs() < EPS { self.vertical_velocity = 0.; }
-                    self.grounded &= self.vertical_velocity == 0.;
+                    if self.grounded && !on_deck {
+                        self.inherited = [tangent.x + change.x, tangent.z + change.z];
+                    }
+                    self.grounded &= self.vertical_velocity <= 0.;
                 } else {
                     self.vertical_velocity = 0.;
                 }
             }
+            on_deck = self.grounded && supports(hit);
         }
         self.wet_fraction = immersion(self.water_height, eye[1]);
         self.velocity = [

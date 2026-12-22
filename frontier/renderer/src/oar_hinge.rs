@@ -33,6 +33,7 @@ fn blade_mass(side: i32) -> Mass {
 
 pub(super) struct Oar {
     center: DVec3,
+    blade: Vec<Vec3>,
     inverse: DMat3,
     inverse_mass: f64,
     pub(super) angle: f64,
@@ -46,6 +47,11 @@ pub(super) fn pair() -> [Oar; 2] {
         let blade = blade_mass(side);
         Oar {
             center: blade.center,
+            blade: oar(side)
+                .into_iter()
+                .filter(|v| v.cell.x.abs() >= 17)
+                .map(|v| Vec3::new(v.cell.x as f32, v.cell.y as f32, v.cell.z as f32) * E)
+                .collect(),
             inverse: blade.inertia.inverse(),
             inverse_mass: blade.kg.recip(),
             angle: 0.,
@@ -57,6 +63,20 @@ pub(super) fn pair() -> [Oar; 2] {
 }
 
 impl Oar {
+    // Native blade cells lie one cell deep along the blade normal.
+    // Sum only the wet projected face area and apply its impulse at
+    // the centroid, so the lever changes throughout recovery and entry.
+    pub(super) fn immersed(&self, mut fraction: impl FnMut(Vec3) -> f32) -> (Vec3, f32) {
+        let mut area = 0.;
+        let mut first = Vec3::ZERO;
+        for &p in &self.blade {
+            let a = E * E * fraction(p).clamp(0., 1.);
+            area += a;
+            first += p * a;
+        }
+        (if area > 0. { first / area } else { Vec3::ZERO }, area)
+    }
+
     pub(super) fn state(&self) -> [f64; 4] {
         [self.angle, self.speed, self.work, self.braking]
     }
@@ -89,7 +109,7 @@ impl Oar {
         r: Quat,
         tip: Vec3,
         flow: Vec3,
-        wet: f32,
+        area: f32,
         desired: f32,
         loads: &mut physics::Load,
     ) -> Vec3 {
@@ -107,7 +127,7 @@ impl Oar {
             inverse_inertia: inertia,
         };
         let vn = blade.velocity.dot(normal);
-        let drag = 0.5 * f64::from(RHO) * 1.15 * 0.08 * f64::from(wet) * vn * vn.abs();
+        let drag = 0.5 * f64::from(RHO) * 1.15 * f64::from(area) * vn * vn.abs();
         let cap = (vn.abs() / normal.dot(blade.response(normal))).min(200. * dt);
         let j = normal * (-drag * dt).clamp(-cap, cap);
         let dw = inertia * blade.arm.cross(j);
@@ -323,4 +343,15 @@ fn live_sweeps_resume_mid_stroke_and_reject_invalid_motion() {
         bad.extend(crate::spillway::checkpoint::fingerprint(&bad).to_le_bytes());
         assert!(Boat::decode_mode(&bad, true).is_err());
     }
+}
+
+#[test]
+fn blade_centroid_follows_native_immersion() {
+    let [_, right] = pair();
+    let (p, a) = right.immersed(|_| 1.);
+    let (tip, b) = right.immersed(|q| if q.x > 22. * E { 1. } else { 0. });
+    assert_eq!(a, 22. * E * E);
+    assert_eq!(b, 4. * E * E);
+    assert!(tip.x > p.x && tip.y == 0.);
+    assert_eq!(right.immersed(|_| 0.), (Vec3::ZERO, 0.));
 }

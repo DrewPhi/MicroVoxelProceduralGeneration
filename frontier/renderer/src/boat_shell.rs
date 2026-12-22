@@ -127,8 +127,11 @@ impl Shell {
         // Check every reachable edit up front. A refit must never discover
         // an invalid layout after transferring water or replacing the model.
         let empty = shell.build(Layout::default())?.0;
-        let hold = empty.hold.as_ref().unwrap();
-        let void: HashSet<_> = hold.native_cells().iter().copied().collect();
+        let void: HashSet<_> = empty
+            .holds
+            .iter()
+            .flat_map(|h| h.native_cells().iter().copied())
+            .collect();
         for &p in &shell.lids {
             if !void.contains(&(p - IVec3::Y))
                 || (p.y..=9).any(|y| shell.solids.contains_key(&IVec3::new(p.x, y, p.z)))
@@ -150,15 +153,53 @@ impl Shell {
                 {
                     continue;
                 }
-                shell.build(Layout { cargo, breach })?;
+                let other = shell.build(Layout { cargo, breach })?.0;
+                shell
+                    .match_rooms(&empty, &other)
+                    .ok_or("Refit changes compartment connectivity")?;
             }
         }
         shell.source = source.to_owned();
         Ok(Arc::new(shell))
     }
 
-    pub(super) fn sealed(&self) -> bool {
-        self.lids.is_empty()
+    // Every room must retain at least one immutable cell across all edits.
+    pub(super) fn match_rooms(&self, old: &Hull, new: &Hull) -> Option<Vec<usize>> {
+        if old.holds.len() != new.holds.len() {
+            return None;
+        }
+        let fixed = |p: &IVec3| {
+            !self.ports.contains(p)
+                && !self.cargo.contains(p)
+                && !self.cargo.contains(&IVec3::new(-p.x, p.y, p.z))
+        };
+        let mut owners = HashMap::new();
+        for (i, h) in new.holds.iter().enumerate() {
+            for p in h.native_cells() {
+                if fixed(p) {
+                    owners.insert(p, i);
+                }
+            }
+        }
+        let mut used = HashSet::new();
+        let mut result = Vec::new();
+        for (i, h) in old.holds.iter().enumerate() {
+            let mut target = None;
+            for p in h.native_cells() {
+                if fixed(p) {
+                    let j = *owners.get(p)?;
+                    if target.replace(j).is_some_and(|k| k != j) {
+                        return None;
+                    }
+                }
+            }
+            let j = target?;
+            if !used.insert(j) || old.air[i].is_some() != new.air[j].is_some() {
+                return None;
+            }
+            result.push(j);
+        }
+        Some(result)
     }
 
     pub(super) fn build(&self, layout: Layout) -> Result<(Hull, Vec<PlantVoxel>)> {
@@ -214,22 +255,33 @@ impl Shell {
             parts.points.push((p.as_vec3() * E, true, rim));
         }
         let result = parts.finish(true).ok_or_else(|| {
-            format!("Expected one hold with valid exterior ports for {layout:?}")
+            format!("Expected enclosed holds with valid exterior ports for {layout:?}")
         })?;
-        self.check_air(result.0.hold.as_ref().unwrap(), layout)?;
+        let void: HashSet<_> = result
+            .0
+            .holds
+            .iter()
+            .flat_map(|h| h.native_cells().iter().copied())
+            .collect();
+        if self.lids.iter().any(|p| !void.contains(&(*p - IVec3::Y))) {
+            return Err(format!("Blocked deck opening for {layout:?}").into());
+        }
+        for (h, air) in result.0.holds.iter().zip(&result.0.air) {
+            self.check_air(h, layout, air.is_some())?;
+        }
         Ok(result)
     }
 
-    // There is only one gas pressure in this trial. An overhang that
+    // Each compartment has one gas pressure. An overhang that
     // traps a second isolated bubble would need its own air inventory.
     // Walk down and sideways from the open deck (or tank ceiling).
-    fn check_air(&self, hold: &physics::Hold, layout: Layout) -> Result<()> {
+    fn check_air(&self, hold: &physics::Hold, layout: Layout, sealed: bool) -> Result<()> {
         let mut unseen: HashSet<_> = hold.native_cells().iter().copied().collect();
         for p in hold.ports() {
             unseen.remove(p);
         }
         let mut stack = Vec::new();
-        if self.sealed() {
+        if sealed {
             let top = *unseen
                 .iter()
                 .max_by_key(|p| p.y)
@@ -239,10 +291,9 @@ impl Shell {
         } else {
             for p in &self.lids {
                 let under = *p - IVec3::Y;
-                if !unseen.remove(&under) {
-                    return Err(format!("Blocked deck opening for {layout:?}").into());
+                if unseen.remove(&under) {
+                    stack.push(under);
                 }
-                stack.push(under);
             }
         }
         while let Some(p) = stack.pop() {
@@ -350,7 +401,7 @@ mod tests {
             let dry = boat.hull.mass;
             // Submerge both at rest with all interior air replaced by
             // carried water. No leaks, bailing or prescribed acceleration.
-            boat.hull.hold.as_mut().unwrap().fluid.exchange(10.);
+            boat.hull.holds.first_mut().unwrap().fluid.exchange(10.);
             boat.update_payload(boat.hull.com);
             assert_eq!(boat.flood, 1.);
             assert_eq!(boat.hull.mass > displaced, sinks);
@@ -476,6 +527,80 @@ mod tests {
     }
 
     #[test]
+    fn tilted_bulkhead_masks_only_the_unflooded_room_for_contacts() {
+        let shell = Shell::parse(include_str!("../../examples/bulkhead.hull")).unwrap();
+        let (mut b, _) = Boat::configured_shell(false, true, Some(shell));
+        b.hull.holds[0].fluid.exchange(4.);
+        b.update_payload(b.hull.com);
+        b.center = DVec3::new(341., 125., -5200.);
+        b.rot = Quat::from_rotation_z(0.31) * Quat::from_rotation_y(0.52);
+        b.initialized = true;
+        let (pivot, rot) = b.poses()[0];
+        let point = |z: f32| pivot + (rot * (Vec3::new(0., 2., z) * E)).as_dvec3();
+        let mut surface = crate::voxel_waves::Surface::default();
+        surface.dry_hull = b.dry_hull();
+        let mut world = frontier_world::World::new(17);
+        let cells = [-9., 4., 20.].map(|z| Cell::from_meters(point(z).to_array()));
+        world.set_fluid_occupancy(cells.map(|c| (c, true)));
+        let water = crate::medium::Water {
+            world: &world,
+            surface: Some(&surface),
+        };
+        let mask = b.mask(pivot);
+        for (i, z) in [-9., 4., 20.].into_iter().enumerate() {
+            let p = point(z);
+            let q = (p - pivot).as_vec3().extend(1.);
+            let local = Vec3::from_array(mask.rows.map(|r| glam::Vec4::from_array(r).dot(q)));
+            let dry = i == 1;
+            assert_eq!(mask.interior.dry(local), dry);
+            assert_eq!(water.liquid(p).is_none(), dry);
+            assert_eq!(water.wet(cells[i]), !dry);
+        }
+    }
+
+    #[test]
+    fn bulkhead_retains_separate_flood_and_slosh_through_patch_and_restart() {
+        let shell = Shell::parse(include_str!("../../examples/bulkhead.hull")).unwrap();
+        let (mut boat, pieces) = Boat::configured_shell(false, true, Some(shell));
+        let mut models = Mining::default();
+        models.ingest_detached(pieces, Vec3::ZERO, 7);
+        let mut ocean = Ocean::default();
+        ocean.advance(START, 7, 1. / 30., |_| Vec2::ZERO);
+        boat.advance(&ocean.field, Vec3::ZERO, 1. / 30., [0.; 2]);
+        boat.refit(
+            Layout {
+                cargo: 0,
+                breach: true,
+            },
+            &mut models,
+        );
+        boat.advance(&ocean.field, Vec3::ZERO, 1. / 30., [0.; 2]);
+        assert_eq!(boat.hull.holds.len(), 2);
+        let aft = boat.hull.holds[0].fluid.water();
+        assert!(aft > 0.);
+        assert_eq!(boat.hull.holds[1].fluid.water(), 0.);
+        boat.refit(Layout::default(), &mut models);
+        assert_eq!(boat.carried_water(), aft);
+        let bow = &mut boat.hull.holds[1];
+        bow.fluid.exchange(0.12);
+        let old = bow.payload().0;
+        for _ in 0..20 {
+            bow.advance_surface(DVec3::new(3., -9., 0.), 1. / 120.);
+        }
+        let wet = bow.payload().0;
+        assert!((wet.kg - old.kg).abs() < 1e-7 && wet.center.x > old.center.x);
+        boat.update_payload(boat.hull.com);
+        let saved = boat.encode(&ocean).unwrap();
+        let (mut copy, _, other) = Boat::decode(&saved).unwrap();
+        assert_eq!(copy.encode(&other).unwrap(), saved);
+        for _ in 0..5 {
+            boat.advance(&ocean.field, Vec3::ZERO, 1. / 30., [0.; 2]);
+            copy.advance(&other.field, Vec3::ZERO, 1. / 30., [0.; 2]);
+        }
+        assert_eq!(copy.encode(&other).unwrap(), boat.encode(&ocean).unwrap());
+    }
+
+    #[test]
     fn custom_model_refit_wake_and_embedded_restore() {
         let shell = Shell::parse(PUNT).unwrap();
         let (mut boat, pieces) = Boat::configured_shell(false, true, Some(shell));
@@ -496,7 +621,7 @@ mod tests {
             &mut models,
         );
         assert!(boat.hull.com.x > 0.);
-        assert_eq!(boat.hull.hold.as_ref().unwrap().ports().len(), 9);
+        assert_eq!(boat.hull.holds.first().unwrap().ports().len(), 9);
         assert_eq!(
             boat.hull.dry.kg - unloaded,
             (72. * 2650. - 9. * f64::from(physics::PLANK_DENSITY)) * f64::from(E).powi(3)
@@ -516,7 +641,7 @@ mod tests {
             &mut models,
         );
         assert!(loaded.hull.com.x < 0.);
-        assert!(loaded.hull.hold.as_ref().unwrap().ports().is_empty());
+        assert!(loaded.hull.holds.first().unwrap().ports().is_empty());
         loaded.reset(&mut models);
         assert_eq!(loaded.hull.dry.kg, unloaded);
         assert_eq!(loaded.shell.unwrap().source, PUNT);

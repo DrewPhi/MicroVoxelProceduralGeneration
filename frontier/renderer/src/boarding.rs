@@ -25,6 +25,35 @@ fn exit(boat: &mut Boat, models: &mut Mining, world: &World) -> Option<(DVec3, D
     None
 }
 
+// Search above the middle thwart in the same world-cell grid as walking.
+// Require actual timber below the feet, then check the whole head clearance.
+fn stand(boat: &mut Boat, models: &mut Mining, world: &World) -> Option<(DVec3, DVec3)> {
+    let model = models.detached.first_mut()?;
+    let (pivot, rotation) = boat.poses()[0];
+    model.set_model_pose(pivot, rotation);
+    let hull = model.model_collider();
+    let seat = boat.standing_origin();
+    let step = frontier_world::voxel_size();
+    for dy in -2..=6 {
+        let floor = ((seat.y / step).ceil() + f64::from(dy)) * step;
+        let eye = seat.with_y(floor + walking::EYE_HEIGHT);
+        // A tilted or yawed thwart can have its highest support under
+        // the edge of a foot, one native row above the cell at the centre.
+        if !walking::aabb_blocked((eye-DVec3::Y*(0.5*step)).to_array(), |c|
+            hull.material(c).unwrap_or(frontier_world::Material::Air)) {
+            continue;
+        }
+        if walking::aabb_blocked(eye.to_array(), |c| {
+            hull.material(c)
+                .unwrap_or_else(|| world.blocking_material(c))
+        }) {
+            continue;
+        }
+        return Some((eye, boat.disembark(eye)?));
+    }
+    None
+}
+
 pub(super) fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::physics::enabled()
@@ -33,6 +62,39 @@ pub(super) fn enabled() -> bool {
 }
 
 impl Viewer {
+    pub(super) fn sync_carried_load(&mut self) {
+        if let Some((boat, _)) = &mut self.rowing {
+            boat.set_carried_kg(self.mining.as_ref().map_or(0., Mining::carried_kg));
+        }
+    }
+
+    pub(super) fn stand_or_sit(&mut self) {
+        self.sync_carried_load();
+        let Some((boat, models)) = &mut self.rowing else {
+            return;
+        };
+        if !enabled() || !boat.trial() {
+            return;
+        }
+        if !boat.aboard() {
+            self.change_seat();
+            return;
+        }
+        let Some((eye, speed)) = stand(boat, models, &self.world) else {
+            eprintln!("No clear standing space over the middle seat");
+            return;
+        };
+        let forward = (boat.poses()[0].1 * glam::Vec3::Z).as_dvec3();
+        self.camera.set_explicit_pose(
+            Some(eye.to_array()),
+            Some((eye + forward.with_y(-0.28)).to_array()),
+        );
+        self.set_walking(true);
+        self.walking.leave_seat(eye.to_array(), speed.to_array());
+        self.keys.clear();
+        self.pointer = None;
+    }
+
     pub(super) fn seat_replay(&mut self) -> crate::Result<()> {
         // Normal controls, no pose changes outside the seat transition.
         let seconds = self.rowing.as_ref().unwrap().0.elapsed;
@@ -48,6 +110,7 @@ impl Viewer {
     }
 
     pub(super) fn change_seat(&mut self) {
+        self.sync_carried_load();
         let Some((boat, models)) = self.rowing.as_mut() else {
             return;
         };
@@ -89,6 +152,47 @@ mod tests {
     use crate::walking::WalkingCamera;
     use frontier_world::{Cell, Material};
     use glam::Vec3;
+
+    #[test]
+    fn pack_load_moves_between_the_seat_and_standing_contact_once() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let (mut b, _) = Boat::configured(false, true);
+        let mut ocean = crate::ocean::Ocean::default();
+        ocean.advance(b.position(), 7, 1. / 30., |_| glam::Vec2::ZERO);
+        b.advance(&ocean.field, Vec3::ZERO, 1. / 30., [0.; 2]);
+        let dry = b.contact_site(b.position()).inverse_mass.recip();
+        b.set_carried_kg(16.);
+        let loaded = b.contact_site(b.position()).inverse_mass.recip();
+        assert!((loaded - dry - 16.).abs() < 0.001);
+        assert!(b.walk_speed_factor() < 1.);
+        let bytes = b.encode(&ocean).unwrap();
+        let (mut b, mut models, _) = Boat::decode(&bytes).unwrap();
+        assert_eq!(loaded, b.contact_site(b.position()).inverse_mass.recip());
+        let mut world = World::new(7);
+        let p = Cell::from_meters(b.standing_origin().to_array());
+        let mut clear = Vec::new();
+        for x in -6..=6 {
+            for z in -6..=6 {
+                for y in -2..=35 {
+                    clear.push((
+                        Cell {
+                            x: p.x + x,
+                            y: p.y + y,
+                            z: p.z + z,
+                        },
+                        Material::Air,
+                    ));
+                }
+            }
+        }
+        world.set_batch(clear);
+        let (eye, v) = stand(&mut b, &mut models, &world).expect("free seat");
+        assert!((loaded - b.contact_site(b.position()).inverse_mass.recip() - 101.).abs() < 0.001);
+        assert!(b.reboard(eye, v));
+        assert_eq!(loaded, b.contact_site(b.position()).inverse_mass.recip());
+    }
 
     #[test]
     fn step_into_water_swim_and_return_to_a_live_hull() {

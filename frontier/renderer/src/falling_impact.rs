@@ -43,13 +43,55 @@ pub(crate) struct CollisionLedger {
     pub faces: u64,
     pub excavation_j: f64,
     pub exported_cells: u64,
+    pub retained_cells: u64,
+    pub launch_j: f64,
+    pub splits: u64,
+    pub peak_mass_error_kg: f64,
+    pub peak_linear_error_ns: f64,
+    pub peak_angular_error_nms: f64,
+    pub peak_split_error_j: f64,
     pub joint_j: f64,
     pub recoil_j: f64,
 }
 
 impl CollisionLedger {
+    // Compare about the parent's actual centre. Orbital angular momentum
+    // becomes important when a rapidly spinning slab separates into pieces.
+    pub(super) fn split(&mut self, parent: &FallingBody, children: &[FallingBody], recoil_j: f64) {
+        let moments = |b: &FallingBody| {
+            let mass = f64::from(b.mass);
+            let v = b.velocity.as_dvec3();
+            let w = b.angular.as_dvec3();
+            let spin = b.inertia.world(b.rotation) * w * mass;
+            let p = v * mass;
+            let l = spin + (b.center - parent.center).cross(p);
+            let ke = 0.5 * (v.dot(p) + w.dot(spin));
+            (mass, p, l, ke)
+        };
+        let (mut mass, mut p, mut l, mut ke) = moments(parent);
+        ke += recoil_j;
+        for child in children {
+            let (m, v, spin, e) = moments(child);
+            mass -= m;
+            p -= v;
+            l -= spin;
+            ke -= e;
+        }
+        self.splits += 1;
+        self.peak_mass_error_kg = self.peak_mass_error_kg.max(mass.abs());
+        self.peak_linear_error_ns = self.peak_linear_error_ns.max(p.length());
+        self.peak_angular_error_nms = self.peak_angular_error_nms.max(l.length());
+        self.peak_split_error_j = self.peak_split_error_j.max(ke.abs());
+    }
+
     pub(crate) fn unallocated_j(&self) -> f64 {
-        self.input_j - self.crush_j - self.bond_j - self.excavation_j - self.joint_j - self.recoil_j
+        self.input_j
+            - self.crush_j
+            - self.bond_j
+            - self.excavation_j
+            - self.launch_j
+            - self.joint_j
+            - self.recoil_j
     }
 }
 
@@ -94,11 +136,44 @@ impl CollisionWork {
 
 /// Solve against the material that actually occupied the contact. All impacted
 /// bodies retain their indices until water wakes have consumed the same tick.
+#[cfg(test)]
 pub(crate) fn apply(
     impacts: &mut Vec<CollisionWork>,
     world: &mut World,
     bodies: &mut [FallingBody],
     fractures: &mut fracture::Fractures,
+) -> Vec<Cell> {
+    apply_into(impacts, world, bodies, fractures, None)
+}
+
+impl FallingBody {
+    pub(crate) fn launch_spall(
+        &mut self,
+        normal: Vec3,
+        impulse: Vec3,
+        available: f64,
+        input: f32,
+    ) -> f64 {
+        // Translational work only. A tall timber spall must not inherit
+        // the spontaneous trunk-toppling spin of a newly felled tree.
+        self.angular = Vec3::ZERO;
+        // A fixed 192-cell excavation window could otherwise launch
+        // an isolated flake at an arbitrarily high speed using the entire
+        // stopping energy of a mountain. Use the speed implied by W=Jv/2.
+        let speed = ((2. * available.max(0.) / f64::from(self.mass)).sqrt() as f32)
+            .min(impulse.dot(normal).abs() / self.mass)
+            .min(2. * input / impulse.length().max(f32::MIN_POSITIVE));
+        self.velocity = normal.normalize_or_zero() * speed;
+        f64::from(self.kinetic_energy())
+    }
+}
+
+pub(crate) fn apply_into(
+    impacts: &mut Vec<CollisionWork>,
+    world: &mut World,
+    bodies: &mut [FallingBody],
+    fractures: &mut fracture::Fractures,
+    mut ejecta: Option<&mut Vec<FallingBody>>,
 ) -> Vec<Cell> {
     if impacts.is_empty() {
         return Vec::new();
@@ -166,7 +241,7 @@ pub(crate) fn apply(
             }
             Surface::Terrain(contact) => {
                 if world.blocking_material(contact.hit.cell) == contact.hit.material {
-                    let (count, spent) = destruction::excavate_accounted(
+                    let (count, spent, launch) = destruction::excavate_into(
                         world,
                         destruction::Impact {
                             contact,
@@ -175,8 +250,14 @@ pub(crate) fn apply(
                         },
                         impact.span,
                         |cell| cuts.push(cell),
+                        ejecta.as_deref_mut(),
                     );
-                    fractures.ledger.exported_cells += count as u64;
+                    if ejecta.is_some() {
+                        fractures.ledger.retained_cells += count as u64;
+                    } else {
+                        fractures.ledger.exported_cells += count as u64;
+                    }
+                    fractures.ledger.launch_j += launch;
                     fractures.ledger.excavation_j += spent;
                 }
             }
@@ -309,6 +390,90 @@ mod tests {
             "heavy impact must separate actual native pieces"
         );
         assert!(boulder_soil.1 > 0 && boulder_soil.1 > boulder_rock.1);
+    }
+
+    #[test]
+    fn retained_material_can_reenter_the_solver_and_open_another_support() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let mut world = World::new(7);
+        let c = Cell {
+            x: -80,
+            y: 10000,
+            z: 0,
+        };
+        let d = Cell { x: c.x + 1, ..c };
+        let ceiling = Cell { y: c.y + 4, ..c };
+        world.set_batch([
+            (c, Material::Soil),
+            (d, Material::Sand),
+            (ceiling, Material::Snow),
+        ]);
+        let mut bodies = vec![block(Cell { y: c.y + 1, ..c }, [1; 3], Material::Stone)];
+        let contact = destruction::Contact {
+            hit: frontier_world::RayHit {
+                cell: c,
+                normal: [0, 1, 0],
+                material: Material::Soil,
+                distance: 0.,
+            },
+            point: DVec3::from_array(c.center_m()),
+            normal: Vec3::Y,
+            local: Vec3::ZERO,
+            node: 0,
+            fraction: 0.,
+        };
+        let mut impacts = vec![CollisionWork::new(
+            BodySite::at(&bodies[0], Cell::default(), bodies[0].center),
+            Surface::Terrain(contact),
+            Vec3::Y * (bodies[0].mass * 140.),
+            140.,
+            0.3,
+        )];
+        let mut fragments = vec![];
+        let mut jobs = fracture::Fractures::default();
+        let cuts = apply_into(
+            &mut impacts,
+            &mut world,
+            &mut bodies,
+            &mut jobs,
+            Some(&mut fragments),
+        );
+        assert_eq!(cuts, [c, d]);
+        assert_eq!(fragments.len(), 1);
+        let piece = &fragments[0];
+        let kg = 3000. * voxel_size().powi(3);
+        assert!((f64::from(piece.mass) - kg).abs() < 1e-6);
+        assert_eq!(count(&fragments), 2);
+        assert!(piece.velocity.y > 0.);
+        assert_eq!(jobs.ledger.retained_cells, 2);
+        assert_eq!(jobs.ledger.exported_cells, 0);
+        assert!(jobs.ledger.launch_j + jobs.ledger.excavation_j <= jobs.ledger.input_j * 0.105001);
+        let mut contacts = SettledBodies::default();
+        for _ in 0..20 {
+            contacts.advance(&mut fragments, &world, STEP);
+            let mut extra = vec![];
+            let next = apply_into(
+                &mut contacts.impacts,
+                &mut world,
+                &mut fragments,
+                &mut jobs,
+                Some(&mut extra),
+            );
+            if !next.is_empty() {
+                assert_eq!(next, [ceiling]);
+                assert_eq!(count(&extra), 1);
+                assert_eq!(jobs.ledger.retained_cells, 3);
+                assert!(jobs.ledger.unallocated_j() >= 0.);
+                return;
+            }
+            jobs.finish(&mut fragments);
+        }
+        panic!(
+            "second impact did not break the snow support: {:?}",
+            jobs.ledger
+        );
     }
 
     #[test]

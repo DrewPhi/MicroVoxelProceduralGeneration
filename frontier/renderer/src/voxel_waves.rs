@@ -40,6 +40,8 @@ mod regions;
 #[path = "wake_checkpoint.rs"]
 mod checkpoint;
 const COUNT: usize = SIDE * SIDE;
+// Four packed native regions fit the existing 64 KiB uniform limit.
+pub(crate) const REGIONS: usize = 4;
 pub(crate) const MAX_LIFT: i32 = 8;
 const STEP: f32 = 1. / 120.;
 const LIFE: f32 = 5.;
@@ -108,10 +110,12 @@ struct Patch {
 
 #[derive(Default)]
 pub(crate) struct Surface {
+    // Derived from the live hull each step, never persisted as solver data.
+    pub(crate) dry_hull:Option<crate::rowboat::DryHull>,
     pub(crate) shore: Option<crate::shore::Shore>,
     pub(crate) ocean: crate::ocean::Ocean,
     patch: Option<Patch>,
-    secondary:Option<Box<Surface>>,
+    satellites: Vec<Surface>,
     pending: Option<Receiver<(World, Patch)>>,
     impulses: Vec<Impulse>,
     last_wind: f32,
@@ -241,7 +245,7 @@ impl Surface {
     }
 
     pub fn touches(&self, low: Cell, high: Cell) -> bool {
-        if self.shore.is_some() || self.secondary.as_ref().is_some_and(|s|s.touches(low,high)) { return true; }
+        if self.shore.is_some() || self.satellites.iter().any(|s|s.touches(low,high)) { return true; }
         let extent = i64::from(self.ocean.field.limit());
         if extent > 0 && low.y <= extent && high.y >= -extent { return true; }
         self.bounds.is_some_and(|b| {
@@ -454,7 +458,7 @@ impl Surface {
     // A recorded physics comparison must not get a different reaction
     // depending on which frame the background column builder finishes.
     pub(crate) fn finish_replay_patch(&mut self, world: &World) {
-        if self.pending.is_some() || self.secondary.is_some() {
+        if self.pending.is_some() || !self.satellites.is_empty() {
             self.observe_regions(world, true);
         }
     }
@@ -1165,7 +1169,7 @@ mod tests {
         let mut moved = sea.patch.take().unwrap();
         moved.origin[0] += SIDE as i64;
         sea.patch = Some(moved);
-        pair.secondary = Some(Box::new(sea));
+        pair.satellites.push(sea);
         assert_eq!(pair.wake_current(point + DVec3::X * (SIDE as f64 * voxel_size()), 0.), v);
     }
 

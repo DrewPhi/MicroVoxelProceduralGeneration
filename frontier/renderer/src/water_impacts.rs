@@ -313,8 +313,12 @@ impl Detector {
         sweeps: impl Iterator<Item = WaterSweep<'a>>,
     ) {
         self.pending.clear();
+        // Real impulse pairs are authoritative even outside the camera's
+        // probe radius. Only inference from trajectories is viewer-local.
+        let physical = motion.is_some() && crate::physics::enabled();
         let mut sweeps = sweeps
-            .filter(|s| s.seconds > 0. && near_eye(s.before.center, s.after.center, s.radius, eye))
+            .filter(|s| s.seconds > 0. && ((physical && s.reaction != Vec3::ZERO)
+                || near_eye(s.before.center, s.after.center, s.radius, eye)))
             .peekable();
         if sweeps.peek().is_none() {
             return;
@@ -323,7 +327,7 @@ impl Detector {
         let static_water = world
             .fbm_terrain()
             .is_some_and(|t| t.params().recipe.has_static_water());
-        if !overrides && !static_water {
+        if !overrides && !static_water && !physical {
             return;
         }
         let new_source = self
@@ -344,22 +348,19 @@ impl Detector {
         }
         let mut budget = 32;
         for s in sweeps {
-            if self.dry_sweep(world, s, eye, overrides, motion.as_deref()) {
-                continue;
-            }
             if s.reaction != Vec3::ZERO {
                 if let Some(surface) = motion.as_deref_mut() {
-                    if budget > 0 {
-                        let p = s.contact.unwrap_or_else(|| s.before.center.lerp(s.after.center, 0.5));
-                        let c = Cell::from_meters(p.to_array());
-                        let stage = world.column(c.x, c.z).terrain_column()
-                            .filter(|h| h.visible_top > h.ground_top)
-                            .map_or(p.y, |h| h.visible_top as f64 * voxel_size());
-                        surface.push(world, p, stage, s.reaction, f64::from(s.radius.clamp(0.13, 0.4)));
-                        budget -= 1;
-                    }
+                    let p = s.contact.unwrap_or_else(|| s.before.center.lerp(s.after.center, 0.5));
+                    let c = Cell::from_meters(p.to_array());
+                    let stage = world.column(c.x, c.z).terrain_column()
+                        .filter(|h| h.visible_top > h.ground_top)
+                        .map_or(p.y, |h| h.visible_top as f64 * voxel_size());
+                    surface.push(world, p, stage, s.reaction, f64::from(s.radius.clamp(0.13, 0.4)));
                     continue;
                 }
+            }
+            if self.dry_sweep(world, s, eye, overrides, motion.as_deref()) {
+                continue;
             }
             // Sweeps can travel horizontally without ever crossing a
             // waterline. Use wet probe velocities including angular motion.
@@ -463,17 +464,22 @@ impl Detector {
             let Some((_,anchor))=local.first() else {return;};
             let anchor=*anchor;
             motion.contact(world,anchor.point,anchor.point.y,anchor.strength,anchor.radius);
-            // Permit a second independent survey on the same frame,
-            // including when neither async result is ready yet.
-            let mut opened=false;
+            // Distinct native basins can begin surveys on the same slice.
+            // Avoid repeatedly recentering one survey for adjacent probes.
+            let mut centers = [anchor.point; crate::voxel_waves::REGIONS];
+            let mut count = 1;
             for (_,splash) in local.into_iter().skip(1).take(12) {
-                let fits=motion.fits(splash.point);
-                let far=(splash.point-anchor.point).abs();
-                let disjoint=far.x.max(far.z)>=crate::voxel_waves::SIDE as f64*voxel_size();
-                if fits || (crate::physics::enabled() && !opened && disjoint) {
-                    opened|= !fits;
-                    motion.contact(world,splash.point,splash.point.y,splash.strength,splash.radius);
+                if !motion.fits(splash.point) {
+                    if !crate::physics::enabled() || count == centers.len() { continue }
+                    let distinct = centers[..count].iter().all(|p| {
+                        let d=(splash.point-*p).abs();
+                        d.x.max(d.z)>=crate::voxel_waves::SIDE as f64*voxel_size()
+                    });
+                    if !distinct {continue}
+                    centers[count]=splash.point;
+                    count+=1;
                 }
+                motion.contact(world,splash.point,splash.point.y,splash.strength,splash.radius);
             }
             return;
         }
@@ -540,6 +546,30 @@ mod tests {
             probes: &[Vec3::ZERO],
         }
     }
+    #[test]
+    fn actual_contact_reaches_water_six_km_from_viewer() {
+        if !crate::physics::enabled() {return}
+        use frontier_world::{FbmParams,FbmRecipe};
+        let world=World::from_fbm_terrain(FbmTerrain::new(7,FbmParams{
+            recipe:FbmRecipe::Eroded,..Default::default()
+        }).unwrap().with_native_detail());
+        let p=DVec3::new(0.,0.,-5500.);
+        let mut sample=point(p+DVec3::Y*0.1,p-DVec3::Y*0.1,1./120.);
+        sample.reaction=Vec3::NEG_Y*25.;
+        sample.contact=Some(p);
+        let run=|eye|{
+            let mut water=crate::voxel_waves::Surface::default();
+            Detector::default().impacts(&mut Waves::default(), Some(&mut water), &world,eye,[sample].into_iter());
+            water.finish_replay_patch(&world);
+            for _ in 0..8 {water.advance(1./120.);}
+            let mut data=vec![];
+            water.write_wakes(&world,&mut data).unwrap();
+            assert_eq!(water.contacts,1);
+            data
+        };
+        assert_eq!(run(p),run(p+6000.*DVec3::Z));
+    }
+
     fn sheet(world: &mut World, x: i64, y: i64) {
         world.set_fluid_occupancy(
             (x - 9..=x + 9).flat_map(|x| (-9..=9).map(move |z| (Cell { x, y, z }, true))),

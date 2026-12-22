@@ -36,6 +36,9 @@ impl Bag {
 }
 
 impl Mining {
+    pub(crate) fn carried_kg(&self) -> f64 {
+        self.bag.pieces.iter().map(|p| f64::from(p.body.shape.mass)).sum()
+    }
     #[cfg(test)]
     pub(crate) fn salvage(
         &mut self,

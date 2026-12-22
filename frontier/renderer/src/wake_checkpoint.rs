@@ -48,7 +48,7 @@ impl Surface {
         // A survey started before a terrain edit can be rejected during
         // observation. Its replacement now owns the same immutable world
         // as this save and must finish before we serialize its impulses.
-        if self.pending.is_some() || self.secondary.as_ref().is_some_and(|s| s.pending.is_some()) {
+        if self.pending.is_some() || self.satellites.iter().any(|s| s.pending.is_some()) {
             self.observe_regions(world, true);
         }
         out.extend(world.seed().to_le_bytes());
@@ -56,8 +56,10 @@ impl Surface {
         // Bits 0 and 1 indicate a second region and integer clocks.
         // Older records contain only the first flag and a float remainder.
         let timed = crate::physics::enabled();
-        out.push(self.secondary.is_some() as u8 | ((timed as u8) << 1));
-        for s in std::iter::once(&*self).chain(self.secondary.as_deref()) {
+        // Bit 2 extends the original region count without changing 1/2-region records.
+        let n = self.satellites.len() as u8;
+        out.push((n & 1) | ((timed as u8) << 1) | ((n & 2) << 1));
+        for s in std::iter::once(&*self).chain(&self.satellites) {
             if s.pending.is_some() || !s.impulses.is_empty() {
                 return Err("Wake survey still pending".into());
             }
@@ -110,12 +112,13 @@ impl Surface {
         }
         let flags = byte(input)?;
         let timed = flags & 2 != 0;
-        if flags > 3 || (timed && !crate::physics::enabled()) {
+        if flags > 7 || (flags >= 4 && !timed) || (timed && !crate::physics::enabled()) {
             return Err("Unsupported wake record flags".into());
         }
         let mut s = Self::read_region(world, input, timed)?;
-        if flags & 1 != 0 {
-            s.secondary = Some(Box::new(Self::read_region(world, input, timed)?));
+        let n = (flags & 1) | ((flags & 4) >> 1);
+        for _ in 0..n {
+            s.satellites.push(Self::read_region(world, input, timed)?);
         }
         Ok(s)
     }
@@ -200,11 +203,8 @@ impl Surface {
 
     pub(crate) fn invalidate_uploads(&mut self, previous: &Self) {
         self.generation = previous.generation.wrapping_add(1);
-        if let Some(second) = &mut self.secondary {
-            second.generation = previous
-                .secondary
-                .as_ref()
-                .map_or(1, |s| s.generation.wrapping_add(1));
+        for (i, region) in self.satellites.iter_mut().enumerate() {
+            region.generation = previous.satellites.get(i).map_or(1,|s|s.generation.wrapping_add(1));
         }
     }
 }
@@ -254,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn both_wakes_resume_fractional_flux_and_reject_edited_beds() {
+    fn four_wakes_resume_fractional_flux_and_reject_edited_beds() {
         if !crate::physics::enabled() {
             return;
         }
@@ -271,7 +271,7 @@ mod tests {
         );
         let mut s = Surface::default();
         let p = DVec3::new(-1., 0., -5500.);
-        for point in [p, p + DVec3::X * 10.] {
+        for point in [p, p + DVec3::X * 10., p - DVec3::X * 10., p + DVec3::Z * 10.] {
             s.contact(&world, point, 0., 0.85, 0.22);
         }
         s.finish_replay_patch(&world);
@@ -279,7 +279,7 @@ mod tests {
             s.advance(1. / 60.);
         }
         s.advance(STEP * 0.37);
-        assert_eq!(s.regions().count(), 2);
+        assert_eq!(s.regions().count(), 4);
         let encode = |s: &mut Surface| {
             let mut out = vec![];
             s.write_wakes(&world, &mut out).unwrap();

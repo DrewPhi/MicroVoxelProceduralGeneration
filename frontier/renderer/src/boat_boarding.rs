@@ -18,6 +18,36 @@ pub(super) fn passenger() -> physics::Mass {
 }
 
 impl Boat {
+    // Keep the voxel bag mass attached to the seated passenger. The
+    // walker applies this same mass through contact after leaving.
+    pub(super) fn pack(&self) -> physics::Mass {
+        let center = passenger().center + DVec3::new(0., 0.075, -0.16);
+        let mut bag = physics::Mass::point(self.carried_kg, center);
+        bag.inertia = glam::DMat3::from_diagonal(
+            crate::physics::cuboid(DVec3::new(0.3, 0.32, 0.125)) * self.carried_kg,
+        );
+        bag
+    }
+    fn rider(&self) -> physics::Mass {
+        passenger().join(self.pack())
+    }
+    pub(crate) fn set_carried_kg(&mut self, kg: f64) {
+        if !self.trial() || self.carried_kg == kg || !kg.is_finite() || kg < 0. {
+            return;
+        }
+        self.carried_kg = kg;
+        if self.aboard() {
+            self.update_payload(self.hull.com);
+        }
+    }
+    pub(crate) fn walk_speed_factor(&self) -> f64 {
+        (passenger().kg / (passenger().kg + self.carried_kg)).sqrt()
+    }
+    pub(crate) fn standing_origin(&self) -> DVec3 {
+        let (pivot, rot) = self.poses()[0];
+        pivot + rot.as_dquat().normalize() * DVec3::Y * (5.5 * f64::from(E))
+    }
+
     pub(crate) fn rewind_pose(&mut self, start: crate::destruction::Pose, fraction: f64) {
         let (rotation, spin) = crate::falling_body::rigid_rotation::rewind(
             self.hull.rigid,
@@ -31,15 +61,20 @@ impl Boat {
         self.omega = self.rot.conjugate() * spin;
     }
 
-    pub(crate) fn contact_site(&self, point: DVec3) -> Site {
+    pub(crate) fn node(&self) -> physics::contact::graph::Node {
         let frame = glam::DMat3::from_quat(self.rot.as_dquat().normalize());
-        let arm = point - self.center;
-        Site {
-            arm,
-            velocity: self.vel.as_dvec3() + (frame * self.omega.as_dvec3()).cross(arm),
+        physics::contact::graph::Node {
+            id: self.runtime_id,
+            center: self.center,
+            velocity: self.vel.as_dvec3(),
+            spin: frame * self.omega.as_dvec3(),
             inverse_mass: 1. / f64::from(self.hull.mass),
             inverse_inertia: frame * self.hull.rigid.inverse * frame.transpose(),
         }
+    }
+
+    pub(crate) fn contact_site(&self, point: DVec3) -> Site {
+        self.node().site(point)
     }
 
     pub(crate) fn contact_reaction(&mut self, site: Site, j: DVec3) {
@@ -51,7 +86,13 @@ impl Boat {
     // Side contact allows sliding. Actual foot support admits friction
     // proportional to the normal impulse. The character stays upright.
     // Do not exchange momentum with a seat that is already in the hull.
-    pub(crate) fn swimmer_contact(&mut self, cell: Cell, axis: usize, speed: f64, tangent: DVec3) -> Option<DVec3> {
+    pub(crate) fn swimmer_contact(
+        &mut self,
+        cell: Cell,
+        axis: usize,
+        speed: f64,
+        tangent: DVec3,
+    ) -> Option<DVec3> {
         if self.aboard() || !physics::enabled() || speed == 0. {
             return None;
         }
@@ -65,7 +106,7 @@ impl Boat {
         let hull = self.contact_site(face);
         let walker = Site {
             velocity,
-            inverse_mass: passenger().kg.recip(),
+            inverse_mass: (passenger().kg + self.carried_kg).recip(),
             ..Site::FIXED
         };
         let friction = if n.y < -0.7 { 0.45 } else { 0. };
@@ -113,7 +154,7 @@ impl Boat {
         if !self.aboard() || !self.reachable(eye) {
             return None;
         }
-        let rider = passenger();
+        let rider = self.rider();
         let rot = self.rot.as_dquat().normalize();
         let omega = self.omega.as_dvec3();
         let v = self.vel.as_dvec3() + rot * omega.cross(rider.center - self.hull.com.as_dvec3());
@@ -138,7 +179,7 @@ impl Boat {
         if relative.length_squared() > 8. * 8. {
             return false;
         }
-        let rider = passenger();
+        let rider = self.rider();
         let mass = f64::from(self.hull.mass);
         let fraction = rider.kg / (rider.kg + mass);
         let inv = self.rot.as_dquat().normalize().conjugate();
@@ -165,7 +206,7 @@ mod tests {
         b.rot = Quat::from_rotation_y(0.6) * Quat::from_rotation_z(0.24);
         b.omega = Vec3::new(-0.3, 0.44, 0.25);
         b.vel = Vec3::new(-0.25, 0.8, -1.3);
-        b.hull.hold.as_mut().unwrap().fluid.exchange(0.085);
+        b.hull.holds.first_mut().unwrap().fluid.exchange(0.085);
         b.update_payload(b.hull.com);
         b
     }
@@ -187,7 +228,9 @@ mod tests {
     #[test]
     fn swimming_sweep_transfers_momentum_only_on_the_gunwale() {
         use crate::walking::WalkingCamera;
-        if !physics::enabled() { return; }
+        if !physics::enabled() {
+            return;
+        }
         for blocked in [true, false] {
             let (mut boat, pieces) = Boat::configured(false, true);
             boat.rot = Quat::IDENTITY;
@@ -211,16 +254,28 @@ mod tests {
                 let mut free = WalkingCamera::default();
                 free.leave_seat(p, [0.; 3]);
                 free.water_input(Some(0.), false, [0.; 2]);
-                free.advance_presented_sampled(
-                    p, [-3.3, 0.], false, 1. / 120., false, |_| Material::Air,
-                );
+                free.advance_presented_sampled(p, [-3.3, 0.], false, 1. / 120., false, |_| {
+                    Material::Air
+                });
                 incoming = free.velocity()[0];
                 p = walker.advance_with_hull(
-                    p, [-3.3, 0.], false, 1. / 120., false,
+                    p,
+                    [-3.3, 0.],
+                    false,
+                    1. / 120.,
+                    false,
                     Some((&mut boat, model.model_collider())),
-                    |cell| if blocked && cell.x == 14 { Material::Stone } else { Material::Air },
+                    |cell| {
+                        if blocked && cell.x == 14 {
+                            Material::Stone
+                        } else {
+                            Material::Air
+                        }
+                    },
                 );
-                if boat.vel != Vec3::ZERO { break; }
+                if boat.vel != Vec3::ZERO {
+                    break;
+                }
             }
             assert!(p[0] < eye.x);
             if blocked {
@@ -242,11 +297,16 @@ mod tests {
         let mut boat = launch();
         let cell = Cell::from_meters(boat.center.to_array());
         assert_eq!(boat.swimmer_contact(cell, 0, 2., DVec3::ZERO), None);
-        if !physics::enabled() { return; }
+        if !physics::enabled() {
+            return;
+        }
         boat.disembark(boat.exit_eye(1.)).unwrap();
         boat.vel = Vec3::X * 2.;
         boat.omega = Vec3::ZERO;
-        assert_eq!(boat.swimmer_contact(cell, 0, 1., DVec3::ZERO), Some(DVec3::ZERO));
+        assert_eq!(
+            boat.swimmer_contact(cell, 0, 1., DVec3::ZERO),
+            Some(DVec3::ZERO)
+        );
         assert_eq!(boat.vel, Vec3::X * 2.);
         assert_eq!(boat.omega, Vec3::ZERO);
     }
@@ -278,7 +338,7 @@ mod tests {
         let eye = b.exit_eye(1.);
         b.disembark(eye).unwrap();
         assert!(b.encode(&crate::ocean::Ocean::default()).is_err());
-        b.hull.hold.as_mut().unwrap().fluid.exchange(0.015);
+        b.hull.holds.first_mut().unwrap().fluid.exchange(0.015);
         b.update_payload(b.hull.com);
         let seat = b.seat();
         let origin = b.center;
