@@ -198,3 +198,59 @@ impl crate::Viewer {
         Ok(())
     }
 }
+
+/// One short-range visibility test for both ends of a hand transfer.
+/// The rendered hull and blades use their transformed native grids.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Reach<'a> {
+    boat: Option<&'a Mining>,
+    aircraft: Option<(crate::aircraft_model::ModelKind, glam::DVec3, glam::Mat3)>,
+}
+
+impl<'a> Reach<'a> {
+    pub(crate) fn near(
+        eye: glam::DVec3,
+        boat: Option<&'a (Boat, Mining)>,
+        parked: Option<&(Aircraft, Camera)>,
+    ) -> Self {
+        Self {
+            boat: boat
+                .filter(|(b, _)| eye.distance_squared(b.position()) < 64.)
+                .map(|(_, m)| m),
+            aircraft: parked
+                .filter(|(_, view)| eye.distance_squared(view.position) < 144.)
+                .map(|(plane, pose)| {
+                    (
+                        plane.kind(),
+                        pose.position,
+                        crate::aircraft::axes(*pose).transpose(),
+                    )
+                }),
+        }
+    }
+
+    pub(crate) fn parked_solid(self, cell: frontier_world::Cell) -> bool {
+        self.aircraft.is_some_and(|(kind, origin, inverse)| {
+            let local = inverse * (glam::DVec3::from_array(cell.center_m()) - origin).as_vec3();
+            crate::aircraft::parked_solid(kind, local)
+        })
+    }
+
+    pub(crate) fn blocked(self, eye: glam::DVec3, dir: glam::Vec3, distance: f64) -> bool {
+        self.boat.is_some_and(|m| {
+            m.detached
+                .iter()
+                .any(|b| b.ray(eye, dir, distance).is_some())
+        }) || self.aircraft.is_some()
+            && frontier_world::raycast_cells(
+                eye.to_array(),
+                dir.as_dvec3().to_array(),
+                distance,
+                |c| {
+                    self.parked_solid(c)
+                        .then_some(frontier_world::Material::Stone)
+                },
+            )
+            .is_some()
+    }
+}

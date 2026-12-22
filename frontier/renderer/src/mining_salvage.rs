@@ -1,6 +1,7 @@
 //! Explicit collection of intact hand-sized fragments. Storage uses the
 //! same occupied cells and colors as a loose body, never a synthetic item.
 use super::*;
+use crate::shared_world::Reach;
 
 const REACH: f64 = 1.85;
 const VOLUME: f64 = 0.012;
@@ -35,6 +36,7 @@ impl Bag {
 }
 
 impl Mining {
+    #[cfg(test)]
     pub(crate) fn salvage(
         &mut self,
         world: &World,
@@ -43,21 +45,35 @@ impl Mining {
         release: bool,
         dt: f32,
     ) {
-        self.move_piece(world, camera, gather, release, dt, None);
+        self.move_piece(world, camera, gather, release, dt, None, Reach::default());
     }
 
     /// Charge is normalized grip effort. A failed release never consumes an
     /// inventory item or creates a body behind an obstruction.
-    pub(crate) fn throw_collected(&mut self, world: &World, camera: Camera, charge: f32) -> bool {
+    pub(crate) fn throw_collected(
+        &mut self,
+        world: &World,
+        camera: Camera,
+        charge: f32,
+        reach: Reach,
+    ) -> bool {
         if !charge.is_finite() || self.bag.pieces.is_empty() || self.bag.cooldown > 0. {
             return false;
         }
         let count = self.bag.pieces.len();
-        self.move_piece(world, camera, false, true, 0., Some(charge.clamp(0., 1.)));
+        self.move_piece(
+            world,
+            camera,
+            false,
+            true,
+            0.,
+            Some(charge.clamp(0., 1.)),
+            reach,
+        );
         self.bag.pieces.len() < count
     }
 
-    fn move_piece(
+    pub(crate) fn move_piece(
         &mut self,
         world: &World,
         camera: Camera,
@@ -65,6 +81,7 @@ impl Mining {
         release: bool,
         dt: f32,
         charge: Option<f32>,
+        reach: Reach,
     ) {
         if !crate::physics::enabled() || !dt.is_finite() || (charge.is_none() && dt <= 0.) {
             return;
@@ -100,16 +117,22 @@ impl Mining {
                 occupied.entry(cell).or_insert(id);
             }
         }
+        // Reuse one conservative query for every corner of a carried
+        // fragment instead of tracing against all distant sleepers.
+        let near = self
+            .contacts
+            .near(&self.detached, eye, REACH as f32 + 0.001);
         let visible = |point: DVec3, ignore: Option<usize>| {
             let d = point - eye;
             let distance = d.length();
             if distance > REACH || distance < 0.01 {
                 return false;
             }
-            if self
-                .detached
-                .iter()
-                .any(|b| b.ray(eye, d.as_vec3().normalize(), distance).is_some())
+            let direction = d.as_vec3().normalize();
+            if reach.blocked(eye, direction, distance)
+                || near
+                    .iter()
+                    .any(|&i| self.detached[i].ray(eye, direction, distance).is_some())
             {
                 return false;
             }
@@ -386,12 +409,12 @@ mod tests {
         m.bag.pieces.push(stone);
         let wall = offset(cell, IVec3::Z * 6);
         w.set(wall, Material::Stone);
-        assert!(!m.throw_collected(&w, camera, 1.));
+        assert!(!m.throw_collected(&w, camera, 1., Reach::default()));
         assert!(m.detached.is_empty() && m.bag.pieces.len() == 1);
         w.set(wall, Material::Air);
         m.bag.cooldown = 0.;
-        assert!(m.throw_collected(&w, camera, 1.));
-        assert!(!m.throw_collected(&w, camera, 1.));
+        assert!(m.throw_collected(&w, camera, 1., Reach::default()));
+        assert!(!m.throw_collected(&w, camera, 1., Reach::default()));
         assert!(m.fractures.is_empty() && m.bag.pieces.is_empty());
         assert_eq!(m.ledger.thrown_cells, 2);
         assert_eq!(m.detached.len(), 1);

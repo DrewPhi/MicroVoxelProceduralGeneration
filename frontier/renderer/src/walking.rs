@@ -1,6 +1,9 @@
 //! Small axis-swept canonical-cell walking controller, independent of display LOD.
 use frontier_world::{voxel_size, Cell, Material, World};
 use std::collections::HashMap;
+use crate::{falling_body::BodyCollider, rowboat::Boat};
+
+type Hull<'a> = (&'a mut Boat, BodyCollider<'a>);
 
 #[path = "walking_save.rs"]
 pub(crate) mod save;
@@ -107,6 +110,19 @@ impl WalkingCamera {
         smooth: bool,
         material: impl FnMut(Cell) -> Material,
     ) -> [f64; 3] {
+        self.advance_with_hull(eye, velocity, jump, dt, smooth, None, material)
+    }
+
+    pub(crate) fn advance_with_hull(
+        &mut self,
+        eye: [f64; 3],
+        velocity: [f64; 2],
+        jump: bool,
+        dt: f64,
+        smooth: bool,
+        hull: Option<Hull<'_>>,
+        material: impl FnMut(Cell) -> Material,
+    ) -> [f64; 3] {
         let continuous = self.presented_eye == Some(eye);
         let physical = if continuous {
             self.last_eye.unwrap_or(eye)
@@ -114,7 +130,7 @@ impl WalkingCamera {
             eye
         };
         let previous = self.presented_eye.filter(|_| continuous);
-        let actual = self.advance_sampled(physical, velocity, jump, dt, material);
+        let actual = self.advance_contacts(physical, velocity, jump, dt, hull, material);
         let shown = ease_step(
             previous,
             actual,
@@ -150,10 +166,22 @@ impl WalkingCamera {
     }
     fn advance_sampled(
         &mut self,
+        eye: [f64; 3],
+        horizontal: [f64; 2],
+        jump_held: bool,
+        dt: f64,
+        material: impl FnMut(Cell) -> Material,
+    ) -> [f64; 3] {
+        self.advance_contacts(eye, horizontal, jump_held, dt, None, material)
+    }
+
+    fn advance_contacts(
+        &mut self,
         mut eye: [f64; 3],
         horizontal: [f64; 2],
         jump_held: bool,
         dt: f64,
+        hull: Option<Hull<'_>>,
         mut material: impl FnMut(Cell) -> Material,
     ) -> [f64; 3] {
         if !eye
@@ -169,10 +197,22 @@ impl WalkingCamera {
         // repeats procedural terrain or tree work within this simulation tick.
         self.samples.clear();
         let samples = &mut self.samples;
+        let (mut boat, collider) = match hull {
+            Some((b, hull)) => (Some(b), Some(hull)),
+            None => (None, None),
+        };
         let mut solid = |c| {
-            *samples
-                .entry(c)
-                .or_insert_with(|| material(c).is_blocking())
+            *samples.entry(c).or_insert_with(|| {
+                collider.as_ref().and_then(|h| h.material(c))
+                    .unwrap_or_else(|| material(c)).is_blocking()
+            })
+        };
+        // Probe and stair-clearance sweeps are speculative. Exchange
+        // momentum only on the face that actually stopped movement.
+        let mut contact = |cell: Option<Cell>, axis: usize, speed: f64| {
+            let cell = cell?;
+            collider.as_ref()?.material(cell).filter(|m| m.is_blocking())?;
+            boat.as_deref_mut()?.swimmer_contact(cell, axis, speed)
         };
         let relocated = self
             .last_eye
@@ -232,6 +272,7 @@ impl WalkingCamera {
             .max((elapsed * speed / (voxel_size() * 0.5)).ceil())
             .max(1.) as usize;
         let sub_dt = elapsed / steps as f64;
+        let mut post = [None; 2];
         let step_cells = (STEP_HEIGHT_M / voxel_size()).floor() as usize;
         for _ in 0..steps {
             let wet = immersion(self.water_height, eye[1]);
@@ -251,7 +292,8 @@ impl WalkingCamera {
                         *coast = 0.;
                     }
                 }
-                let allowed = sweep(eye, self.crouch, axis, delta, &mut solid);
+                let (allowed, hit) = sweep_hit(eye, self.crouch, axis, delta, &mut solid);
+                post[axis / 2] = None;
                 if (allowed - delta).abs() > EPS && self.grounded {
                     let mut stepped = false;
                     for cells in 1..=step_cells {
@@ -276,7 +318,16 @@ impl WalkingCamera {
                     }
                 }
                 if (allowed - delta).abs() > EPS {
-                    *coast = 0.;
+                    let speed = delta / sub_dt;
+                    if let Some(change) = contact(hit, axis, speed) {
+                        // Retain the velocity correction alongside the
+                        // commanded stroke so later substeps do not charge
+                        // another full impact for a held control.
+                        *coast += change;
+                        post[axis / 2] = Some(speed + change);
+                    } else {
+                        *coast = 0.;
+                    }
                 }
                 eye[axis] += allowed;
             }
@@ -286,16 +337,25 @@ impl WalkingCamera {
             self.vertical_velocity =
                 (self.vertical_velocity + acceleration * sub_dt) / (1. + 5.2 * wet * sub_dt);
             let vertical = self.vertical_velocity * sub_dt;
-            let allowed = sweep(eye, self.crouch, 1, vertical, &mut solid);
+            let (allowed, hit) = sweep_hit(eye, self.crouch, 1, vertical, &mut solid);
             eye[1] += allowed;
             self.grounded = vertical < 0. && (allowed - vertical).abs() > EPS;
             if (allowed - vertical).abs() > EPS {
-                self.vertical_velocity = 0.;
+                if let Some(change) = contact(hit, 1, self.vertical_velocity) {
+                    self.vertical_velocity += change;
+                    if self.vertical_velocity.abs() < EPS { self.vertical_velocity = 0.; }
+                    self.grounded &= self.vertical_velocity == 0.;
+                } else {
+                    self.vertical_velocity = 0.;
+                }
             }
         }
         self.wet_fraction = immersion(self.water_height, eye[1]);
-        self.velocity = [(eye[0] - start[0]) / elapsed, self.vertical_velocity,
-                         (eye[2] - start[2]) / elapsed];
+        self.velocity = [
+            post[0].unwrap_or((eye[0] - start[0]) / elapsed),
+            self.vertical_velocity,
+            post[1].unwrap_or((eye[2] - start[2]) / elapsed),
+        ];
         eye[1] -= self.crouch;
         self.last_eye = Some(eye);
         eye
@@ -374,8 +434,18 @@ fn sweep(
     delta: f64,
     solid: &mut impl FnMut(Cell) -> bool,
 ) -> f64 {
+    sweep_hit(eye, crouch, axis, delta, solid).0
+}
+
+fn sweep_hit(
+    eye: [f64; 3],
+    crouch: f64,
+    axis: usize,
+    delta: f64,
+    solid: &mut impl FnMut(Cell) -> bool,
+) -> (f64, Option<Cell>) {
     if delta == 0. {
-        return 0.;
+        return (0., None);
     }
     let (min, mut max) = bounds(eye);
     max[1] -= crouch;
@@ -401,7 +471,7 @@ fn sweep(
                 p[a] = u;
                 p[b] = v;
                 if solid(cell(p)) {
-                    return if positive {
+                    let allowed = if positive {
                         (plane as f64 * voxel_size() - max[axis] - EPS)
                             .max(0.)
                             .min(delta)
@@ -410,12 +480,13 @@ fn sweep(
                             .min(0.)
                             .max(delta)
                     };
+                    return (allowed, Some(cell(p)));
                 }
             }
         }
         plane += if positive { 1 } else { -1 };
     }
-    delta
+    (delta, None)
 }
 
 #[cfg(test)]

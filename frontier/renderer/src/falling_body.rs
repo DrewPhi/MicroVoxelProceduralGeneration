@@ -595,7 +595,7 @@ impl FallingBody {
         }
     }
 
-    fn local_material(&self, cell: Cell) -> Option<Material> {
+    pub(crate) fn local_material(&self, cell: Cell) -> Option<Material> {
         let c = IVec3::new(
             i32::try_from(cell.x).ok()?,
             i32::try_from(cell.y).ok()?,

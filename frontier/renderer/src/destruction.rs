@@ -114,7 +114,12 @@ pub struct Vertex {
 mod fragment_water;
 pub(crate) use fragment_water::{Samples, Exchange};
 
+#[path = "wreckage_contacts.rs"]
+mod wreckage_contacts;
+pub(crate) use wreckage_contacts::CellGroup;
+
 pub struct Shape {
+    pub(crate) collision_points: Box<[CellGroup]>,
     pub(crate) wet: Samples,
     pub vertices: Vec<Vertex>,
     pub probes: Vec<Vec3>,
@@ -470,6 +475,7 @@ impl Fragment {
             velocity,
             angular,
             shape: Arc::new(Shape {
+                collision_points: Box::default(),
                 wet: Samples::new(1,edge,|_|Vec3::ZERO),
                 vertices,
                 probes,
@@ -651,6 +657,7 @@ impl ImpactWork {
 #[derive(Default)]
 pub struct Scene {
     work: ImpactWork,
+    pair_loss_j: f64,
     pub bodies: Vec<Fragment>,
     pub removed_cells: usize,
     // Only interactive worlds hand these cuts to the structural-gravity worker.
@@ -694,9 +701,9 @@ impl Scene {
         format!(
             concat!("{{\"removed_terrain_cells\":{},\"fragments\":[{}],",
                 "\"secondary_contact_j\":{},\"secondary_excavation_j\":{},",
-                "\"secondary_joints_j\":{},\"secondary_heat_j\":{}}}"),
+                "\"secondary_joints_j\":{},\"secondary_heat_j\":{},\"wreckage_pair_loss_j\":{}}}"),
             self.removed_cells, bodies.join(","), self.work.contact_j,
-            self.work.excavation_j, self.work.joints_j, self.work.heat_j
+            self.work.excavation_j, self.work.joints_j, self.work.heat_j, self.pair_loss_j
         )
     }
 

@@ -84,6 +84,8 @@ pub(crate) struct SettledBodies {
     buckets: HashMap<[i64; 2], Vec<usize>>,
     ids: Vec<u64>,
     awake: Vec<moving::Travel>,
+    starts: Vec<(usize, u64, Pose)>,
+    track_vessel: bool,
     work: Vec<usize>,
     water_motion: Vec<(usize, Pose, Pose, usize, Vec3, Option<DVec3>)>,
     collisions: Vec<moving::Event>,
@@ -125,7 +127,41 @@ impl SettledBodies {
         }
     }
 
+    pub(crate) fn track_vessel(&mut self, active: bool) {
+        self.starts.clear();
+        self.track_vessel = active;
+    }
+
+    pub(crate) fn vessel_candidates(
+        &mut self,
+        bodies: &[FallingBody],
+        start: DVec3,
+        end: DVec3,
+    ) -> Vec<(usize, Pose)> {
+        let mid = (start + end) * 0.5;
+        let reach = 6. + (end - start).length() as f32 * 0.5;
+        // A body may have crossed the entire hull and now be outside
+        // the query. Add initial poses even if it has landed since then.
+        let mut result: Vec<_> = self.starts.drain(..).filter_map(|(i, id, p)| {
+            bodies.get(i).filter(|b| b.id == id).map(|_| (i, p))
+        }).collect();
+        self.track_vessel = false;
+        let indices = if reach > 64. {
+            (0..bodies.len()).collect()
+        } else {
+            self.near(bodies, mid, reach)
+        };
+        for i in indices {
+            result.push((i, moving::State::from_body(&bodies[i]).pose()));
+        }
+        // Stable sort keeps the earlier snapshot when an index occurs twice.
+        result.sort_by_key(|&(i, _)| i);
+        result.dedup_by_key(|(i, _)| *i);
+        result
+    }
+
     pub(crate) fn edited(&mut self) {
+        self.starts.clear();
         self.ids.clear();
         self.buckets.clear();
         self.awake.clear();
@@ -134,10 +170,13 @@ impl SettledBodies {
     }
 
     pub(crate) fn wake(&mut self, index: usize, body: &FallingBody) {
+        self.wake_at(index,body,body.center);
+    }
+    pub(crate) fn wake_at(&mut self, index: usize, body:&FallingBody, indexed_center:DVec3) {
         if self.ids.get(index) != Some(&body.id) {
             return;
         }
-        self.update(index, body.center, body.radius, false);
+        self.update(index, indexed_center, body.radius, false);
         if !self.awake.iter().any(|entry| entry.index == index) {
             self.awake.push(moving::Travel::new(
                 index,
@@ -354,6 +393,9 @@ impl SettledBodies {
             let before = moving::State::from_body(body);
             body.advance_near(world, dt, &nearby, self.epoch, &mut self.collision_cells, &mut self.impacts, surface);
             if !was_resting || !body.resting {
+                if self.track_vessel && dt > 0. && (step == 0 || was_resting) {
+                    self.starts.push((i, body.id, before.pose()));
+                }
                 self.awake.push(moving::Travel::new(i, before, body));
             }
             if body.resting != was_resting {
@@ -370,6 +412,9 @@ impl SettledBodies {
                 }
             }
             for (j, motion) in reactions.drain(..) {
+                if self.track_vessel {
+                    self.starts.push((j, bodies[j].id, moving::State::from_body(&bodies[j]).pose()));
+                }
                 motion.apply(&mut bodies[j]);
                 self.wake(j, &bodies[j]);
                 struck.insert(j);

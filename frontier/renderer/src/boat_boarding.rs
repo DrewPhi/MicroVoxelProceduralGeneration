@@ -2,6 +2,7 @@
 //! Walking to/from the gunwale is an external actuator. The eye is a
 //! clearance and reach test, never a lever arm for an instantaneous shove.
 use super::*;
+use crate::physics::contact::{Exchange, Site};
 
 pub(super) fn passenger() -> physics::Mass {
     let kg = 85.;
@@ -14,6 +15,44 @@ pub(super) fn passenger() -> physics::Mass {
 }
 
 impl Boat {
+    pub(crate) fn contact_site(&self, point: DVec3) -> Site {
+        let frame = glam::DMat3::from_quat(self.rot.as_dquat().normalize());
+        let arm = point - self.center;
+        Site {
+            arm,
+            velocity: self.vel.as_dvec3() + (frame * self.omega.as_dvec3()).cross(arm),
+            inverse_mass: 1. / f64::from(self.hull.mass),
+            inverse_inertia: frame * self.hull.rigid.inverse * frame.transpose(),
+        }
+    }
+
+    pub(crate) fn contact_reaction(&mut self, site: Site, j: DVec3) {
+        let inv = self.rot.as_dquat().normalize().conjugate();
+        self.vel += (j * site.inverse_mass).as_vec3();
+        self.omega += (inv * (site.inverse_inertia * site.arm.cross(j))).as_vec3();
+    }
+
+    // Axis-swept controller contacts are frictionless in their two
+    // unconstrained axes. Treat the upright swimmer as a translating mass.
+    // Do not exchange momentum with a seat that is already in the hull.
+    pub(crate) fn swimmer_contact(&mut self, cell: Cell, axis: usize, speed: f64) -> Option<f64> {
+        if self.aboard() || !physics::enabled() || speed == 0. {
+            return None;
+        }
+        let mut n = DVec3::ZERO;
+        n[axis] = speed.signum();
+        let face = DVec3::from_array(cell.center_m()) - n * (0.5 * frontier_world::voxel_size());
+        let hull = self.contact_site(face);
+        let walker = Site {
+            velocity: n * speed.abs(),
+            inverse_mass: passenger().kg.recip(),
+            ..Site::FIXED
+        };
+        let impulse = Exchange::stop(hull, walker, n, 0.).impulse;
+        self.contact_reaction(hull, impulse);
+        Some(-impulse[axis] * walker.inverse_mass)
+    }
+
     pub fn aboard(&self) -> bool {
         self.ashore_spin.is_none()
     }
@@ -124,6 +163,73 @@ mod tests {
             (l + b.ashore_spin.unwrap() + (seat - origin).cross(rider) - full.1).length() < 1e-4
         );
     }
+    #[test]
+    fn swimming_sweep_transfers_momentum_only_on_the_gunwale() {
+        use crate::walking::WalkingCamera;
+        if !physics::enabled() { return; }
+        for blocked in [true, false] {
+            let (mut boat, pieces) = Boat::configured(false, true);
+            boat.rot = Quat::IDENTITY;
+            boat.initialized = true;
+            let eye = boat.center + DVec3::new(1.25, -0.1, 0.6);
+            assert!(boat.disembark(eye).is_some());
+            let mut models = crate::mining::Mining::default();
+            models.ingest_detached(pieces, Vec3::ZERO, 7);
+            let (pivot, rotation) = boat.poses()[0];
+            let model = &mut models.detached[0];
+            model.set_model_pose(pivot, rotation);
+            let mut walker = WalkingCamera::default();
+            walker.leave_seat(eye.to_array(), [0.; 3]);
+            walker.water_input(Some(0.), false, [0.; 2]);
+            let mut p = eye.to_array();
+            let mut incoming = 0.;
+            for _ in 0..60 {
+                // At the waterline, buoyancy changes the stroke resistance.
+                // Recover the actual incident speed from an unobstructed
+                // controller tick with the same immersion and input.
+                let mut free = WalkingCamera::default();
+                free.leave_seat(p, [0.; 3]);
+                free.water_input(Some(0.), false, [0.; 2]);
+                free.advance_presented_sampled(
+                    p, [-3.3, 0.], false, 1. / 120., false, |_| Material::Air,
+                );
+                incoming = free.velocity()[0];
+                p = walker.advance_with_hull(
+                    p, [-3.3, 0.], false, 1. / 120., false,
+                    Some((&mut boat, model.model_collider())),
+                    |cell| if blocked && cell.x == 14 { Material::Stone } else { Material::Air },
+                );
+                if boat.vel != Vec3::ZERO { break; }
+            }
+            assert!(p[0] < eye.x);
+            if blocked {
+                assert_eq!(boat.vel, Vec3::ZERO);
+                assert_eq!(boat.omega, Vec3::ZERO);
+                continue;
+            }
+            assert!(boat.vel.x < 0. && boat.omega.y.abs() > 0.);
+            let outgoing = walker.velocity()[0];
+            assert!(outgoing > incoming && outgoing <= 0.);
+            let balance = passenger().kg * (outgoing - incoming)
+                + f64::from(boat.vel.x) * f64::from(boat.hull.mass);
+            assert!(balance.abs() < 1e-4, "momentum residual {balance}");
+        }
+    }
+
+    #[test]
+    fn receding_hull_and_seated_rider_receive_no_extra_contact() {
+        let mut boat = launch();
+        let cell = Cell::from_meters(boat.center.to_array());
+        assert_eq!(boat.swimmer_contact(cell, 0, 2.), None);
+        if !physics::enabled() { return; }
+        boat.disembark(boat.exit_eye(1.)).unwrap();
+        boat.vel = Vec3::X * 2.;
+        boat.omega = Vec3::ZERO;
+        assert_eq!(boat.swimmer_contact(cell, 0, 1.), Some(0.));
+        assert_eq!(boat.vel, Vec3::X * 2.);
+        assert_eq!(boat.omega, Vec3::ZERO);
+    }
+
     #[test]
     fn rolling_flooded_boat_releases_and_recaptures_seat_momentum() {
         let mut b = launch();

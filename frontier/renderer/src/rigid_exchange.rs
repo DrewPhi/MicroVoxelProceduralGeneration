@@ -352,6 +352,16 @@ impl FallingBody {
         edge: f32,
         points: impl Iterator<Item = Vec3>,
     ) -> Option<(DVec3, DVec3)> {
+        self.lattice_overlap_depth(pose, Vec3::splat(edge), points)
+            .map(|(p, n, _)| (p, n))
+    }
+
+    pub(crate) fn lattice_overlap_depth(
+        &self,
+        pose: Pose,
+        edge: Vec3,
+        points: impl Iterator<Item = Vec3>,
+    ) -> Option<(DVec3, DVec3, f32)> {
         let own = voxel_size() as f32;
         let inverse = self.rotation.conjugate();
         let relative = inverse * pose.orientation;
@@ -360,7 +370,11 @@ impl FallingBody {
         let other = local.map(|v| relative * v);
         let width = |a: Vec3| {
             (own * a.abs().element_sum()
-                + edge * other.iter().map(|v| a.dot(*v).abs()).sum::<f32>())
+                + other
+                    .iter()
+                    .zip(edge.to_array())
+                    .map(|(v, e)| e * a.dot(*v).abs())
+                    .sum::<f32>())
                 * 0.5
         };
         let bound = Vec3::from_array(local.map(width));
@@ -382,7 +396,9 @@ impl FallingBody {
         let mut count = 0;
         for arm in points {
             let p = origin + relative * arm;
-            if (p - self.center_local).length_squared() > (self.radius + edge).powi(2) {
+            if (p - self.center_local).length_squared()
+                > (self.radius + edge.length() * 0.5).powi(2)
+            {
                 continue;
             }
             let low = ((p - bound) / own).ceil().as_ivec3();
@@ -431,7 +447,26 @@ impl FallingBody {
             (
                 self.center + self.rotation.as_dquat() * (sum / f64::from(count)),
                 (self.rotation * normal).as_dvec3(),
+                depth,
             )
         })
+    }
+}
+
+impl FallingBody {
+    pub(crate) fn contact_grid(&self) -> (Vec3, IVec3, IVec3) {
+        let [offset, half] = self.local_box;
+        let c = self.center_local + offset;
+        let e = voxel_size() as f32;
+        (
+            self.center_local,
+            ((c - half) / e).floor().as_ivec3(),
+            ((c + half) / e).ceil().as_ivec3(),
+        )
+    }
+    pub(crate) fn rewind_contact(&mut self, pose: Pose) {
+        self.angular = self.spin_at(self.rotation, pose.orientation);
+        self.center = pose.center;
+        self.rotation = pose.orientation;
     }
 }

@@ -666,6 +666,7 @@ impl FragmentStructure {
         }) - excluded().fold(Mat3::ZERO, |m, chip| {
             m + point_inertia(chip.center - center) * chip.mass
         });
+        let mut collision_points = Vec::new();
         let mut positions = Vec::new();
         let mut vertices = Vec::new();
         let mut lo = Vec3::splat(f32::INFINITY);
@@ -689,6 +690,7 @@ impl FragmentStructure {
                 continue;
             }
             let joint = self.joints[part as usize];
+            let first = positions.len();
             let mut coords: Vec<_> = cells.keys().copied().collect();
             coords.sort_unstable_by_key(|p| (p.x, p.y, p.z));
             for p in coords {
@@ -702,6 +704,11 @@ impl FragmentStructure {
                 lo = lo.min(point);
                 hi = hi.max(point);
                 positions.push(point);
+            }
+            if crate::physics::enabled() {
+                if let Some(group) = destruction::CellGroup::new(joint, EDGE, &positions[first..]) {
+                    collision_points.push(group);
+                }
             }
             // Coarse occupancy represents the contact shape of fine-only gear and
             // propellers. Render those parts from their own detail lattice.
@@ -758,6 +765,7 @@ impl FragmentStructure {
             velocity: velocity + angular.cross((world_center - cg_world).as_vec3()),
             angular,
             shape: Arc::new(destruction::Shape {
+                collision_points: collision_points.into_boxed_slice(),
                 wet,
                 pressure_centers: destruction::pressure_centers(&vertices),
                 vertices,
@@ -1008,4 +1016,39 @@ pub fn fracture_fragment(
     );
     first.clock = body.clock;
     *body = first;
+}
+
+#[cfg(test)]
+#[test]
+fn restored_wing_keeps_the_native_contact_lattice() {
+    if !crate::physics::enabled() {
+        return;
+    }
+    let mask = 1 << 4;
+    let source = FragmentStructure {
+        kind: ModelKind::Da62,
+        mask,
+        structure: Structure::default(),
+        joints: [Mat4::from_rotation_x(0.09); Part::COUNT],
+        root_mass: 950.,
+        root_center: Vec3::ZERO,
+        excluded: Vec::new(),
+        flex: [0.12, 0.03],
+    };
+    let wing = source.create(
+        mask, DVec3::ZERO, Quat::IDENTITY, DVec3::ZERO, Vec3::X, Vec3::Y,
+    );
+    assert!(!wing.shape.collision_points.is_empty());
+    let mut scene = destruction::Scene::interactive();
+    scene.bodies.push(wing);
+    let world = frontier_world::World::new(17);
+    let mut bytes = Vec::new();
+    scene.write_scene(&world, &mut bytes).unwrap();
+    let mut cursor = bytes.as_slice();
+    let restored = destruction::Scene::read_scene(&mut cursor, &world).unwrap();
+    assert!(cursor.is_empty());
+    assert_eq!(
+        scene.bodies[0].shape.collision_points,
+        restored.bodies[0].shape.collision_points
+    );
 }

@@ -3182,46 +3182,28 @@ impl Viewer {
                         Vec3::new(movement.x, 0., movement.z).normalize_or_zero() * speed.min(6.);
                     if let Some(m) = &mut self.mining {
                         if physics::enabled() {
-                            m.salvage(&self.world, self.camera, self.keys.contains(&KeyCode::BracketLeft),
-                                self.keys.contains(&KeyCode::BracketRight), dt);
+                            let reach = shared_world::Reach::near(before, self.rowing.as_ref(), self.parked_aircraft.as_ref());
+                            m.move_piece(&self.world, self.camera, self.keys.contains(&KeyCode::BracketLeft),
+                                self.keys.contains(&KeyCode::BracketRight), dt, None, reach);
                         }
                         m.prepare_foot_contact(before, [horizontal.x as f64, horizontal.z as f64], dt, self.walking.crouch_offset());
                     }
                     let mining = self.mining.as_ref();
-                    let hull = self.rowing.as_mut()
-                        .and_then(|(_,models)|models.detached.first_mut())
-                        .map(|body|body.model_collider());
-                    let collider = self
-                        .parked_aircraft
-                        .as_ref()
-                        .filter(|(_, pose)| {
-                            self.camera.position.distance_squared(pose.position) < 64.
-                        })
-                        .map(|(plane, pose)| {
-                            (
-                                plane.kind(),
-                                pose.position,
-                                aircraft::axes(*pose).transpose(),
-                            )
-                        });
+                    let hull = self.rowing.as_mut().and_then(|(boat,models)|
+                        models.detached.first_mut().map(|body| (boat, body.model_collider())));
+                    let collider = shared_world::Reach::near(before, None, self.parked_aircraft.as_ref());
                     self.camera.position =
-                        DVec3::from_array(self.walking.advance_presented_sampled(
+                        DVec3::from_array(self.walking.advance_with_hull(
                             self.camera.position.to_array(),
                             [horizontal.x as f64, horizontal.z as f64],
                             (piloting && self.keys.contains(&KeyCode::Space))
                                 || (swimming_beside_boat && seat_replay),
                             dt as f64,
                             self.visual_settings.step_smoothing,
+                            hull,
                             |cell| {
-                                if let Some(material) = hull.as_ref().and_then(|h|h.material(cell)) {
-                                    return material;
-                                }
-                                if let Some((kind, origin, inverse)) = collider {
-                                    let local = inverse
-                                        * (DVec3::from_array(cell.center_m()) - origin).as_vec3();
-                                    if aircraft::parked_solid(kind, local) {
-                                        return frontier_world::Material::Stone;
-                                    }
+                                if collider.parked_solid(cell) {
+                                    return frontier_world::Material::Stone;
                                 }
                                 if let Some(material) = mining.and_then(|m|m.walking_material(cell)) {
                                     return material;
@@ -3390,7 +3372,10 @@ impl Viewer {
                     water.motion.observe(&self.world);
                     (water.motion.ocean.field.limit()>0 || water.motion.regions().next().is_some()).then_some(&water.motion)
                 });
-            mining.advance_with_surface(&mut self.world, self.camera, mining_active, dt, surface);
+            mining.advance_in_scene(&mut self.world, self.camera, mining_active, dt, surface, self.rowing.as_mut());
+            if physics::enabled() && dt > 0. {
+                mining.wreckage_contact(&mut self.destruction);
+            }
             if let Some(ui) = &mut self.settings_ui {
                 ui.set_mining_overlay(mining.overlay(
                     &self.world,
@@ -3466,9 +3451,10 @@ impl Viewer {
                 } else {boat.bail=key(KeyCode::KeyB)>0.;}
             }
             if physics::enabled() {
+                let before = boat.contact_pose();
                 boat.advance_on(&self.world, water, wind, dt, drive);
                 if let Some(mining) = &mut self.mining {
-                    mining.vessel_contact(boat);
+                    mining.vessel_contact(boat, before);
                 }
             } else if boat.trial() {
                 boat.advance_in(&water.ocean.field, wind, dt, drive, Some(&self.world));
@@ -4321,7 +4307,8 @@ impl ApplicationHandler for Viewer {
                                 ElementState::Released => {
                                     if let Some(start) = self.throw_started.take() {
                                         let charge = (start.elapsed().as_secs_f32() / 0.8).min(1.);
-                                        if !self.mining.as_mut().unwrap().throw_collected(&self.world, self.camera, charge) {
+                                        let reach = shared_world::Reach::near(self.camera.position, self.rowing.as_ref(), self.parked_aircraft.as_ref());
+                                        if !self.mining.as_mut().unwrap().throw_collected(&self.world, self.camera, charge, reach) {
                                             eprintln!("Throw requires a collected fragment and a clear launch");
                                         }
                                     }
@@ -4349,7 +4336,7 @@ impl ApplicationHandler for Viewer {
                             }
                             return;
                         }
-                        if shared && key == KeyCode::F7 {
+                        if shared && (key == KeyCode::F7 || (key == KeyCode::KeyV && self.aircraft.is_some())) {
                             if self.grabbed && !event.repeat && !seated {
                                 if self.aircraft.is_some() || self.parked_aircraft.is_some() {
                                     self.use_aircraft();

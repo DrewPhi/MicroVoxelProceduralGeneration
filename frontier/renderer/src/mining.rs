@@ -457,6 +457,7 @@ impl Loose {
         let arm = rotation * local_center;
         let body = Fragment {
             shape: Arc::new(destruction::Shape {
+                collision_points: Box::default(),
                 wet: destruction::Samples::new(voxels.len(),edge,|i|voxels[i].cell.as_vec3()*edge-local_center),
                 vertices: Vec::new(),
                 probes,
@@ -572,13 +573,15 @@ impl Mining {
         }
     }
 
-    pub(crate) fn vessel_contact(&mut self, boat: &mut crate::rowboat::Boat) {
-        // Six metres bounds the entire supported construction grid, even
-        // when ballast shifts the centre of mass to the opposite corner.
-        let candidates = self.contacts.near(&self.detached, boat.position(), 6.);
-        for index in boat.contact_bodies(&mut self.detached, &candidates) {
-            self.contacts.wake(index, &self.detached[index]);
+    pub(crate) fn vessel_contact(&mut self, boat: &mut crate::rowboat::Boat, before: crate::destruction::Pose) {
+        let candidates = self.contacts.vessel_candidates(&self.detached, before.center, boat.position());
+        for (i, indexed_center) in boat.sweep_contacts(&mut self.detached, &candidates, before) {
+            self.contacts.wake_at(i, &self.detached[i], indexed_center);
         }
+    }
+
+    pub(crate) fn wreckage_contact(&mut self, scene: &mut crate::destruction::Scene) {
+        scene.contact_bodies(&mut self.detached, &mut self.contacts);
     }
 
     pub(crate) fn settled_material(&self, cell: Cell) -> Option<Material> {
@@ -979,7 +982,8 @@ impl Mining {
         }));
     }
 
-    fn step_stroke(&mut self, world: &mut World, stroke: &mut Stroke) -> bool {
+    fn step_stroke(&mut self, world: &mut World, stroke: &mut Stroke,
+        vessel: Option<&mut (crate::rowboat::Boat, Mining)>) -> bool {
         let Some(pick) = self.pick.as_ref() else {
             return false;
         };
@@ -1037,6 +1041,23 @@ impl Mining {
                 }
             }
         }
+        // The immersed hull owns its mass and motion. Its model supplies
+        // native geometry only, never a second detached-body mass.
+        let mut hull = None;
+        if let Some((boat, models)) = vessel.filter(|(boat,_)| !boat.aboard()
+            && boat.position().distance_squared(grip) < 36.) {
+            if let Some(model) = models.detached.first() {
+                let limit = hit.as_ref().map_or(dt, |h| h.time);
+                if let Some((moving, cell, time, normal, point)) =
+                    model.sweep_pick(stroke.motion, origin, &pick.lattice, limit)
+                {
+                    if hit.as_ref().is_none_or(|old| time < old.time) {
+                        hit = Some(Contact {body: Some(model.id), moving, cell, time, normal, point});
+                        hull = Some(boat);
+                    }
+                }
+            }
+        }
         let Some(hit) = hit else {
             stroke.motion.start = stroke.motion.at(dt);
             return true;
@@ -1052,6 +1073,27 @@ impl Mining {
         let impulse_to_spin =
             |j: Vec3| inverse * (arm.cross(j) + stroke.swing_axis * stroke.grip_travel.dot(j));
         let point_world = origin + hit.point.as_dvec3();
+        if let Some(boat) = hull {
+            let site = boat.contact_site(point_world);
+            let velocity = contact_velocity(angular_before) - site.velocity.as_vec3();
+            let j = pickaxe::coupled_contact_impulse(velocity, hit.normal, |j|
+                contact_velocity(impulse_to_spin(j)) + site.response(j.as_dvec3()).as_vec3(), 0.);
+            let after = angular_before + impulse_to_spin(j);
+            stroke.motion.angular = after;
+            boat.contact_reaction(site, -j.as_dvec3());
+            if -velocity.dot(hit.normal) >= 0.055 {
+                self.impacts += 1;
+                let grip = 0.5 * (angular_before.dot(inertia * angular_before) - after.dot(inertia * after));
+                let reaction = -j.as_dvec3();
+                let transferred = reaction.dot(site.velocity + 0.5 * site.response(reaction));
+                self.ledger.body_motion_j += transferred;
+                self.ledger.finish(grip, transferred as f32, 0.);
+                // No destructive hull refit from a pick strike. End this
+                // swing at the solid face, leaving underlying terrain alone.
+                return false;
+            }
+            return true;
+        }
         let body = hit.body.and_then(|id| self.detached.iter().find(|b| b.id == id));
         let target_velocity = body.map_or(Vec3::ZERO, |b| b.world_velocity(point_world));
         let velocity = contact_velocity(angular_before) - target_velocity;
@@ -1150,6 +1192,18 @@ impl Mining {
         dt: f32,
         surface: Option<&crate::voxel_waves::Surface>,
     ) {
+        self.advance_in_scene(world, camera, active, dt, surface, None)
+    }
+
+    pub(crate) fn advance_in_scene(
+        &mut self,
+        world: &mut World,
+        camera: Camera,
+        active: bool,
+        dt: f32,
+        surface: Option<&crate::voxel_waves::Surface>,
+        mut vessel: Option<&mut (crate::rowboat::Boat, Mining)>,
+    ) {
         if !active {
             self.cancel();
         }
@@ -1174,7 +1228,7 @@ impl Mining {
             self.physics_time += dt;
             while self.physics_time >= pickaxe::STEP {
                 self.physics_time -= pickaxe::STEP;
-                if !self.step_stroke(world, &mut stroke) {
+                if !self.step_stroke(world, &mut stroke, vessel.as_deref_mut()) {
                     self.physics_time = 0.;
                     break;
                 }
@@ -1198,6 +1252,7 @@ impl Mining {
             self.aim_signature = None;
         }
         let start = Self::profile_physics();
+        self.contacts.track_vessel(vessel.is_some() && crate::physics::enabled());
         self.contacts.advance_with_surface(&mut self.detached, world, dt, Some(camera.position), surface);
         let contact = Self::profile_physics();
         let count = self.contacts.impacts.len();
@@ -1417,6 +1472,42 @@ mod tests {
             far: 100.,
         };
         (world, root, camera)
+    }
+
+    #[test]
+    fn pick_and_throw_stop_at_the_native_gunwale() {
+        if !crate::physics::enabled() {return;}
+        use frontier_world::{FbmTerrain,FbmRecipe,FbmParams};
+        let mut world=World::from_fbm_terrain(FbmTerrain::new(19,FbmParams {
+            recipe:FbmRecipe::Eroded,..Default::default()
+        }).unwrap().with_native_detail());
+        let mut vessel=crate::rowboat::Boat::river_trial(&world);
+        let (boat,models)=&mut vessel;
+        boat.advance_in(&Default::default(),Vec3::ZERO,1./60.,[0.;2],Some(&world));
+        boat.disembark(boat.exit_eye(1.)).unwrap();
+        for (model,(p,r)) in models.detached.iter_mut().zip(boat.poses()) {
+            model.set_model_pose(p,r);
+        }
+        let pivot=boat.poses()[0].0;
+        let target=pivot+DVec3::Y*0.25;
+        let mut camera=Camera::fixture();
+        camera.set_explicit_pose(Some((target+DVec3::X*1.55).to_array()),Some(target.to_array()));
+        let reach=crate::shared_world::Reach::near(camera.position,Some(&vessel),None);
+        assert!(reach.blocked(camera.position,camera.direction(),1.55));
+        assert!(!reach.blocked(camera.position,-camera.direction(),1.55));
+        let initial=vessel.0.contact_site(target).velocity;
+        let revision=world.revision();
+        let mut mining=Mining::new(true);
+        let now=Instant::now();
+        mining.press(now);
+        mining.release(&mut world,camera,now+Duration::from_millis(700));
+        for _ in 0..90 {
+            mining.advance_in_scene(&mut world,camera,true,1./120.,None,Some(&mut vessel));
+        }
+        assert!(mining.impacts>0);
+        assert_eq!(world.revision(),revision);
+        assert!(vessel.0.contact_site(target).velocity.distance(initial)>1e-6);
+        assert!(mining.ledger.peak_excess_j<1e-3);
     }
 
     fn full_swing(mining: &mut Mining, world: &mut World, camera: Camera) {
