@@ -413,6 +413,11 @@ impl Spillway {
         true
     }
 
+    pub(crate) fn landing_key(wet: Cell) -> [i64; 2] {
+        let bin = (0.75 / voxel_size()).round().max(1.) as i64;
+        [wet.x.div_euclid(bin), wet.z.div_euclid(bin)]
+    }
+
     pub fn land(&mut self, units: u64, wet: Cell, speed: f64) {
         if self.index(wet).is_some_and(|i| self.cols[i].upstream) {
             self.upper += units;
@@ -420,8 +425,7 @@ impl Spillway {
         }
         self.pool += units;
         self.received += units;
-        let bin = (0.75 / voxel_size()).round().max(1.) as i64;
-        let key = [wet.x.div_euclid(bin), wet.z.div_euclid(bin)];
+        let key = Self::landing_key(wet);
         let landing = self.landings.entry(key).or_insert(Landing {
             wet,
             units: 0,

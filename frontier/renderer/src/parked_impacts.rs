@@ -5,7 +5,7 @@ use crate::{
     aircraft_damage as damage,
     aircraft_model::Part,
     falling_body::{contacts::SettledBodies, sweep, FallingBody},
-    physics::contact::Exchange,
+    physics::contact::graph::{Constraint, Edge, Graph},
 };
 use destruction::Pose;
 use frontier_runtime::structure::Load;
@@ -156,17 +156,26 @@ impl Aircraft {
         let from = self.node(start).center;
         let to = self.node(end).center;
         let traveling = from != to || axes(start) != axes(end);
-        let candidates = contacts.swept_candidates(bodies, from, to, 10.);
+        let mut candidates = contacts.swept_candidates(bodies, from, to, 10.);
+        if candidates.is_empty() {
+            return;
+        }
         let mut events = Vec::new();
+        let mut graph = Graph::default();
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        let mut saved = Vec::new();
+        let mut resolved = Vec::new();
         let model = damage::asset_for(self.kind());
         let mut before = self.node(end);
         let mut loads = [Load::default(); damage::COUNT];
         let mut work = 0.;
         // After a moving airframe stops at an impact, previously predicted
         // later contacts can be invalid. Sweep the remaining rock segments
-        // against the stopped pose, excluding the rock that stopped it.
-        let mut stop: Option<(usize, f64)> = None;
+        // against the stopped pose, excluding all rocks in the first impact.
+        let mut stop: Option<f64> = None;
         loop {
+            events.clear();
             let path_start = if stop.is_some() { *pose } else { start };
             for &(i, old) in &candidates {
                 let body = &bodies[i];
@@ -177,8 +186,8 @@ impl Aircraft {
                 {
                     continue;
                 }
-                let (rock_start, t0) = if let Some((prior, t)) = stop {
-                    if i == prior {
+                let (rock_start, t0) = if let Some(t) = stop {
+                    if resolved.binary_search(&i).is_ok() {
                         continue;
                     }
                     let (center, orientation) = body.world_pose();
@@ -204,8 +213,12 @@ impl Aircraft {
                     .then_with(|| bodies[a.2].id.cmp(&bodies[b.2].id))
             });
             let mut resweep = false;
-            for (node, hit, i, old) in events.drain(..) {
-                let rewind = traveling && stop.is_none() && hit.t < 1.;
+            // All contacts at one instant share the same aircraft node.
+            // Sequentially resolving individual rocks lets an impulse on
+            // one wing close an already resolved contact on the other.
+            for group in events.chunk_by(|a, b| (a.1.t - b.1.t).abs() < 1e-8) {
+                let t = group[0].1.t;
+                let rewind = traveling && stop.is_none() && t < 1.;
                 let saved_spin = self.dynamics.angular_velocity;
                 if rewind {
                     let mass = &self.dynamics.loading;
@@ -217,51 +230,85 @@ impl Aircraft {
                         Quat::from_mat3(&axes(start)).normalize(),
                         Quat::from_mat3(&axes(end)).normalize(),
                         axes(end) * saved_spin,
-                        hit.t as f32,
+                        t as f32,
                     );
                     apply_frame(pose, Mat3::from_quat(q));
-                    pose.position = from.lerp(to, hit.t) - (axes(*pose) * mass.center).as_dvec3();
+                    pose.position = from.lerp(to, t) - (axes(*pose) * mass.center).as_dvec3();
                     self.dynamics.angular_velocity = axes(*pose).transpose() * spin;
                 }
                 let basis = axes(*pose);
                 let sample = self.node(*pose);
-                let rock = &mut bodies[i];
-                let (center, orientation) = rock.world_pose();
-                let saved = (hit.t < 1.).then(|| rock.rewind_contact(old, hit.t));
-                let a = sample.site(hit.point);
-                let b = rock.contact_site(hit.point);
-                let hit_impulse = Exchange::stop(a, b, hit.normal, 0.53);
-                let impulse = hit_impulse.impulse;
-                if impulse.length_squared() < 1e-18 {
+                nodes.clear();
+                edges.clear();
+                saved.clear();
+                nodes.push(sample);
+                for &(station, hit, i, old) in group {
+                    let rock = &mut bodies[i];
+                    let (center, orientation) = rock.world_pose();
+                    let spin = (t < 1.).then(|| rock.rewind_contact(old, t));
+                    saved.push((
+                        Pose {
+                            center,
+                            orientation,
+                        },
+                        spin,
+                    ));
+                    edges.push(Edge {
+                        pair: [0, nodes.len()],
+                        feature: station as u64,
+                        point: hit.point,
+                        constraint: Constraint::Contact {
+                            normal: hit.normal,
+                            friction: 0.53,
+                        },
+                    });
+                    nodes.push(rock.node());
+                }
+                let reactions = graph.solve(&mut nodes, &edges, 12);
+                let mut struck = false;
+                for ((&(station, hit, i, _), reaction), (end_pose, spin)) in
+                    group.iter().zip(reactions).zip(saved.drain(..))
+                {
+                    let rock = &mut bodies[i];
+                    if reaction.impulse.length_squared() < 1e-18 {
+                        if let Some(spin) = spin {
+                            rock.restore_contact(end_pose, spin);
+                        }
+                        continue;
+                    }
+                    struck = true;
+                    if rewind {
+                        resolved.push(i);
+                    }
+                    // Each rock contributes one first hit. Transfer its net
+                    // reaction once and charge the accumulated normal work.
+                    rock.contact_reaction(rock.contact_site(hit.point), -reaction.impulse);
+                    contacts.wake_at(i, rock, end_pose.center);
+                    let local = basis.transpose() * (hit.point - pose.position).as_vec3();
+                    loads[station].apply(
+                        basis.transpose() * reaction.impulse.as_vec3() / STEP,
+                        local - model.structure[station].center,
+                    );
+                    work += reaction.normal_loss;
+                }
+                if !struck {
                     if rewind {
                         *pose = end;
                         self.dynamics.angular_velocity = saved_spin;
                     }
-                    if let Some(spin) = saved {
-                        rock.restore_contact(
-                            Pose {
-                                center,
-                                orientation,
-                            },
-                            spin,
-                        );
-                    }
                     continue;
                 }
-                rock.contact_reaction(b, -impulse);
-                contacts.wake_at(i, rock, center);
-                self.dynamics.velocity += (impulse * a.inverse_mass).as_vec3();
+                self.dynamics.velocity = nodes[0].velocity.as_vec3();
                 self.dynamics.angular_velocity +=
-                    basis.transpose() * (a.inverse_inertia * a.arm.cross(impulse)).as_vec3();
-                let local = basis.transpose() * (hit.point - pose.position).as_vec3();
-                loads[node].apply(
-                    basis.transpose() * impulse.as_vec3() / STEP,
-                    local - model.structure[node].center,
-                );
-                work += hit_impulse.normal_loss;
+                    basis.transpose() * (nodes[0].spin - sample.spin).as_vec3();
                 if rewind {
                     before = sample;
-                    stop = Some((i, hit.t));
+                    resolved.sort_unstable();
+                    stop = Some(t);
+                    // A second rock can reach this stopped position even
+                    // when its sweep missed the original moving airframe.
+                    candidates =
+                        contacts.swept_candidates(bodies, sample.center, sample.center, 10.);
                     resweep = true;
                     break;
                 }
@@ -298,6 +345,85 @@ mod tests {
     use super::*;
     use frontier_world::{tree_felling::DetachedVoxelBody, vegetation::PlantVoxel, Cell, Material};
 
+    fn stone(p: DVec3) -> FallingBody {
+        let material = Material::Stone;
+        let pivot = Cell::default();
+        let mut rock = FallingBody::new(
+            DetachedVoxelBody {
+                pivot,
+                module: None,
+                voxels: vec![PlantVoxel {
+                    cell: pivot,
+                    material,
+                    color: material.color(),
+                }],
+            },
+            Vec3::ZERO,
+            7,
+        );
+        rock.launch(p, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO);
+        rock
+    }
+
+    #[test]
+    fn simultaneous_parked_wing_contacts_do_not_reclose() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let mut plane = Aircraft {
+            dynamics: Dynamics::for_kind(ModelKind::Da62),
+            grounded: true,
+            ..Default::default()
+        };
+        plane.enable_damage();
+        let mut pose = Camera::fixture();
+        pose.position = DVec3::new(0., 180., 0.);
+        pose.yaw = 0.;
+        pose.pitch = 0.;
+        pose.roll = 0.;
+        let model = damage::asset_for(plane.kind());
+        // Touch both wing tips from above in one slice. Rolling away
+        // from one stone closes the opposite contact again.
+        let mut rocks = [8usize, 16].map(|station| {
+            let (_, cell, _) = model.cells[station]
+                .iter()
+                .filter(|(part, _, _)| *part == Part::Body)
+                .max_by_key(|(_, p, _)| p.y)
+                .unwrap();
+            let p = (cell.as_vec3() + 0.5) * damage::EDGE;
+            let point = pose.position + (axes(pose) * p).as_dvec3() + DVec3::Y * 0.06;
+            let mut body = stone(point);
+            body.launch(point, Quat::IDENTITY, Vec3::NEG_Y, Vec3::ZERO);
+            body
+        });
+        let hits = rocks.each_ref().map(|rock| {
+            let (center, orientation) = rock.world_pose();
+            let (_, hit) = first_hit(
+                &plane,
+                pose,
+                pose,
+                rock,
+                Pose {
+                    center,
+                    orientation,
+                },
+            )
+            .unwrap();
+            assert!(hit.normal.y < -0.99);
+            hit
+        });
+        let mut scene = destruction::Scene::interactive();
+        let mut contacts = SettledBodies::default();
+        plane.strike_parked(pose, &mut pose, &mut rocks, &mut contacts, &mut scene);
+        assert!(plane.dynamics.velocity.y < 0.);
+        assert!(scene.bodies.is_empty());
+        for (rock, hit) in rocks.iter().zip(hits) {
+            let v =
+                plane.node(pose).site(hit.point).velocity - rock.contact_site(hit.point).velocity;
+            assert!(v.dot(hit.normal) >= -1e-6, "still closing: {v:?}");
+        }
+    }
+
     #[test]
     fn moving_parked_wing_stops_on_the_first_stationary_stone() {
         if !crate::physics::enabled() {
@@ -320,25 +446,6 @@ mod tests {
             .find(|(part, _, _)| *part == Part::Body)
             .unwrap();
         let at = mid.position + (axes(mid) * ((cell.as_vec3() + 0.5) * damage::EDGE)).as_dvec3();
-        let stone = |p| {
-            let material = Material::Stone;
-            let pivot = Cell::default();
-            let mut rock = FallingBody::new(
-                DetachedVoxelBody {
-                    pivot,
-                    module: None,
-                    voxels: vec![PlantVoxel {
-                        cell: pivot,
-                        material,
-                        color: material.color(),
-                    }],
-                },
-                Vec3::ZERO,
-                7,
-            );
-            rock.launch(p, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO);
-            rock
-        };
         // Reverse storage order. Neither end pose intersects either stone.
         let mut rocks = [stone(at - DVec3::Y), stone(at)];
         let mut start = mid;

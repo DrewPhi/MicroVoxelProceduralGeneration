@@ -154,29 +154,30 @@ impl SettledBodies {
     ) -> Vec<(usize, Pose)> {
         let mid = (start + end) * 0.5;
         let reach = radius + (end - start).length() as f32 * 0.5;
-        // Consider moving actors even if both endpoints miss the other
-        // body's search radius. Reject unrelated sweeps before sorting.
-        let mut result: Vec<_> = self
-            .starts
-            .iter()
-            .filter_map(|&(i, id, p)| {
-                let b = bodies.get(i)?;
-                let span = f64::from(radius + b.radius);
-                (b.id == id && sweep::reaches(start - p.center, end - b.center, span))
-                    .then_some((i, p))
-            })
-            .collect();
         let indices = if reach > 64. {
             (0..bodies.len()).collect()
         } else {
             self.near(bodies, mid, reach)
         };
+        // A moving rock can have an endpoint in the actor's swept volume
+        // without ever sharing that space at the same time. Always prefer
+        // its actual start over a stationary endpoint, including on misses.
+        // Also gather crossings outside both endpoint queries.
+        let intersects = |b: &FallingBody, p: Pose| {
+            sweep::reaches(start - p.center, end - b.center, f64::from(radius + b.radius))
+        };
+        let mut result: Vec<_> = self.starts.iter().filter_map(|&(i, id, p)| {
+            let b = bodies.get(i)?;
+            (b.id == id && (intersects(b, p) || indices.binary_search(&i).is_ok()))
+                .then_some((i, p))
+        }).collect();
         for i in indices {
             result.push((i, moving::State::from_body(&bodies[i]).pose()));
         }
         // Stable sort keeps the earlier snapshot when an index occurs twice.
         result.sort_by_key(|&(i, _)| i);
         result.dedup_by_key(|(i, _)| *i);
+        result.retain(|&(i, p)| intersects(&bodies[i], p));
         result
     }
 

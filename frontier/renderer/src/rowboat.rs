@@ -582,7 +582,13 @@ impl Boat {
                 new.restore_motion(old.motion());
             }
             if let Some(gas) = &mut next.air[j] {
-                if self.layout.cargo != layout.cargo {
+                // Accessing ballast vents only the rooms actually opened.
+                // Other tanks retain their gas even during a combined patch.
+                let accessed = self.layout.cargo != layout.cargo
+                    && self.shell.as_ref().is_some_and(|shell| {
+                        shell.cargo_in(old, layout.cargo) || shell.cargo_in(new, self.layout.cargo)
+                    });
+                if accessed {
                     *gas = boat_air::Air::ambient(new);
                 } else {
                     gas.reference = self.hull.air[i].as_ref().unwrap().reference;

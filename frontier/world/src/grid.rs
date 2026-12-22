@@ -37,7 +37,21 @@ impl VoxelGrid {
         self.0
     }
 
+    #[inline]
     pub fn checked_cell(self, position: [f64; 3]) -> Option<Cell> {
+        // On the native 1/16 m grid, scaling is an exact exponent shift.
+        // This hot path needs no decimal face correction. Range checks
+        // also reject NaN and overflow before the integer conversion.
+        if self == Self::DEFAULT {
+            let [x, y, z] = position.map(|v| v / VOXEL_SIZE);
+            let valid = |v: f64| v >= i64::MIN as f64 && v < -(i64::MIN as f64);
+            return (valid(x) && valid(y) && valid(z)).then(|| Cell {
+                x: x.floor() as i64,
+                y: y.floor() as i64,
+                z: z.floor() as i64,
+            });
+        }
+
         let coordinate = |meters: f64| {
             let cells = meters / self.0;
             let nearest = cells.round();
@@ -125,6 +139,27 @@ mod tests {
                     cell - 1
                 );
                 assert_eq!(grid.checked_cell([face + size / 2.; 3]).unwrap().x, cell);
+            }
+        }
+    }
+
+    #[test]
+    fn native_cell_checks_all_axes_at_representable_limits() {
+        let min = i64::MIN as f64 * VOXEL_SIZE;
+        let grid = VoxelGrid::DEFAULT;
+        assert_eq!(
+            grid.checked_cell([min, -f64::MIN_POSITIVE, -0.0]),
+            Some(Cell {
+                x: i64::MIN,
+                y: -1,
+                z: 0
+            })
+        );
+        for invalid in [-min, min * 2., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for axis in 0..3 {
+                let mut p = [0.; 3];
+                p[axis] = invalid;
+                assert_eq!(grid.checked_cell(p), None);
             }
         }
     }

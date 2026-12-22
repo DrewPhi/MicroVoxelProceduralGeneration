@@ -229,3 +229,52 @@ mod shadow_trace_tests {
         assert_eq!(trace.dropped, 904);
     }
 }
+
+/// Oldest event in each input batch to return from the first subsequent
+/// present call with a simulation step. Excludes display scanout. Preserve
+/// pending events across skipped frames and zero-step presentations.
+#[derive(Default)]
+pub(crate) struct InputWait {
+    first: Option<std::time::Instant>,
+    samples: VecDeque<f64>,
+    total: u64,
+    peak_ms: f64,
+    skipped: u64,
+}
+
+impl InputWait {
+    pub fn dispatch(&mut self) {
+        self.first.get_or_insert_with(std::time::Instant::now);
+    }
+
+    pub fn presented(&mut self, stepped: bool) {
+        let Some(start) = self.first else { return };
+        if !stepped {
+            self.skipped += 1;
+            return;
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        self.first = None;
+        if self.samples.len() == 4096 {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(ms);
+        self.total += 1;
+        self.peak_ms = self.peak_ms.max(ms);
+    }
+
+    pub fn json(&self, scripted: bool) -> String {
+        let mut sorted: Vec<_> = self.samples.iter().copied().collect();
+        sorted.sort_unstable_by(f64::total_cmp);
+        let n = sorted.len();
+        let quantile = |pct: usize| {
+            if n == 0 { return "null".to_string(); }
+            sorted[(pct * n).div_ceil(100) - 1].to_string()
+        };
+        let source = if scripted { "trace dispatch" } else { "window events" };
+        format!(
+            r#"{{"source":"{source}","batches":{},"tail_count":{n},"p50_ms":{},"p95_ms":{},"p99_ms":{},"peak_ms":{},"zero_step_presents":{},"pending":{}}}"#,
+            self.total, quantile(50), quantile(95), quantile(99), self.peak_ms, self.skipped, self.first.is_some()
+        )
+    }
+}

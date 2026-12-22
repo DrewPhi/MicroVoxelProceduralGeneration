@@ -162,7 +162,11 @@ port 0 0 0 0 0 0
         if vent {
             source.push_str("port 0 5 4 0 5 4\n");
         }
-        let shell = boat_shell::Shell::parse(&source).unwrap();
+        breached(&source)
+    }
+
+    fn breached(source: &str) -> (Boat, Mining) {
+        let shell = boat_shell::Shell::parse(source).unwrap();
         let (mut boat, pieces) = Boat::configured_shell(false, true, Some(shell));
         let mut models = Mining::default();
         models.ingest_detached(pieces, Vec3::ZERO, 7);
@@ -244,6 +248,40 @@ port 0 0 0 0 0 0
             flood(vessel, 2., 120);
         }
         assert_eq!(boat.carried_water(), other.carried_water());
+    }
+
+    #[test]
+    fn loading_next_room_keeps_patched_tank_compressed_across_reload() {
+        let source = format!("{BOX}wood -4 1 2 4 4 2\ncargo 1 1 4 1 1 4\n");
+        let (mut boat, mut models) = breached(&source);
+        assert_eq!(boat.hull.holds.len(), 2);
+        flood(&mut boat, 2., 120);
+        boat.refit(Layout::default(), &mut models);
+        let pressure = |boat: &Boat| {
+            boat.hull.air[0]
+                .as_ref()
+                .unwrap()
+                .pressure(&boat.hull.holds[0])
+        };
+        let head = pressure(&boat);
+        assert!(head > 0.);
+        for cargo in [1, -1, 0] {
+            boat.refit(
+                Layout {
+                    cargo,
+                    breach: false,
+                },
+                &mut models,
+            );
+            assert_eq!(pressure(&boat), head);
+            let tank = &boat.hull.holds[1];
+            assert_eq!(boat.hull.air[1].as_ref().unwrap().pressure(tank), 0.);
+        }
+        let mut ocean = Ocean::default();
+        ocean.advance(START, 7, 1. / 30., |_| Vec2::ZERO);
+        boat.initialized = true;
+        let saved = boat.encode(&ocean).unwrap();
+        assert_eq!(pressure(&Boat::decode(&saved).unwrap().0), head);
     }
 
     #[test]

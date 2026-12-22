@@ -1,0 +1,1679 @@
+{
+  "binary": "cc90ffe0625e7cc000a38094df5e4b1263932f3fd68b5c5772e8c018b0c24d3c",
+  "hardware": "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+  "mixed": {
+    "input_hz": 30,
+    "input_ticks": 54000,
+    "simulated_s": 1800,
+    "scope": "First input through final scene update per lap, excluding the final present of each lap",
+    "measured_wall_s": 2084.4085128359998,
+    "simulated_per_wall_second": 0.8635543315599686,
+    "adapter": "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+    "output": {
+      "width": 1280,
+      "height": 720
+    },
+    "frame_totals_and_rolling_percentiles": {
+      "sample_count": 10000,
+      "accepted_frames": 53999,
+      "missed_budget_frames": 53626,
+      "rejected_inputs": 0,
+      "p50_ms": 36.144488,
+      "p95_ms": 81.849957,
+      "p99_ms": 88.991118
+    },
+    "observation_tail": {
+      "intervals": 3600,
+      "fps": 25.616273836699367,
+      "worst_ms": 98.844785,
+      "over_50_ms": 629,
+      "over_100_ms": 0
+    },
+    "gpu_full_render": {
+      "supported": true,
+      "samples": 10000,
+      "p50_ms": 33.47456208249665,
+      "p95_ms": 71.84153981531524,
+      "p99_ms": 87.89985080505753,
+      "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+    },
+    "scene_cpu_ms": {
+      "ocean": 19723.94215599951,
+      "controls": 20428.86755099895,
+      "solids": 437.0523539999882,
+      "mining": 20061.876607999642,
+      "flow": 176.39850499999167,
+      "wakes": 137656.2369740012,
+      "falls": 1341900.9354459895,
+      "boat": 79188.72806899928
+    },
+    "process_memory": {
+      "rss_bytes": 799232000,
+      "peak_rss_bytes": 822243328,
+      "scope": "Linux whole-process RSS and high-water RSS including startup and active workers; not GPU allocation accounting or a hard memory bound"
+    },
+    "second_half_rss_trend": {
+      "samples": 209,
+      "span_s": 1040.0942100500106,
+      "bytes_per_minute": -40869.285158053615
+    },
+    "input_clock": {
+      "requested_ns": 1800000000000,
+      "admitted_ns": 1800000000000,
+      "peak_debt_ns": 0,
+      "outstanding_ns": 0,
+      "delayed_frames": 0
+    },
+    "input_to_present": {
+      "source": "trace dispatch",
+      "batches": 2076,
+      "tail_count": 2076,
+      "p50_ms": 42.218312,
+      "p95_ms": 81.859058,
+      "p99_ms": 92.071268,
+      "peak_ms": 99.15805399999999,
+      "zero_step_presents": 0,
+      "pending": false
+    },
+    "weather_time": {
+      "outstanding_s": 0,
+      "peak_debt_s": 0.0333333333042295,
+      "cancelled_on_pause_s": 0
+    },
+    "mining": {
+      "impacts": 921,
+      "detached_voxels": 24089,
+      "loose_pieces": 707,
+      "active_loose_pieces": 0,
+      "terrain_cracks": 0,
+      "rigid_bodies": 1,
+      "sleeping_bodies": 1,
+      "body_words": 4,
+      "body_upload_words": 4,
+      "session_work": {
+        "contact_input_j": 15859.246738754213,
+        "bond_j": 14232.755808353424,
+        "motion_j": 1424.2985791713,
+        "excavation_j": 0,
+        "crush_j": 0,
+        "grip_dissipation_j": 202.19255694001913,
+        "unallocated_or_pending_j": -0.0002057105302810669,
+        "impact_retained_cells": 0,
+        "impact_exported_cells": 0,
+        "splits": 0,
+        "peak_split_mass_error_kg": 0,
+        "peak_split_linear_error_ns": 0,
+        "peak_split_angular_error_nms": 0,
+        "peak_split_energy_error_j": 0
+      }
+    },
+    "sha256": "cc90ffe0625e7cc000a38094df5e4b1263932f3fd68b5c5772e8c018b0c24d3c",
+    "requested_cycles": 90,
+    "save_bytes": 16739528,
+    "totals": {
+      "impacts": 921,
+      "mined": 24089,
+      "reposition": 3
+    },
+    "checkpoints": [
+      {
+        "cycle": 1,
+        "wall_s": 19.591508827,
+        "flood_l": 36.38766486206941,
+        "after_bail_l": 13.587663672956673,
+        "wet_fraction": 1,
+        "walk_m": 8.100000800133843,
+        "impacts": 5,
+        "mined": 218,
+        "reposition": false,
+        "loose_bodies": 0,
+        "oar_work_j": 242.45
+      },
+      {
+        "cycle": 45,
+        "wall_s": 23.38021773,
+        "flood_l": 36.294978429440135,
+        "after_bail_l": 13.494977240327398,
+        "wet_fraction": 1,
+        "walk_m": 5.700000329728927,
+        "impacts": 14,
+        "mined": 313,
+        "reposition": false,
+        "loose_bodies": 0,
+        "oar_work_j": 181.06
+      },
+      {
+        "cycle": 67,
+        "wall_s": 23.214641091,
+        "flood_l": 36.295117024214086,
+        "after_bail_l": 13.495115835101346,
+        "wet_fraction": 1,
+        "walk_m": 4.500000291671244,
+        "impacts": 8,
+        "mined": 240,
+        "reposition": true,
+        "loose_bodies": 1,
+        "oar_work_j": 181.05
+      },
+      {
+        "cycle": 90,
+        "wall_s": 23.49519694,
+        "flood_l": 36.29495540474493,
+        "after_bail_l": 13.494954215632198,
+        "wet_fraction": 1,
+        "walk_m": 3.246502544468139,
+        "impacts": 15,
+        "mined": 557,
+        "reposition": false,
+        "loose_bodies": 1,
+        "oar_work_j": 181.06
+      }
+    ],
+    "save_sha256": "f75828b23e3a07e61d97c9b53e0df48e38a6c9aca74254b2ad9adc9e250261ea"
+  },
+  "waterfall": {
+    "pairs": [
+      [
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+          "frame_p50": 22.55136,
+          "frame_p95": 58.356292999999994,
+          "frame_p99": 68.054355,
+          "hitches": 324,
+          "peak_rss": 642076672,
+          "gpu_p50": 22.356637888847352,
+          "gpu_p95": 33.75236992082977,
+          "intervals": 2950,
+          "seconds": 79.944268863,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89974564933,
+            "admitted_ns": 89974564933,
+            "peak_debt_ns": 0,
+            "outstanding_ns": 0,
+            "delayed_frames": 0
+          },
+          "work": null
+        },
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "cc90ffe0625e7cc000a38094df5e4b1263932f3fd68b5c5772e8c018b0c24d3c",
+          "frame_p50": 22.600637,
+          "frame_p95": 43.755441999999995,
+          "frame_p99": 55.367531,
+          "hitches": 72,
+          "peak_rss": 642502656,
+          "gpu_p50": 21.895281305625915,
+          "gpu_p95": 30.989280015792847,
+          "intervals": 3200,
+          "seconds": 79.95516639,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89968750248,
+            "admitted_ns": 89966666666,
+            "peak_debt_ns": 8332045,
+            "outstanding_ns": 2083582,
+            "delayed_frames": 0
+          },
+          "work": {
+            "sources": 1,
+            "active_columns": 77743,
+            "ticks": 8096
+          }
+        }
+      ],
+      [
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+          "frame_p50": 22.522132,
+          "frame_p95": 58.191019,
+          "frame_p99": 70.136573,
+          "hitches": 322,
+          "peak_rss": 622829568,
+          "gpu_p50": 22.35435354857254,
+          "gpu_p95": 34.276886508842466,
+          "intervals": 2957,
+          "seconds": 79.93353961999999,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89954539127,
+            "admitted_ns": 89954539127,
+            "peak_debt_ns": 0,
+            "outstanding_ns": 0,
+            "delayed_frames": 0
+          },
+          "work": null
+        },
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "cc90ffe0625e7cc000a38094df5e4b1263932f3fd68b5c5772e8c018b0c24d3c",
+          "frame_p50": 23.033941,
+          "frame_p95": 44.563609,
+          "frame_p99": 55.599019999999996,
+          "hitches": 78,
+          "peak_rss": 639127552,
+          "gpu_p50": 21.990742683425903,
+          "gpu_p95": 31.05328161963272,
+          "intervals": 3141,
+          "seconds": 79.946085772,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89978296066,
+            "admitted_ns": 89975000000,
+            "peak_debt_ns": 8333260,
+            "outstanding_ns": 3296066,
+            "delayed_frames": 0
+          },
+          "work": {
+            "sources": 1,
+            "active_columns": 77740,
+            "ticks": 8097
+          }
+        }
+      ],
+      [
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+          "frame_p50": 35.452104,
+          "frame_p95": 54.788694,
+          "frame_p99": 72.738602,
+          "hitches": 217,
+          "peak_rss": 624500736,
+          "gpu_p50": 29.26059549379349,
+          "gpu_p95": 48.751348165237424,
+          "intervals": 2175,
+          "seconds": 79.930149011,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89966271790,
+            "admitted_ns": 89966271790,
+            "peak_debt_ns": 0,
+            "outstanding_ns": 0,
+            "delayed_frames": 0
+          },
+          "work": null
+        },
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "cc90ffe0625e7cc000a38094df5e4b1263932f3fd68b5c5772e8c018b0c24d3c",
+          "frame_p50": 22.937512,
+          "frame_p95": 44.64968,
+          "frame_p99": 55.508055,
+          "hitches": 86,
+          "peak_rss": 639680512,
+          "gpu_p50": 22.11385660139465,
+          "gpu_p95": 31.252259680412294,
+          "intervals": 3153,
+          "seconds": 79.988250292,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89994241467,
+            "admitted_ns": 89991666666,
+            "peak_debt_ns": 8325760,
+            "outstanding_ns": 2574801,
+            "delayed_frames": 0
+          },
+          "work": {
+            "sources": 1,
+            "active_columns": 77778,
+            "ticks": 8099
+          }
+        }
+      ]
+    ],
+    "results": {
+      "frame_p50": {
+        "median_pct": 0.21851010316007446,
+        "upper95_pct": 2.27247136283546,
+        "within": false
+      },
+      "frame_p95": {
+        "median_pct": -23.418407572481236,
+        "upper95_pct": -18.505668340990212,
+        "within": true
+      },
+      "frame_p99": {
+        "median_pct": -20.727492630699253,
+        "upper95_pct": -18.64219270023204,
+        "within": true
+      },
+      "gpu_p50": {
+        "median_pct": -2.063622381483332,
+        "upper95_pct": -1.6265774107784736,
+        "within": true
+      },
+      "gpu_p95": {
+        "median_pct": -9.404602394030581,
+        "upper95_pct": -8.186358206899492,
+        "within": true
+      },
+      "peak_rss": {
+        "median_pct": 2.4307058622906164,
+        "upper95_pct": 2.616764655591952,
+        "within": true
+      },
+      "hitches": -627,
+      "within": false,
+      "sustained": false
+    }
+  },
+  "waterfall_setup": "be9f752 vs candidate, AB BA AB, seed 19 shared world, static real time, development, uncapped 90 s, first 10 s excluded from frame statistics. Diagnostic only. Third control unusually slow.",
+  "water_resume": {
+    "launch": {
+      "tick": 495,
+      "bytes": 1683490,
+      "sha256": "6657f05f812b0bdc4349506a2d8f412525947f8a94786cffe60d54c6e8422623",
+      "airborne": {
+        "supplied_voxels": 6925,
+        "airborne_voxels": 2950,
+        "returned_voxels": 3975
+      },
+      "spillway": {
+        "inflow": 215099,
+        "upstream_storage": 80,
+        "film_voxels": 449601,
+        "pool_storage": 0,
+        "exported": 6316,
+        "pool_received": 6316,
+        "initial_backwater": 241978,
+        "pool_imported": 1870
+      },
+      "png": "9d29313b21745c645e7f96eb8bd42246aea407c9663d01258080cbe10bc1cce8",
+      "linear_rgb": "b1735874da8d0e8d3348a1067d44cf5ad0d24d06ab1aac9a6fdc2c32653a0345"
+    },
+    "resume": {
+      "tick": 742,
+      "bytes": 2211128,
+      "sha256": "755bd2f1a2fdc4a4625d9262e41a4f76c7dce2cded8a0a42b291bb217c1c5f5c",
+      "airborne": {
+        "supplied_voxels": 15572,
+        "airborne_voxels": 2952,
+        "returned_voxels": 12620
+      },
+      "spillway": {
+        "inflow": 283532,
+        "upstream_storage": 93,
+        "film_voxels": 518015,
+        "pool_storage": 0,
+        "exported": 7338,
+        "pool_received": 7338,
+        "initial_backwater": 241978,
+        "pool_imported": 2888
+      },
+      "png": "a93b5d1ee4536b798456e0a9f54441df9c037681688986c420d8eafc2d0d661f",
+      "linear_rgb": "888cce9c62a9f3ffc8a0ad67698194465980da49f329e945805eeaa6ec91358d"
+    },
+    "continuous": {
+      "tick": 742,
+      "bytes": 2211128,
+      "sha256": "755bd2f1a2fdc4a4625d9262e41a4f76c7dce2cded8a0a42b291bb217c1c5f5c",
+      "airborne": {
+        "supplied_voxels": 15572,
+        "airborne_voxels": 2952,
+        "returned_voxels": 12620
+      },
+      "spillway": {
+        "inflow": 283532,
+        "upstream_storage": 93,
+        "film_voxels": 518015,
+        "pool_storage": 0,
+        "exported": 7338,
+        "pool_received": 7338,
+        "initial_backwater": 241978,
+        "pool_imported": 2888
+      },
+      "png": "a93b5d1ee4536b798456e0a9f54441df9c037681688986c420d8eafc2d0d661f",
+      "linear_rgb": "888cce9c62a9f3ffc8a0ad67698194465980da49f329e945805eeaa6ec91358d"
+    }
+  },
+  "render_checks": {
+    "walk-720-0-0": {
+      ".hits.bin": "0ba058e9eae6978affb6e94c12ed1be8196dbca40267c2906adc575a17057ad1",
+      ".linear_rgb.f32": "820f28ba9dc52d88f78b92631fa66d8a765e394710f7733bf573473b8b63fe2d",
+      "rgba": "7bc382da7f2ed1620ae6a17be1620f196179e0adce156ee17a0169e913457a6c"
+    },
+    "woods-720-0-0": {
+      ".hits.bin": "2df93d18303c0b85933ac26c09f27d9e01e01679a2dfd2f421ce77924ff2c73f",
+      ".linear_rgb.f32": "035494fbdf91df0e5b3ccbbd59ba24b94da74e5f15f89410dfd2dcd9a6071666",
+      "rgba": "669a420f12e7e18204e61d5c92ab8d5ff32815a0fbeddb4113e124aef76db818"
+    },
+    "coast-720-0-0": {
+      ".hits.bin": "6ac1c824ea17463a6a9b4a1c7f97c9c3d43fa1437c7daa84e9c233861d49f23a",
+      ".linear_rgb.f32": "a3ffc5b654470ec0258399d4ea57ac49f926914dcf4709553a2506d64964f3b8",
+      "rgba": "a49c7e9e8a1b044e7afb863bf09b2396c971cf442c103e588e04b061c5e7b237"
+    },
+    "snow-720-0-0": {
+      ".hits.bin": "280dd038f5c0b0a62ec538317afc3869bedee70905a2da0d2e028dcd60d27752",
+      ".linear_rgb.f32": "1a28af21c082a243a2fdb240061636d6702463a647f22e0dd3bcada0d6026ff0",
+      "rgba": "e14648bffeedc0d0adc947372b237c4d333dabf494278f67081b2f65996523eb"
+    },
+    "falls-720-0-0": {
+      ".hits.bin": "503173c97dfc323c2502b997b70e35e25dfef910e11dc5b90f934ece92c52add",
+      ".linear_rgb.f32": "ad74266ceb1e5ab8bcdf8f3434c49ad3ed79a356c5ccd2b4b56b9fdac0776086",
+      "rgba": "1bde03bd1982a3fdc2770e6d991d1bcdf6674007b519e71fe02d5ea2fb1230ba"
+    },
+    "spawn-720-0-0": {
+      ".hits.bin": "b5bb8e733520f0da4e77c01155558eb16e0e9b45b9a2e7acb27b4fcb3e07a420",
+      ".linear_rgb.f32": "0fb1c2502255d73c15080b15b197dac1c4fb6c68b466cb38839dca0634161389",
+      "rgba": "9a69208219ab44079000aa01834c1864b9eff599e430700acb8b2b1802608b5d"
+    },
+    "walk-1080-0-0": {
+      ".hits.bin": "2b8f77a11737a2f440f304425666599a9d63d0352dff563c7d86c13609e3436b",
+      ".linear_rgb.f32": "f22b8b470d76d5921847fd96f3b5cffd739d52237c0459c1928a16ab9bd2999e",
+      "rgba": "c581bf9122f2a3ab5cb2ad7826d090cff1699888bbcb5caa73db7172c25ddf30"
+    },
+    "woods-1080-0-0": {
+      ".hits.bin": "a51ca92319bf36513b682a75f00eb5d906c904d66b2fee51571e90b5e1804ea3",
+      ".linear_rgb.f32": "4ed2c09224e177d140e246918475da81fe26a365818aa4db813861bcc7339b0c",
+      "rgba": "ffb650b63cfc51e3d6a58d7a9f29055eb3ba580e9ff7a8b19590bc52341b5ae2"
+    },
+    "coast-1080-0-0": {
+      ".hits.bin": "4dca4e9e35dd02b90bdfb9070dcd686c4baf72a16186f797aaf108ef1c3a495a",
+      ".linear_rgb.f32": "7d0c444018218bc7ef0712c3c2e51e262d752456bcbe9622f423068c894c73b5",
+      "rgba": "4ddeb78cdaae5975189a922c55b732df05eb051ab3d444774f986b1b04a2ca75"
+    },
+    "snow-1080-0-0": {
+      ".hits.bin": "ba9e0803f58f626f890bd6663df12e43933fd75bf283787a0959896f37e25767",
+      ".linear_rgb.f32": "f62b398a16ff7006cf629b393420b640274ae2a41cc8d16e96db676f7a92896e",
+      "rgba": "04cce3e24e554c0f5cb5eefae5018d9c8ea4a9edd98cff0f1810d56600d5dc79"
+    },
+    "falls-1080-0-0": {
+      ".hits.bin": "8869024bbcf2a88bee0170760bcd5ac2c0cab6a4f4016de3cbd74706c211f89d",
+      ".linear_rgb.f32": "b7343ba051c4bd4e1183242c8fd20b4316e0ffc499794e165a322c3c1a6d6a3d",
+      "rgba": "69c78dc351490ffa3a6e14d35d515f701a5d83b5dc04301eb53ab6e9088777dd"
+    },
+    "spawn-1080-0-0": {
+      ".hits.bin": "1513868a1ba2f07e9ac79a7c562e42d2bd3acd74bcd5e633d3893cde47786dc3",
+      ".linear_rgb.f32": "e74f42ffaade1b7c8ca2d2a2a540bff9ad624c3e586ed807f6778244fa46e99f",
+      "rgba": "ac84bc92f53c206efa070bf7a079448f9852b71c86c028baaa9d9b6deacc9160"
+    }
+  },
+  "route_control": "95e6e33ef0c11e9cdb3ffe21525f24f001fe1891bc70840635d3e9fe3ecf8b9a",
+  "route_setup": "6.3 vs trial, one short pair per scene and resolution. No confidence estimate. Times in milliseconds.",
+  "routes": {
+    "flat-720": {
+      "same_camera": false,
+      "frame_p50": [
+        15.889111000000002,
+        15.767742000000002
+      ],
+      "frame_p95": [
+        18.468065,
+        18.894370000000002
+      ],
+      "frame_p99": [
+        28.670259,
+        28.807337
+      ],
+      "hitches": [
+        1,
+        1
+      ],
+      "gpu_p95": [
+        17.652700349269868,
+        18.507243992774963
+      ],
+      "result": [
+        {
+          "skips": 2,
+          "distance_m": 49.28,
+          "elapsed": 3.0,
+          "active_ticks": 270,
+          "rigid_p50": 0.205,
+          "rigid_p95": 0.441,
+          "rigid_max": 0.623
+        },
+        {
+          "skips": 2,
+          "distance_m": 56.39,
+          "elapsed": 3.0,
+          "active_ticks": 270,
+          "rigid_p50": 0.283,
+          "rigid_p95": 0.443,
+          "rigid_max": 0.561
+        }
+      ]
+    },
+    "round-720": {
+      "same_camera": false,
+      "frame_p50": [
+        14.970738,
+        14.679889
+      ],
+      "frame_p95": [
+        18.172848,
+        18.413873000000002
+      ],
+      "frame_p99": [
+        28.528641,
+        28.707599000000002
+      ],
+      "hitches": [
+        1,
+        1
+      ],
+      "gpu_p95": [
+        17.51127163295746,
+        17.516561684120177
+      ],
+      "result": [
+        {
+          "skips": 0,
+          "distance_m": 9.12,
+          "elapsed": 0.611,
+          "active_ticks": 55,
+          "rigid_p50": 0.218,
+          "rigid_p95": 0.424,
+          "rigid_max": 0.505
+        },
+        {
+          "skips": 0,
+          "distance_m": 9.18,
+          "elapsed": 0.533,
+          "active_ticks": 48,
+          "rigid_p50": 0.339,
+          "rigid_p95": 0.528,
+          "rigid_max": 0.701
+        }
+      ]
+    },
+    "steep-720": {
+      "same_camera": false,
+      "frame_p50": [
+        14.959948,
+        15.102406
+      ],
+      "frame_p95": [
+        20.575640999999997,
+        20.293318000000003
+      ],
+      "frame_p99": [
+        30.278642,
+        30.208790999999998
+      ],
+      "hitches": [
+        1,
+        1
+      ],
+      "gpu_p95": [
+        19.956317249908448,
+        19.892115265342714
+      ],
+      "result": [
+        {
+          "skips": 0,
+          "distance_m": 1.99,
+          "elapsed": 0.144,
+          "active_ticks": 13,
+          "rigid_p50": 0.271,
+          "rigid_p95": 0.555,
+          "rigid_max": 0.589
+        },
+        {
+          "skips": 0,
+          "distance_m": 1.94,
+          "elapsed": 0.133,
+          "active_ticks": 12,
+          "rigid_p50": 0.2,
+          "rigid_p95": 0.616,
+          "rigid_max": 0.618
+        }
+      ]
+    },
+    "slow-720": {
+      "same_camera": false,
+      "frame_p50": [
+        15.246419000000001,
+        15.003290000000002
+      ],
+      "frame_p95": [
+        20.501811,
+        19.176471
+      ],
+      "frame_p99": [
+        28.25734,
+        28.251569
+      ],
+      "hitches": [
+        1,
+        1
+      ],
+      "gpu_p95": [
+        19.857930313510895,
+        18.468851045700074
+      ],
+      "result": [
+        {
+          "skips": 0,
+          "distance_m": 2.0,
+          "elapsed": 0.667,
+          "active_ticks": 60,
+          "rigid_p50": 0.24,
+          "rigid_p95": 0.375,
+          "rigid_max": 0.397
+        },
+        {
+          "skips": 0,
+          "distance_m": 2.07,
+          "elapsed": 0.7,
+          "active_ticks": 63,
+          "rigid_p50": 0.191,
+          "rigid_p95": 0.271,
+          "rigid_max": 0.368
+        }
+      ]
+    },
+    "nospin-720": {
+      "same_camera": false,
+      "frame_p50": [
+        15.419194000000001,
+        15.163981999999999
+      ],
+      "frame_p95": [
+        18.217783,
+        18.695183
+      ],
+      "frame_p99": [
+        28.967659,
+        28.567134
+      ],
+      "hitches": [
+        1,
+        1
+      ],
+      "gpu_p95": [
+        17.620679509277345,
+        18.245787221672057
+      ],
+      "result": [
+        {
+          "skips": 2,
+          "distance_m": 28.74,
+          "elapsed": 2.067,
+          "active_ticks": 186,
+          "rigid_p50": 0.147,
+          "rigid_p95": 0.26,
+          "rigid_max": 0.308
+        },
+        {
+          "skips": 2,
+          "distance_m": 32.31,
+          "elapsed": 2.0,
+          "active_ticks": 180,
+          "rigid_p50": 0.174,
+          "rigid_p95": 0.281,
+          "rigid_max": 0.374
+        }
+      ]
+    },
+    "calm-720": {
+      "same_camera": false,
+      "frame_p50": [
+        16.989846,
+        16.972363
+      ],
+      "frame_p95": [
+        19.077084000000003,
+        19.188333
+      ],
+      "frame_p99": [
+        29.886592999999998,
+        30.225943
+      ],
+      "hitches": [
+        1,
+        1
+      ],
+      "gpu_p95": [
+        18.66490354788208,
+        18.713034998233795
+      ],
+      "result": [
+        {
+          "distance_m": 4.85,
+          "roll": 6.0,
+          "pitch": 3.1,
+          "flood_pct": 0.0,
+          "capsize": "none"
+        },
+        {
+          "distance_m": 5.01,
+          "roll": 7.5,
+          "pitch": 3.2,
+          "flood_pct": 0.0,
+          "capsize": "none"
+        }
+      ]
+    },
+    "storm-720": {
+      "same_camera": false,
+      "frame_p50": [
+        25.044109,
+        26.933482
+      ],
+      "frame_p95": [
+        31.418651999999998,
+        32.693386
+      ],
+      "frame_p99": [
+        32.149942,
+        33.892047
+      ],
+      "hitches": [
+        1,
+        1
+      ],
+      "gpu_p95": [
+        30.609999377883913,
+        32.12732231024551
+      ],
+      "result": [
+        {
+          "distance_m": -0.94,
+          "roll": 35.6,
+          "pitch": 17.1,
+          "flood_pct": 0.1,
+          "capsize": "none"
+        },
+        {
+          "distance_m": -1.74,
+          "roll": 19.8,
+          "pitch": 17.2,
+          "flood_pct": 0.0,
+          "capsize": "none"
+        }
+      ]
+    },
+    "beam-720": {
+      "same_camera": false,
+      "frame_p50": [
+        24.582427,
+        26.04162
+      ],
+      "frame_p95": [
+        29.102252,
+        30.862232
+      ],
+      "frame_p99": [
+        31.935776999999998,
+        31.910209000000002
+      ],
+      "hitches": [
+        1,
+        1
+      ],
+      "gpu_p95": [
+        28.37090507097244,
+        29.966336410274504
+      ],
+      "result": [
+        {
+          "distance_m": 0.31,
+          "roll": 180.0,
+          "pitch": 11.1,
+          "flood_pct": 100.0,
+          "capsize": "1.52s"
+        },
+        {
+          "distance_m": -0.42,
+          "roll": 180.0,
+          "pitch": 7.4,
+          "flood_pct": 100.0,
+          "capsize": "1.80s"
+        }
+      ]
+    },
+    "gale-720": {
+      "same_camera": false,
+      "frame_p50": [
+        28.955385,
+        29.406086000000002
+      ],
+      "frame_p95": [
+        32.857996,
+        34.910326999999995
+      ],
+      "frame_p99": [
+        34.01551,
+        35.832547
+      ],
+      "hitches": [
+        1,
+        2
+      ],
+      "gpu_p95": [
+        32.2948005209198,
+        34.35595674326706
+      ],
+      "result": [
+        {
+          "distance_m": -1.25,
+          "roll": 179.9,
+          "pitch": 20.8,
+          "flood_pct": 100.0,
+          "capsize": "5.41s"
+        },
+        {
+          "distance_m": -1.86,
+          "roll": 20.3,
+          "pitch": 21.0,
+          "flood_pct": 0.0,
+          "capsize": "none"
+        }
+      ]
+    },
+    "pick-720": {
+      "same_camera": true,
+      "frame_p50": [
+        4.032997,
+        4.106716
+      ],
+      "frame_p95": [
+        14.268774,
+        14.158986
+      ],
+      "frame_p99": [
+        22.220752,
+        24.367752
+      ],
+      "hitches": [
+        0,
+        0
+      ],
+      "gpu_p95": [
+        16.049574390094758,
+        15.786234040168763
+      ],
+      "result": [
+        {
+          "impacts": 28,
+          "detached_voxels": 277,
+          "loose_pieces": 15,
+          "active_loose_pieces": 2,
+          "terrain_cracks": 0,
+          "rigid_bodies": 0,
+          "sleeping_bodies": 0,
+          "body_words": 0,
+          "body_upload_words": 0
+        },
+        {
+          "impacts": 26,
+          "detached_voxels": 221,
+          "loose_pieces": 12,
+          "active_loose_pieces": 0,
+          "terrain_cracks": 0,
+          "rigid_bodies": 0,
+          "sleeping_bodies": 0,
+          "body_words": 0,
+          "body_upload_words": 0,
+          "session_work": {
+            "contact_input_j": 628.1538683027029,
+            "bond_j": 572.5499703884125,
+            "motion_j": 11.703058332204819,
+            "excavation_j": 0,
+            "crush_j": 0,
+            "grip_dissipation_j": 43.90084110200405,
+            "unallocated_or_pending_j": -1.519918441772461e-06,
+            "impact_retained_cells": 0,
+            "impact_exported_cells": 0,
+            "splits": 0,
+            "peak_split_mass_error_kg": 0,
+            "peak_split_linear_error_ns": 0,
+            "peak_split_angular_error_nms": 0,
+            "peak_split_energy_error_j": 0
+          }
+        }
+      ]
+    },
+    "shore-720": {
+      "same_camera": true,
+      "frame_p50": [
+        18.822302999999998,
+        18.975482
+      ],
+      "frame_p95": [
+        20.507211,
+        20.671519999999997
+      ],
+      "frame_p99": [
+        31.474437,
+        31.441836000000002
+      ],
+      "hitches": [
+        2,
+        2
+      ],
+      "gpu_p95": [
+        19.94902339148712,
+        20.18763675984192
+      ],
+      "result": [
+        {},
+        {}
+      ]
+    },
+    "open-720": {
+      "same_camera": true,
+      "frame_p50": [
+        20.208487,
+        20.244905
+      ],
+      "frame_p95": [
+        21.206798999999997,
+        21.524449
+      ],
+      "frame_p99": [
+        33.992065000000004,
+        34.427617
+      ],
+      "hitches": [
+        1,
+        2
+      ],
+      "gpu_p95": [
+        20.54756061963272,
+        20.909528362827302
+      ],
+      "result": [
+        {},
+        {}
+      ]
+    },
+    "flight-720": {
+      "same_camera": true,
+      "frame_p50": [
+        23.34326,
+        23.527136000000002
+      ],
+      "frame_p95": [
+        24.686914,
+        24.976641
+      ],
+      "frame_p99": [
+        36.691116,
+        37.81205
+      ],
+      "hitches": [
+        2,
+        2
+      ],
+      "gpu_p95": [
+        24.16451287370682,
+        24.283739405593874
+      ],
+      "result": [
+        {},
+        {}
+      ]
+    },
+    "islands-720": {
+      "same_camera": true,
+      "frame_p50": [
+        18.615942999999998,
+        18.549146999999998
+      ],
+      "frame_p95": [
+        23.813236,
+        23.761889
+      ],
+      "frame_p99": [
+        37.255700000000004,
+        37.314502
+      ],
+      "hitches": [
+        2,
+        2
+      ],
+      "gpu_p95": [
+        23.22388567037201,
+        23.2681698107872
+      ],
+      "result": [
+        {},
+        {}
+      ]
+    },
+    "flat-1080": {
+      "same_camera": false,
+      "frame_p50": [
+        33.375452,
+        33.380401
+      ],
+      "frame_p95": [
+        38.966908000000004,
+        39.473003
+      ],
+      "frame_p99": [
+        42.808735,
+        42.927248
+      ],
+      "hitches": [
+        2,
+        2
+      ],
+      "gpu_p95": [
+        37.67686651295471,
+        38.56828021001816
+      ],
+      "result": [
+        {
+          "skips": 2,
+          "distance_m": 49.28,
+          "elapsed": 3.0,
+          "active_ticks": 270,
+          "rigid_p50": 0.299,
+          "rigid_p95": 0.501,
+          "rigid_max": 0.718
+        },
+        {
+          "skips": 2,
+          "distance_m": 56.39,
+          "elapsed": 3.0,
+          "active_ticks": 270,
+          "rigid_p50": 0.341,
+          "rigid_p95": 0.512,
+          "rigid_max": 0.68
+        }
+      ]
+    },
+    "round-1080": {
+      "same_camera": false,
+      "frame_p50": [
+        31.812262,
+        31.320425999999998
+      ],
+      "frame_p95": [
+        36.99078,
+        37.224109999999996
+      ],
+      "frame_p99": [
+        42.771283,
+        42.730977
+      ],
+      "hitches": [
+        2,
+        2
+      ],
+      "gpu_p95": [
+        35.98865889757919,
+        35.92614011111069
+      ],
+      "result": [
+        {
+          "skips": 0,
+          "distance_m": 9.12,
+          "elapsed": 0.611,
+          "active_ticks": 55,
+          "rigid_p50": 0.32,
+          "rigid_p95": 0.567,
+          "rigid_max": 0.605
+        },
+        {
+          "skips": 0,
+          "distance_m": 9.18,
+          "elapsed": 0.533,
+          "active_ticks": 48,
+          "rigid_p50": 0.4,
+          "rigid_p95": 0.579,
+          "rigid_max": 0.66
+        }
+      ]
+    },
+    "steep-1080": {
+      "same_camera": false,
+      "frame_p50": [
+        32.458422,
+        32.894494
+      ],
+      "frame_p95": [
+        42.434789,
+        42.148468
+      ],
+      "frame_p99": [
+        43.650762,
+        44.065124
+      ],
+      "hitches": [
+        2,
+        2
+      ],
+      "gpu_p95": [
+        41.2922557973671,
+        41.12517834814453
+      ],
+      "result": [
+        {
+          "skips": 0,
+          "distance_m": 1.99,
+          "elapsed": 0.144,
+          "active_ticks": 13,
+          "rigid_p50": 0.442,
+          "rigid_p95": 0.619,
+          "rigid_max": 0.619
+        },
+        {
+          "skips": 0,
+          "distance_m": 1.94,
+          "elapsed": 0.133,
+          "active_ticks": 12,
+          "rigid_p50": 0.219,
+          "rigid_p95": 0.609,
+          "rigid_max": 0.612
+        }
+      ]
+    },
+    "slow-1080": {
+      "same_camera": false,
+      "frame_p50": [
+        33.016064,
+        31.776424999999996
+      ],
+      "frame_p95": [
+        42.453233,
+        38.823167
+      ],
+      "frame_p99": [
+        44.822472000000005,
+        42.777304
+      ],
+      "hitches": [
+        2,
+        2
+      ],
+      "gpu_p95": [
+        41.24704990561295,
+        37.40390788818741
+      ],
+      "result": [
+        {
+          "skips": 0,
+          "distance_m": 2.0,
+          "elapsed": 0.667,
+          "active_ticks": 60,
+          "rigid_p50": 0.308,
+          "rigid_p95": 0.403,
+          "rigid_max": 0.417
+        },
+        {
+          "skips": 0,
+          "distance_m": 2.07,
+          "elapsed": 0.7,
+          "active_ticks": 63,
+          "rigid_p50": 0.217,
+          "rigid_p95": 0.361,
+          "rigid_max": 0.396
+        }
+      ]
+    },
+    "nospin-1080": {
+      "same_camera": false,
+      "frame_p50": [
+        32.705397,
+        31.815489000000003
+      ],
+      "frame_p95": [
+        38.576912,
+        39.548913999999996
+      ],
+      "frame_p99": [
+        42.553492999999996,
+        43.386854
+      ],
+      "hitches": [
+        2,
+        2
+      ],
+      "gpu_p95": [
+        37.532432085754394,
+        38.510330104099275
+      ],
+      "result": [
+        {
+          "skips": 2,
+          "distance_m": 28.74,
+          "elapsed": 2.067,
+          "active_ticks": 186,
+          "rigid_p50": 0.171,
+          "rigid_p95": 0.324,
+          "rigid_max": 0.531
+        },
+        {
+          "skips": 2,
+          "distance_m": 32.31,
+          "elapsed": 2.0,
+          "active_ticks": 180,
+          "rigid_p50": 0.244,
+          "rigid_p95": 0.38,
+          "rigid_max": 0.444
+        }
+      ]
+    },
+    "calm-1080": {
+      "same_camera": false,
+      "frame_p50": [
+        30.863764,
+        31.333707000000004
+      ],
+      "frame_p95": [
+        34.940783,
+        35.716435
+      ],
+      "frame_p99": [
+        41.230687,
+        41.521996
+      ],
+      "hitches": [
+        2,
+        2
+      ],
+      "gpu_p95": [
+        33.92557902026367,
+        34.69568222589111
+      ],
+      "result": [
+        {
+          "distance_m": 4.85,
+          "roll": 6.0,
+          "pitch": 3.1,
+          "flood_pct": 0.0,
+          "capsize": "none"
+        },
+        {
+          "distance_m": 5.01,
+          "roll": 7.5,
+          "pitch": 3.2,
+          "flood_pct": 0.0,
+          "capsize": "none"
+        }
+      ]
+    },
+    "storm-1080": {
+      "same_camera": false,
+      "frame_p50": [
+        52.484655,
+        56.219134
+      ],
+      "frame_p95": [
+        60.21545,
+        61.785321999999994
+      ],
+      "frame_p99": [
+        61.531539,
+        62.455594000000005
+      ],
+      "hitches": [
+        182,
+        187
+      ],
+      "gpu_p95": [
+        58.88027324832916,
+        60.77683674245453
+      ],
+      "result": [
+        {
+          "distance_m": -0.94,
+          "roll": 35.6,
+          "pitch": 17.1,
+          "flood_pct": 0.1,
+          "capsize": "none"
+        },
+        {
+          "distance_m": -1.74,
+          "roll": 19.8,
+          "pitch": 17.2,
+          "flood_pct": 0.0,
+          "capsize": "none"
+        }
+      ]
+    },
+    "beam-1080": {
+      "same_camera": false,
+      "frame_p50": [
+        53.448418,
+        55.805260000000004
+      ],
+      "frame_p95": [
+        58.909313999999995,
+        62.617955
+      ],
+      "frame_p99": [
+        59.9843,
+        64.075802
+      ],
+      "hitches": [
+        152,
+        177
+      ],
+      "gpu_p95": [
+        57.79040248037338,
+        61.70379798028564
+      ],
+      "result": [
+        {
+          "distance_m": 0.31,
+          "roll": 180.0,
+          "pitch": 11.1,
+          "flood_pct": 100.0,
+          "capsize": "1.52s"
+        },
+        {
+          "distance_m": -0.42,
+          "roll": 180.0,
+          "pitch": 7.4,
+          "flood_pct": 100.0,
+          "capsize": "1.80s"
+        }
+      ]
+    },
+    "gale-1080": {
+      "same_camera": false,
+      "frame_p50": [
+        61.032042000000004,
+        63.253951
+      ],
+      "frame_p95": [
+        69.107797,
+        68.181436
+      ],
+      "frame_p99": [
+        69.850727,
+        69.292479
+      ],
+      "hitches": [
+        234,
+        235
+      ],
+      "gpu_p95": [
+        68.07714742315292,
+        66.95982449575425
+      ],
+      "result": [
+        {
+          "distance_m": -1.25,
+          "roll": 179.9,
+          "pitch": 20.8,
+          "flood_pct": 100.0,
+          "capsize": "5.41s"
+        },
+        {
+          "distance_m": -1.86,
+          "roll": 20.3,
+          "pitch": 21.0,
+          "flood_pct": 0.0,
+          "capsize": "none"
+        }
+      ]
+    },
+    "pick-1080": {
+      "same_camera": true,
+      "frame_p50": [
+        8.872137,
+        9.014735
+      ],
+      "frame_p95": [
+        26.991257,
+        23.070089
+      ],
+      "frame_p99": [
+        37.731714,
+        36.226157
+      ],
+      "hitches": [
+        0,
+        0
+      ],
+      "gpu_p95": [
+        34.05554595905686,
+        31.06233882844162
+      ],
+      "result": [
+        {
+          "impacts": 28,
+          "detached_voxels": 277,
+          "loose_pieces": 15,
+          "active_loose_pieces": 2,
+          "terrain_cracks": 0,
+          "rigid_bodies": 0,
+          "sleeping_bodies": 0,
+          "body_words": 0,
+          "body_upload_words": 0
+        },
+        {
+          "impacts": 26,
+          "detached_voxels": 221,
+          "loose_pieces": 12,
+          "active_loose_pieces": 0,
+          "terrain_cracks": 0,
+          "rigid_bodies": 0,
+          "sleeping_bodies": 0,
+          "body_words": 0,
+          "body_upload_words": 0,
+          "session_work": {
+            "contact_input_j": 628.1538683027029,
+            "bond_j": 572.5499703884125,
+            "motion_j": 11.703058332204819,
+            "excavation_j": 0,
+            "crush_j": 0,
+            "grip_dissipation_j": 43.90084110200405,
+            "unallocated_or_pending_j": -1.519918441772461e-06,
+            "impact_retained_cells": 0,
+            "impact_exported_cells": 0,
+            "splits": 0,
+            "peak_split_mass_error_kg": 0,
+            "peak_split_linear_error_ns": 0,
+            "peak_split_angular_error_nms": 0,
+            "peak_split_energy_error_j": 0
+          }
+        }
+      ]
+    },
+    "shore-1080": {
+      "same_camera": true,
+      "frame_p50": [
+        42.859548,
+        43.212805
+      ],
+      "frame_p95": [
+        45.954649,
+        46.698753
+      ],
+      "frame_p99": [
+        49.190976,
+        49.253126
+      ],
+      "hitches": [
+        2,
+        2
+      ],
+      "gpu_p95": [
+        44.82500807043457,
+        45.45079707729721
+      ],
+      "result": [
+        {},
+        {}
+      ]
+    },
+    "open-1080": {
+      "same_camera": true,
+      "frame_p50": [
+        43.006737,
+        42.917210999999995
+      ],
+      "frame_p95": [
+        44.623183,
+        44.574093000000005
+      ],
+      "frame_p99": [
+        51.158688,
+        50.783653
+      ],
+      "hitches": [
+        3,
+        3
+      ],
+      "gpu_p95": [
+        43.53391497756958,
+        43.4042285717926
+      ],
+      "result": [
+        {},
+        {}
+      ]
+    },
+    "flight-1080": {
+      "same_camera": true,
+      "frame_p50": [
+        49.142343,
+        49.361118000000005
+      ],
+      "frame_p95": [
+        50.335571,
+        50.48756
+      ],
+      "frame_p99": [
+        51.123737000000006,
+        54.928988
+      ],
+      "hitches": [
+        24,
+        31
+      ],
+      "gpu_p95": [
+        48.79250636632919,
+        48.79226590945816
+      ],
+      "result": [
+        {},
+        {}
+      ]
+    },
+    "islands-1080": {
+      "same_camera": true,
+      "frame_p50": [
+        34.678801,
+        34.653143
+      ],
+      "frame_p95": [
+        47.436101,
+        47.087345
+      ],
+      "frame_p99": [
+        53.018,
+        55.060750999999996
+      ],
+      "hitches": [
+        3,
+        3
+      ],
+      "gpu_p95": [
+        46.27440193672943,
+        46.01583064807892
+      ],
+      "result": [
+        {},
+        {}
+      ]
+    }
+  },
+  "source_ramp_diagnostic": [
+    "pinned=1 ticks=360 p50_ms=1.0149 p95_ms=1.8039 max_ms=1.9495 peak=1796 maps=1 bytes=1328744 runs=0 checkpoint=641554",
+    "pinned=2 ticks=360 p50_ms=3.3090 p95_ms=6.6896 max_ms=7.8429 peak=3072 maps=2 bytes=1972212 runs=0 checkpoint=1460364",
+    "pinned=5 ticks=360 p50_ms=7.5288 p95_ms=12.7650 max_ms=13.3750 peak=3072 maps=5 bytes=4865808 runs=0 checkpoint=3412212",
+    "pinned=16 ticks=360 p50_ms=9.1677 p95_ms=15.1636 max_ms=16.8158 peak=3070 maps=16 bytes=4484032 runs=0 checkpoint=13448416"
+  ],
+  "source_ramp_release": [
+    "film tick=360 active=43494 room=256 reference/optimized p50 p95 ms [[1.3741809999999999, 1.701558], [1.057714, 1.320871]]",
+    "film tick=540 active=53177 room=32 reference/optimized p50 p95 ms [[1.9770180000000002, 2.247728], [1.565342, 1.793141]]",
+    "film tick=720 active=62900 room=0 reference/optimized p50 p95 ms [[2.528708, 2.839042], [2.036429, 2.3197740000000002]]",
+    "film tick=900 active=71699 room=128 reference/optimized p50 p95 ms [[3.13453, 3.428404], [2.535932, 2.786153]]",
+    "serial p50_ms=0.9678 p95_ms=1.7448 max_ms=1.9147 parallel mean ms transport/parcels/publication [0.7081799833333331, 0.01649317222222222, 0.29117323888888896]",
+    "pinned=1 ticks=360 p50_ms=0.9936 p95_ms=1.7542 max_ms=1.9471 peak=1796 maps=1 bytes=1328744 runs=0 checkpoint=641554",
+    "serial p50_ms=2.9278 p95_ms=6.5934 max_ms=7.5212 parallel mean ms transport/parcels/publication [2.1848814583333347, 0.27406117777777783, 0.8292931944444447]",
+    "pinned=2 ticks=360 p50_ms=3.0486 p95_ms=6.5446 max_ms=7.4172 peak=3072 maps=2 bytes=1972212 runs=0 checkpoint=1460364",
+    "serial p50_ms=8.1656 p95_ms=13.6778 max_ms=14.1788 parallel mean ms transport/parcels/publication [5.803436577777781, 0.3019037805555556, 1.481445927777779]",
+    "pinned=5 ticks=360 p50_ms=7.0726 p95_ms=12.5065 max_ms=13.0242 peak=3072 maps=5 bytes=4865808 runs=0 checkpoint=3412212",
+    "serial p50_ms=32.7479 p95_ms=51.4382 max_ms=53.3165 parallel mean ms transport/parcels/publication [5.790625349999997, 0.4833952083333332, 2.745228061111112]",
+    "pinned=16 ticks=360 p50_ms=8.3655 p95_ms=14.7465 max_ms=15.4757 peak=3070 maps=16 bytes=4484032 runs=0 checkpoint=13448416"
+  ],
+  "review_sha256": "06a143572c3a15006b0f2c0f21f14068399db5092762f2e52f38fe1c0d66492a",
+  "mixed_resume": {
+    "long/run": {
+      "water": {
+        "sources": 1,
+        "active_columns": 77998,
+        "ticks": 161999
+      },
+      "mining": {
+        "impacts": 921,
+        "detached_voxels": 24089,
+        "loose_pieces": 707,
+        "sleeping_bodies": 1
+      }
+    },
+    "resumed": {
+      "water": {
+        "sources": 1,
+        "active_columns": 78013,
+        "ticks": 162818
+      },
+      "mining": {
+        "impacts": 921,
+        "detached_voxels": 24089,
+        "loose_pieces": 707,
+        "sleeping_bodies": 1
+      }
+    }
+  }
+}

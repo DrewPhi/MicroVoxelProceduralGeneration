@@ -1232,19 +1232,24 @@ impl Mining {
                 self.recovery = None;
             }
         }
+        let mut stroke_dt = dt;
         if self.stroke.is_none() && self.repeat_charge.is_some() {
             let seconds = self.repeat_charge.unwrap() + dt;
             if seconds >= CHARGE_SECONDS {
                 self.aim_at(world, camera);
                 self.stroke = Some(Stroke::new(camera, self.aim, 1., world.revision()));
                 self.repeat_charge = Some(0.);
-                self.physics_time = -(CHARGE_SECONDS - (seconds - dt));
+                // Only the remainder after windup belongs to this swing.
+                // Subtracting dt and adding it back can leave a negative
+                // accumulator at the exact threshold, breaking save reload.
+                self.physics_time = 0.;
+                stroke_dt = seconds - CHARGE_SECONDS;
             } else {
                 self.repeat_charge = Some(seconds);
             }
         }
         if let Some(mut stroke) = self.stroke.take() {
-            self.physics_time += dt;
+            self.physics_time += stroke_dt;
             while self.physics_time >= pickaxe::STEP {
                 self.physics_time -= pickaxe::STEP;
                 if !self.step_stroke(world, &mut stroke, vessel.as_deref_mut()) {

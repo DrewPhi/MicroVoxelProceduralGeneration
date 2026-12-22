@@ -270,6 +270,11 @@ mod tests {
         scene.track_actors(true);
         scene.advance(&mut bodies, &world, 0.1);
         assert!(scene.near(&bodies, boat.center, 6.).is_empty());
+        // A parallel sweep twelve metres ahead crosses the final rock
+        // position before the rock arrives there. No phantom stationary hit.
+        let lead = DVec3::Y * 12.;
+        assert!(scene.swept_candidates(&bodies, initial + lead,
+            bodies[0].world_pose().0 + lead, 6.).is_empty());
         let candidates = scene.vessel_candidates(&bodies, boat.center, boat.center);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].1.center, initial);

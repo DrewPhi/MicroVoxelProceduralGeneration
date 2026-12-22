@@ -163,6 +163,16 @@ impl Shell {
         Ok(Arc::new(shell))
     }
 
+    // Test the void before inserting cargo or after removing it. In the
+    // loaded geometry the same cells are solid, so no hold owns them.
+    pub(super) fn cargo_in(&self, hold: &physics::Hold, side: i32) -> bool {
+        side != 0
+            && hold
+                .native_cells()
+                .iter()
+                .any(|p| self.cargo.contains(&IVec3::new(p.x * side, p.y, p.z)))
+    }
+
     // Every room must retain at least one immutable cell across all edits.
     pub(super) fn match_rooms(&self, old: &Hull, new: &Hull) -> Option<Vec<usize>> {
         if old.holds.len() != new.holds.len() {

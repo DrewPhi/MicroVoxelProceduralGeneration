@@ -53,10 +53,10 @@ def main():
         offset = 0
         if args.world:
             require(buf.startswith(b"FVPLAY01"), "wrong play checkpoint header")
-            offset = buf.rfind(b"FVSPL001")
+            offset = buf.rfind(b"FVSPL002")
             require(offset > 0, "missing hydraulic state")
         magic, seed, _, _, tick, sent, returned, sources = struct.unpack_from("<8s7Q", buf, offset)
-        require(magic == b"FVSPL001" and seed == 19 and sources == 1, "wrong save header")
+        require(magic == b"FVSPL002" and seed == 19 and sources == 1, "wrong save header")
         require(sent - returned == air["airborne_voxels"], "airborne save count mismatch")
         if name == "launch":
             (out / "launch.bin").write_bytes(buf)

@@ -2,12 +2,10 @@
 //! of reaches, so changing cameras cannot allocate or evict simulation state.
 use super::*;
 use crate::spillway::checkpoint::{check, fingerprint, word};
-use std::{
-    io,
-    path::Path,
-};
+use std::{io, path::Path};
 
-const VERSION: &[u8; 8] = b"FVSPL001";
+const LEGACY: &[u8; 8] = b"FVSPL001";
+const VERSION: &[u8; 8] = b"FVSPL002";
 
 impl WaterVoxels {
     pub(crate) fn start_session(&mut self, world: &World, path: &Path) -> crate::Result<()> {
@@ -158,13 +156,35 @@ impl WaterVoxels {
                 out.extend(n.to_le_bytes());
             }
         }
+        // Pending impacts have already entered the pool. Preserve only
+        // their reaction on the surface, never credit the water again.
+        out.extend(u64::from(self.landing_clock.to_bits()).to_le_bytes());
+        out.extend(u64::from(self.landing_misses).to_le_bytes());
+        out.extend(u64::from(self.landing_anchor.is_some()).to_le_bytes());
+        if let Some(anchor) = self.landing_anchor {
+            for n in anchor.to_array() {
+                out.extend(n.to_le_bytes());
+            }
+        }
+        for source in &self.sources {
+            let bins = &source.spillway.as_ref().unwrap().landings;
+            out.extend((bins.len() as u64).to_le_bytes());
+            for hit in bins.values() {
+                for n in [hit.wet.x, hit.wet.y, hit.wet.z] {
+                    out.extend(n.to_le_bytes());
+                }
+                out.extend(hit.units.to_le_bytes());
+                out.extend(hit.impulse.to_le_bytes());
+            }
+        }
         out.extend(fingerprint(&out).to_le_bytes());
         Ok(out)
     }
 
     // Decode only into a freshly surveyed, unpublished solver.
     pub(crate) fn resume(&mut self, bytes: &[u8], seed: u64) -> io::Result<()> {
-        check(bytes.len() >= 16 && bytes.starts_with(VERSION))?;
+        let legacy = bytes.starts_with(LEGACY);
+        check(bytes.len() >= 16 && (legacy || bytes.starts_with(VERSION)))?;
         let (data, mut digest) = bytes.split_at(bytes.len() - 8);
         check(fingerprint(data) == word(&mut digest)?)?;
         let mut input = &data[8..];
@@ -219,6 +239,112 @@ impl WaterVoxels {
                 incoming + r.backwater + r.pool_imported == upper + pool + r.film + out + airborne,
             )?;
         }
+        if !legacy {
+            self.resume_landings(&mut input)?;
+        }
         check(input.is_empty())
     }
+
+    fn resume_landings(&mut self, input: &mut &[u8]) -> io::Result<()> {
+        let clock = word(input)?;
+        let misses = word(input)?;
+        let present = word(input)?;
+        check(clock <= u64::from(u32::MAX) && misses <= 255 && present <= 1)?;
+        self.landing_clock = f32::from_bits(clock as u32);
+        check((0.0..LANDING_PERIOD).contains(&self.landing_clock))?;
+        self.landing_misses = misses as u8;
+        if present != 0 {
+            let anchor = DVec3::new(
+                f64::from_bits(word(input)?),
+                f64::from_bits(word(input)?),
+                f64::from_bits(word(input)?),
+            );
+            check(anchor.is_finite() && anchor.abs().max_element() < 1e11)?;
+            self.landing_anchor = Some(anchor);
+        }
+        for source in &mut self.sources {
+            let reach = source.spillway.as_mut().unwrap();
+            let count = word(input)?;
+            check(count <= (input.len() / 40) as u64)?;
+            let mut remaining = reach.received;
+            for _ in 0..count {
+                let wet = Cell {
+                    x: word(input)? as i64,
+                    y: word(input)? as i64,
+                    z: word(input)? as i64,
+                };
+                let units = word(input)?;
+                let impulse = f64::from_bits(word(input)?);
+                check(
+                    wet.center_m().iter().all(|v| v.abs() < 1e11)
+                        && units > 0
+                        && units <= remaining
+                        && impulse.is_finite()
+                        && impulse >= 0.,
+                )?;
+                remaining -= units;
+                let hit = crate::spillway::Landing {
+                    wet,
+                    units,
+                    impulse,
+                };
+                check(
+                    reach
+                        .landings
+                        .insert(Spillway::landing_key(wet), hit)
+                        .is_none(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn save_between_landing_batches_preserves_reaction_once_and_reads_v1() {
+    use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+    let terrain = FbmTerrain::new(
+        19,
+        FbmParams {
+            recipe: FbmRecipe::Eroded,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_native_detail()
+    .with_physical_waterfalls();
+    let world = World::from_fbm_terrain(terrain);
+    let anchor = DVec3::new(1845.53, 158.65, 3651.22);
+    let make = || WaterVoxels::fixed_reaches(&world, vec![anchor]).unwrap();
+    let mut original = make();
+    // The empty extension is three scalar words and one empty bin count.
+    let mut legacy = original.checkpoint(&world).unwrap();
+    legacy.truncate(legacy.len() - 8 - 4 * 8);
+    legacy[..8].copy_from_slice(LEGACY);
+    legacy.extend(fingerprint(&legacy).to_le_bytes());
+    let mut restored = make();
+    restored.resume(&legacy, world.seed()).unwrap();
+    assert!(restored.checkpoint(&world).unwrap() == original.checkpoint(&world).unwrap());
+
+    let reach = original.sources[0].spillway.as_mut().unwrap();
+    let wet = Cell { x: -2, y: 3, z: 4 };
+    reach.supplied += 3;
+    reach.land(3, wet, 2.5);
+    original.landing_clock = 0.095;
+    original.landing_anchor = Some(anchor);
+    original.landing_misses = 2;
+    let bytes = original.checkpoint(&world).unwrap();
+    let mut loaded = make();
+    loaded.resume(&bytes, world.seed()).unwrap();
+    assert!(loaded.checkpoint(&world).unwrap() == bytes);
+    for state in [&mut original, &mut loaded] {
+        state.apply_landings(&world, &mut Surface::default(), anchor, 0.01);
+        assert!(state.sources[0]
+            .spillway
+            .as_ref()
+            .unwrap()
+            .landings
+            .is_empty());
+    }
+    assert!(loaded.checkpoint(&world).unwrap() == original.checkpoint(&world).unwrap());
 }

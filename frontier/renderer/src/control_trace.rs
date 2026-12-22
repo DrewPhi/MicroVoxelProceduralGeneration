@@ -84,6 +84,7 @@ const FIELDS: [&str; 11] = [
 enum Mode {
     Record(File),
     Play(BufReader<File>),
+    Mixed(Mixed),
 }
 pub(super) struct Trace {
     mode: Mode,
@@ -102,18 +103,33 @@ impl Trace {
         let mode = match (
             std::env::var_os("FRONTIER_TRACE_RECORD"),
             std::env::var_os("FRONTIER_TRACE_PLAY"),
+            std::env::var_os("FRONTIER_MIXED_CYCLES"),
         ) {
-            (None, None) => return Ok(None),
+            (None, None, None) => return Ok(None),
             _ if locked || !shared_world::enabled() => {
                 return Err("input traces require interactive shared play".into())
             }
-            (Some(path), None) => {
+            (None, None, Some(count)) => {
+                let count = count
+                    .to_str()
+                    .ok_or("invalid mixed cycle count")?
+                    .parse::<u32>()?;
+                let save = std::env::var_os("FRONTIER_WORLD_SAVE").ok_or("missing mixed save")?;
+                if count == 0 || std::path::Path::new(&save).try_exists()? {
+                    return Err(
+                        "mixed replay requires a positive cycle count and a fresh slot".into(),
+                    );
+                }
+                length = u64::from(count) * MIXED_PERIOD;
+                Mode::Mixed(Mixed::default())
+            }
+            (Some(path), None, None) => {
                 let mut f = File::create_new(path)?;
                 f.write_all(MAGIC)?;
                 f.write_all(&[0; 8])?;
                 Mode::Record(f)
             }
-            (None, Some(path)) => {
+            (None, Some(path), None) => {
                 let mut f = BufReader::new(File::open(path)?);
                 let mut magic = [0; 8];
                 f.read_exact(&mut magic)?;
@@ -129,7 +145,7 @@ impl Trace {
                 }
                 Mode::Play(f)
             }
-            _ => return Err("choose recording or playback".into()),
+            _ => return Err("choose recording, playback or mixed replay".into()),
         };
         Ok(Some(Self {
             mode,
@@ -150,8 +166,10 @@ impl Trace {
                 f.sync_all()?;
             }
             Mode::Record(_) => return Err("no input ticks to save".into()),
-            Mode::Play(_) if !self.done => return Err("playback interrupted".into()),
-            Mode::Play(_) => (),
+            Mode::Play(_) | Mode::Mixed(_) if !self.done => {
+                return Err("playback interrupted".into())
+            }
+            Mode::Play(_) | Mode::Mixed(_) => (),
         }
         Ok(())
     }
@@ -172,6 +190,9 @@ impl Trace {
         }
     }
     fn begin(&mut self, grabbed: bool) -> Result<Option<(bool, Vec<u8>)>> {
+        if let Mode::Mixed(scenario) = &mut self.mode {
+            return Ok(Some((true, scenario.input(self.tick))));
+        }
         if let Mode::Play(reader) = &mut self.mode {
             if self.tick == self.length {
                 if !reader.fill_buf()?.is_empty() {
@@ -214,6 +235,7 @@ impl Trace {
                     writer.write_all(&h.to_le_bytes())?
                 }
             }
+            Mode::Mixed(_) => unreachable!("mixed replay uses activity checks"),
             Mode::Play(_) => {
                 let fields = if self.legacy {
                     OLD_FIELDS
@@ -335,6 +357,7 @@ impl Viewer {
             self.grab(false)
         }
         self.grabbed = grabbed;
+        if self.measure_scene && !bytes.is_empty() { self.input_wait.dispatch(); }
         let mut input = &bytes[..];
         while let Some((&op, rest)) = input.split_first() {
             input = rest;
@@ -402,6 +425,25 @@ impl Viewer {
         let water = self.play_water.as_mut().ok_or("missing trace water")?;
         water.finish_local(&mut self.world)?;
         water.motion.finish_replay_patch(&self.world);
+        let trace = self.control_trace.as_mut().unwrap();
+        if let Mode::Mixed(scenario) = &mut trace.mode {
+            // Keep the same publication boundaries without serializing a
+            // whole game state per presentation in a throughput run.
+            let (boat, _) = self.rowing.as_ref().ok_or("missing mixed boat")?;
+            let mining = self.mining.as_ref().ok_or("missing mixed tool")?;
+            scenario.check(
+                trace.tick,
+                boat,
+                mining,
+                self.aircraft.as_ref(),
+                self.camera,
+                self.walking.wet_fraction(),
+                self.visual_settings.walking,
+            )?;
+            trace.tick += 1;
+            trace.done = trace.tick == trace.length;
+            return Ok(());
+        }
         let mut counts = vec![];
         for n in water.voxels.spillway_counts() {
             counts.extend(n.to_le_bytes())
@@ -493,6 +535,199 @@ impl Viewer {
             fingerprint(&wakes),
             fingerprint(&falls),
         ])
+    }
+}
+
+// Script the same input decoder as a tape. The shared world and all edits
+// persist. F8/F10 are sandbox travel, R resets only the vessel between laps.
+const MIXED_PERIOD: u64 = 600;
+
+#[derive(Default)]
+struct Mixed {
+    started: Option<Instant>,
+    wet: f64,
+    litres: f64,
+    after_bail: f64,
+    start_impacts: u64,
+    start_mined: usize,
+    walk_start: DVec3,
+    walked: f64,
+    reposition: bool,
+}
+
+impl Mixed {
+    fn input(&mut self, tick: u64) -> Vec<u8> {
+        use KeyCode::*;
+        let mut bytes = Vec::new();
+        let key = |code, down| {
+            8 + 2 * KEYS.iter().position(|&k| k == code).unwrap() as u8 + u8::from(down)
+        };
+        let tap = |code| [key(code, true), key(code, false)];
+        // Work outside-in so the next approach never crosses a prior cut.
+        // Nine radii and ten angles give 90 distinct targets in 30 minutes.
+        let lap = tick / MIXED_PERIOD;
+        let stop = 313 + 6 * (8 - (lap / 10) % 9);
+        match tick % MIXED_PERIOD {
+            0 => {
+                *self = Self::default();
+                self.started = Some(Instant::now());
+                bytes.extend(tap(KeyM));
+            }
+            18 => {
+                bytes.extend(tap(KeyL));
+                bytes.push(key(KeyW, true));
+            }
+            60 => bytes.extend(tap(KeyJ)),
+            82 => bytes.push(key(KeyW, false)),
+            92 => bytes.extend(tap(KeyH)),
+            137 => {
+                bytes.extend(tap(KeyH));
+                bytes.push(key(KeyB, true));
+            }
+            175 => {
+                bytes.push(key(KeyB, false));
+                bytes.extend(tap(KeyK));
+            }
+            191 | 535 => bytes.extend(tap(KeyV)),
+            206 => bytes.push(key(KeyS, true)),
+            225 => bytes.push(key(KeyS, false)),
+            243 => bytes.extend(tap(F8)),
+            248 => {
+                bytes.extend(tap(F7));
+                bytes.push(key(Space, true));
+            }
+            254 | 263 => bytes.extend(tap(KeyC)),
+            270 => {
+                bytes.push(key(Space, false));
+                bytes.extend(tap(F7));
+            }
+            280 => {
+                // Turn away from the door and spread successive cuts over
+                // different bearings, away from the plane and boarding lane.
+                // Ahead of the wing, never directly across the nacelle.
+                let lane = ((lap * 7 + 3) % 10) as f64;
+                let yaw = 2.25 + lane * 0.069;
+                bytes.push(1);
+                bytes.extend((yaw / 0.002).to_le_bytes());
+                bytes.extend(0_f64.to_le_bytes());
+                bytes.push(key(KeyW, true));
+            }
+            t if t == stop => bytes.push(key(KeyW, false)),
+            377 => {
+                bytes.push(1);
+                bytes.extend(0_f64.to_le_bytes());
+                bytes.extend(525_f64.to_le_bytes());
+            }
+            380 => bytes.push(5), // Hold middle button for charged swings.
+            // A chip underfoot can put the ground just out of reach.
+            // Back up onto the approach and aim more steeply for the
+            // second half of the swings. Never inject a hit or reset debris.
+            440 if self.reposition => bytes.push(key(KeyS, true)),
+            448 if self.reposition => {
+                bytes.push(key(KeyS, false));
+                bytes.push(1);
+                bytes.extend(155_f64.to_le_bytes());
+                bytes.extend(125_f64.to_le_bytes());
+            }
+            500 => bytes.push(4),
+            531 => bytes.extend(tap(F10)),
+            569 => bytes.extend(tap(KeyR)),
+            _ => (),
+        }
+        bytes
+    }
+
+    fn check(
+        &mut self,
+        tick: u64,
+        boat: &rowboat::Boat,
+        mining: &mining::Mining,
+        plane: Option<&aircraft::Aircraft>,
+        camera: Camera,
+        wet: f64,
+        walking: bool,
+    ) -> Result<()> {
+        let t = tick % MIXED_PERIOD;
+        let cycle = tick / MIXED_PERIOD + 1;
+        let require = |ok: bool, activity: &str| -> Result<()> {
+            if !ok {
+                return Err(format!(
+                    "mixed cycle {cycle} tick {t} failed {activity}, eye {:?}, {}",
+                    camera.position,
+                    boat.summary()
+                )
+                .into());
+            }
+            Ok(())
+        };
+        require(
+            camera.position.is_finite()
+                && boat.position().is_finite()
+                && wet.is_finite()
+                && boat.carried_water().is_finite(),
+            "finite motion",
+        )?;
+        if (92..137).contains(&t) {
+            self.litres = self.litres.max(1000. * boat.carried_water());
+        }
+        if (191..243).contains(&t) {
+            self.wet = self.wet.max(wet);
+        }
+        match t {
+            0 => {
+                self.start_impacts = mining.impacts;
+                self.start_mined = mining.mined;
+                require(boat.aboard() && boat.moored, "moor")?;
+            }
+            40 => require(boat.layout.cargo == 1, "starboard cargo")?,
+            91 => {
+                require(boat.layout.cargo == -1, "port cargo")?;
+                eprintln!("Mixed stroke {cycle} {}", boat.summary());
+            }
+            136 => require(boat.layout.breach && self.litres > 0., "flood")?,
+            174 => {
+                self.after_bail = 1000. * boat.carried_water();
+                require(!boat.layout.breach && boat.bail, "repair and bail")?;
+            }
+            192 => require(!boat.aboard() && walking, "disembark")?,
+            242 => require(self.wet > 0., "water entry")?,
+            251 => require(plane.is_some(), "board aircraft")?,
+            258 => require(
+                plane.is_some_and(|a| a.exterior_pose().is_some()),
+                "chase view",
+            )?,
+            279 => {
+                require(plane.is_none() && walking, "leave aircraft")?;
+                self.walk_start = camera.position;
+            }
+            377 => {
+                self.walked = (camera.position - self.walk_start).with_y(0.).length();
+                require(self.walked > 0., "runway walk")?;
+            }
+            439 => self.reposition = mining.impacts == self.start_impacts,
+            530 => require(mining.impacts > self.start_impacts, "pick impact")?,
+            536 => require(boat.aboard() && !walking, "reboard")?,
+            599 => {
+                require(
+                    boat.aboard() && !boat.moored && !boat.layout.breach,
+                    "vessel reset",
+                )?;
+                eprintln!(
+                    r#"Mixed cycle {{"cycle":{cycle},"wall_s":{},"flood_l":{},"after_bail_l":{},"wet_fraction":{},"walk_m":{},"impacts":{},"mined":{},"reposition":{},"loose_bodies":{}}}"#,
+                    self.started.unwrap().elapsed().as_secs_f64(),
+                    self.litres,
+                    self.after_bail,
+                    self.wet,
+                    self.walked,
+                    mining.impacts - self.start_impacts,
+                    mining.mined - self.start_mined,
+                    self.reposition,
+                    mining.detached.len()
+                );
+            }
+            _ => (),
+        }
+        Ok(())
     }
 }
 

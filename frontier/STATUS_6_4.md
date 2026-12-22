@@ -2,6 +2,39 @@
 
 **Decision — keep the trial opt-in.** The playable branch is `6.4-changes`. The [launch guide, ownership and rollback notes](PHYSICS_6_4.md) cover controls, persistence and system boundaries. The [original plan](PLAN_6_4.md) is the acceptance contract. A checked box below applies to the named experiment only. Full retirement of the old paths requires the remaining gates and player review.
 
+## December 22 player review
+
+[Watch the current build](reference/physics64/review-rc.mp4) · [Run data and native buffer digests](reference/physics64/qualification-rc.json) · [Launch and controls](PHYSICS_6_4.md)
+
+Run `tools/world_64.sh` in `frontier/` for the shared river. The fixed-input recording shows mining at 0:00, the longer flat throw at 0:04, cargo and a breached punt at 0:07, the river at 0:18 and a broadside capsize at 0:23. The video plays at simulation speed. It cannot establish responsiveness. The green material edge on the riverbed remains visible.
+
+### Changes since e2a98de
+
+* Simultaneous parked wing impacts now enter the shared constraint solve. A moving body passing through another actor's final position at a different time no longer generates a stationary collision.
+* Cargo changes in a neighbouring compartment preserve compressed air in a sealed tank. Loading also tolerates the small negative timer residue from old saved pick swings. New swings clamp the exhausted timer at zero.
+* Waterfall saves preserve pending landing impulses, focus and clock across reload. The reader still accepts version 1. Persistent workers can publish independent reaches and share transport when free-slot allocation is independent. The single-source case keeps its existing worker. Native grid queries skip decimal boundary correction for the exact power-of-two cell size.
+* A rendered input route verifies oar work, hull damage, water entry, DA62 boarding and walking to an actual mining impact on every lap. The player steps back and re-aims if a swing misses for two seconds. This affects the test driver only.
+
+### Release checks
+
+| Rendered run | Result |
+|---|---|
+| Shared world, seed 19, Radeon 760M, 720p, 6 km | 90 laps, 54,000 input ticks, 921 impacts, 24,089 voxels excavated, three repositionings. Zero rejected inputs. |
+| Throughput | 1,800 simulated seconds at 0.864× wall speed. Last 10,000 frame intervals measured 36.14 ms p50 and 81.85 ms p95. Peak process RSS was 784 MiB. Second-half RSS trend was approximately flat. |
+| Dispatch through present return | 2,076 scripted batches. 42.22 ms median and 81.86 ms p95. Device latency and scanout excluded. |
+| Waterfall, 3 pairs against be9f752 | 90 s per run, first 10 s excluded, AB BA AB. Run medians for p50, p95 and p99 changed from 22.55 / 58.19 / 70.14 to 22.94 / 44.56 / 55.51 ms. Frames above 50 ms fell from 863 to 236. |
+| 6.3 gameplay comparison | One pair on each of 14 routes at 720p and 1080p. Largest p50 increase was 7.54% on storm at 720p. Boat and stone trajectories differ. These short runs flag areas to investigate. |
+
+The waterfall median of paired changes was +0.22% with a +2.27% upper bound. Paired p95 improved 23.42% and p99 improved 20.73%. The third control had an unusually slow 35.45 ms median. All three trial runs kept up with wall time without delayed physics frames. The strict equal-or-faster gate remains open.
+
+The renderer suite passed 899 tests per switch setting. The workspace and integration checks, eleven Python checks, paired flow, source capacity, mixed wing smoke, six hardware water checks and 96-tick deck replay passed. All 12 gallery views matched at the two resolutions. Restarted and uninterrupted waterfall runs matched at tick 742 in checkpoint bytes, mass accounting, PNG and linear RGB.
+
+A copy of the 16,739,528-byte endurance save reopened for 240 real-time frames. Cumulative mining counters and the sleeping body survived. The waterfall advanced from tick 161,999 to 162,818.
+
+The full release CPU source ramp used 360 steps per count with publication every step. At 1, 2, 5 and 16 pinned sources, p95 measured 1.75, 6.54, 12.51 and 14.75 ms. Serial controls took 1.74, 6.59, 13.68 and 51.44 ms. Both histories matched through a 6 km camera excursion and restoration. Five and sixteen still exceed the 11.11 ms interval at 90 Hz. The isolated transport comparison at 71,699 active columns took 2.54 ms median versus 3.13 ms reference. These CPU timings exclude drawing.
+
+The rendered endurance run uses sandbox travel and vessel resets. It complements the headless dam and wing scenarios. The uninterrupted six-part demonstration in the plan, wider performance qualification, player review and retirement of legacy paths remain open. Keep the trial opt-in.
+
 ## Waterfall performance and replay
 
 [Run data and frame digests](reference/physics64/waterfall-64.json) · [Controls and sustained test](PHYSICS_6_4.md)
@@ -245,7 +278,9 @@ python3 -B tools/report_routes_64.py output/hulls.json output/hulls
 * **Persistence.** Both active wakes now travel with a trial boat save. A continuation test checks 80 ticks and rejects changed bed geometry. Weather and independent world saves still need coordination.
 * **[Full replay and test excerpts](reference/physics64/recheck.txt).** The 54,000-tick paired-history run restored at the breach in 470 ms. The open face count went from 534 to 401 to 531. The final five minutes took 37.07 ms p95 for both histories combined. A single history spent 16.43 ms on average in waterfall work alone. These are headless diagnostic measurements.
 
-## Evidence by phase
+## Historical evidence by phase
+
+This earlier snapshot predates the shared-world and waterfall passes above. See the December review for the latest coverage and open gates.
 
 | Phase | Implemented and exercised | Remaining release gate |
 |---|---|---|
@@ -291,7 +326,7 @@ The [selected test output](reference/physics64/validation.txt) includes the diag
 - [x] **Mining.** One simulated hour, 3,990 swings, 155 dry swings, 163,957 excavated cells, 9,108 pieces and 16.025 m walked. The scripted player uses floor-to-head clearance and the settled-material query. Separate two-hour test, 9,000 swings, 207,526 excavated cells, 12,974 pieces, 185 peak awake. CPU p95 1.34 ms, worst frame 18.73 ms.
 - [x] **Mixed river.** The scripted 54,000-frame simulation took 1,360.87 s. Each frame satisfied the finite water budget. Inlet faces went from 534 to 401 and recovered to 531. The mid-breach checkpoint encoded in 16.45 ms and restored in 467.93 ms. Original and restored histories agreed at subsequent segment boundaries. The final five minutes measured 38.70 ms p95 with both histories running and a 592 ms maximum. One history spent 16.81 ms on the waterfall on average, including 13.22 ms of film work. This leaves limited headroom. See the [precise fixture scope](PHYSICS_6_4.md#replay-lanes).
 - [x] **GPU.** Five tests, including a 6 km phase check and native water interfaces for two wakes ten metres apart. Maximum ray error 0.020 mm on the separated wakes. Both 1,514-ray river checks had zero mismatches and maximum error 0.666 mm.
-- [ ] **Visual review.** Nine 720p clips, 2,430 native frames in [the recording manifest](reference/physics64/recordings.json), captured at `fa630b5` or on the baseline. They are separate from timing. Review samples show the beam-on boat rolling between 1 and 2 seconds and the beach landing around 7–9 seconds. The river clip shows a strong color boundary around 5 seconds. [6.3 also shows the boundary without a boat](reference/physics64/river-63.png) at eye (1869.28766, 142.916937, 3665.249725), target (1867.28766, 140.916937, 3669.249725) in eroded seed 19 with physical surf and ocean. It persists under both transmission settings. Root cause and player sign-off remain open.
+- [ ] **Visual review.** Nine 720p clips, 2,430 native frames in [the recording manifest](reference/physics64/recordings.json), captured at `fa630b5` or on the baseline. They are separate from timing. Review samples show the beam-on boat rolling between 1 and 2 seconds and the beach landing around 7–9 seconds. The river clip shows a strong color boundary around 5 seconds. [6.3 also shows the boundary without a boat](reference/physics64/river-63.png) at eye (1869.28766, 142.916937, 3665.249725), target (1867.28766, 140.916937, 3669.249725) in eroded seed 19 with physical surf and ocean. It persists under both transmission settings. The later refracted ray check traced this to a riverbed material boundary. Player sign-off remains open.
 
 ## Reproduce
 

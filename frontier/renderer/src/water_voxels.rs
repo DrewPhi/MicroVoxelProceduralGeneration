@@ -187,8 +187,8 @@ pub(crate) struct WaterVoxels {
     flow_generation: u64,
     published: Option<(u64, u64, bool)>,
     drops: Vec<Drop>,
-    reach_drops: Vec<Vec<Drop>>,
-    reach_columns: Vec<(Option<FlowMap>, Vec<u32>)>,
+    reach_pool: reach_jobs::Pool,
+    reaches: Vec<reach_jobs::Scratch>,
     #[cfg(test)]
     serial_reaches: bool,
     landing_clock: f32,
@@ -526,7 +526,7 @@ impl WaterVoxels {
         static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(1);
         self.flow_generation = NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed);
         let sparse = self.sources.len() > LOCAL_SOURCES;
-        if !(native && sparse && self.fixed && crate::physics::enabled() && self.publish_pinned()) {
+        if !(native && self.fixed && crate::physics::enabled() && self.publish_pinned(sparse)) {
             let mut slot = 0;
             for s in self.sources.iter().filter_map(|source| source.spillway.as_ref()) {
                 if let Some(map) = native.then(|| s.publish_layout(&mut self.flow_words, sparse)).flatten() {
@@ -656,7 +656,12 @@ impl WaterVoxels {
         // Keep the publication order and the single-reach path unchanged.
         let count = self.sources.len();
         let first = if remaining > 1 { self.ticks as usize % count } else { 0 };
-        let batched = self.fixed && count > LOCAL_SOURCES && remaining == count;
+        // Small sets redistribute unused slots after each admission. They
+        // become independent only when every reach has zero room. Large
+        // sets already reserve their shares before any drops are emitted.
+        let full = self.airborne.len() == MAX_AIRBORNE;
+        let batched = self.fixed && count > 1 && remaining == count
+            && (count > LOCAL_SOURCES || (full && crate::physics::enabled()));
         if batched {
             self.transport_pinned(first);
         }
@@ -664,7 +669,7 @@ impl WaterVoxels {
         for (rank, source) in tail.iter_mut().chain(head).enumerate() {
             if let Some(spillway) = &mut source.spillway {
                 let drops = if batched {
-                    &self.reach_drops[(first + rank) % count]
+                    &self.reaches[(first + rank) % count].drops
                 } else {
                     self.drops.clear();
                     spillway.step(

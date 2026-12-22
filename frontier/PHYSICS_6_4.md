@@ -177,3 +177,18 @@ FRONTIER_SHARED_SAVE="$slot/river.bin" tools/world_64.sh --frames 180 --uncapped
 * `scene_cpu_ms` contains cumulative wall times inside scene updates. The falls group includes transport, parcels, bed updates and packing. These times overlap other threads and GPU work.
 * `water_work` reports active source count, wet film columns and the water tick. The game can publish at 120 Hz while the river transports water at 90 Hz. A fixed river reuses an unchanged publication only while the world revision, water tick and output mode all match. A restored river generates a fresh upload.
 * `wake_impulses` accounts for momentum requested, deposited, rejected and still queued. The residual includes the vertical component the shallow layer cannot store. The radial projection describes lateral motion from a vertical hit. Values in fields ending in `_ns` inside this object are newton-seconds. They describe the initial kick before subsequent damping. Pressure events without a specified impulse are excluded. These session counters reset on restore.
+
+### Rendered shared-world endurance check
+
+Run a single 20-second lap first. Each invocation needs a new output directory. The longer command visits 90 mining targets in the same world. Both use a private save inside the output directory.
+
+```bash
+python3 -B tools/mixed_64.py output/trial-lap target/release/frontier
+python3 -B tools/mixed_64.py output/trial-long target/release/frontier --cycles 90
+```
+
+A lap rows, shifts cargo, breaches the hull, patches and bails, disembarks into water, boards the parked DA62, walks to a dig site and mines. It uses sandbox travel between locations and resets the vessel. Weather and terrain edits carry over. Check `run.log` for each lap's activity and `summary.json` for throughput, memory, time accounting and the final checkpoint size. The fixed 30 Hz input schedule can run faster or slower than wall time. Use `tools/soak_64.py` for wall-clock debt.
+
+The report's `input_to_present` interval starts at the oldest input dispatch in each batch and ends when present returns after a simulation step. Percentiles cover the latest 4,096 batches. The count and peak span the run. This excludes device polling before dispatch, GPU completion and panel scanout. Scripted and live inputs are labeled separately.
+
+The new waterfall checkpoint section (`FVSPL002`) includes pending landing disturbances and the update clock. The reader accepts `FVSPL001` with empty pending disturbances. Keep a copy before opening a world if you need to return to an older binary.

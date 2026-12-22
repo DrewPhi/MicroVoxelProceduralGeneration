@@ -2263,6 +2263,7 @@ struct Viewer {
     scene_time: physics::SceneTime,
     scene_cost: [f64; 8],
     measure_scene: bool,
+    input_wait: playability::InputWait,
     presentation: physics::Presentation,
     fps_start: Instant,
     frames: u32,
@@ -4293,6 +4294,7 @@ impl Viewer {
             frame_record::record(gpu, &frame.texture, dir, self.total_frames)?;
         }
         frame.present();
+        if self.measure_scene { self.input_wait.presented(steps > 0); }
         self.frame_trace.record(playability::Observation {
             seconds: self.visual_started.elapsed().as_secs_f64(),
             frame_ms: interval.as_secs_f64() * 1000.,
@@ -4562,6 +4564,7 @@ impl ApplicationHandler for Viewer {
                 if let Some(trace) = &mut self.control_trace {
                     trace.motion(delta);
                 } else {
+                    if self.measure_scene { self.input_wait.dispatch(); }
                     self.look_by(delta);
                 }
             }
@@ -4614,6 +4617,7 @@ impl ApplicationHandler for Viewer {
                 if self.benchmark_input_lock || self.pending_teleport.is_some() {
                     return;
                 }
+                if self.measure_scene { self.input_wait.dispatch(); }
                 if self.cockpit_cursor {
                     if button == MouseButton::Left {
                         let control = if state == ElementState::Pressed {
@@ -4665,6 +4669,7 @@ impl ApplicationHandler for Viewer {
                         }
                         return;
                     }
+                    if self.measure_scene && !event.repeat { self.input_wait.dispatch(); }
                     self.play_key(key, event.state, event.repeat);
                 }
             }
@@ -5803,6 +5808,7 @@ pub fn run() -> Result<()> {
         scene_time: Default::default(),
         scene_cost: [0.; 8],
         measure_scene: report_path.is_some(),
+        input_wait: Default::default(),
         presentation: Default::default(),
         fps_start: now,
         frames: 0,
@@ -6121,6 +6127,8 @@ pub fn run() -> Result<()> {
             json.pop();
             json.push_str(&format!(
                 r#","scene_cpu_ms":{{"ocean":{ocean},"controls":{controls},"solids":{solids},"mining":{mining},"flow":{flow},"wakes":{wakes},"falls":{falls},"boat":{boat}}}}}"#));
+            json.pop();
+            json.push_str(&format!(r#","input_to_present":{}}}"#, viewer.input_wait.json(viewer.control_trace.is_some())));
             let p=&viewer.presentation;
             json.pop();
             json.push_str(&format!(

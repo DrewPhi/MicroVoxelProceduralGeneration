@@ -103,9 +103,6 @@ impl Reader<'_> {
         m.pick = Some(pick);
         self.0 = &self.0[n..];
         m.physics_time = self.scalar()?;
-        if !(0.0..pickaxe::STEP).contains(&m.physics_time) {
-            return Err("Invalid tool time".into());
-        }
         if self.boolean()? {
             let p = self.pose()?;
             let elapsed = self.scalar()?;
@@ -159,6 +156,18 @@ impl Reader<'_> {
                 revision,
             });
         }
+        // Older repeat swings could round below zero by at most half
+        // an f32 ULP at the charge threshold, before their first step.
+        if (-0.25 * f32::EPSILON..0.).contains(&m.physics_time)
+            && m.stroke
+                .as_ref()
+                .is_some_and(|s| s.elapsed == 0. && s.follow.is_none())
+        {
+            m.physics_time = 0.;
+        }
+        if !(0.0..pickaxe::STEP).contains(&m.physics_time) {
+            return Err("Invalid tool time".into());
+        }
         Ok(())
     }
 }
@@ -166,6 +175,34 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeat_swing_at_exact_charge_boundary_can_resume() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let mut world = World::new(19);
+        let mut m = Mining::new(true);
+        m.repeat_charge = Some(0.5);
+        m.advance(&mut world, Camera::fixture(), true, 0.05);
+        assert_eq!(m.stroke.as_ref().unwrap().elapsed, 0.);
+        assert_eq!(m.physics_time, 0.);
+
+        let restore = |m: &Mining| -> Result<Mining> {
+            let mut bytes = Vec::new();
+            write(&mut bytes, m);
+            let mut restored = Mining::new(false);
+            Reader(&bytes).tool(&mut restored, world.revision())?;
+            Ok(restored)
+        };
+        assert!(restore(&m).unwrap().stroke.is_some());
+        // Reproduce the old accumulator and distinguish a bad save.
+        m.physics_time = 0.05 - (CHARGE_SECONDS - 0.5);
+        assert!(m.physics_time < 0.);
+        assert_eq!(restore(&m).unwrap().physics_time, 0.);
+        m.physics_time = -0.001;
+        assert!(restore(&m).is_err());
+    }
+
     #[test]
     fn mid_swing_resume_preserves_tool_and_first_contact() {
         if !crate::physics::enabled() {
