@@ -301,13 +301,11 @@ fn native_tree_last_hand_strike_falls_and_rests() {
         !mining.detached.is_empty(),
         "a full bare-hand strike must sever the last native connection"
     );
-    let i = mining
-        .detached
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, p)| p.grids.cells.len())
-        .unwrap()
-        .0;
+    // A fracture can replace the original slot with a tiny chip. Track
+    // the mass-bearing trunk throughout, including after publication.
+    let trunk = |mining: &Mining| mining.detached.iter().enumerate()
+        .max_by(|(_, a), (_, b)| a.mass.total_cmp(&b.mass)).unwrap().0;
+    let mut i = trunk(&mining);
     let tree = &mining.detached[i];
     let start = tree.center;
     let tilt_direction = tree.direction;
@@ -362,6 +360,7 @@ fn native_tree_last_hand_strike_falls_and_rests() {
         physics_ms += elapsed;
         step_times.push(elapsed);
         time += STEP;
+        i = trunk(&mining);
         let tree = &mining.detached[i];
         if let (Some(g), Some(dir)) = (&mut gpu, &motion) {
             let frame = tick * 12 / 90;
@@ -377,6 +376,7 @@ fn native_tree_last_hand_strike_falls_and_rests() {
             }
         }
         if tree.tilt() > 0.55 && !middle {
+            eprintln!("native tree reached 32 degrees at {time:.3} s");
             if let (Some(g), Some(d)) = (&mut gpu, &output) {
                 capture(g, d, "falling", &world, observer, Some(&mining));
             }

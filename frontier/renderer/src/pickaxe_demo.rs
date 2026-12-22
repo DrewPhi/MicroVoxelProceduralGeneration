@@ -42,6 +42,14 @@ pub(crate) struct Grid {
 }
 
 impl Grid {
+    // Detached origins are supplied by falling_pose.wgsl. Store the exact
+    // integer transform slot in the otherwise unused local origin.
+    pub(crate) fn batched(mut self, slot: usize, offset: u32) -> Self {
+        self.origin[0] = slot as f32;
+        self.size_offset[3] += offset;
+        self
+    }
+
     pub(crate) fn at_y(mut self, y: i32) -> Self {
         self.min[1] = y;
         self

@@ -17,6 +17,8 @@ use std::{
 
 #[path = "mining_debris.rs"]
 mod debris;
+#[path = "grove_trial.rs"]
+mod grove_trial;
 #[path = "mining_foot.rs"]
 mod foot;
 #[path = "quarry_saw.rs"]
@@ -561,6 +563,7 @@ mod worker;
 mod body_labels;
 #[derive(Default)]
 pub struct Mining {
+    grove: grove_trial::Trial,
     labels: body_labels::Labels,
     pick: Option<Pick>,
     held: Option<Instant>,

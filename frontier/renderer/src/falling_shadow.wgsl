@@ -17,6 +17,7 @@ struct Vertex {
 
 @vertex
 fn vertex(@builtin(vertex_index) idx: u32, @builtin(instance_index) i: u32) -> Vertex {
+    if !grid_enabled(grids[i], 2u) { return Vertex(vec4f(2.,2.,2.,1.), vec2f(0.), i); }
     let grid=posed_grid(grids[i],shadow.eye_high.xyz,shadow.eye_low.xyz);
     let base=vec3f(grid.minimum.xyz)-0.5;
     let q=grid.inverse_rotation;

@@ -437,6 +437,26 @@ mod tests {
     }
 
     #[test]
+    fn blocked_pivot_cannot_bank_gravity_from_the_discarded_arc() {
+        let mut b = mixed_rod();
+        let local = Vec3::X;
+        b.anchors.push(Support {
+            world: b.center + local.as_dvec3(),
+            local,
+            cell: Cell { x: 0, y: 0, z: 0 },
+        });
+        b.velocity = Vec3::ZERO;
+        b.angular = Vec3::ZERO;
+        let height = b.center.y;
+        let initial = b.kinetic_energy();
+        let (_, predicted) = b.predicted_motion();
+        assert!(predicted.y < height && b.kinetic_energy() > initial);
+        // Another surface blocks the rotation at the very start of the sweep.
+        b.limit_pivot_work(initial, height);
+        assert_eq!(b.kinetic_energy(), initial);
+    }
+
+    #[test]
     fn rewinding_a_spinning_splinter_and_projecting_onto_a_support_never_adds_energy() {
         let mut b = mixed_rod();
         b.angular = Vec3::X * 70.;

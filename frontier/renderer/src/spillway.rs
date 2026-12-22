@@ -361,6 +361,14 @@ impl Spillway {
         }
     }
 
+    pub(super) fn far_from(&self, eye: DVec3) -> bool {
+        let edge = voxel_size();
+        [eye.x, eye.z].into_iter().enumerate().any(|(i, p)| {
+            p < self.origin[i] as f64 * edge - 64.
+                || p > (self.origin[i] + self.size[i] as i64) as f64 * edge + 64.
+        })
+    }
+
     pub fn index(&self, cell: Cell) -> Option<usize> {
         let x = cell.x - self.origin[0];
         let z = cell.z - self.origin[1];

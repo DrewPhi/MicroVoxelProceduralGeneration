@@ -332,11 +332,9 @@ impl World {
         }
         if !self.shares_terrain_edits(source) {
             // A second removal cannot reconnect a detached component. Only
-            // rebase disjoint solid cuts. Additions, tree releases, conflicting
-            // cells or an evicted journal require a fresh support search.
-            if !std::sync::Arc::ptr_eq(&source.tree_masks, &next.tree_masks) {
-                return false;
-            }
+            // rebase disjoint solid cuts. Reject edits to the new bodies
+            // while allowing the player to keep cutting other trunks.
+            let trees = !std::sync::Arc::ptr_eq(&source.tree_masks, &next.tree_masks);
             let Some(recent) = self
                 .changes
                 .lock()
@@ -355,9 +353,10 @@ impl World {
                 }
                 if self.edits.get(&c) != Some(&Material::Air)
                     || next.edits.get(&c) != source.edits.get(&c)
+                    || (trees && next.newly_detached_at(source, c))
                     || !source
                         .column(c.x, c.z)
-                        .material_without_fluid(c.y)
+                        .canonical_material_without_fluid(c.y)
                         .is_blocking()
                 {
                     return false;

@@ -94,6 +94,28 @@ The checkpoint drains support, split and local water work. If the local water wo
 
 In standalone interactive 6.4 mining, 128 or more moving bodies can run on a background thread. One batch owns a snapshot of the terrain, contacts, air and published water state. It publishes the complete result together. Terrain changes, strikes and replacement bodies invalidate stale work. Walking, aiming and saving use the last published state. A checkpoint never includes a partially evaluated contact batch. The game continues to render while the solver works. Under sustained overload, detached objects can move in slow motion. Fixed replays and shared vehicle worlds retain synchronous contacts.
 
+Run `./tools/grove_64.sh` to watch a live cut through three generated trunks. Use `./tools/grove_64.sh ridge` for three isolated conifers or `./tools/grove_64.sh six` for the denser six-tree shoreline. The camera stays fixed and the cut fires two seconds after play begins. The launcher uses an unsaved scene. To measure it, run
+
+```bash
+./tools/grove_64.sh --frames 540 --warmup 5 --report /tmp/frontier-grove.json
+```
+
+The trial prints wall time since the cut, rigid body count, and the height in meters and tilt in degrees of each large piece. Check the first visible movement, all three tilts at two and four seconds, frame percentiles, and the worst frame around release and landing. A high presentation rate alone can hide stalled objects. The camera and cut are scripted. The normal support worker, contacts, gravity, fracture and native rendering determine the fall.
+
+The [20-second clip](reference/physics64/grove.mp4) samples the live game window at 30 FPS and plays at normal speed. These are game frame intervals measured during the full takes on a Radeon 760M at 1280×720 with 6 km visibility. The report drops six startup observations. These fixed viewpoints benefit from native frame reuse. Camera travel and other hardware can give different results.
+
+| Scene | Frames | Average FPS | 99th percentile | Longest frame |
+| --- | ---: | ---: | ---: | ---: |
+| Lakeside, three trunks | 474 | 60.2 | 17.68 ms | 23.42 ms |
+| Ridge, three trunks | 464 | 60.2 | 18.70 ms | 23.22 ms |
+| Shoreline, six trunks | 644 | 60.1 | 20.22 ms | 41.88 ms |
+
+With a stationary camera, a change confined to woody plants can reuse native terrain hits. This requires the same ground source and air above ground cover in both snapshots for every changed override. Standing vegetation is redrawn. Moving the camera or changing the ground invalidates the result. Set `FRONTIER_NATIVE_FRAME_REUSE=0` to compare against full redraws.
+
+Mature trunks begin rotating around the cut. A stationary pivot can only convert the actual drop in center of mass into additional kinetic energy, even when a collision truncates the swing. For blunt impacts on wood, the wood present in the local seven-cell-wide contact region limits the energy available for excavation and bond failure. Compression absorbs work before bonds break. Focused tool hits retain their own path. Detached pieces share batches of up to 128 native transforms, with separate per-piece visibility and shadow flags.
+
+When at least 256 timber splinters coexist in a standalone session and fewer than 128 other bodies are awake, limbs and other heavy objects advance on the foreground clock. Splinters of up to 32 wood cells plus foliage run separately against terrain, wind and water. In this overload mode they can pass through each other or other detached bodies. They retain their individual geometry and save records. Sleeping chips remain available for walking and mining. A distant fixed waterfall can show its previous complete frame while the next transport step runs. The game joins that work before the next scene update or checkpoint.
+
 For a repeatable tree fall, run the ignored renderer test `native_tree_last_hand_strike_falls_and_rests` with `FRONTIER_PHYSICS_64=1`. Its physics timings include waiting for fracture jobs. To measure interactive stalls, repeat the same camera and frame count from separate copies of a checkpoint. `FRONTIER_PHYSICS_TIMING=1` reports foreground time spent running or submitting contacts and publishing results. Use frame intervals and the rigid-body clock together to distinguish responsiveness from simulation throughput.
 
 The automatic waterfall message identifies the selected reach. The next startup message confirms that the play session loaded before the window and GPU are created. On Linux, if startup ends with a segmentation fault, check the corresponding process and library with `journalctl -k -b --grep='frontier.*segfault'`. Keep the original save when diagnosing a failure.

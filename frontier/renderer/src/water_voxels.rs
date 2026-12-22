@@ -118,6 +118,8 @@ struct FallJob {
 pub(crate) struct FallWorker {
     send: mpsc::Sender<FallJob>,
     receive: Receiver<WaterVoxels>,
+    pending: Option<f32>,
+    spare: Vec<u32>,
 }
 
 // A landing is the only same-slice dependency between a pinned
@@ -163,7 +165,12 @@ impl FallWorker {
                 }
             })
             .ok()?;
-        Some(Self { send, receive })
+        Some(Self {
+            send,
+            receive,
+            pending: None,
+            spare: Vec::new(),
+        })
     }
 }
 
@@ -292,6 +299,10 @@ impl WaterVoxels {
                 std::mem::take(&mut spillway.landings)
                     .into_values()
                     .filter_map(|hit| {
+                        let wet = DVec3::from_array(hit.wet.center_m());
+                        if (wet.x - eye.x).powi(2) + (wet.z - eye.z).powi(2) >= 28. * 28. {
+                            return None;
+                        }
                         let col = world.column(hit.wet.x, hit.wet.z);
                         let head = col.terrain_column()?.visible_top;
                         if col.material(head - 1) != Material::Water {
@@ -360,9 +371,21 @@ impl WaterVoxels {
         self.advance_inner(world, eye, dt, Some(surface), native, publish);
     }
 
+    // A distant pinned reach can overlap presentation. Always join before
+    // the next input/physics slice or a save. No transport tick is discarded.
+    pub(crate) fn finish_frame(&mut self, worker: &mut Option<FallWorker>) {
+        if let Some(w) = worker {
+            if let Some(dt) = w.pending.take() {
+                w.spare = std::mem::take(&mut self.flow_words);
+                *self = w.receive.recv().expect("waterfall solver panicked");
+                self.landing_clock += dt;
+            }
+        }
+    }
+
     // Only the immutable, pinned bed is independent of local wake samples.
     // Keep the active arrays on the same worker between ticks. There is
-    // exactly one owner and no outstanding job at a scene boundary.
+    // exactly one solver owner, with a separate published image for rendering.
     pub(crate) fn with_surface_step(
         &mut self,
         worker: &mut Option<FallWorker>,
@@ -371,6 +394,7 @@ impl WaterVoxels {
         dt: f32,
         native: bool,
         publish: bool,
+        pipeline: bool,
         step: impl FnOnce(FallStep),
     ) -> bool {
         let independent = crate::physics::enabled()
@@ -388,8 +412,26 @@ impl WaterVoxels {
             }
             if let Some(w) = worker {
                 let landing_due = self.landing_clock + dt >= LANDING_PERIOD;
+                let defer = pipeline
+                    && publish
+                    && !landing_due
+                    && self.published.is_some()
+                    && self.time + Self::elapsed(dt) >= STEP
+                    && self
+                        .sources
+                        .iter()
+                        .all(|s| s.spillway.as_ref().is_some_and(|r| r.far_from(eye)));
+                let mut state = std::mem::take(self);
+                if defer {
+                    self.render_cells = std::mem::take(&mut state.render_cells);
+                    self.runs = std::mem::take(&mut state.runs);
+                    self.flow_words =
+                        std::mem::replace(&mut state.flow_words, std::mem::take(&mut w.spare));
+                    self.flow_maps = state.flow_maps;
+                    self.flow_generation = state.flow_generation;
+                }
                 let job = FallJob {
-                    state: std::mem::take(self),
+                    state,
                     bed: bed.clone(),
                     eye,
                     dt,
@@ -403,12 +445,22 @@ impl WaterVoxels {
                             return false;
                         }
                         step(FallStep::Independent);
+                        if defer {
+                            w.pending = Some(dt);
+                            return false;
+                        }
                         *self = w.receive.recv().expect("waterfall solver panicked");
                         self.landing_clock += dt;
                         return true;
                     }
                     Err(err) => {
-                        *self = err.0.state;
+                        let mut state = err.0.state;
+                        if defer {
+                            state.render_cells = std::mem::take(&mut self.render_cells);
+                            state.runs = std::mem::take(&mut self.runs);
+                            state.flow_words = std::mem::take(&mut self.flow_words);
+                        }
+                        *self = state;
                         *worker = None;
                     }
                 }
@@ -478,7 +530,18 @@ impl WaterVoxels {
                     }
                 }
             }
-            self.solids.clear();
+            // A cut outside this reach must not evict the entire bed.
+            // Journal overflow or a different tree mask requires a full refresh.
+            if let Some(cells) = crate::physics::enabled()
+                .then(|| world.edit_candidates(&old.edit_cursor()))
+                .flatten()
+            {
+                for cell in cells {
+                    self.solids.pages.invalidate(cell);
+                }
+            } else {
+                self.solids.clear();
+            }
             self.world = Some(world.clone());
         }
         if !self.fixed {
@@ -1421,18 +1484,59 @@ mod tests {
             let publish = tick % 4 == 3;
             serial.advance_scene(&world, anchor, dt, &waves, true, publish);
             serial.apply_landings(&world, &mut reference, anchor, dt);
-            water.with_surface_step(&mut worker, &world, anchor, dt, true, publish, |fallback| {
-                if let Some(w) = fallback.before_boat(|w| {
-                    w.advance_scene(&world, anchor, dt, &motion, true, publish);
-                }) {
-                    w.apply_landings(&world, &mut motion, anchor, dt);
-                }
-            });
+            water.with_surface_step(
+                &mut worker,
+                &world,
+                anchor,
+                dt,
+                true,
+                publish,
+                false,
+                |fallback| {
+                    if let Some(w) = fallback.before_boat(|w| {
+                        w.advance_scene(&world, anchor, dt, &motion, true, publish);
+                    }) {
+                        w.apply_landings(&world, &mut motion, anchor, dt);
+                    }
+                },
+            );
             assert_eq!(water.landing_clock, serial.landing_clock);
             if publish {
                 assert_eq!(water.flow_words, serial.flow_words);
                 assert_eq!(water.render_cells, serial.render_cells);
             }
+        }
+        assert!(water.checkpoint(&world).unwrap() == serial.checkpoint(&world).unwrap());
+        // While the far reach advances the previous complete publication
+        // stays drawable. The save barrier must recover every elapsed tick.
+        let distant = anchor + DVec3::X * 500.;
+        for _ in 0..6 {
+            let dt = 1. / 60.;
+            serial.advance_scene(&world, distant, dt, &waves, true, true);
+            serial.apply_landings(&world, &mut reference, distant, dt);
+            let generation = water.flow_generation;
+            water.with_surface_step(
+                &mut worker,
+                &world,
+                distant,
+                dt,
+                true,
+                true,
+                true,
+                |fallback| {
+                    if let Some(w) = fallback.before_boat(|w| {
+                        w.advance_scene(&world, distant, dt, &motion, true, true);
+                    }) {
+                        w.apply_landings(&world, &mut motion, distant, dt);
+                    }
+                },
+            );
+            if worker.as_ref().is_some_and(|w| w.pending.is_some()) {
+                assert_eq!(water.flow_generation, generation);
+            }
+            water.finish_frame(&mut worker);
+            assert_eq!(water.flow_words, serial.flow_words);
+            assert_eq!(water.render_cells, serial.render_cells);
         }
         assert!(water.checkpoint(&world).unwrap() == serial.checkpoint(&world).unwrap());
         let restored = water.flow_generation;

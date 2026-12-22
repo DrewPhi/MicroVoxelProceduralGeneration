@@ -1563,6 +1563,15 @@ fn lattice_visibility(@builtin(global_invocation_id) invocation:vec3u) {
         start=max(start,lattice_prefix(id.xy));
     }
     let limit=lattice_trace_limit(id.xy,scale);
+    // Above the local cache the same conservative test applies. A ray
+    // cannot change if the whole eye-to-hit segment lies to one side of
+    // the union of the old and new displaced-water volumes.
+    if !LATTICE_AIRFRAME && lattice_view.visibility_water_min.w>.5 {
+        let previous=bitcast<f32>(lattice_write_hits[idx].x);
+        let end=(ray/scale)*select(limit,previous,previous>=0.);
+        if any(max(end,vec3f(0.))<lattice_view.visibility_water_min.xyz) ||
+           any(min(end,vec3f(0.))>lattice_view.visibility_water_max.xyz) {return;}
+    }
     let hit=lattice_trace(ray/scale,start*scale,limit,LATTICE_SPLIT);
     if LATTICE_BROAD_ONLY && hit.t>=0. {
         let packed=hit.material | (hit.bed<<11u) | (hit.face<<22u) | (u32(hit.water_depth)<<25u);

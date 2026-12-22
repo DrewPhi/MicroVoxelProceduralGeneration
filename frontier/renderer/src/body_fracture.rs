@@ -385,6 +385,56 @@ impl Source {
         let mut solid_components = 0;
         for solids in [true, false] {
             if !solids {
+                // A generated crown contains twigs touching only on edges or
+                // through foliage. A remote crack cannot sever those twigs.
+                // Only components incident to an actually cut bond can be
+                // new structural pieces. Keep the original trunk as owner of
+                // uncut islands, retaining every cell and its native color.
+                if components > 1
+                    && occupied.iter().all(|&(_, i)| {
+                        matches!(
+                            Material::ALL[(self.grids.cells[i] >> 24) as usize],
+                            Material::Wood | Material::Leaf | Material::Flower
+                        )
+                    })
+                {
+                    let mut sizes = vec![0usize; components as usize + 1];
+                    for &(_, i) in &occupied {
+                        sizes[labels[i] as usize] += 1;
+                    }
+                    let trunk = (1..=components as usize).max_by_key(|&n| sizes[n]).unwrap();
+                    let mut owners = vec![0; sizes.len()];
+                    owners[trunk] = 1;
+                    for &[a, b] in self.cracks.iter() {
+                        let (Some(i), Some(j)) = (self.address(a), self.address(b)) else { continue };
+                        if labels[i] != 0 && labels[j] != 0 && labels[i] != labels[j] {
+                            owners[labels[i] as usize] = 1;
+                            owners[labels[j] as usize] = 1;
+                        }
+                    }
+                    components = 0;
+                    for owner in &mut owners[1..] {
+                        if *owner != 0 {
+                            components += 1;
+                            *owner = components;
+                        }
+                    }
+                    if components == 1 {
+                        return Vec::new();
+                    }
+                    let parent = owners[trunk];
+                    for owner in &mut owners[1..] {
+                        if *owner == 0 {
+                            *owner = parent;
+                        }
+                    }
+                    for &(_, i) in &occupied {
+                        labels[i] = owners[labels[i] as usize];
+                    }
+                    for (_, label) in &mut propagated {
+                        *label = owners[*label as usize];
+                    }
+                }
                 solid_components = components;
                 if solid_components == 1 {
                     return Vec::new();
@@ -688,6 +738,36 @@ mod tests {
             7,
         )
     }
+    #[test]
+    fn a_real_cut_does_not_release_distant_unconnected_twigs() {
+        let voxels = [0, 1, 2, 3, 4, 7, 11, 17]
+            .into_iter()
+            .map(|x| PlantVoxel {
+                cell: Cell {
+                    x,
+                    ..Cell::default()
+                },
+                material: Material::Wood,
+                color: Material::Wood.color(),
+            })
+            .collect();
+        let mut body = FallingBody::new(
+            DetachedVoxelBody {
+                pivot: Cell::default(),
+                module: None,
+                voxels,
+            },
+            Vec3::ZERO,
+            7,
+        );
+        let original = geometry(std::slice::from_ref(&body));
+        let cut = [IVec3::X * 2, IVec3::X * 3];
+        Arc::make_mut(&mut body.cracks).insert(cut);
+        let parts = Source::read(&body).split(None);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(geometry(&parts), original);
+    }
+
     #[test]
     fn repeated_contact_cannot_charge_a_severed_face_twice() {
         let mut pair = rod(2, Cell::default(), Material::Stone);

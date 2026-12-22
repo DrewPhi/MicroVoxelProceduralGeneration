@@ -86,6 +86,8 @@ pub(crate) struct SettledBodies {
     awake: Vec<moving::Travel>,
     starts: Vec<(usize, u64, Pose)>,
     track_actors: bool,
+    pub(crate) split_timber: bool,
+    pub(crate) terrain_only: bool,
     work: Vec<usize>,
     water_motion: Vec<(usize, Pose, Pose, usize, Vec3, Option<DVec3>)>,
     collisions: Vec<moving::Event>,
@@ -111,6 +113,37 @@ impl SettledBodies {
             collision_cells: std::mem::take(&mut self.collision_cells),
             batch: std::mem::take(&mut self.batch),
             ..Default::default()
+        }
+    }
+
+    pub(crate) fn publish_chips(
+        &mut self,
+        bodies: &mut [FallingBody],
+        slots: &[usize],
+        next: Vec<FallingBody>,
+        computed: &mut Self,
+    ) {
+        for (&i, body) in slots.iter().zip(next) {
+            let old = &bodies[i];
+            if old.resting != body.resting && self.ids.get(i) == Some(&body.id) {
+                self.update(
+                    i,
+                    if body.resting {
+                        body.center
+                    } else {
+                        old.center
+                    },
+                    body.radius,
+                    body.resting,
+                );
+            }
+            bodies[i] = body;
+        }
+        self.motion_revision = self.motion_revision.wrapping_add(1);
+        self.impacts.append(&mut computed.impacts);
+        for (i, a, b, step, reaction, contact) in computed.water_motion.drain(..) {
+            self.water_motion
+                .push((slots[i], a, b, step, reaction, contact));
         }
     }
 
@@ -239,6 +272,14 @@ impl SettledBodies {
             }
         }
         result.extend(self.awake.iter().map(|t| t.index));
+        if self.split_timber {
+            result.extend(
+                bodies
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| (b.splinter && !b.resting).then_some(i)),
+            );
+        }
         result.extend(self.ids.len()..bodies.len());
         result.sort_unstable();
         result.dedup();
@@ -373,9 +414,13 @@ impl SettledBodies {
         // slots intact because collision events reference their indices.
         let ordered = crate::physics::enabled() && bodies_count > 1;
         let revision = Some(world.revision());
+        let split_timber = self.split_timber;
         let idle = |body: &FallingBody, epoch| {
-            body.resting && body.revision == revision && body.contacts_revision == epoch
-                && !body.touched_by_wave(surface)
+            (split_timber && body.splinter)
+                || body.resting
+                    && body.revision == revision
+                    && body.contacts_revision == epoch
+                    && !body.touched_by_wave(surface)
         };
         let mut work = std::mem::take(&mut self.work);
         work.clear();
@@ -411,7 +456,7 @@ impl SettledBodies {
             let was_resting = body.resting;
             let reach = body.radius + body.velocity.length() * dt + 0.1;
             candidates.clear();
-            if !self.buckets.is_empty() {
+            if !self.terrain_only && !self.buckets.is_empty() {
                 // For a fast sweep consider every resting body directly if
                 // visiting all the (mostly empty) 2 m buckets costs more.
                 if reach * reach > bodies_count as f32 {
@@ -440,6 +485,7 @@ impl SettledBodies {
                         right.get(j.checked_sub(i + 1)?)?
                     };
                     (other.resting
+                        && !(self.split_timber && other.splinter)
                         && center.distance_squared(other.center)
                             <= f64::from((other.radius + reach).powi(2)))
                     .then(|| SolidBody::new(j, other))
@@ -476,7 +522,15 @@ impl SettledBodies {
             }
         }
         self.work = work;
-        moving::collide(bodies, &mut self.awake, &mut self.collisions, &mut self.impacts, &mut self.batch);
+        if !self.terrain_only {
+            moving::collide(
+                bodies,
+                &mut self.awake,
+                &mut self.collisions,
+                &mut self.impacts,
+                &mut self.batch,
+            );
+        }
         if let Some(eye) = eye {
             for t in &self.awake {
                 let body = &bodies[t.index];

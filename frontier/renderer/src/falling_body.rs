@@ -87,6 +87,7 @@ pub(crate) struct FallingBody {
     radius: f32,
     local_box: [Vec3; 2],
     solid_box: [Vec3; 2],
+    pub(crate) splinter: bool,
     direction: Vec3,
     rotation: Quat,
     angular: Vec3,
@@ -255,6 +256,22 @@ pub(crate) fn next_body_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+// Cached from immutable geometry, including when restoring old saves.
+fn timber_chip(grids: &Grids) -> bool {
+    let mut wood = 0;
+    for &word in &grids.cells {
+        if word == 0 {
+            continue;
+        }
+        match Material::ALL[(word >> 24) as usize] {
+            Material::Wood if wood < 32 => wood += 1,
+            Material::Leaf | Material::Flower => (),
+            _ => return false,
+        }
+    }
+    true
 }
 
 impl FallingBody {
@@ -573,9 +590,13 @@ impl FallingBody {
         };
         let mass = (mass * f64::from(edge).powi(3)) as f32;
         let local_box = local_box(&grids, center_local);
+        // Match the center velocity to the initial spin around the cut.
+        // Starting the center at rest drove the base sideways into the stump.
+        let tip = axis * (0.95 / center_local.length().max(0.4).sqrt());
         Self {
             stone,
             id: next_body_id(),
+            splinter: timber_chip(&grids),
             solid_box: solid_box(local_box, &pair_probes),
             local_box,
             mass,
@@ -588,12 +609,16 @@ impl FallingBody {
             direction,
             rotation: Quat::IDENTITY,
             angular: if tall_tree {
-                axis * (0.48 / center_local.length().max(0.4).sqrt())
+                tip
             } else {
                 (inertia.inverse_world(Quat::IDENTITY, (-center_local).cross(impulse)) / mass)
                     .clamp_length_max(2.)
             },
-            velocity: Vec3::ZERO,
+            velocity: if tall_tree {
+                tip.cross(center_local)
+            } else {
+                Vec3::ZERO
+            },
             inertia,
             immersion,
             overlapping: vec![false; corners.len()],
@@ -798,6 +823,19 @@ impl FallingBody {
         }
     }
 
+    // The support is stationary. Its reaction cannot add work. Scale
+    // translation and spin together so the pivot's velocity stays zero.
+    fn limit_pivot_work(&mut self, initial: f32, height: f64) {
+        let drop = (height - self.center.y) as f32;
+        let available = (initial + self.mass * destruction::GRAVITY * drop).max(0.);
+        let energy = self.kinetic_energy();
+        if energy > available {
+            let scale = (available / energy).sqrt();
+            self.velocity *= scale;
+            self.angular *= scale;
+        }
+    }
+
     fn kinetic_energy(&self) -> f32 {
         let angular = self.angular.as_dvec3();
         let spin = angular.dot(self.inertia.world(self.rotation) * angular);
@@ -808,6 +846,15 @@ impl FallingBody {
         // Before the first immersion, use the bounding volume as an upper
         // bound so that dense hollow objects still wake on rising water.
         self.local_box[1].element_product() * 8. * density(Material::Water) as f32 > self.mass
+    }
+
+    pub(crate) fn needs_chip_step(
+        &self,
+        revision: u64,
+        surface: Option<&crate::voxel_waves::Surface>,
+    ) -> bool {
+        self.splinter
+            && (!self.resting || self.revision != Some(revision) || self.touched_by_wave(surface))
     }
 
     fn touched_by_wave(&self, surface: Option<&crate::voxel_waves::Surface>) -> bool {
@@ -895,6 +942,8 @@ impl FallingBody {
         dt: f32,
     ) {
         let rotation = self.rotation;
+        let pinned_energy =
+            (!self.anchors.is_empty() && crate::physics::enabled()).then(|| self.kinetic_energy());
         let (next_rotation, next_center) = self.predict_for(dt);
         let before = Pose {
             orientation: rotation,
@@ -938,6 +987,9 @@ impl FallingBody {
         let Some(hit) = hit else {
             self.rotation = next_rotation;
             self.center = next_center;
+            if let Some(start) = pinned_energy {
+                self.limit_pivot_work(start, before.center.y);
+            }
             return;
         };
         self.rotation = rotation
@@ -945,6 +997,11 @@ impl FallingBody {
             .normalize();
         self.angular = self.spin_at(next_rotation, self.rotation);
         self.center = self.center.lerp(next_center, hit.fraction) + hit.normal.as_dvec3() * 0.001;
+        if let Some(start) = pinned_energy {
+            // The contact truncated this rotation. Gravity did not supply
+            // the full predicted torque along the discarded part of the arc.
+            self.limit_pivot_work(start, before.center.y);
+        }
         let r = self.rotation * hit.local;
         let closing_speed = -(self.velocity + self.angular.cross(r))
             .dot(hit.normal)

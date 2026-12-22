@@ -100,9 +100,12 @@ pub(crate) struct CollisionWork {
     surface: Surface,
     impulse: Vec3,
     duration: f32,
+    speed: f32,
     joules: f32,
     span: f32,
 }
+
+const CONTACT_DEPTH: f32 = 0.18;
 
 impl CollisionWork {
     pub(super) fn active(closing_speed: f32, impulse: f32) -> bool {
@@ -123,7 +126,8 @@ impl CollisionWork {
             mover,
             surface,
             impulse,
-            duration: (voxel_size() as f32 * 0.18 / closing_speed).clamp(0.0012, 0.018),
+            duration: (voxel_size() as f32 * CONTACT_DEPTH / closing_speed).clamp(0.0012, 0.018),
+            speed: closing_speed,
             joules: crate::physics::stopping_work(closing_speed, impulse.length()),
             span,
         }
@@ -187,6 +191,37 @@ pub(crate) fn apply_into(
     for impact in impacts.drain(..) {
         fractures.ledger.impacts += 1;
         fractures.ledger.input_j += f64::from(impact.joules);
+        // A flexible twig cannot deliver the kinetic energy of the entire
+        // tree through a single cell. Bound local fracture and excavation by
+        // the wood actually moving into the contact patch. The rigid solver
+        // still exchanges the full impulse. Remaining loss is deformation.
+        let local_work = |site: BodySite| {
+            let Some(&index) = indices.get(&site.id) else {
+                return 0.;
+            };
+            let body = &bodies[index];
+            let wood = frontier_world::Material::Wood;
+            if body.local_material(site.cell) != Some(wood) {
+                return impact.joules;
+            }
+            let mut cells = 0;
+            let p = site.cell;
+            for x in p.x - 3..=p.x + 3 {
+                for y in p.y - 3..=p.y + 3 {
+                    for z in p.z - 3..=p.z + 3 {
+                        if body.local_material(Cell { x, y, z }) == Some(wood) {
+                            cells += 1;
+                        }
+                    }
+                }
+            }
+            let mass = cells as f32 * super::density(wood) as f32 * voxel_size().powi(3) as f32;
+            impact.joules.min(0.5 * mass * impact.speed.powi(2))
+        };
+        let mut work = local_work(impact.mover);
+        if let Surface::Body(other) = impact.surface {
+            work = work.min(local_work(other));
+        }
         let mut break_at = |site: BodySite, impulse: Vec3, work: &mut f32| {
             let Some(&index) = indices.get(&site.id) else {
                 return;
@@ -201,8 +236,16 @@ pub(crate) fn apply_into(
             if body.grids.cells.len() == 1 {
                 return;
             }
-            if material == frontier_world::Material::Stone {
-                let crush = destruction::toughness(material) * voxel_size().powi(3) as f32;
+            // Wood can compress across the same contact depth used to
+            // compute the impact duration. Charge that work before brittle
+            // failure, so support chatter cannot shred a falling trunk.
+            let depth = match material {
+                frontier_world::Material::Stone => 1.,
+                frontier_world::Material::Wood => CONTACT_DEPTH,
+                _ => 0.,
+            };
+            if depth > 0. {
+                let crush = destruction::toughness(material) * voxel_size().powi(3) as f32 * depth;
                 if *work < crush {
                     return;
                 }
@@ -232,11 +275,11 @@ pub(crate) fn apply_into(
                 fractures.queue_contact(site.id, joint);
             }
         };
-        let mut mover_work = impact.joules * 0.5;
+        let mut mover_work = work * 0.5;
         break_at(impact.mover, impact.impulse, &mut mover_work);
         match impact.surface {
             Surface::Body(other) => {
-                let mut target_work = impact.joules * 0.5;
+                let mut target_work = work * 0.5;
                 break_at(other, -impact.impulse, &mut target_work);
             }
             Surface::Terrain(contact) => {
@@ -246,7 +289,7 @@ pub(crate) fn apply_into(
                         destruction::Impact {
                             contact,
                             impulse: impact.impulse,
-                            energy: impact.joules * 0.5,
+                            energy: work * 0.5,
                         },
                         impact.span,
                         |cell| cuts.push(cell),

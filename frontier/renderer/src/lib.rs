@@ -3251,6 +3251,8 @@ impl Viewer {
         };
         let air = aircraft::Air { frame: weather_frame, fraction: weather_fraction, fallback: self.flight_wind };
         if let Some(water) = &mut self.play_water {
+            water.voxels.finish_frame(&mut water.falls);
+            record(6);
             if self.fixed_replay { water.motion.finish_replay_patch(&self.world); }
             water.motion.dry_hull = self.rowing.as_ref().and_then(|(b,_)| b.dry_hull());
         }
@@ -3604,6 +3606,7 @@ impl Viewer {
                     water.motion.observe(&self.world);
                     (water.motion.ocean.field.limit()>0 || water.motion.regions().next().is_some()).then_some(&water.motion)
                 });
+            mining.grove_trial(&mut self.world);
             mining.interactive_contacts = physics::enabled() && !shared_world::enabled()
                 && !self.fixed_replay && self.control_trace.is_none() && !self.pick_replay;
             mining.track_wreckage(!self.destruction.bodies.is_empty() || self.parked_aircraft.is_some());
@@ -3655,7 +3658,9 @@ impl Viewer {
                 .is_some_and(|rolling| rolling.lattice.is_some());
             let bed = water.rubble.update(&self.world, self.mining.as_ref(), &water.voxels);
             let eye = self.camera.position;
-            let overlapped = water.voxels.with_surface_step(&mut water.falls, bed, eye, dt, native, last, |falls| {
+            let overlapped = water.voxels.with_surface_step(&mut water.falls, bed, eye, dt, native, last,
+                !self.fixed_replay && !shared_world::enabled() && self.control_trace.is_none()
+                    && self.rowing.is_none() && self.mining.is_some(), |falls| {
                 if play_water::physical_surface(&self.world) {
                     let wind=weather_frame.as_ref().map_or(Vec3::new(2.7,0.,1.2),
                         |frame|frame.interpolate_wind(eye,weather_fraction));
@@ -6019,6 +6024,9 @@ pub fn run() -> Result<()> {
         eprintln!("Play session ready. Creating window and graphics device.");
     }
     event_loop.run_app(&mut viewer)?;
+    if let Some(water) = &mut viewer.play_water {
+        water.voxels.finish_frame(&mut water.falls);
+    }
     if viewer.error.is_none() {
         if let Some(trace) = &mut viewer.control_trace {
             trace.close()?;

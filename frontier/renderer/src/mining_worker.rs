@@ -16,6 +16,7 @@ use std::thread::JoinHandle;
 struct Step {
     revision: u64,
     motion: u64,
+    slots: Option<Vec<usize>>,
     job: JoinHandle<(Vec<FallingBody>, SettledBodies)>,
 }
 
@@ -25,6 +26,7 @@ pub(super) struct Pending {
     invalidated: bool,
     elapsed: f32,
     late: bool,
+    chips: SettledBodies,
 }
 
 impl Pending {
@@ -46,21 +48,63 @@ impl Mining {
         let independent = self.interactive_contacts
             && !coupled
             && surface.is_none_or(|s| s.shore.is_none() && s.dry_hull.is_none());
+        // Dense crowns from older saves can contain thousands of loose
+        // wood chips. Keep trunk/limb contacts on the live clock. Chips
+        // still integrate wind, buoyancy and terrain on their own clock,
+        // without rewinding the entire tree on each interlocked twig.
+        let split = independent
+            && self.detached.len() >= 256
+            && self
+                .detached
+                .iter()
+                .filter(|b| b.splinter)
+                .nth(255)
+                .is_some()
+            && self
+                .detached
+                .iter()
+                .filter(|b| !b.splinter && !b.sleeping())
+                .nth(127)
+                .is_none();
+        self.contacts.split_timber = split;
+        if split {
+            self.contacts
+                .advance_in_air(&mut self.detached, world, dt, Some(eye), surface, air);
+        }
         let tick = physics::seconds(physics::BODY);
         self.worker.elapsed = (self.worker.elapsed + dt).min(3. * tick);
         if let Some(step) = &self.worker.step {
             // Never send the same water reaction twice while waiting.
-            self.contacts.clear_sweeps();
-            self.worker.invalidated |= !independent;
+            if !split {
+                self.contacts.clear_sweeps();
+            }
+            self.worker.invalidated |= !independent || split != step.slots.is_some();
             if !step.job.is_finished() {
-                if independent {
+                if independent && split == step.slots.is_some() {
                     self.worker.late = true;
                     return;
                 }
             } else {
                 let step = self.worker.step.take().unwrap();
-                let (next, contacts) = step.job.join().expect("detached contact worker");
-                if !self.worker.invalidated
+                let (next, mut contacts) = step.job.join().expect("detached contact worker");
+                if let Some(slots) = step.slots {
+                    if !self.worker.invalidated
+                        && step.revision == world.revision()
+                        && slots
+                            .iter()
+                            .zip(&next)
+                            .all(|(&i, b)| self.detached.get(i).is_some_and(|a| a.id == b.id))
+                    {
+                        self.contacts.publish_chips(
+                            &mut self.detached,
+                            &slots,
+                            next,
+                            &mut contacts,
+                        );
+                        self.worker.chips = contacts;
+                        return;
+                    }
+                } else if !self.worker.invalidated
                     && step.revision == world.revision()
                     && step.motion == self.contacts.motion_revision
                     && next.len() == self.detached.len()
@@ -82,21 +126,41 @@ impl Mining {
             && self.worker.step.is_none()
             && dt > 0.
             && self.detached.len() >= 128
-            && self
-                .detached
-                .iter()
-                .filter(|b| !b.sleeping())
-                .nth(127)
-                .is_some()
+            && (split
+                || self
+                    .detached
+                    .iter()
+                    .filter(|b| !b.sleeping())
+                    .nth(127)
+                    .is_some())
         {
             let revision = world.revision();
             let motion = self.contacts.motion_revision;
-            let mut contacts = self.contacts.fork_step();
-            let mut next = self.detached.clone();
+            let (mut contacts, mut next, slots) = if split {
+                let slots: Vec<_> = self
+                    .detached
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| b.needs_chip_step(revision, surface).then_some(i))
+                    .collect();
+                if slots.is_empty() {
+                    return;
+                }
+                let next = slots.iter().map(|&i| self.detached[i].clone()).collect();
+                let mut contacts = std::mem::take(&mut self.worker.chips);
+                contacts.terrain_only = true;
+                (contacts, next, Some(slots))
+            } else {
+                (self.contacts.fork_step(), self.detached.clone(), None)
+            };
             let terrain = world.clone();
             let water = surface.map(Surface::collision_snapshot);
             let weather = air.map(|a| (a.frame.cloned(), a.fraction, a.fallback));
-            let seconds = if late { elapsed.min(tick) } else { elapsed };
+            let seconds = if late && !split {
+                elapsed.min(tick)
+            } else {
+                elapsed
+            };
             let job = std::thread::Builder::new()
                 .name("detached-contacts".into())
                 .spawn(move || {
@@ -119,11 +183,15 @@ impl Mining {
                 self.worker.step = Some(Step {
                     revision,
                     motion,
+                    slots,
                     job,
                 });
                 self.worker.invalidated = false;
                 return;
             }
+        }
+        if split {
+            return;
         }
         self.contacts
             .advance_in_air(&mut self.detached, world, dt, Some(eye), surface, air);
@@ -137,10 +205,19 @@ mod tests {
 
     #[test]
     fn background_step_publishes_once_and_rejects_an_edited_world() {
+        background_step(128);
+    }
+
+    #[test]
+    fn heavy_body_moves_every_tick_while_timber_chips_run_independently() {
+        background_step(256);
+    }
+
+    fn background_step(chips: i64) {
         let mut world = World::new(7);
         let mut m = Mining::new(false);
         m.interactive_contacts = true;
-        for i in 0..128 {
+        for i in 0..chips {
             let pivot = Cell {
                 x: i * 4,
                 y: 4096,
@@ -160,6 +237,34 @@ mod tests {
                 7,
             ));
         }
+        let split = chips == 256;
+        if split {
+            let pivot = Cell {
+                x: -100,
+                y: 4096,
+                z: 0,
+            };
+            m.detached.push(FallingBody::new(
+                DetachedVoxelBody {
+                    pivot,
+                    module: None,
+                    voxels: (0..64)
+                        .map(|dy| PlantVoxel {
+                            cell: Cell {
+                                y: pivot.y + dy,
+                                ..pivot
+                            },
+                            material: Material::Wood,
+                            color: Material::Wood.color(),
+                        })
+                        .collect(),
+                },
+                glam::Vec3::ZERO,
+                7,
+            ));
+        }
+        let top = |m: &Mining| m.detached.last().unwrap().world_pose().0.y;
+        let y0 = top(&m);
         let dt = physics::seconds(physics::BODY);
         let wait = |m: &Mining| {
             let job = &m.worker.step.as_ref().unwrap().job;
@@ -171,6 +276,10 @@ mod tests {
         m.step_contacts(&world, DVec3::ZERO, dt, None, None, false);
         wait(&m);
         assert_eq!(m.detached[0].world_pose().0.y, y);
+        let y1 = top(&m);
+        if split {
+            assert!(y1 < y0);
+        }
         world.set(
             Cell {
                 x: 0,
@@ -184,6 +293,9 @@ mod tests {
         wait(&m);
         m.step_contacts(&world, DVec3::ZERO, dt, None, None, false);
         assert!(m.worker.step.is_none());
+        if split {
+            assert!(top(&m) < y1);
+        }
         assert!(m.detached[1].world_pose().0.y < y);
         assert!(m.detached[0].world_pose().0.y > m.detached[1].world_pose().0.y);
     }

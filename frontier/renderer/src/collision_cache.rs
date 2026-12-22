@@ -54,6 +54,26 @@ impl BedPages {
             }
         }
     }
+    pub(crate) fn invalidate(&mut self, cell: Cell) {
+        if self.sets.is_empty() {
+            return;
+        }
+        let (origin, index) = Self::location(cell);
+        for page in &mut self.sets[index] {
+            if page.origin == origin {
+                page.known = 0;
+            }
+        }
+    }
+
+    fn location(cell: Cell) -> ([i64; 3], usize) {
+        let origin = [cell.x >> 2, cell.y >> 2, cell.z >> 2];
+        let key = (origin[0] as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (origin[1] as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+            ^ (origin[2] as u64).wrapping_mul(0x1656_67b1_9e37_79f9);
+        (origin, (key >> 52) as usize)
+    }
+
     #[inline]
     pub fn sample(&mut self, world: &World, cell: Cell) -> Material {
         const N: usize = 4096;
@@ -61,11 +81,7 @@ impl BedPages {
             self.sets.resize(N, [Page::EMPTY; 2]);
             self.evict.resize(N, 0);
         }
-        let origin = [cell.x >> 2, cell.y >> 2, cell.z >> 2];
-        let key = (origin[0] as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ (origin[1] as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
-            ^ (origin[2] as u64).wrapping_mul(0x1656_67b1_9e37_79f9);
-        let index = (key >> 52) as usize;
+        let (origin, index) = Self::location(cell);
         let ways = &mut self.sets[index];
         let way = if ways[0].origin == origin {
             0
@@ -124,8 +140,11 @@ mod tests {
             assert_eq!(cache.sample(&w, point(i)), w.material(point(i)));
         }
         w.set(point(0), Material::Stone);
-        cache.clear();
+        cache.invalidate(point(0));
         assert_eq!(cache.sample(&w, point(0)), Material::Stone);
+        w.set(point(0), Material::Air);
+        cache.clear();
+        assert_eq!(cache.sample(&w, point(0)), Material::Air);
     }
 
     #[test]

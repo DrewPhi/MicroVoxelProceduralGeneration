@@ -205,6 +205,24 @@ impl World {
         }
     }
 
+    // During an asynchronous support search another strike may land on
+    // wood now owned by the prepared body. Such a result must be retried,
+    // even if another tree or terrain occupies the same cell underneath.
+    pub(crate) fn newly_detached_at(&self, source: &World, at: Cell) -> bool {
+        self.any_support_plant(at, false, |kind, record| {
+            let key = (record.root, kind, record.rotation);
+            let Some(mask) = self.tree_masks.get(&key) else { return false };
+            let local = record.local_cell(at);
+            let model = plant_model(kind, &record);
+            mask.removes_in_model(local, &model)
+                && !source
+                    .tree_masks
+                    .get(&key)
+                    .is_some_and(|old| old.removes(local))
+                && plant_cell(kind, &model, local).is_some()
+        })
+    }
+
     fn any_support_plant(
         &self,
         at: Cell,
@@ -1702,6 +1720,7 @@ mod tests {
         assert_eq!(world.blocking_material(probe), Material::Wood);
         world.set(last, Material::Air);
         let start = Instant::now();
+        let source = world.clone();
         let pieces = world.detach_cut_trees(&[last]);
         let split_time = start.elapsed();
         let cells: usize = pieces.iter().map(|piece| piece.voxels.len()).sum();
@@ -1709,6 +1728,14 @@ mod tests {
         assert_eq!(world.blocking_material(probe), Material::Air);
         assert_eq!(world.blocking_material(stump), Material::Wood);
         assert_eq!(standing.blocking_material(probe), Material::Wood);
+        let mut conflict = source.clone();
+        conflict.set(probe, Material::Air);
+        assert!(!conflict.publish_support_result(&source, world.clone()));
+        let mut continued = source.clone();
+        continued.set(stump, Material::Air);
+        assert!(continued.publish_support_result(&source, world.clone()));
+        assert_eq!(continued.blocking_material(probe), Material::Air);
+        assert_eq!(continued.blocking_material(stump), Material::Air);
         assert!(world.detach_cut_trees(&[last]).is_empty());
         let mask = world.tree_masks().next().unwrap().1;
         let detached: HashSet<_> = pieces

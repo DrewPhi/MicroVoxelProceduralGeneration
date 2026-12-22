@@ -16,12 +16,12 @@ mod falling_shadow;
 // Body cells are immutable. Separate bindings keep detached structures out of
 // the small, frequently updated pickaxe and fracture buffers.
 struct BodyBuffers {
-    id: u64,
+    ids: Vec<u64>,
     pose: wgpu::Buffer,
     bind: wgpu::BindGroup,
     visible: bool,
     caster: bool,
-    world_pose: Option<(glam::DVec3, glam::Quat)>,
+    poses: Vec<[[f32; 4]; 3]>,
     shadow: Option<wgpu::BindGroup>,
     count: u32,
 }
@@ -65,14 +65,20 @@ impl Display {
         let cuts = crate::woodland_volume::render_option("FRONTIER_CUT_LIGHT", false);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Native held pick and loose voxel grids"),
-            source: wgpu::ShaderSource::Wgsl(crate::voxel_shader(concat!(
-                "const ROLLING_WATER_GROUP:u32=1u;\n",
-                include_str!("rolling_woodland_shadow.wgsl"),
-                include_str!("outdoor_sun.wgsl"),
-                include_str!("pickaxe_grid.wgsl"),
-                include_str!("falling_pose.wgsl"),
-                include_str!("game_mining.wgsl"),
-            ).replace("const FRESH_ROCK=false;", &format!("const FRESH_ROCK={cuts};")))),
+            source: wgpu::ShaderSource::Wgsl(crate::voxel_shader(
+                concat!(
+                    "const ROLLING_WATER_GROUP:u32=1u;\n",
+                    include_str!("rolling_woodland_shadow.wgsl"),
+                    include_str!("outdoor_sun.wgsl"),
+                    include_str!("pickaxe_grid.wgsl"),
+                    include_str!("falling_pose.wgsl"),
+                    include_str!("game_mining.wgsl"),
+                )
+                .replace(
+                    "const FRESH_ROCK=false;",
+                    &format!("const FRESH_ROCK={cuts};"),
+                ),
+            )),
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Native mining foreground"),
@@ -115,7 +121,7 @@ impl Display {
         let held_pose = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Camera-local mining grid mode"),
             contents: &[0; 48],
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::STORAGE,
         });
         let bind = Self::bind(device, &pipeline, [&uniform, &grid, &cells, &held_pose]);
         let dummy;
@@ -180,86 +186,122 @@ impl Display {
         // Keep stable vessel slots as the number of loose bodies changes.
         let extra = vessel.map_or(&[][..], |v| v.detached.as_slice());
         let count = extra.len() + mining.detached.len();
-        let bodies = || extra.iter().chain(&mining.detached);
+        let bodies: Vec<_> = extra.iter().chain(&mining.detached).collect();
         if self.shadows.is_none() && count != 0 {
             self.shadows = receiver
                 .filter(|r| r.texture.width() > 1)
                 .map(|r| falling_shadow::Shadows::new(device, r));
         }
-        if self.bodies.len() > count {
-            self.bodies.truncate(count);
-            self.pose_revision = self.pose_revision.wrapping_add(1);
-        }
-        for (index, body) in bodies().enumerate() {
-            if self.bodies.get(index).is_some_and(|gpu| gpu.id == body.id) {
-                continue;
-            }
-            let upload = body.upload.as_deref().unwrap_or(&body.grids);
-            let cells = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Detached body native voxel blocks"),
-                contents: bytemuck::cast_slice(&upload.cells),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-            let count = upload.grid.len();
-            let grid = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Immutable detached body native block bounds"),
-                contents: bytemuck::cast_slice(&upload.grid),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-            let pose = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Detached body world transform"),
-                size: 48,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let bind = Self::bind(
-                device,
-                &self.pipeline,
-                [&self.uniform, &grid, &cells, &pose],
-            );
-            let shadow_bind = self.shadows.as_ref().map(|shadow| {
-                Self::bind(
-                    device,
-                    &shadow.pipeline,
-                    [&shadow.uniform, &grid, &cells, &pose],
-                )
-            });
-            let buffers = BodyBuffers {
-                id: body.id,
-                pose,
-                bind,
-                visible: false,
-                caster: false,
-                world_pose: None,
-                shadow: shadow_bind,
-                count: count as u32,
-            };
-            if let Some(old) = self.bodies.get_mut(index) {
-                if old.caster {
-                    self.pose_revision = self.pose_revision.wrapping_add(1);
+        // Group small immutable grids into a single draw and one transform
+        // upload. Keep large bodies isolated so splitting one twig never
+        // causes a large crown or vessel to be uploaded again.
+        let mut index = 0;
+        let mut first = 0;
+        while first < count {
+            let mut end = first;
+            let mut words = 0;
+            while end < count && end - first < 128 {
+                let body = bodies[end];
+                let size = body.upload.as_deref().unwrap_or(&body.grids).cells.len();
+                if end != first && words + size > 65536 {
+                    break;
                 }
-                *old = buffers;
-            } else {
-                self.bodies.push(buffers);
+                words += size;
+                end += 1;
+            }
+            let group = &bodies[first..end];
+            first = end;
+            if !self
+                .bodies
+                .get(index)
+                .is_some_and(|gpu| gpu.ids.iter().copied().eq(group.iter().map(|b| b.id)))
+            {
+                let mut upload = Grids::default();
+                for (slot, body) in group.iter().enumerate() {
+                    let src = body.upload.as_deref().unwrap_or(&body.grids);
+                    let offset = upload.cells.len() as u32;
+                    upload
+                        .grid
+                        .extend(src.grid.iter().map(|g| g.batched(slot, offset)));
+                    upload.cells.extend_from_slice(&src.cells);
+                }
+                let cells = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Detached body native voxel blocks"),
+                    contents: bytemuck::cast_slice(&upload.cells),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+                let count = upload.grid.len();
+                let grid = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Immutable detached body native block bounds"),
+                    contents: bytemuck::cast_slice(&upload.grid),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+                let pose = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Detached body world transform"),
+                    size: 48 * group.len() as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bind = Self::bind(
+                    device,
+                    &self.pipeline,
+                    [&self.uniform, &grid, &cells, &pose],
+                );
+                let shadow_bind = self.shadows.as_ref().map(|shadow| {
+                    Self::bind(
+                        device,
+                        &shadow.pipeline,
+                        [&shadow.uniform, &grid, &cells, &pose],
+                    )
+                });
+                let buffers = BodyBuffers {
+                    ids: group.iter().map(|b| b.id).collect(),
+                    pose,
+                    bind,
+                    visible: false,
+                    caster: false,
+                    poses: vec![[[0.; 4]; 3]; group.len()],
+                    shadow: shadow_bind,
+                    count: count as u32,
+                };
+                if let Some(old) = self.bodies.get_mut(index) {
+                    if old.caster {
+                        self.pose_revision = self.pose_revision.wrapping_add(1);
+                    }
+                    *old = buffers;
+                } else {
+                    self.bodies.push(buffers);
+                }
+            }
+            let gpu = &mut self.bodies[index];
+            index += 1;
+            gpu.visible = false;
+            gpu.caster = false;
+            let mut dirty = false;
+            for (body, previous) in group.iter().zip(&mut gpu.poses) {
+                let (visible, caster) = body.visibility(camera);
+                gpu.visible |= visible;
+                gpu.caster |= caster;
+                let (pivot, rotation) = body.model_pose();
+                let [mut high, mut low] = split_position(pivot);
+                high[3] = 1.;
+                low[3] = (visible as u8 + 2 * caster as u8) as f32;
+                let pose = [high, low, rotation.conjugate().to_array()];
+                if *previous != pose {
+                    if caster || previous[1][3] >= 2. {
+                        self.pose_revision = self.pose_revision.wrapping_add(1);
+                    }
+                    *previous = pose;
+                    dirty = true;
+                }
+            }
+            if dirty {
+                queue.write_buffer(&gpu.pose, 0, bytemuck::cast_slice(&gpu.poses));
             }
         }
-        for (body, gpu) in bodies().zip(&mut self.bodies) {
-            let (visible, caster) = body.visibility(camera);
-            let world_pose = body.world_pose();
-            let changed = gpu.world_pose != Some(world_pose);
-            if gpu.caster != caster || (caster && changed) {
-                self.pose_revision = self.pose_revision.wrapping_add(1);
-            }
-            gpu.visible = visible;
-            gpu.caster = caster;
-            if (visible || caster) && changed {
-                let (pivot, rotation) = body.model_pose();
-                let [mut high, low] = split_position(pivot);
-                high[3] = 1.;
-                let pose = [high, low, rotation.conjugate().to_array()];
-                queue.write_buffer(&gpu.pose, 0, bytemuck::cast_slice(&pose));
-                gpu.world_pose = Some(world_pose);
-            }
+        if self.bodies.len() > index {
+            self.bodies.truncate(index);
+            self.pose_revision = self.pose_revision.wrapping_add(1);
         }
         self.grids.grid.clear();
         self.grids.cells.clear();

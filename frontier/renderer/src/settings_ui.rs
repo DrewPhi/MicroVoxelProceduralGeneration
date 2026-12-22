@@ -335,7 +335,8 @@ impl SettingsUi {
                 }
                 painter.circle_stroke(rect.center(),3.,egui::Stroke::new(1.,egui::Color32::WHITE));
             }
-            let clean_view = self.sailing.as_ref().is_some_and(|s| s.hidden()) && !self.open;
+            let clean_view = (self.sailing.as_ref().is_some_and(|s| s.hidden())
+                || std::env::var_os("FRONTIER_GROVE_TRIAL").is_some()) && !self.open;
             if !clean_view {
             egui::Area::new(egui::Id::new("frontier telemetry"))
                 .anchor(egui::Align2::LEFT_TOP, [14., 14.])

@@ -229,6 +229,9 @@ impl Viewer {
     }
 
     pub(crate) fn save_mine(&mut self, interactive: bool) -> Result<()> {
+        if let Some(water) = &mut self.play_water {
+            water.voxels.finish_frame(&mut water.falls);
+        }
         let slot = self.mine_slot.as_ref().ok_or("No native play slot")?;
         if let Some(dir) = slot.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;

@@ -208,6 +208,24 @@ impl WindowOverlay {
             && self.source.module_flora_enabled() == world.module_flora_enabled()
     }
 
+    // The woody layer owns standing trees. Cuts well above ground cover
+    // can change its masks without changing a single terrain or water hit.
+    // Require identical empty space in both snapshots, including fluid.
+    fn unchanged_ground(&self, world: &World) -> bool {
+        if !self.compatible(world) {
+            return false;
+        }
+        let cells = world.changed_override_cells(&self.source);
+        cells.len() <= 4096
+            && cells.into_iter().all(|c| {
+                let old = self.source.column(c.x, c.z);
+                old.terrain_column().is_some_and(|base| {
+                    c.y >= base.visible_top + frontier_world::module_flora::GRASS_HEIGHT
+                }) && old.terrain_and_fluid(c.y) == Material::Air
+                    && world.column(c.x, c.z).terrain_and_fluid(c.y) == Material::Air
+            })
+    }
+
     // The near GPU cache contains native dry columns. A patch with any overlay
     // sends every ray to the general solver, regardless of its changed runs.
     // Only entering/leaving that state can invalidate retained local columns.
@@ -1277,6 +1295,7 @@ pub(crate) struct NativeLattice {
     visibility_rect: std::cell::Cell<[u32; 4]>,
     wet_cache: bool,
     water_local_repair: bool,
+    water_only: std::cell::Cell<bool>,
     prefix: wgpu::Buffer,
     beam_pipeline: Option<wgpu::ComputePipeline>,
     beam_bind: Option<wgpu::BindGroup>,
@@ -1319,6 +1338,7 @@ pub(crate) struct NativeLattice {
     frame: std::cell::Cell<Option<NativeFrame>>,
     encoded: std::cell::Cell<Option<NativeFrame>>,
     frame_reuse: bool,
+    flora_dirty: std::cell::Cell<bool>,
     audit_hits: bool,
     reused_frames: std::cell::Cell<u64>,
     pub(crate) flora: Option<crate::module_flora::ModuleFlora>,
@@ -1542,6 +1562,7 @@ impl NativeLattice {
             encoded_water: Default::default(),
             visibility_rect: Default::default(),
             wet_cache,
+            water_only: Default::default(),
             water_local_repair: std::env::var_os("FRONTIER_WATER_LOCAL_REPAIR")
                 .is_none_or(|v| v != "0"),
             pending: None,
@@ -1634,6 +1655,7 @@ impl NativeLattice {
             frame: std::cell::Cell::new(None),
             encoded: std::cell::Cell::new(None),
             audit_hits: std::env::var_os("FRONTIER_NATIVE_AUDIT_HITS").is_some_and(|v| v != "0"),
+            flora_dirty: Default::default(),
             frame_reuse: std::env::var_os("FRONTIER_NATIVE_FRAME_REUSE").is_none_or(|v| v != "0"),
             reused_frames: std::cell::Cell::new(0),
             flora,
@@ -1854,6 +1876,11 @@ impl NativeLattice {
                     self.dirty_local.set(Some(rect));
                 }
             }
+            let retain_ground = retain_sites
+                && self.frame_reuse
+                && !self.audit_hits
+                && self.encoded.get().is_some()
+                && previous.is_some_and(|prior| prior.unchanged_ground(world));
             self.overlay = Some(overlay);
             self.edit_arena = arena;
             let buffers = [controls, roofs, edits];
@@ -1886,7 +1913,11 @@ impl NativeLattice {
             self.revision = Some(world.revision());
             self.cover_enabled = cover_enabled;
             self.edited = edited;
-            self.encoded.set(None);
+            if retain_ground {
+                self.flora_dirty.set(true);
+            } else {
+                self.encoded.set(None);
+            }
             return Ok(rebind);
         }
         Ok(false)
@@ -2140,6 +2171,7 @@ impl NativeLattice {
             && !self.encoded_with_airframe.get() && Some(frame) == self.encoded.get()
             && (moving_sea || previous_water != water) && !self.audit_hits
             && width.saturating_mul(height) <= self.compute_pixels;
+        self.water_only.set(water_only);
         let rect = if water_only && !moving_sea {
             let widths = [self.config.tile_width, self.config.far_tile_width];
             water_visibility_rect(
@@ -2372,13 +2404,42 @@ impl NativeLattice {
         let old_limit = self.encoded_ocean_limit.replace(self.ocean.get().limit());
         let same_water = self.encoded_water.replace(self.water_frame.get()) == self.water_frame.get();
         let [x, y, end_x, end_y] = self.visibility_rect.get();
-        if !self.encoded_with_airframe.replace(self.airframe_active.get()) && frame.is_some() && self.frame_reuse && frame == self.encoded.get() && ((same_water && old_limit == 0 && self.ocean.get().limit() == 0) || x == end_x || y == end_y) {
-            self.reused_frames.set(self.reused_frames.get() + 1);
-            return;
+        let flora_dirty = self.flora_dirty.replace(false);
+        let reuse = !self
+            .encoded_with_airframe
+            .replace(self.airframe_active.get())
+            && !self.airframe_active.get()
+            && frame.is_some()
+            && self.frame_reuse
+            && frame == self.encoded.get()
+            && ((same_water && old_limit == 0 && self.ocean.get().limit() == 0)
+                || x == end_x
+                || y == end_y);
+        if reuse {
+            if !flora_dirty {
+                self.reused_frames.set(self.reused_frames.get() + 1);
+                return;
+            }
+        } else {
+            self.encode_visibility(encoder, width, height, timing);
         }
-        self.encode_visibility(encoder, width, height, timing);
         if let (Some(flora), Some(frame)) = (&self.flora, frame) {
-            flora.encode(encoder, frame.camera.far, frame.size, frame.plant_planes, timing);
+            // Water is not a flora culling plane in the play renderer.
+            // The static plant hit remains valid, including where a trough
+            // exposes it. Depth testing against fresh water still happens.
+            if flora_dirty
+                || !self.water_only.get()
+                || self.airframe_active.get()
+                || flora.capture_distance
+            {
+                flora.encode(
+                    encoder,
+                    frame.camera.far,
+                    frame.size,
+                    frame.plant_planes,
+                    timing,
+                );
+            }
         }
         self.encoded.set(frame);
     }
@@ -2448,8 +2509,16 @@ impl NativeLattice {
             };
             encoder.clear_buffer(&queue.entries, 0, Some(4));
         }
-        if !cockpit && self.prepared_local.get().is_none() && ray_queue.is_none() {
-            if let Some((sweep, [scan, refine])) = self.broad_sweep.as_ref()
+        // The patch scan uses the exact hit buffer as scratch. Keep the
+        // previous distances intact for stationary wave-only updates.
+        if !cockpit
+            && !self.water_only.get()
+            && self.prepared_local.get().is_none()
+            && ray_queue.is_none()
+        {
+            if let Some((sweep, [scan, refine])) = self
+                .broad_sweep
+                .as_ref()
                 .and_then(|sweep| sweep.bindings.as_ref().map(|binds| (sweep, binds)))
             {
                 let tile_width = self.config.far_tile_width;
@@ -2795,7 +2864,13 @@ mod tests {
         let mut edited = source.clone();
         let a = Cell { x: origin[0] + 155, y: 24000, z: origin[1] + 20 };
         let b = Cell { x: origin[0] + 674, y: 17000, z: origin[1] + 470 };
+        let mut cut = source.clone();
+        cut.set(a, Material::Air);
+        assert!(initial.unchanged_ground(&cut));
+        cut.set(a, Material::Water);
+        assert!(!initial.unchanged_ground(&cut));
         edited.set_batch([(a, Material::Stone), (b, Material::Wood)]);
+        assert!(!initial.unchanged_ground(&edited));
         let reused = window.build_overlay(&edited, Some(&initial));
         let rebuilt = window.build_overlay(&edited, None);
         assert!(reused.patches == rebuilt.patches);
