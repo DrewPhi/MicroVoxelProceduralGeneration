@@ -2,6 +2,8 @@
 
 ## Play Frontier
 
+[Engine publication checklist and AI editor roadmap](frontier/PUBLICATION_CHECKLIST.md)
+
 The Frontier game engine lives in [`frontier/`](frontier/). By default it
 opens a random Eroded world with exact 6.25 cm terrain, native vegetation out
 to 6 km, and regional weather. Native shading filters are off.
