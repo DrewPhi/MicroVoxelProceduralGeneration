@@ -1,0 +1,68 @@
+6.4 shared world · focused integration evidence
+Run commands from frontier/ on 6.4-changes with a locked release build.
+Timing below describes simulation progress. These checks do not compare rendering speed.
+
+d89483f · density and movement
+The scripted controller aims and walks through existing terrain from a prepared chamber.
+live tunnel walked_m=1.1500 cut_from_inside=5 simulated_s=374.28 swings=412 dry=7 mined=20100 chips=1074 pushes=34 push_j=99.176 contact_queries=18285 crouch_frames=0 collected=0 dropped=0 tool=89/89 wall_s=14.85
+test mining::tunnel::active::excavate_from_inside_a_live_tunnel ... ok
+live tunnel walked_m=10.2125 cut_from_inside=52 simulated_s=2435.80 swings=2722 dry=115 mined=117373 chips=6560 pushes=131 push_j=358.617 contact_queries=142112 crouch_frames=0 collected=0 dropped=0 tool=89/89 wall_s=181.08
+test mining::tunnel::active::ten_metres_inside_a_live_tunnel_in_one_hour ... ok
+
+d89483f · tools/world_64.sh with a disposable slot, 640x360 software X display
+Launch, click, V, swim up, F5, F9, F8, F7, F5, clean exit.
+Start a second process with that slot, verify the cockpit, F7, F10, V.
+Dirt runway: 520 × 24 m at (1864.0, 4622.0), elevation 100.5 m
+Persistent waterfalls at [DVec3(1845.5289196273914, 158.6536333577116, 3651.2163593892437)]
+Mining saved at output/64/next/world4/world.bin
+Persistent waterfalls at [DVec3(1845.5289196273914, 158.6536333577116, 3651.2163593892437)]
+Mining restored at output/64/next/world4/world.bin
+Mining saved at output/64/next/world4/world.bin
+Rowboat: 8.30s, 3.65m along starting course, peak roll 23.5 deg, peak pitch 2.2 deg, flooded 0.0%, capsize none, oar input 0.00 J
+Mining saved at output/64/next/world4/world.bin
+Dirt runway: 520 × 24 m at (1864.0, 4622.0), elevation 100.5 m
+Persistent waterfalls at [DVec3(1845.5289196273914, 158.6536333577116, 3651.2163593892437)]
+Rowboat: 15.40s, 6.36m along starting course, peak roll 23.5 deg, peak pitch 2.2 deg, flooded 0.0%, capsize none, oar input 0.00 J
+Mining saved at output/64/next/world4/world.bin
+
+eddbe93 · focused interactions, selected lines from one renderer test process
+FRONTIER_PHYSICS_64=1 cargo test --release --locked -p frontier-renderer --lib -- --nocapture --test-threads=1 falling_body::contacts:: rowboat::boat_contact rowboat::boat_boarding destruction::wreckage_contacts restored_wing_keeps_the_native_contact_lattice pick_and_throw mining::salvage walking::save::shared_tests boarding::tests::step_into_water walking::tests:: mining::slope:: mining::debris:: falling_body::rigid_rotation:: rowboat::boat_swimmer fragment_water:: mining::session::tool_save:: mining::session::tests::mixed_density
+test aircraft_damage::restored_wing_keeps_the_native_contact_lattice ... ok
+test destruction::wreckage_contacts::tests::fast_rock_crosses_rotated_gap_but_hits_first_solid_wing_cell ... ok
+test falling_body::rigid_rotation::contact_rewind::tests::asymmetric_glancing_rewind_keeps_world_momentum_and_energy ... ok
+test falling_body::rigid_rotation::tests::rewinding_a_spinning_splinter_and_projecting_onto_a_support_never_adds_energy ... ok
+test falling_body::rigid_rotation::tests::swept_spin_reaches_a_voxel_outside_the_chord_of_the_arc ... ok
+test mining::debris::tests::intact_floor_releases_only_flooded_buoyant_chips_even_after_index_swaps ... ok
+test mining::debris::tests::single_wet_cell_in_a_forty_nine_cell_flake_contributes_its_own_volume ... ok
+test mining::salvage::tests::wet_chip_response_depends_on_density_and_off_axis_center_of_mass ... ok
+test mining::session::tests::mixed_density_chip_and_tool_piece_restore_their_distinct_mass_and_spin ... ok
+test mining::session::tool_save::tests::mid_swing_resume_preserves_tool_and_first_contact ... ok
+test mining::tests::pick_and_throw_stop_at_the_native_gunwale ... ok
+test rowboat::boat_boarding::swimmer::tests::hull_cannot_cross_a_motionless_swimmer ... ok
+test rowboat::boat_boarding::swimmer::tests::moving_bench_carries_feet_only_under_load ... ok
+test rowboat::boat_boarding::tests::rolling_flooded_boat_releases_and_recaptures_seat_momentum ... ok
+test rowboat::boat_boarding::tests::swimmer_momentum_and_wet_payload_are_booked_once ... ok
+test rowboat::boat_contact::tests::empty_hold_and_open_breach_do_not_collide ... ok
+test rowboat::boat_contact::tests::fast_throw_stops_at_first_plank_and_passes_an_open_port ... ok
+test rowboat::boat_contact::tests::glancing_keel_contact_conserves_momentum_and_uses_global_indices ... ok
+test rowboat::boat_contact::tests::moving_body_outside_both_endpoint_queries_still_meets_the_hull ... ok
+test rowboat::boat_contact::tests::moving_rotated_hull_cannot_cross_stationary_cell ... ok
+test rowboat::boat_contact::tests::spinning_hull_rewind_transfers_glancing_momentum_without_added_energy ... ok
+test walking::save::shared_tests::shared_world_occupancy_and_terrain_restore ... ok
+test result: ok. 63 passed; 0 failed; 3 ignored; 0 measured; 908 filtered out; finished in 0.64s
+
+eddbe93 · rendered player input, isolated X11 and software Vulkan
+Local binary SHA-256
+1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f
+Replay the bundled fresh recording with the same build and configuration
+tools/trace_64.sh play reference/physics64/river-trip --width 640 --height 360
+Controls in sequence were V, Space, F8, F7, F7, F10, V.
+Rowboat: 2.13s, 0.86m along starting course, peak roll 21.1 deg, peak pitch 1.2 deg, flooded 0.0%, capsize none, oar input 0.00 J
+Verified 64 shared input ticks
+Rowboat: 2.13s, 0.86m along starting course, peak roll 21.1 deg, peak pitch 1.2 deg, flooded 0.0%, capsize none, oar input 0.00 J
+Second recording from a copy of the earlier cockpit and river test world after reboarding
+Verified 12 shared input ticks
+Negative controls on two disposable copies of the second recording. First truncate after one complete tick, then flip one bit in the first expected vessel digest.
+Error: "failed to fill whole buffer"
+Error: "trace tick 0 vessel mismatch: expected d87617d82ac76273, got d87617d82ac76272"
+saved-start trace and corruption checks passed

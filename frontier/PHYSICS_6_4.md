@@ -38,6 +38,27 @@ Use `FRONTIER_SHARED_SAVE=output/play64/another.bin tools/world_64.sh` for a sep
 
 The shared save includes one vehicle section (`FVFLEET1`) under the mining checksum and atmosphere envelope. It records the unloaded passenger spin or seated mass, hull geometry, oar hinges, aircraft, wreckage and control ownership. The shared water record carries the ocean and wake clocks once. Terrain and runway identity are checked before exchanging the live scene. Active water tiles use `FVPOND02`. Tagged debris stores each material. Use 6.4 to reload new records. An older chip without material metadata retains its earlier mass model.
 
+### Record a shared-world issue
+
+Run from `frontier/` with a new directory for each recording.
+
+```bash
+tools/trace_64.sh record output/first-trip
+tools/trace_64.sh play output/first-trip
+```
+
+A small recording from eddbe93 exercises the boat, swimming, runway and cockpit. Play it with `tools/trace_64.sh play reference/physics64/river-trip --width 640 --height 360`. The comparison uses exact field hashes. A changed solver or different floating-point behavior can cause a mismatch.
+
+Click once and use movement, look, the left or middle mouse button, rowing controls, gathering, throwing and the vehicle shortcuts. Press Escape to finish even if the normal HUD still lists settings. Playback stops automatically. Use the same executable and repeat any simulation options. The wrapper copies the starting save and optional hull into the recording directory. Both runs autosave to temporary copies. Recordings can contain world data. Keep them private if the save is private.
+
+This diagnostic mode advances 1/30 s per rendered frame. It waits for pending mining and local water work and uses the replay weather schedule. It excludes settings, editor actions, instrument pointer input, F5/F9, screenshots and key repeats. It ignores live motion during playback. The binary `FVINPUT2` stream records the capture state and ordered game inputs. A clean recording writes the final tick count. On a mismatch the terminal reports the first failing tick (starting at zero) and the first differing group among camera and seat, vessel, terrain, mining and debris, aircraft, and water counters. Those counters do not cover every fluid cell. Identical diagnostics do not guarantee identical pixels or worker schedules. Keep this mode out of timing comparisons.
+
+### Contacts and restore boundaries
+
+The shared scene checks the space between the hand and target before gathering, dropping or throwing. A pick can push the hull. It cannot cut the vessel. A moving hull can strike a stationary swimmer. The upright character receives friction when standing on a loaded contact and releases it on a jump. Vessel and wreckage sweeps check individual occupied cells against loose rigid solids. Translation uses continuous overlap intervals. Rotation is subdivided and the first impact can shorten the remaining motion. Rapid successive contacts remain approximate.
+
+The checkpoint waits for outstanding support, split and local water work. It keeps admitted solver time. Real wall time waiting to enter simulation, held controls, a partially charged throw, camera pointer grabs and graphics uploads are transient. Reload reconstructs the scene and clears the live controls. A swing that already began has physical state in the tool record. Collected pieces keep their materials and mass. The bag does not yet load the walker.
+
 ## Mining and aircraft controls
 
 In `tools/play_64.sh`, press **F** to switch to walking. Hold **Ctrl** to crouch under low ceilings on dry ground or in shallow water. This lowers the head and camera by up to 0.625 m and limits speed to 2 m/s. The player stays crouched under an obstruction after release. In swimming depth Ctrl still dives. Look down at loose chips. Hold **[** to gather and **]** to put them back. The bag holds 12 litres of whole fragments within 1.85 m reach. Their cells and colors survive a save. Carried mass does not yet change walking speed. Foot contact pushes loose pieces during walking. Larger rubble can still block the passage. Aim at a detached rigid body and press **F6** for a terminal report of material counts, mass, inertia and bounds. The saved object number follows that piece through a mining reload. The separate runtime ID changes on load so pending contacts cannot bind to a restored body.
