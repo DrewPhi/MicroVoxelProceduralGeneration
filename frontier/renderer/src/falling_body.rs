@@ -24,6 +24,8 @@ use std::{
 
 #[path = "falling_checkpoint.rs"]
 pub(crate) mod checkpoint;
+#[path = "lattice_sweep.rs"]
+pub(crate) mod sweep;
 #[path = "falling_contacts.rs"]
 pub(crate) mod contacts;
 #[path = "body_fracture.rs"]

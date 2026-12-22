@@ -4,6 +4,9 @@
 use super::*;
 use crate::physics::contact::{Exchange, Site};
 
+#[path = "boat_swimmer.rs"]
+mod swimmer;
+
 pub(super) fn passenger() -> physics::Mass {
     let kg = 85.;
     physics::Mass {
@@ -15,6 +18,19 @@ pub(super) fn passenger() -> physics::Mass {
 }
 
 impl Boat {
+    pub(crate) fn rewind_pose(&mut self, start: crate::destruction::Pose, fraction: f64) {
+        let (rotation, spin) = crate::falling_body::rigid_rotation::rewind(
+            self.hull.rigid,
+            start.orientation,
+            self.rot,
+            self.rot * self.omega,
+            fraction as f32,
+        );
+        self.center = start.center.lerp(self.center, fraction);
+        self.rot = rotation;
+        self.omega = self.rot.conjugate() * spin;
+    }
+
     pub(crate) fn contact_site(&self, point: DVec3) -> Site {
         let frame = glam::DMat3::from_quat(self.rot.as_dquat().normalize());
         let arm = point - self.center;
@@ -32,25 +48,30 @@ impl Boat {
         self.omega += (inv * (site.inverse_inertia * site.arm.cross(j))).as_vec3();
     }
 
-    // Axis-swept controller contacts are frictionless in their two
-    // unconstrained axes. Treat the upright swimmer as a translating mass.
+    // Side contact allows sliding. Actual foot support admits friction
+    // proportional to the normal impulse. The character stays upright.
     // Do not exchange momentum with a seat that is already in the hull.
-    pub(crate) fn swimmer_contact(&mut self, cell: Cell, axis: usize, speed: f64) -> Option<f64> {
+    pub(crate) fn swimmer_contact(&mut self, cell: Cell, axis: usize, speed: f64, tangent: DVec3) -> Option<DVec3> {
         if self.aboard() || !physics::enabled() || speed == 0. {
             return None;
         }
         let mut n = DVec3::ZERO;
         n[axis] = speed.signum();
         let face = DVec3::from_array(cell.center_m()) - n * (0.5 * frontier_world::voxel_size());
+        Some(self.exchange_swimmer(face, n, tangent + n * speed.abs()))
+    }
+
+    fn exchange_swimmer(&mut self, face: DVec3, n: DVec3, velocity: DVec3) -> DVec3 {
         let hull = self.contact_site(face);
         let walker = Site {
-            velocity: n * speed.abs(),
+            velocity,
             inverse_mass: passenger().kg.recip(),
             ..Site::FIXED
         };
-        let impulse = Exchange::stop(hull, walker, n, 0.).impulse;
+        let friction = if n.y < -0.7 { 0.45 } else { 0. };
+        let impulse = Exchange::stop(hull, walker, n, friction).impulse;
         self.contact_reaction(hull, impulse);
-        Some(-impulse[axis] * walker.inverse_mass)
+        -impulse * walker.inverse_mass
     }
 
     pub fn aboard(&self) -> bool {
@@ -220,12 +241,12 @@ mod tests {
     fn receding_hull_and_seated_rider_receive_no_extra_contact() {
         let mut boat = launch();
         let cell = Cell::from_meters(boat.center.to_array());
-        assert_eq!(boat.swimmer_contact(cell, 0, 2.), None);
+        assert_eq!(boat.swimmer_contact(cell, 0, 2., DVec3::ZERO), None);
         if !physics::enabled() { return; }
         boat.disembark(boat.exit_eye(1.)).unwrap();
         boat.vel = Vec3::X * 2.;
         boat.omega = Vec3::ZERO;
-        assert_eq!(boat.swimmer_contact(cell, 0, 1.), Some(0.));
+        assert_eq!(boat.swimmer_contact(cell, 0, 1., DVec3::ZERO), Some(DVec3::ZERO));
         assert_eq!(boat.vel, Vec3::X * 2.);
         assert_eq!(boat.omega, Vec3::ZERO);
     }

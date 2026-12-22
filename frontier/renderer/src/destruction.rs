@@ -658,6 +658,8 @@ impl ImpactWork {
 pub struct Scene {
     work: ImpactWork,
     pair_loss_j: f64,
+    // Frame-local history is independent of the camera and liquid wake range.
+    contact_starts: Vec<Pose>,
     pub bodies: Vec<Fragment>,
     pub removed_cells: usize,
     // Only interactive worlds hand these cuts to the structural-gravity worker.
@@ -738,6 +740,11 @@ impl Scene {
         surface: Option<&crate::voxel_waves::Surface>,
     ) {
         self.falling.clear();
+        self.contact_starts.clear();
+        let track = crate::physics::enabled();
+        if track {
+            self.contact_starts.extend(self.bodies.iter().map(|body| body.pose));
+        }
         self.collision_cells.invalidate();
         if self.last_revision != Some(world.revision()) {
             self.last_revision = Some(world.revision());
@@ -811,6 +818,9 @@ impl Scene {
                         // A fracture changes the mass center and the occupied
                         // samples of this slot. Never connect different shapes.
                         self.falling.truncate(first);
+                        if track {
+                            self.contact_starts[index] = body.pose;
+                        }
                     } else if (before.center != body.pose.center || before.orientation != body.pose.orientation)
                         && crate::play_water::near_eye(before.center, body.pose.center, body.shape.size.length(), eye)
                     {

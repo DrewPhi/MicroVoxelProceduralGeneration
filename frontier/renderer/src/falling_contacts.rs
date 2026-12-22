@@ -85,7 +85,7 @@ pub(crate) struct SettledBodies {
     ids: Vec<u64>,
     awake: Vec<moving::Travel>,
     starts: Vec<(usize, u64, Pose)>,
-    track_vessel: bool,
+    track_actors: bool,
     work: Vec<usize>,
     water_motion: Vec<(usize, Pose, Pose, usize, Vec3, Option<DVec3>)>,
     collisions: Vec<moving::Event>,
@@ -127,9 +127,9 @@ impl SettledBodies {
         }
     }
 
-    pub(crate) fn track_vessel(&mut self, active: bool) {
+    pub(crate) fn track_actors(&mut self, active: bool) {
         self.starts.clear();
-        self.track_vessel = active;
+        self.track_actors = active;
     }
 
     pub(crate) fn vessel_candidates(
@@ -138,14 +138,33 @@ impl SettledBodies {
         start: DVec3,
         end: DVec3,
     ) -> Vec<(usize, Pose)> {
+        let result = self.swept_candidates(bodies, start, end, 6.);
+        self.starts.clear();
+        self.track_actors = false;
+        result
+    }
+
+    pub(crate) fn swept_candidates(
+        &self,
+        bodies: &[FallingBody],
+        start: DVec3,
+        end: DVec3,
+        radius: f32,
+    ) -> Vec<(usize, Pose)> {
         let mid = (start + end) * 0.5;
-        let reach = 6. + (end - start).length() as f32 * 0.5;
-        // A body may have crossed the entire hull and now be outside
-        // the query. Add initial poses even if it has landed since then.
-        let mut result: Vec<_> = self.starts.drain(..).filter_map(|(i, id, p)| {
-            bodies.get(i).filter(|b| b.id == id).map(|_| (i, p))
-        }).collect();
-        self.track_vessel = false;
+        let reach = radius + (end - start).length() as f32 * 0.5;
+        // Consider moving actors even if both endpoints miss the other
+        // body's search radius. Reject unrelated sweeps before sorting.
+        let mut result: Vec<_> = self
+            .starts
+            .iter()
+            .filter_map(|&(i, id, p)| {
+                let b = bodies.get(i)?;
+                let span = f64::from(radius + b.radius);
+                (b.id == id && sweep::reaches(start - p.center, end - b.center, span))
+                    .then_some((i, p))
+            })
+            .collect();
         let indices = if reach > 64. {
             (0..bodies.len()).collect()
         } else {
@@ -393,7 +412,7 @@ impl SettledBodies {
             let before = moving::State::from_body(body);
             body.advance_near(world, dt, &nearby, self.epoch, &mut self.collision_cells, &mut self.impacts, surface);
             if !was_resting || !body.resting {
-                if self.track_vessel && dt > 0. && (step == 0 || was_resting) {
+                if self.track_actors && dt > 0. && (step == 0 || was_resting) {
                     self.starts.push((i, body.id, before.pose()));
                 }
                 self.awake.push(moving::Travel::new(i, before, body));
@@ -412,7 +431,7 @@ impl SettledBodies {
                 }
             }
             for (j, motion) in reactions.drain(..) {
-                if self.track_vessel {
+                if self.track_actors {
                     self.starts.push((j, bodies[j].id, moving::State::from_body(&bodies[j]).pose()));
                 }
                 motion.apply(&mut bodies[j]);

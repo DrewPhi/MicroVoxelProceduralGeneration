@@ -112,10 +112,10 @@ pub(super) fn moving_pair(
     cells: [Cell; 2],
 ) -> Option<impact::CollisionWork> {
     let sample = |body: &FallingBody, start: Pose, center| {
-        let orientation = start.orientation.slerp(body.rotation, fraction).normalize();
+        let (orientation, angular) = body.contact_spin(start.orientation, body.rotation, fraction);
         let motion = Motion {
             velocity: body.velocity,
-            angular: body.spin_at(body.rotation, orientation),
+            angular,
         };
         let site = motion.site(
             body,
@@ -464,8 +464,15 @@ impl FallingBody {
             ((c + half) / e).ceil().as_ivec3(),
         )
     }
-    pub(crate) fn rewind_contact(&mut self, pose: Pose) {
-        self.angular = self.spin_at(self.rotation, pose.orientation);
+    pub(crate) fn rewind_contact(&mut self, initial: Pose, t: f64) -> Vec3 {
+        let previous = self.angular;
+        (self.rotation, self.angular) =
+            self.contact_spin(initial.orientation, self.rotation, t as f32);
+        self.center = initial.center.lerp(self.center, t);
+        previous
+    }
+    pub(crate) fn restore_contact(&mut self, pose: Pose, spin: Vec3) {
+        self.angular = spin;
         self.center = pose.center;
         self.rotation = pose.orientation;
     }

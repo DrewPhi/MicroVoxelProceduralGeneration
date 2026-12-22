@@ -415,6 +415,15 @@ struct Loose {
 }
 
 impl Loose {
+    fn buoyant(&self) -> bool {
+        crate::physics::enabled() && self.body.shape.mass <
+            crate::physics::WATER * self.voxels.len() as f32 * self.edge.powi(3)
+    }
+
+    fn lifted(&self, water: crate::medium::Water<'_>) -> bool {
+        self.body.shape.wet.floats_at(self.body.pose, water, self.body.shape.mass)
+    }
+
     fn new(
         voxels: Vec<Voxel>,
         origin: DVec3,
@@ -458,7 +467,7 @@ impl Loose {
         let body = Fragment {
             shape: Arc::new(destruction::Shape {
                 collision_points: Box::default(),
-                wet: destruction::Samples::new(voxels.len(),edge,|i|voxels[i].cell.as_vec3()*edge-local_center),
+                wet: destruction::Samples::chip(voxels.len(),edge,|i|voxels[i].cell.as_vec3()*edge-local_center),
                 vertices: Vec::new(),
                 probes,
                 center: Vec3::ZERO,
@@ -549,6 +558,7 @@ pub struct Mining {
     fractures: Vec<Loose>,
     pub(crate) detached: Vec<crate::falling_body::FallingBody>,
     contacts: crate::falling_body::contacts::SettledBodies,
+    track_wreckage: bool,
     body_fractures: crate::falling_body::fracture::Fractures,
     fracture_clearance: destruction::Clearance,
     fracture_cells: destruction::CollisionCells,
@@ -578,6 +588,10 @@ impl Mining {
         for (i, indexed_center) in boat.sweep_contacts(&mut self.detached, &candidates, before) {
             self.contacts.wake_at(i, &self.detached[i], indexed_center);
         }
+    }
+
+    pub(crate) fn track_wreckage(&mut self, active: bool) {
+        self.track_wreckage = active;
     }
 
     pub(crate) fn wreckage_contact(&mut self, scene: &mut crate::destruction::Scene) {
@@ -1252,7 +1266,8 @@ impl Mining {
             self.aim_signature = None;
         }
         let start = Self::profile_physics();
-        self.contacts.track_vessel(vessel.is_some() && crate::physics::enabled());
+        let wrecks = std::mem::take(&mut self.track_wreckage);
+        self.contacts.track_actors((vessel.is_some() || wrecks) && crate::physics::enabled());
         self.contacts.advance_with_surface(&mut self.detached, world, dt, Some(camera.position), surface);
         let contact = Self::profile_physics();
         let count = self.contacts.impacts.len();

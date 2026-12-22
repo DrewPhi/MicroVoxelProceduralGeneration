@@ -3,6 +3,10 @@
 use super::*;
 use glam::{DMat3, DVec2};
 
+#[path = "contact_rewind.rs"]
+mod contact_rewind;
+pub(crate) use contact_rewind::rewind;
+
 #[derive(Clone, Copy)]
 pub(super) struct Inertia {
     tensor: DMat3,
@@ -176,6 +180,14 @@ fn pinned_spin(tensor: DMat3, momentum: DVec3, anchors: &[Support]) -> DVec3 {
 }
 
 impl FallingBody {
+    pub(super) fn contact_spin(&self, start: Quat, end: Quat, fraction: f32) -> (Quat, Vec3) {
+        let rotation = crate::physics::Rotation {
+            tensor: self.inertia.tensor,
+            inverse: self.inertia.inverse,
+        };
+        rewind(rotation, start, end, self.angular, fraction)
+    }
+
     // A swept impact rewinds the predicted pose. Keeping world-space omega
     // unchanged across this rewind can turn cheap axial spin into end-over-end
     // rotation of a long splinter, multiplying its energy at every contact.

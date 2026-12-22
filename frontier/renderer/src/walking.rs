@@ -2,6 +2,7 @@
 use frontier_world::{voxel_size, Cell, Material, World};
 use std::collections::HashMap;
 use crate::{falling_body::BodyCollider, rowboat::Boat};
+use glam::DVec3;
 
 type Hull<'a> = (&'a mut Boat, BodyCollider<'a>);
 
@@ -74,6 +75,25 @@ impl WalkingCamera {
 
     pub(crate) fn velocity(&self) -> [f64; 3] {
         self.velocity
+    }
+
+    // The moving vessel must hit the same set of whole cells tested by
+    // the walking sweep, including the current crouch and physical feet.
+    pub(crate) fn occupied_bounds(&self) -> Option<(DVec3, DVec3)> {
+        let (low, mut high) = bounds(self.physical_eye()?);
+        high[1] -= self.crouch;
+        let (lo, hi) = indices(low, high);
+        let edge = voxel_size();
+        Some((DVec3::from_array(lo.map(|v| v as f64 * edge)),
+              DVec3::from_array(hi.map(|v| (v + 1) as f64 * edge))))
+    }
+
+    pub(crate) fn hull_reaction(&mut self, dv: DVec3) {
+        self.inherited[0] += dv.x;
+        self.inherited[1] += dv.z;
+        self.vertical_velocity += dv.y;
+        self.velocity = (DVec3::from_array(self.velocity) + dv).to_array();
+        if dv.y != 0. { self.grounded = false; }
     }
 
     pub fn water_input(&mut self, height: Option<f64>, dive: bool, current: [f64; 2]) {
@@ -209,10 +229,10 @@ impl WalkingCamera {
         };
         // Probe and stair-clearance sweeps are speculative. Exchange
         // momentum only on the face that actually stopped movement.
-        let mut contact = |cell: Option<Cell>, axis: usize, speed: f64| {
+        let mut contact = |cell: Option<Cell>, axis: usize, speed: f64, tangent: DVec3| {
             let cell = cell?;
             collider.as_ref()?.material(cell).filter(|m| m.is_blocking())?;
-            boat.as_deref_mut()?.swimmer_contact(cell, axis, speed)
+            boat.as_deref_mut()?.swimmer_contact(cell, axis, speed, tangent)
         };
         let relocated = self
             .last_eye
@@ -277,6 +297,7 @@ impl WalkingCamera {
         for _ in 0..steps {
             let wet = immersion(self.water_height, eye[1]);
             let resistance = 1. + 2.3 * wet;
+            let mut tangent = DVec3::ZERO;
             for (axis, velocity) in [(0, horizontal[0]), (2, horizontal[1])] {
                 // A wader keeps footing in shallow water. At full immersion
                 // sustained flow carries a swimmer through the same solid sweeps.
@@ -319,16 +340,17 @@ impl WalkingCamera {
                 }
                 if (allowed - delta).abs() > EPS {
                     let speed = delta / sub_dt;
-                    if let Some(change) = contact(hit, axis, speed) {
+                    if let Some(change) = contact(hit, axis, speed, DVec3::ZERO) {
                         // Retain the velocity correction alongside the
                         // commanded stroke so later substeps do not charge
                         // another full impact for a held control.
-                        *coast += change;
-                        post[axis / 2] = Some(speed + change);
+                        *coast += change[axis];
+                        post[axis / 2] = Some(speed + change[axis]);
                     } else {
                         *coast = 0.;
                     }
                 }
+                tangent[axis] = post[axis / 2].unwrap_or(allowed / sub_dt);
                 eye[axis] += allowed;
             }
             let swim = ((wet - 0.37) / 0.33).clamp(0., 1.);
@@ -341,8 +363,12 @@ impl WalkingCamera {
             eye[1] += allowed;
             self.grounded = vertical < 0. && (allowed - vertical).abs() > EPS;
             if (allowed - vertical).abs() > EPS {
-                if let Some(change) = contact(hit, 1, self.vertical_velocity) {
-                    self.vertical_velocity += change;
+                if let Some(change) = contact(hit, 1, self.vertical_velocity, tangent) {
+                    for i in [0, 2] {
+                        self.inherited[i / 2] += change[i];
+                        post[i / 2] = Some(tangent[i] + change[i]);
+                    }
+                    self.vertical_velocity += change.y;
                     if self.vertical_velocity.abs() < EPS { self.vertical_velocity = 0.; }
                     self.grounded &= self.vertical_velocity == 0.;
                 } else {

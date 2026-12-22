@@ -6,6 +6,7 @@ mod adaptive_view;
 mod aircraft;
 mod save_file;
 mod shared_world;
+mod control_trace;
 mod aircraft_damage;
 mod aircraft_model;
 mod aircraft_shadow;
@@ -2216,6 +2217,7 @@ struct Viewer {
     adaptive_wait_quality: bool,
     last_preparation_present: Option<Instant>,
     benchmark_input_lock: bool,
+    control_trace: Option<control_trace::Trace>,
     fixed_replay: bool,
     pick_replay: bool,
     record_frames: Option<PathBuf>,
@@ -2934,6 +2936,274 @@ impl Viewer {
             );
         }
     }
+    fn look_by(&mut self, delta: (f64, f64)) {
+        if let Some(plane) = &mut self.aircraft {
+            plane.look(delta);
+        } else {
+            self.camera.yaw -= delta.0 as f32 * 0.002;
+            self.camera.pitch =
+                (self.camera.pitch - delta.1 as f32 * 0.002).clamp(-1.55, 1.55);
+        }
+    }
+
+    fn play_key(&mut self, key: KeyCode, state: ElementState, repeat: bool) {
+        if physics::enabled() && key == KeyCode::KeyY && self.aircraft.is_none() {
+            if !self.can_mine() {
+                self.throw_started = None;
+            } else if !repeat {
+                match state {
+                    ElementState::Pressed => self.throw_started = Some(self.input_now()),
+                    ElementState::Released => {
+                        if let Some(start) = self.throw_started.take() {
+                            let charge = (self.input_now().saturating_duration_since(start).as_secs_f32() / 0.8).min(1.);
+                            let reach = shared_world::Reach::near(self.camera.position, self.rowing.as_ref(), self.parked_aircraft.as_ref());
+                            if !self.mining.as_mut().unwrap().throw_collected(&self.world, self.camera, charge, reach) {
+                                eprintln!("Throw requires a collected fragment and a clear launch");
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if state == ElementState::Pressed {
+            let shared = shared_world::enabled();
+            let seated = self.rowing.as_ref().is_some_and(|(boat,_)| boat.aboard());
+            if shared && matches!(key, KeyCode::F5 | KeyCode::F9) {
+                if !repeat {
+                    if let Err(e) = self.mine_checkpoint(key == KeyCode::F9) {
+                        eprintln!("World checkpoint failed: {e}");
+                    }
+                }
+                return;
+            }
+            if shared && matches!(key, KeyCode::F8 | KeyCode::F10) {
+                if self.grabbed && !repeat && !seated && self.aircraft.is_none() {
+                    if let Err(e) = self.visit_vehicle(key == KeyCode::F8) {
+                        eprintln!("Cannot reach vehicle: {e}");
+                    }
+                }
+                return;
+            }
+            if shared && (key == KeyCode::F7 || (key == KeyCode::KeyV && self.aircraft.is_some())) {
+                if self.grabbed && !repeat && !seated {
+                    if self.aircraft.is_some() || self.parked_aircraft.is_some() {
+                        self.use_aircraft();
+                    } else {
+                        eprintln!("No intact aircraft in this world");
+                    }
+                }
+                return;
+            }
+            if self.rowing.is_some() && (key == KeyCode::KeyV || (key == KeyCode::KeyF && (!shared || seated))) {
+                if self.grabbed && self.aircraft.is_none() && key == KeyCode::KeyV && !repeat {
+                    self.change_seat();
+                }
+                return;
+            }
+            if key == KeyCode::F6 && !repeat && physics::enabled() {
+                if let Some(mining) = &mut self.mining {
+                    mining.inspect_target(&self.world, self.camera);
+                }
+                return;
+            }
+            if physics::enabled() && self.aircraft.is_some() && self.rowing.is_none()
+                && !repeat && matches!(key, KeyCode::F5 | KeyCode::F9)
+            {
+                if let Err(e) = self.flight_checkpoint(key == KeyCode::F9) {
+                    eprintln!("Flight checkpoint failed: {e}");
+                }
+                return;
+            }
+            if physics::enabled() && self.aircraft.is_none() && self.rowing.is_none()
+                && self.mine_slot.is_some() && matches!(key, KeyCode::F5 | KeyCode::F9)
+            {
+                if !repeat {
+                    if let Err(e) = self.mine_checkpoint(key == KeyCode::F9) {
+                        eprintln!("Mining checkpoint failed: {e}");
+                    }
+                }
+                return;
+            }
+            self.keys.insert(key);
+            if key == KeyCode::KeyR && !repeat && (!shared || seated) {
+                if let Some((boat, models)) = &mut self.rowing {
+                    let ashore = !boat.aboard();
+                    boat.reset(models);
+                    if ashore { self.set_walking(false); }
+                }
+            }
+            if let Some((boat,models))=self.rowing.as_mut().filter(|(boat,_)|boat.trial() && boat.aboard() && !repeat) {
+                if matches!(key, KeyCode::F5|KeyCode::F9) {
+                    if let Some(water)=self.play_water.as_mut() {
+                        match boat.checkpoint(models,&mut water.motion,&self.world,key==KeyCode::F9,
+                            save_file::Atmosphere{session:self.world_weather.as_mut(),clock:&mut self.weather_clock,settings:&mut self.visual_settings}) {
+                            Ok(())=>eprintln!("Hull trial checkpoint {key:?}: {}",boat.summary()),
+                            Err(e)=>eprintln!("Hull trial checkpoint failed: {e}"),
+                        }
+                    }
+                }
+                let mut layout=boat.layout;
+                match key {
+                    KeyCode::KeyJ=>layout.cargo=-1,
+                    KeyCode::KeyK=>layout.cargo=0,
+                    KeyCode::KeyL=>layout.cargo=1,
+                    KeyCode::KeyH=>layout.breach=!layout.breach,
+                    KeyCode::KeyM=>boat.toggle_mooring(),
+                    _=>{}
+                }
+                boat.refit(layout,models);
+            }
+            if self.player_edit.enabled && !repeat {
+                let slot = match key {
+                    KeyCode::Digit1 => Some(0),
+                    KeyCode::Digit2 => Some(1),
+                    KeyCode::Digit3 => Some(2),
+                    KeyCode::Digit4 => Some(3),
+                    KeyCode::Digit5 => Some(4),
+                    KeyCode::Digit6 => Some(5),
+                    _ => None,
+                };
+                if let (Some(slot), Some(live)) = (slot, &mut self.live_water) {
+                    live.inventory_mut().select_slot(slot);
+                }
+            }
+            if matches!(key, KeyCode::KeyX | KeyCode::KeyZ)
+                && !repeat && !self.player_edit.enabled && self.can_mine()
+                && self.visual_settings.native_lattice
+                && woodland_volume::render_option("FRONTIER_QUARRY_SAW", false)
+            {
+                let count = self.mining.as_mut().unwrap().quarry_cut(
+                    &mut self.world, self.camera, key == KeyCode::KeyZ);
+                eprintln!("Quarry cut removed {count} native stone cells");
+            }
+            if key == KeyCode::KeyB && !repeat && self.can_mine()
+                && self.visual_settings.native_lattice {
+                let changed = settings::PlacedTorch::toggle(&mut self.visual_settings.torches,
+                    &mut self.world, self.camera.position.to_array(),
+                    self.camera.direction().as_dvec3().to_array());
+                if !changed.is_empty() {
+                    self.mining.get_or_insert_with(Default::default).support.request(
+                        &self.world, changed, Vec3::ZERO);
+                }
+            }
+            if key == KeyCode::KeyG
+                && !repeat
+                && self.aircraft.as_ref().is_none_or(|plane| {
+                    plane.kind() == aircraft_model::ModelKind::Skyhawk
+                })
+            {
+                if let Some(live) = &mut self.live_water {
+                    live.open_dam(&mut self.world);
+                }
+            }
+            if key == KeyCode::KeyP && !repeat && !self.player_edit.enabled {
+                if let Some(c) = self.pick_edit_target(true) {
+                    if let Some(live) = &mut self.live_water {
+                        if let Err(e) = live.add_water(&mut self.world, c) {
+                            self.error = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+            if key == KeyCode::KeyC && !repeat {
+                if let Some(plane) = &mut self.aircraft {
+                    plane.toggle_view(&mut self.camera, &self.world);
+                }
+                self.close_cockpit_cursor();
+            }
+            if key == KeyCode::Tab && !repeat {
+                self.toggle_cockpit_cursor();
+            }
+            let freelook_available = self.grabbed;
+            if let Some(plane) = &mut self.aircraft {
+                match key {
+                    KeyCode::KeyL if !repeat && freelook_available => {
+                        plane.toggle_look()
+                    }
+                    KeyCode::KeyO if !repeat => plane.toggle_doors(),
+                    KeyCode::KeyH if !repeat => plane.toggle_hold(self.camera),
+                    KeyCode::KeyZ if !repeat => plane.select_flap(1),
+                    KeyCode::KeyX if !repeat => plane.select_flap(-1),
+                    KeyCode::KeyY if !repeat => plane.toggle_airflow(),
+                    KeyCode::KeyJ if !repeat => {
+                        plane.toggle_camera_motion(&mut self.camera, &self.world)
+                    }
+                    KeyCode::KeyN if !repeat => plane.cycle_display(0),
+                    KeyCode::KeyM if !repeat => plane.cycle_display(1),
+                    KeyCode::KeyK if !repeat => plane.radar.cycle(),
+                    KeyCode::KeyI if !repeat => plane.toggle_ignition(),
+                    KeyCode::KeyG if !repeat => plane.toggle_gear(),
+                    KeyCode::Digit7 if !repeat => plane.toggle_twin_engine(0),
+                    KeyCode::Digit8 if !repeat => plane.toggle_twin_engine(1),
+                    KeyCode::KeyU if !repeat => plane.toggle_avionics(),
+                    KeyCode::Insert => plane.adjust_mixture(0.05),
+                    KeyCode::Delete => plane.adjust_mixture(-0.05),
+                    KeyCode::Comma if !repeat => plane.radar.adjust_range(-1),
+                    KeyCode::Period if !repeat => plane.radar.adjust_range(1),
+                    KeyCode::Semicolon if !repeat => {
+                        plane.radar.adjust_vertical(-1)
+                    }
+                    KeyCode::Quote if !repeat => plane.radar.adjust_vertical(1),
+                    KeyCode::PageUp => plane.adjust_pitch_trim(1),
+                    KeyCode::PageDown => plane.adjust_pitch_trim(-1),
+                    KeyCode::BracketLeft => plane.tune_radio(-1),
+                    KeyCode::BracketRight => plane.tune_radio(1),
+                    _ => {}
+                }
+            }
+            if key == KeyCode::KeyV && !repeat && self.rolling_terrain {
+                self.use_aircraft();
+            }
+            if key == KeyCode::KeyF && !repeat {
+                if self.aircraft.is_some() {
+                    self.leave_aircraft();
+                } else {
+                    self.set_walking(!self.visual_settings.walking);
+                }
+            }
+            if key == KeyCode::KeyT && !repeat && self.hybrid_stream.is_some() {
+                let home = [
+                    self.initial_camera.position.x,
+                    self.initial_camera.position.z,
+                ];
+                let target = if (self.camera.position.x - home[0]).abs() > 100. {
+                    home
+                } else {
+                    [home[0] + 512., home[1]]
+                };
+                if let Err(error) = self.begin_teleport(target) {
+                    self.error = Some(error.to_string());
+                }
+            }
+            if key == KeyCode::Escape {
+                self.grab(false);
+            }
+            if key == KeyCode::F12 && !repeat {
+                let path = PathBuf::from(format!(
+                    "frontier-capture-{:03}.png",
+                    self.capture_number
+                ));
+                self.capture_number += 1;
+                let display = self.display_camera();
+                if let (Some(gpu), Some(config)) = (&mut self.gpu, &self.config) {
+                    if let Err(error) = gpu.capture_viewport(
+                        &self.world,
+                        self.camera,
+                        display,
+                        &path,
+                        config.width,
+                        config.height,
+                    ) {
+                        eprintln!("capture failed: {error}");
+                    }
+                }
+            }
+        } else {
+            self.keys.remove(&key);
+        }
+    }
+
     fn render(&mut self) -> Result<()> {
         if self.minimized {
             return Ok(());
@@ -2960,8 +3230,13 @@ impl Viewer {
         }
         // A frame-clock route alone does not fix the walking integrator.
         // Keep measured presentation intervals real in either mode.
+        if self.control_trace.is_some() && !self.begin_trace_tick()? {
+            return Ok(());
+        }
         let fixed_step = self.fixed_replay || self.benchmark_flight;
-        let simulation_seconds = if fixed_step {
+        let simulation_seconds = if self.control_trace.is_some() {
+            1. / 30.
+        } else if fixed_step {
             self.route_step
         } else if physics::enabled() {
             self.presentation.advance(interval).as_secs_f64()
@@ -2988,7 +3263,7 @@ impl Viewer {
                 ));
             }
         }
-        let forecast = self.fixed_replay && physics::enabled()
+        let forecast = (self.fixed_replay || self.control_trace.is_some()) && physics::enabled()
             && self.visual_settings.time_speed > 0.
             && self.world_weather.as_ref().is_some_and(|weather| weather.replay_allowed);
         let weather_frame = if forecast {
@@ -3372,6 +3647,7 @@ impl Viewer {
                     water.motion.observe(&self.world);
                     (water.motion.ocean.field.limit()>0 || water.motion.regions().next().is_some()).then_some(&water.motion)
                 });
+            mining.track_wreckage(!self.destruction.bodies.is_empty());
             mining.advance_in_scene(&mut self.world, self.camera, mining_active, dt, surface, self.rowing.as_mut());
             if physics::enabled() && dt > 0. {
                 mining.wreckage_contact(&mut self.destruction);
@@ -3394,7 +3670,7 @@ impl Viewer {
         // Consume water sweeps with the original body indices before replacing
         // a parent with its children. Only deterministic replays join workers
         // at frame boundaries. Interactive play polls them asynchronously.
-        if self.fixed_replay {
+        if self.fixed_replay || self.control_trace.is_some() {
             if let Some(mining) = self.mining.as_mut().filter(|m| m.pending()) {
                 mining.finish_pending(&mut self.world)?;
             }
@@ -3456,6 +3732,9 @@ impl Viewer {
                 if let Some(mining) = &mut self.mining {
                     mining.vessel_contact(boat, before);
                 }
+                if !boat.aboard() && self.visual_settings.walking {
+                    boat.sweep_swimmer(before, &mut self.walking);
+                }
             } else if boat.trial() {
                 boat.advance_in(&water.ocean.field, wind, dt, drive, Some(&self.world));
             } else {
@@ -3475,6 +3754,9 @@ impl Viewer {
                 let focus = boat.position() + DVec3::Y * 0.25;
                 self.camera.position = focus - self.camera.direction().as_dvec3() * 4.8;
             }
+        }
+        if self.control_trace.is_some() {
+            self.finish_trace_tick()?;
         }
         let terrain_started = Instant::now();
         self.poll_terrain();
@@ -4193,12 +4475,10 @@ impl ApplicationHandler for Viewer {
     ) {
         if !self.benchmark_input_lock && self.grabbed && self.pending_teleport.is_none() {
             if let DeviceEvent::MouseMotion { delta } = event {
-                if let Some(plane) = &mut self.aircraft {
-                    plane.look(delta);
+                if let Some(trace) = &mut self.control_trace {
+                    trace.motion(delta);
                 } else {
-                    self.camera.yaw -= delta.0 as f32 * 0.002;
-                    self.camera.pitch =
-                        (self.camera.pitch - delta.1 as f32 * 0.002).clamp(-1.55, 1.55);
+                    self.look_by(delta);
                 }
             }
         }
@@ -4209,6 +4489,9 @@ impl ApplicationHandler for Viewer {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self.control_trace.is_some() && self.trace_event(&event, event_loop) {
+            return;
+        }
         if self.visual_input(&event) {
             return;
         }
@@ -4298,266 +4581,15 @@ impl ApplicationHandler for Viewer {
                         }
                         return;
                     }
-                    if physics::enabled() && key == KeyCode::KeyY && self.aircraft.is_none() {
-                        if !self.can_mine() {
-                            self.throw_started = None;
-                        } else if !event.repeat {
-                            match event.state {
-                                ElementState::Pressed => self.throw_started = Some(Instant::now()),
-                                ElementState::Released => {
-                                    if let Some(start) = self.throw_started.take() {
-                                        let charge = (start.elapsed().as_secs_f32() / 0.8).min(1.);
-                                        let reach = shared_world::Reach::near(self.camera.position, self.rowing.as_ref(), self.parked_aircraft.as_ref());
-                                        if !self.mining.as_mut().unwrap().throw_collected(&self.world, self.camera, charge, reach) {
-                                            eprintln!("Throw requires a collected fragment and a clear launch");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        return;
-                    }
-                    if event.state == ElementState::Pressed {
-                        let shared = shared_world::enabled();
-                        let seated = self.rowing.as_ref().is_some_and(|(boat,_)| boat.aboard());
-                        if shared && matches!(key, KeyCode::F5 | KeyCode::F9) {
-                            if !event.repeat {
-                                if let Err(e) = self.mine_checkpoint(key == KeyCode::F9) {
-                                    eprintln!("World checkpoint failed: {e}");
-                                }
-                            }
-                            return;
-                        }
-                        if shared && matches!(key, KeyCode::F8 | KeyCode::F10) {
-                            if self.grabbed && !event.repeat && !seated && self.aircraft.is_none() {
-                                if let Err(e) = self.visit_vehicle(key == KeyCode::F8) {
-                                    eprintln!("Cannot reach vehicle: {e}");
-                                }
-                            }
-                            return;
-                        }
-                        if shared && (key == KeyCode::F7 || (key == KeyCode::KeyV && self.aircraft.is_some())) {
-                            if self.grabbed && !event.repeat && !seated {
-                                if self.aircraft.is_some() || self.parked_aircraft.is_some() {
-                                    self.use_aircraft();
-                                } else {
-                                    eprintln!("No intact aircraft in this world");
-                                }
-                            }
-                            return;
-                        }
-                        if self.rowing.is_some() && (key == KeyCode::KeyV || (key == KeyCode::KeyF && (!shared || seated))) {
-                            if self.grabbed && self.aircraft.is_none() && key == KeyCode::KeyV && !event.repeat {
-                                self.change_seat();
-                            }
-                            return;
-                        }
-                        if key == KeyCode::F6 && !event.repeat && physics::enabled() {
-                            if let Some(mining) = &mut self.mining {
-                                mining.inspect_target(&self.world, self.camera);
-                            }
-                            return;
-                        }
-                        if physics::enabled() && self.aircraft.is_some() && self.rowing.is_none()
-                            && !event.repeat && matches!(key, KeyCode::F5 | KeyCode::F9)
-                        {
-                            if let Err(e) = self.flight_checkpoint(key == KeyCode::F9) {
-                                eprintln!("Flight checkpoint failed: {e}");
-                            }
-                            return;
-                        }
-                        if physics::enabled() && self.aircraft.is_none() && self.rowing.is_none()
-                            && self.mine_slot.is_some() && matches!(key, KeyCode::F5 | KeyCode::F9)
-                        {
-                            if !event.repeat {
-                                if let Err(e) = self.mine_checkpoint(key == KeyCode::F9) {
-                                    eprintln!("Mining checkpoint failed: {e}");
-                                }
-                            }
-                            return;
-                        }
-                        self.keys.insert(key);
-                        if key == KeyCode::KeyR && !event.repeat && (!shared || seated) {
-                            if let Some((boat, models)) = &mut self.rowing {
-                                let ashore = !boat.aboard();
-                                boat.reset(models);
-                                if ashore { self.set_walking(false); }
-                            }
-                        }
-                        if let Some((boat,models))=self.rowing.as_mut().filter(|(boat,_)|boat.trial() && boat.aboard() && !event.repeat) {
-                            if matches!(key, KeyCode::F5|KeyCode::F9) {
-                                if let Some(water)=self.play_water.as_mut() {
-                                    match boat.checkpoint(models,&mut water.motion,&self.world,key==KeyCode::F9,
-                                        save_file::Atmosphere{session:self.world_weather.as_mut(),clock:&mut self.weather_clock,settings:&mut self.visual_settings}) {
-                                        Ok(())=>eprintln!("Hull trial checkpoint {key:?}: {}",boat.summary()),
-                                        Err(e)=>eprintln!("Hull trial checkpoint failed: {e}"),
-                                    }
-                                }
-                            }
-                            let mut layout=boat.layout;
-                            match key {
-                                KeyCode::KeyJ=>layout.cargo=-1,
-                                KeyCode::KeyK=>layout.cargo=0,
-                                KeyCode::KeyL=>layout.cargo=1,
-                                KeyCode::KeyH=>layout.breach=!layout.breach,
-                                KeyCode::KeyM=>boat.toggle_mooring(),
-                                _=>{}
-                            }
-                            boat.refit(layout,models);
-                        }
-                        if self.player_edit.enabled && !event.repeat {
-                            let slot = match key {
-                                KeyCode::Digit1 => Some(0),
-                                KeyCode::Digit2 => Some(1),
-                                KeyCode::Digit3 => Some(2),
-                                KeyCode::Digit4 => Some(3),
-                                KeyCode::Digit5 => Some(4),
-                                KeyCode::Digit6 => Some(5),
-                                _ => None,
-                            };
-                            if let (Some(slot), Some(live)) = (slot, &mut self.live_water) {
-                                live.inventory_mut().select_slot(slot);
-                            }
-                        }
-                        if matches!(key, KeyCode::KeyX | KeyCode::KeyZ)
-                            && !event.repeat && !self.player_edit.enabled && self.can_mine()
-                            && self.visual_settings.native_lattice
-                            && woodland_volume::render_option("FRONTIER_QUARRY_SAW", false)
-                        {
-                            let count = self.mining.as_mut().unwrap().quarry_cut(
-                                &mut self.world, self.camera, key == KeyCode::KeyZ);
-                            eprintln!("Quarry cut removed {count} native stone cells");
-                        }
-                        if key == KeyCode::KeyB && !event.repeat && self.can_mine()
-                            && self.visual_settings.native_lattice {
-                            let changed = settings::PlacedTorch::toggle(&mut self.visual_settings.torches,
-                                &mut self.world, self.camera.position.to_array(),
-                                self.camera.direction().as_dvec3().to_array());
-                            if !changed.is_empty() {
-                                self.mining.get_or_insert_with(Default::default).support.request(
-                                    &self.world, changed, Vec3::ZERO);
-                            }
-                        }
-                        if key == KeyCode::KeyG
-                            && !event.repeat
-                            && self.aircraft.as_ref().is_none_or(|plane| {
-                                plane.kind() == aircraft_model::ModelKind::Skyhawk
-                            })
-                        {
-                            if let Some(live) = &mut self.live_water {
-                                live.open_dam(&mut self.world);
-                            }
-                        }
-                        if key == KeyCode::KeyP && !event.repeat && !self.player_edit.enabled {
-                            if let Some(c) = self.pick_edit_target(true) {
-                                if let Some(live) = &mut self.live_water {
-                                    if let Err(e) = live.add_water(&mut self.world, c) {
-                                        self.error = Some(e.to_string());
-                                    }
-                                }
-                            }
-                        }
-                        if key == KeyCode::KeyC && !event.repeat {
-                            if let Some(plane) = &mut self.aircraft {
-                                plane.toggle_view(&mut self.camera, &self.world);
-                            }
-                            self.close_cockpit_cursor();
-                        }
-                        if key == KeyCode::Tab && !event.repeat {
-                            self.toggle_cockpit_cursor();
-                        }
-                        let freelook_available = self.grabbed;
-                        if let Some(plane) = &mut self.aircraft {
-                            match key {
-                                KeyCode::KeyL if !event.repeat && freelook_available => {
-                                    plane.toggle_look()
-                                }
-                                KeyCode::KeyO if !event.repeat => plane.toggle_doors(),
-                                KeyCode::KeyH if !event.repeat => plane.toggle_hold(self.camera),
-                                KeyCode::KeyZ if !event.repeat => plane.select_flap(1),
-                                KeyCode::KeyX if !event.repeat => plane.select_flap(-1),
-                                KeyCode::KeyY if !event.repeat => plane.toggle_airflow(),
-                                KeyCode::KeyJ if !event.repeat => {
-                                    plane.toggle_camera_motion(&mut self.camera, &self.world)
-                                }
-                                KeyCode::KeyN if !event.repeat => plane.cycle_display(0),
-                                KeyCode::KeyM if !event.repeat => plane.cycle_display(1),
-                                KeyCode::KeyK if !event.repeat => plane.radar.cycle(),
-                                KeyCode::KeyI if !event.repeat => plane.toggle_ignition(),
-                                KeyCode::KeyG if !event.repeat => plane.toggle_gear(),
-                                KeyCode::Digit7 if !event.repeat => plane.toggle_twin_engine(0),
-                                KeyCode::Digit8 if !event.repeat => plane.toggle_twin_engine(1),
-                                KeyCode::KeyU if !event.repeat => plane.toggle_avionics(),
-                                KeyCode::Insert => plane.adjust_mixture(0.05),
-                                KeyCode::Delete => plane.adjust_mixture(-0.05),
-                                KeyCode::Comma if !event.repeat => plane.radar.adjust_range(-1),
-                                KeyCode::Period if !event.repeat => plane.radar.adjust_range(1),
-                                KeyCode::Semicolon if !event.repeat => {
-                                    plane.radar.adjust_vertical(-1)
-                                }
-                                KeyCode::Quote if !event.repeat => plane.radar.adjust_vertical(1),
-                                KeyCode::PageUp => plane.adjust_pitch_trim(1),
-                                KeyCode::PageDown => plane.adjust_pitch_trim(-1),
-                                KeyCode::BracketLeft => plane.tune_radio(-1),
-                                KeyCode::BracketRight => plane.tune_radio(1),
-                                _ => {}
-                            }
-                        }
-                        if key == KeyCode::KeyV && !event.repeat && self.rolling_terrain {
-                            self.use_aircraft();
-                        }
-                        if key == KeyCode::KeyF && !event.repeat {
-                            if self.aircraft.is_some() {
-                                self.leave_aircraft();
-                            } else {
-                                self.set_walking(!self.visual_settings.walking);
-                            }
-                        }
-                        if key == KeyCode::KeyT && !event.repeat && self.hybrid_stream.is_some() {
-                            let home = [
-                                self.initial_camera.position.x,
-                                self.initial_camera.position.z,
-                            ];
-                            let target = if (self.camera.position.x - home[0]).abs() > 100. {
-                                home
-                            } else {
-                                [home[0] + 512., home[1]]
-                            };
-                            if let Err(error) = self.begin_teleport(target) {
-                                self.error = Some(error.to_string());
-                            }
-                        }
-                        if key == KeyCode::Escape {
-                            self.grab(false);
-                        }
-                        if key == KeyCode::F12 && !event.repeat {
-                            let path = PathBuf::from(format!(
-                                "frontier-capture-{:03}.png",
-                                self.capture_number
-                            ));
-                            self.capture_number += 1;
-                            let display = self.display_camera();
-                            if let (Some(gpu), Some(config)) = (&mut self.gpu, &self.config) {
-                                if let Err(error) = gpu.capture_viewport(
-                                    &self.world,
-                                    self.camera,
-                                    display,
-                                    &path,
-                                    config.width,
-                                    config.height,
-                                ) {
-                                    eprintln!("capture failed: {error}");
-                                }
-                            }
-                        }
-                    } else {
-                        self.keys.remove(&key);
-                    }
+                    self.play_key(key, event.state, event.repeat);
                 }
             }
             WindowEvent::RedrawRequested => {
                 if let Err(error) = self.render() {
                     self.error = Some(error.to_string());
+                    event_loop.exit();
+                }
+                if self.control_trace.as_ref().is_some_and(|t| t.done) {
                     event_loop.exit();
                 }
                 if self.adaptive_route_started
@@ -5594,6 +5626,7 @@ pub fn run() -> Result<()> {
         benchmark_input_lock: benchmark_input_lock || adaptive_wait_quality,
         record_frames: std::env::var_os("FRONTIER_RECORD_FRAMES").map(PathBuf::from),
         pick_replay: false,
+        control_trace: control_trace::Trace::open(benchmark_input_lock)?,
         fixed_replay: benchmark_input_lock && !route_realtime
             && std::env::var("FRONTIER_FIXED_REPLAY").as_deref() == Ok("1"),
         benchmark_flight,
@@ -5825,6 +5858,11 @@ pub fn run() -> Result<()> {
         }
     }
     EventLoop::new()?.run_app(&mut viewer)?;
+    if viewer.error.is_none() {
+        if let Some(trace) = &mut viewer.control_trace {
+            trace.close()?;
+        }
+    }
     if let Some(trial) = &viewer.skipping { trial.report(); }
     if let Some((boat, _)) = &viewer.rowing { eprintln!("{}", boat.summary()); }
     if let Some(shore) = viewer.play_water.as_ref().and_then(|w| w.motion.shore.as_ref()) {

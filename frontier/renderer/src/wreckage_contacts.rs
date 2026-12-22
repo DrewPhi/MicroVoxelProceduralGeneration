@@ -1,8 +1,8 @@
-//! Discrete collision between the detached native world and a free wreck.
-//! A bounds query selects work only. SAT must overlap occupied cells.
+//! Swept collision between the detached native world and a free wreck.
+//! A bounds query selects work only. SAT tests real occupied cells.
 use super::*;
 use crate::{
-    falling_body::{contacts::SettledBodies, FallingBody},
+    falling_body::{contacts::SettledBodies, sweep, FallingBody},
     physics::contact::{Exchange as ContactExchange, Site},
 };
 use glam::Mat4;
@@ -71,6 +71,61 @@ impl Fragment {
             .max_by(|a, b| a.2.total_cmp(&b.2))
     }
 
+    fn first_hit(&self, body: &FallingBody, from: Pose, old: Pose) -> Option<sweep::Hit> {
+        let (center, rotation) = body.world_pose();
+        let start = from.center - old.center;
+        let end = self.pose.center - center;
+        if start.distance_squared(end) > 1e-14
+            || rotation != old.orientation
+            || from.orientation != self.pose.orientation
+        {
+            let hit = if self.source.is_none() && self.shape.collision_points.is_empty() {
+                sweep::lattice(
+                    body,
+                    from,
+                    self.pose,
+                    old,
+                    self.shape.size.length() * 0.5,
+                    self.shape.size,
+                    std::iter::once(Vec3::ZERO),
+                )
+            } else {
+                self.shape
+                    .collision_points
+                    .iter()
+                    .filter_map(|group| {
+                        let reach = group.radius + body.contact_radius();
+                        if !sweep::reaches(start, end, f64::from(reach)) {
+                            return None;
+                        }
+                        let local = |pose: Pose| Pose {
+                            center: pose.center,
+                            orientation: (pose.orientation * group.rotation).normalize(),
+                        };
+                        sweep::lattice(
+                            body,
+                            local(from),
+                            local(self.pose),
+                            old,
+                            group.radius,
+                            group.edge,
+                            group.points.iter().copied(),
+                        )
+                    })
+                    .min_by(|a, b| a.t.total_cmp(&b.t))
+            };
+            if hit.is_some() {
+                return hit;
+            }
+        }
+        self.pair_contact(body)
+            .map(|(point, normal, _)| sweep::Hit {
+                point,
+                normal,
+                t: 1.,
+            })
+    }
+
     fn pair_site(&self, point: DVec3) -> Site {
         let arm = point - self.pose.center;
         let axes = glam::DMat3::from_quat(self.pose.orientation.as_dquat());
@@ -92,35 +147,93 @@ impl Scene {
         if !crate::physics::enabled() || bodies.is_empty() {
             return;
         }
-        for part in &mut self.bodies {
-            let reach = part
+        let mut events = Vec::new();
+        for (slot, part) in self.bodies.iter().enumerate() {
+            let from = self.contact_starts.get(slot).copied().unwrap_or(part.pose);
+            let radius = part
                 .shape
                 .collision_points
                 .iter()
-                .map(|p| p.radius)
+                .map(|g| g.radius)
                 .fold(part.shape.size.length() * 0.5, f32::max);
-            for index in contacts.near(bodies, part.pose.center, reach) {
-                let body = &mut bodies[index];
+            for (index, old) in
+                contacts.swept_candidates(bodies, from.center, part.pose.center, radius)
+            {
+                let body = &bodies[index];
                 if body.sleeping() && part.sleep >= 1.2 {
                     continue;
                 }
-                let Some((point, normal, _)) = part.pair_contact(body) else {
-                    continue;
-                };
-                let a = part.pair_site(point);
-                let b = body.contact_site(point);
-                let hit = ContactExchange::stop(a, b, normal, 0.53);
-                if hit.impulse.length_squared() < 1e-18 {
-                    continue;
+                if let Some(hit) = part.first_hit(body, from, old) {
+                    events.push((hit, slot, index, from, old));
                 }
-                part.velocity += (hit.impulse * a.inverse_mass).as_vec3();
-                part.angular += (a.inverse_inertia * a.arm.cross(hit.impulse)).as_vec3();
-                part.sleep = 0.;
-                body.contact_reaction(b, -hit.impulse);
-                contacts.wake(index, body);
-                self.pair_loss_j += hit.loss;
             }
         }
+        // Process first entry globally so storage order cannot choose the
+        // wrong shield. Recheck paths shortened by an earlier reaction.
+        events.sort_unstable_by(|a, b| {
+            a.0.t
+                .total_cmp(&b.0.t)
+                .then_with(|| (a.1, bodies[a.2].id).cmp(&(b.1, bodies[b.2].id)))
+        });
+        let mut changed = false;
+        for (hit, slot, index, from, old) in events {
+            let part = &mut self.bodies[slot];
+            let body = &mut bodies[index];
+            let hit = if changed {
+                let Some(h) = part.first_hit(body, from, old) else {
+                    continue;
+                };
+                h
+            } else {
+                hit
+            };
+            let end = part.pose;
+            let (center, orientation) = body.world_pose();
+            let saved = if hit.t < 1. {
+                let angular = part.angular;
+                let inverse = part.shape.inverse_inertia.as_dmat3();
+                let mass = crate::physics::Rotation {
+                    tensor: inverse.inverse(),
+                    inverse,
+                };
+                (part.pose.orientation, part.angular) = crate::falling_body::rigid_rotation::rewind(
+                    mass,
+                    from.orientation,
+                    end.orientation,
+                    angular,
+                    hit.t as f32,
+                );
+                part.pose.center = from.center.lerp(end.center, hit.t);
+                Some((angular, body.rewind_contact(old, hit.t)))
+            } else {
+                None
+            };
+            let a = part.pair_site(hit.point);
+            let b = body.contact_site(hit.point);
+            let exchange = ContactExchange::stop(a, b, hit.normal, 0.53);
+            if exchange.impulse.length_squared() < 1e-18 {
+                if let Some((spin, other)) = saved {
+                    part.pose = end;
+                    part.angular = spin;
+                    body.restore_contact(
+                        Pose {
+                            center,
+                            orientation,
+                        },
+                        other,
+                    );
+                }
+                continue;
+            }
+            changed |= hit.t < 1.;
+            part.velocity += (exchange.impulse * a.inverse_mass).as_vec3();
+            part.angular += (a.inverse_inertia * a.arm.cross(exchange.impulse)).as_vec3();
+            part.sleep = 0.;
+            body.contact_reaction(b, -exchange.impulse);
+            contacts.wake_at(index, body, center);
+            self.pair_loss_j += exchange.loss;
+        }
+        self.contact_starts.clear();
     }
 }
 
@@ -230,5 +343,49 @@ mod tests {
         assert!(part.pair_contact(&rock(DVec3::ZERO, Vec3::ZERO)).is_none());
         let position = (offset * 0.8).as_dvec3();
         assert!(part.pair_contact(&rock(position, Vec3::ZERO)).is_some());
+    }
+
+    #[test]
+    fn fast_rock_crosses_rotated_gap_but_hits_first_solid_wing_cell() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let world = frontier_world::World::new(7);
+        let origin = DVec3::new(-90., 4000., 820.);
+        let edge = voxel_size() as f32;
+        let joint = Mat4::from_rotation_z(0.58);
+        let offset = joint.transform_vector3(Vec3::X * (3. * edge));
+        for through_gap in [true, false] {
+            let mut scene = Scene::interactive();
+            for z in [1., -1.] {
+                let mut part = cube(origin + DVec3::Z * z, Vec3::ZERO);
+                let group = CellGroup::new(joint, edge, &[offset, -offset]).unwrap();
+                Arc::get_mut(&mut part.shape).unwrap().collision_points =
+                    vec![group].into_boxed_slice();
+                part.sleep = 1.2;
+                scene.bodies.push(part);
+            }
+            let displacement = if through_gap {
+                DVec3::ZERO
+            } else {
+                offset.as_dvec3()
+            };
+            let mut rocks = [rock(origin + displacement - DVec3::Z * 2., Vec3::Z * 120.)];
+            let mut index = SettledBodies::default();
+            index.track_actors(true);
+            index.advance(&mut rocks, &world, 1. / 30.);
+            assert!(rocks[0].world_pose().0.z > origin.z + 1.5);
+            scene.contact_bodies(&mut rocks, &mut index);
+            assert_eq!(scene.bodies[0].velocity, Vec3::ZERO);
+            if through_gap {
+                assert_eq!(scene.pair_loss_j, 0.);
+                assert!(rocks[0].world_pose().0.z > origin.z + 1.5);
+            } else {
+                assert!(scene.bodies[1].velocity.z > 0.);
+                assert!(scene.bodies[1].angular.length_squared() > 0.);
+                assert!(scene.pair_loss_j > 0.);
+                assert!(rocks[0].world_pose().0.z < origin.z - 1.);
+            }
+        }
     }
 }

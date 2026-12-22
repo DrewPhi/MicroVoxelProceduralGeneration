@@ -107,28 +107,22 @@ pub(crate) fn encode(world: &World, m: &Mining, water: &mut Interactions) -> Res
     encode_player(world, m, water, None, None)
 }
 
-fn encode_player(world: &World, m: &Mining, water: &mut Interactions, player: Option<PlayerView<'_>>, fleet: Option<crate::shared_world::View<'_>>) -> Result<Vec<u8>> {
-    let mut out = identity(world);
-    out.extend(grid_checkpoint::header(
-        MAGIC,
-        world,
-        &m.detached,
-        std::iter::empty(),
-    ));
-    grid_checkpoint::write_terrain_edits(&mut out, world.terrain_edits());
-    out.extend((world.fluid_edits().len() as u64).to_le_bytes());
-    for (c, wet) in world.fluid_edits() {
-        cell(&mut out, c);
-        out.push(wet as u8);
-    }
+pub(crate) fn trace_state(m: &Mining) -> Result<u64> {
+    let mut bytes = Vec::new();
+    crate::falling_body::checkpoint::write(&mut bytes, &m.detached, std::iter::empty());
+    write_mining_state(&mut bytes, m)?;
+    Ok(fingerprint(&bytes))
+}
+
+fn write_mining_state(out: &mut Vec<u8>, m: &Mining) -> Result<()> {
     out.extend((m.mined as u64).to_le_bytes());
     out.extend(m.impacts.to_le_bytes());
     let mut faces: Vec<_> = m.broken_faces.iter().collect();
     faces.sort_unstable_by_key(|(key, _)| **key);
     out.extend((faces.len() as u64).to_le_bytes());
     for (&[a, b], &[x, y]) in faces {
-        cell(&mut out, a);
-        cell(&mut out, b);
+        cell(out, a);
+        cell(out, b);
         out.extend([x as u8, y as u8]);
     }
     out.extend(((m.fractures.len() + m.bag.pieces.len()) as u64).to_le_bytes());
@@ -150,7 +144,7 @@ fn encode_player(world: &World, m: &Mining, water: &mut Interactions, player: Op
         }
         out.push(p.support_cell.is_some() as u8);
         if let Some(c) = p.support_cell {
-            cell(&mut out, c);
+            cell(out, c);
         }
         // A chip count is bounded by 65,536. Its high bit tags per-cell
         // materials. Old tool and terrain records remain byte-identical.
@@ -167,7 +161,7 @@ fn encode_player(world: &World, m: &Mining, water: &mut Interactions, player: Op
             }
         }
     }
-    tool_save::write(&mut out, m);
+    tool_save::write(out, m);
     if !m.bag.pieces.is_empty() {
         if !m.bag.valid() {
             return Err("Invalid fragment storage".into());
@@ -175,7 +169,25 @@ fn encode_player(world: &World, m: &Mining, water: &mut Interactions, player: Op
         out.extend(BAG);
         out.extend((m.bag.pieces.len() as u64).to_le_bytes());
     }
-    m.labels.write(&mut out, &m.detached);
+    m.labels.write(out, &m.detached);
+    Ok(())
+}
+
+fn encode_player(world: &World, m: &Mining, water: &mut Interactions, player: Option<PlayerView<'_>>, fleet: Option<crate::shared_world::View<'_>>) -> Result<Vec<u8>> {
+    let mut out = identity(world);
+    out.extend(grid_checkpoint::header(
+        MAGIC,
+        world,
+        &m.detached,
+        std::iter::empty(),
+    ));
+    grid_checkpoint::write_terrain_edits(&mut out, world.terrain_edits());
+    out.extend((world.fluid_edits().len() as u64).to_le_bytes());
+    for (c, wet) in world.fluid_edits() {
+        cell(&mut out, c);
+        out.push(wet as u8);
+    }
+    write_mining_state(&mut out, m)?;
     water.write_local(world, &mut out)?;
     water.write_motion(world, &mut out)?;
     if let Some(player) = player {

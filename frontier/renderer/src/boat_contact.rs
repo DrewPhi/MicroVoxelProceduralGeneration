@@ -3,8 +3,7 @@
 use super::*;
 use crate::{destruction::Pose, falling_body::FallingBody, physics::contact::Exchange};
 
-#[path = "boat_sweep.rs"]
-mod sweep;
+use crate::falling_body::sweep;
 
 impl Boat {
     pub(crate) fn contact_pose(&self) -> Pose {
@@ -49,7 +48,22 @@ impl Boat {
             || start.orientation != self.rot
             || old.orientation != orientation
         {
-            if let Some(hit) = self.sweep_body(body, start, old, radius) {
+            let shift = self.hull.dry.center.as_vec3() - self.hull.com;
+            let points = self
+                .hull
+                .samples
+                .iter()
+                .filter(|s| s.solid)
+                .map(|s| s.arm + shift);
+            if let Some(hit) = sweep::lattice(
+                body,
+                start,
+                self.contact_pose(),
+                old,
+                radius,
+                Vec3::splat(E),
+                points,
+            ) {
                 return Some(hit);
             }
         }
@@ -110,20 +124,22 @@ impl Boat {
                 center,
                 orientation,
             };
-            if hit.t < 1. {
-                let at = sweep::pose(start, after, hit.t);
-                self.center = at.center;
-                self.rot = at.orientation;
-                body.rewind_contact(sweep::pose(old, end, hit.t));
-            }
+            let saved = if hit.t < 1. {
+                let spin = self.omega;
+                self.rewind_pose(start, hit.t);
+                Some((spin, body.rewind_contact(old, hit.t)))
+            } else {
+                None
+            };
             let boat = self.contact_site(hit.point);
             let other = body.contact_site(hit.point);
             let j = Exchange::stop(boat, other, hit.normal, 0.48).impulse;
             if j.length_squared() < 1e-18 {
-                if hit.t < 1. {
+                if let Some((spin, old_spin)) = saved {
                     self.center = after.center;
                     self.rot = after.orientation;
-                    body.rewind_contact(end);
+                    self.omega = spin;
+                    body.restore_contact(end, old_spin);
                 }
                 continue;
             }
@@ -286,7 +302,7 @@ mod tests {
         let before = boat.contact_pose();
         let mut bodies = [stone(&boat, -Vec3::Y * 8., Vec3::Y * 160.)];
         let initial = bodies[0].world_pose().0;
-        scene.track_vessel(true);
+        scene.track_actors(true);
         scene.advance(&mut bodies, &world, 0.1);
         assert!(scene.near(&bodies, boat.center, 6.).is_empty());
         let candidates = scene.vessel_candidates(&bodies, boat.center, boat.center);
@@ -308,5 +324,51 @@ mod tests {
                 .center,
             bodies[0].world_pose().0
         );
+    }
+
+    #[test]
+    fn spinning_hull_rewind_transfers_glancing_momentum_without_added_energy() {
+        if !physics::enabled() {
+            return;
+        }
+        let mut boat = Boat::configured(false, true).0;
+        boat.rot = Quat::from_rotation_y(0.43);
+        let before = boat.contact_pose();
+        let w = Vec3::new(0.37, -0.61, 1.7);
+        let (q, omega) = boat.hull.rigid.free_step(before.orientation, w, 1. / 60.);
+        boat.rot = q;
+        boat.omega = q.conjugate() * omega;
+        let mut rock = stone(&boat, Vec3::new(0.04, 0.12, 0.), Vec3::new(2., 12., 1.));
+        let (end, orientation) = rock.world_pose();
+        let initial = Pose {
+            center: end - rock.world_velocity(end).as_dvec3() / 40.,
+            orientation,
+        };
+        let state = |h: &Boat, b: &FallingBody| {
+            let angular = h.hull.rigid.tensor * h.omega.as_dvec3();
+            let (center, _) = b.world_pose();
+            let site = b.contact_site(center);
+            let mass = site.inverse_mass.recip();
+            let v = site.velocity;
+            let ux = b.world_velocity(center + DVec3::X).as_dvec3() - v;
+            let uy = b.world_velocity(center + DVec3::Y).as_dvec3() - v;
+            let spin = DVec3::new(uy.z, -ux.z, ux.y);
+            let l = site.inverse_inertia.inverse() * spin;
+            let total = h.rot.as_dquat() * angular + (center - h.center).cross(v) * mass + l;
+            let energy = angular.dot(h.omega.as_dvec3())
+                + f64::from(h.hull.mass) * h.vel.as_dvec3().length_squared()
+                + v.length_squared() * mass
+                + l.dot(spin);
+            (total, energy)
+        };
+        let (momentum, energy) = state(&boat, &rock);
+        let touched = boat.sweep_contacts(std::slice::from_mut(&mut rock), &[(0, initial)], before);
+        assert_eq!(touched.len(), 1);
+        let (after, remaining) = state(&boat, &rock);
+        assert!(
+            (momentum - after).length() < 5e-6 * momentum.length(),
+            "{momentum:?} vs {after:?}"
+        );
+        assert!(remaining < energy);
     }
 }

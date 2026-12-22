@@ -14,10 +14,20 @@ pub(crate) struct Samples {
 }
 impl Samples {
     pub(crate) fn new(count: usize, edge: f32, point: impl Fn(usize) -> Vec3) -> Self {
+        Self::bounded(count, edge, point, 48)
+    }
+
+    // Every occupied cell in the ordinary 7³ strike patch contributes
+    // separately. Preserve a hard ceiling for larger imported records.
+    pub(crate) fn chip(count: usize, edge: f32, point: impl Fn(usize) -> Vec3) -> Self {
+        Self::bounded(count, edge, point, 343)
+    }
+
+    fn bounded(count: usize, edge: f32, point: impl Fn(usize) -> Vec3, limit: usize) -> Self {
         let n = if count <= 1 || !physics::enabled() {
             0
         } else {
-            count.min(48)
+            count.min(limit)
         };
         let points = (0..n)
             .map(|i| point((2 * i + 1) * count / (2 * n)))
@@ -27,6 +37,28 @@ impl Samples {
             volume: count as f32 * edge.powi(3),
             edge,
         }
+    }
+
+    /// Gravity cancels from the lift/weight comparison. Use the same
+    /// quadrature and partial immersion as the active solver.
+    pub(crate) fn floats_at(&self, pose: Pose, water: Water<'_>, mass: f32) -> bool {
+        let points: &[Vec3] = if self.points.is_empty() {
+            &[Vec3::ZERO]
+        } else {
+            &self.points
+        };
+        let volume = self.volume / points.len() as f32;
+        let mut displaced = 0.;
+        for &point in points {
+            let sample = pose.center + (pose.orientation * point).as_dvec3();
+            if let Some(q) = water.liquid(sample) {
+                displaced += q.density * volume * q.fraction(self.edge);
+                if displaced > mass * 1.00001 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 

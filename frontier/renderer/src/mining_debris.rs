@@ -38,6 +38,8 @@ pub(super) struct Debris {
     pub(super) active: Vec<usize>,
     pub(super) stepped: Vec<usize>,
     asleep: HashMap<Cell, Vec<usize>>,
+    // Keep dense stone piles out of the changing water query entirely.
+    floaters: std::collections::BTreeSet<usize>,
     blocks: HashMap<[i64; 3], HashSet<Cell>>,
     wake_reach: f64,
     revision: Option<u64>,
@@ -110,6 +112,7 @@ impl Debris {
             return;
         };
         group.swap_remove(slot);
+        self.floaters.remove(&id);
         self.active.push(id);
         if group.is_empty() {
             self.wake(pieces, cell);
@@ -137,6 +140,9 @@ impl Debris {
                         .find(|i| **i == last)
                         .expect("sleeping chip");
                     *i = id;
+                    if self.floaters.remove(&last) {
+                        self.floaters.insert(id);
+                    }
                 }
             }
         }
@@ -153,6 +159,7 @@ impl Debris {
                 self.blocks.remove(&key);
             }
             for id in ids {
+                self.floaters.remove(&id);
                 pieces[id].quiet = 0.;
                 pieces[id].support_cell = None;
                 self.active.push(id);
@@ -237,7 +244,7 @@ impl Debris {
         clearance: &mut destruction::Clearance,
         cells: &mut destruction::CollisionCells,
     ) {
-        self.advance_with_surface(pieces,world,dt,clearance,cells,None);
+        self.advance_with_surface(pieces, world, dt, clearance, cells, None);
     }
     pub(super) fn advance_with_surface(
         &mut self,
@@ -250,15 +257,29 @@ impl Debris {
     ) {
         // Index restored chips before checking supports. A cut can occur
         // after loading a save but before the first simulation step.
-        self.active.extend(self.indexed..pieces.len());
+        let water = crate::medium::Water { world, surface };
+        for id in self.indexed..pieces.len() {
+            let chip = &mut pieces[id];
+            if chip.quiet >= 0.4 && chip.buoyant() && chip.lifted(water) {
+                chip.quiet = 0.;
+                chip.support_cell = None;
+            }
+            self.active.push(id);
+        }
         self.indexed = pieces.len();
-        if self.revision != Some(world.revision()) {
+        let changed_world = self.revision != Some(world.revision());
+        let mut changed_region = None;
+        if changed_world {
             cells.invalidate();
             self.revision = Some(world.revision());
             if !self.asleep.is_empty() {
                 let changed = self.cursor.as_ref().and_then(|c| world.edit_candidates(c));
+                let sparse = changed.is_some();
                 let mut candidates =
                     changed.unwrap_or_else(|| self.asleep.keys().copied().collect());
+                if sparse && !self.floaters.is_empty() {
+                    changed_region = edit_bounds(&candidates);
+                }
                 candidates.sort_unstable();
                 for c in candidates {
                     if self.asleep.contains_key(&c) && !world.blocking_material(c).is_blocking() {
@@ -278,6 +299,32 @@ impl Debris {
                 }
             }
         }
+        if !self.floaters.is_empty() && (changed_world || surface.is_some()) {
+            let mut lifted = Vec::new();
+            for &id in &self.floaters {
+                let chip = &pieces[id];
+                let origin = chip.body.pose.center;
+                let radius = f64::from(chip.body.shape.size.length() + 2. * chip.edge);
+                let edited = changed_world
+                    && changed_region.is_none_or(|(lo, hi)| {
+                        origin.distance_squared(origin.clamp(lo, hi)) <= radius * radius
+                    });
+                let waves = || {
+                    surface.is_some_and(|s| {
+                        s.touches(
+                            Cell::from_meters((origin - radius).to_array()),
+                            Cell::from_meters((origin + radius).to_array()),
+                        )
+                    })
+                };
+                if (edited || waves()) && chip.lifted(water) {
+                    lifted.push(id);
+                }
+            }
+            for id in lifted {
+                self.wake_one(pieces, id);
+            }
+        }
         std::mem::swap(&mut self.active, &mut self.stepped);
         self.active.clear();
         let count = (dt * 120.).ceil().max(1.) as u32;
@@ -288,17 +335,32 @@ impl Debris {
             for _ in 0..count {
                 chip.tick(world, dt / count as f32, clearance, cells, surface);
             }
+            if chip.quiet >= 0.4 && chip.buoyant() && chip.lifted(water) {
+                chip.quiet = 0.;
+                chip.support_cell = None;
+            }
             if let Some(c) = chip.support_cell.filter(|_| chip.quiet >= 0.4) {
                 self.wake_reach = self
                     .wake_reach
                     .max(2. * f64::from(chip.body.shape.size.length() + chip.edge));
                 self.blocks.entry(block(c)).or_default().insert(c);
                 self.asleep.entry(c).or_default().push(id);
+                if chip.buoyant() {
+                    self.floaters.insert(id);
+                }
             } else {
                 self.active.push(id);
             }
         }
     }
+}
+
+fn edit_bounds(edits: &[Cell]) -> Option<(DVec3, DVec3)> {
+    let start = center(*edits.first()?);
+    Some(edits.iter().fold((start, start), |(lo, hi), &c| {
+        let p = center(c);
+        (lo.min(p), hi.max(p))
+    }))
 }
 
 fn nearby(chip: &Loose, cuts: &[Cell], bounds: (DVec3, DVec3)) -> bool {
@@ -359,6 +421,106 @@ mod tests {
             Vec3::ZERO,
             voxel_size() as f32,
         )
+    }
+
+    fn sleeping_chip(c: Cell, materials: Vec<Material>) -> Loose {
+        let voxels = (0..materials.len())
+            .map(|i| Voxel {
+                cell: IVec3::X * i as i32,
+                color: Rgb::GRAY,
+                pinned: false,
+            })
+            .collect();
+        let mut p = Loose::from_cells(
+            voxels,
+            Some(materials.into_boxed_slice()),
+            center(c),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            voxel_size() as f32,
+        );
+        p.quiet = 0.5;
+        p.support_cell = Some(offset(c, IVec3::NEG_Y));
+        p
+    }
+
+    #[test]
+    fn intact_floor_releases_only_flooded_buoyant_chips_even_after_index_swaps() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let mut world = World::new(17);
+        let c = Cell {
+            x: 700,
+            y: 1400,
+            z: -40,
+        };
+        let d = offset(c, IVec3::X * 8);
+        let base = offset(c, IVec3::NEG_Y);
+        world.set_batch((0..10).map(|i| (offset(base, IVec3::X * i), Material::Stone)));
+        let mut m = Mining::new(false);
+        m.fractures.push(sleeping_chip(c, vec![Material::Stone]));
+        m.fractures.push(sleeping_chip(d, vec![Material::Wood]));
+        m.fractures.push(sleeping_chip(c, vec![Material::Wood; 2]));
+        let tick = |m: &mut Mining, w: &mut World| m.advance(w, Camera::fixture(), false, 1. / 60.);
+        tick(&mut m, &mut world);
+        assert!(m.debris.active.is_empty());
+        m.debris.extract(&mut m.fractures, 1);
+        assert_eq!(m.debris.floaters.iter().copied().collect::<Vec<_>>(), [1]);
+        // A single submerged cell displaces less than the whole piece weighs.
+        world.set_fluid_occupancy([(c, true)]);
+        tick(&mut m, &mut world);
+        assert!(m.debris.stepped.is_empty());
+        world.set_fluid_occupancy([(offset(c, IVec3::X), true)]);
+        tick(&mut m, &mut world);
+        assert_eq!(m.debris.stepped, [1]);
+        assert!(m.fractures[1].body.velocity.y > 0.);
+        assert!(m.debris.floaters.is_empty());
+        assert_eq!(m.debris.asleep[&base], [0]);
+        assert_eq!(world.material(base), Material::Stone);
+        // A loaded sleeper has no edit history. Check water before indexing.
+        m.fractures.push(sleeping_chip(c, vec![Material::Snow]));
+        tick(&mut m, &mut world);
+        assert!(m.fractures[2].body.velocity.y > 0.);
+    }
+
+    #[test]
+    fn single_wet_cell_in_a_forty_nine_cell_flake_contributes_its_own_volume() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let mut world = World::new(17);
+        let c = Cell {
+            x: 700,
+            y: 1400,
+            z: -40,
+        };
+        let edge = voxel_size() as f32;
+        let voxels = (-3..=3)
+            .flat_map(|x| {
+                (-3..=3).map(move |z| Voxel {
+                    cell: IVec3::new(x, 0, z),
+                    color: Rgb::GRAY,
+                    pinned: false,
+                })
+            })
+            .collect();
+        let mut chip = Loose::from_cells(
+            voxels,
+            Some(vec![Material::Stone; 49].into_boxed_slice()),
+            center(c),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            edge,
+        );
+        world.set_fluid_occupancy([(c, true)]);
+        let dt = 1. / 120.;
+        chip.body.liquid_step(&world, None, dt, &mut chip.exchange);
+        let expected = crate::physics::GRAVITY * dt * crate::physics::WATER * edge.powi(3);
+        assert!((chip.body.velocity.y * chip.body.shape.mass - expected).abs() < 1e-6);
+        assert!(chip.body.angular.length() < 1e-6);
     }
 
     #[test]
