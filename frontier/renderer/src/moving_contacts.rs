@@ -206,6 +206,10 @@ fn impact(a: &mut FallingBody, pa: State, b: &mut FallingBody, pb: State, hit: H
     };
     let ca = at(pa, a);
     let cb = at(pb, b);
+    if crate::physics::enabled() && !a.resting && !b.resting {
+        return shared::moving_pair(a, pa.pose(), ca, b, pb.pose(), cb,
+            hit.fraction as f32, hit.point, normal, hit.cells);
+    }
     let ra = (hit.point - ca).as_vec3();
     let rb = (hit.point - cb).as_vec3();
     let arm_a = ra.cross(normal);

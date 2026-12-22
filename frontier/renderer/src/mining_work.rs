@@ -8,6 +8,7 @@ pub(super) struct StrikeLedger {
     pub tool_faces: u64,
     pub terrain_cells: u64,
     pub tool_cells: u64,
+    pub thrown_cells: u64,
     pub target_bonds_j: f64,
     pub tool_bonds_j: f64,
     pub ejection_j: f64,
@@ -39,7 +40,10 @@ impl StrikeLedger {
             .chain(&mining.bag.pieces)
             .map(|f| f.voxels.len())
             .sum();
-        assert_eq!(cells as u64, self.terrain_cells + self.tool_cells);
+        assert_eq!(
+            cells as u64 + self.thrown_cells,
+            self.terrain_cells + self.tool_cells
+        );
         assert!(self.contacts > 0 && self.target_faces > 0 && self.target_bonds_j > 0.);
         let accounted = self.target_bonds_j
             + self.tool_bonds_j

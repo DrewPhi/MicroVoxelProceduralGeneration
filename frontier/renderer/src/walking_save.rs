@@ -16,6 +16,7 @@ pub(crate) struct PlayerView<'a> {
 }
 
 pub(crate) struct Player {
+    pub(crate) fleet: Option<Box<crate::shared_world::Fleet>>,
     controller: WalkingCamera,
     camera: Camera,
     walking: bool,
@@ -52,6 +53,18 @@ impl PlayerView<'_> {
 }
 
 impl Player {
+    pub(crate) fn read_fleet(&mut self, src: &mut &[u8], world: &World) -> Result<()> {
+        if src.starts_with(b"FVFLEET1") {
+            self.fleet = Some(Box::new(crate::shared_world::Fleet::read(
+                src,
+                world,
+                self.camera,
+                self.walking,
+            )?));
+        }
+        Ok(())
+    }
+
     fn view(&self) -> PlayerView<'_> {
         PlayerView {
             camera: self.camera,
@@ -112,6 +125,7 @@ impl Player {
         }
         *input = p;
         Ok(Some(Self {
+            fleet: None,
             camera,
             controller,
             walking,
@@ -149,18 +163,29 @@ impl Slot {
 impl Viewer {
     pub(crate) fn load_mine(&mut self, interactive: bool) -> Result<()> {
         let slot = self.mine_slot.as_mut().ok_or("No native play slot")?;
-        let (world, mining, water, player) = mining::session::start(
+        let (world, mining, mut water, mut player) = mining::session::start(
             &slot.path,
             &slot.base,
             slot.red,
             slot.spawn.position,
             interactive,
+            crate::shared_world::enabled(),
             Atmosphere {
                 session: self.world_weather.as_mut(),
                 clock: &mut self.weather_clock,
                 settings: &mut self.visual_settings,
             },
         )?;
+        if let Some(old) = &self.play_water {
+            water.motion.invalidate_uploads(&old.motion);
+        }
+        if let Some(fleet) = player.as_mut().and_then(|p| p.fleet.take()) {
+            self.rowing = Some(fleet.rowing);
+            self.aircraft = fleet.flying;
+            self.parked_aircraft = fleet.parked;
+            self.destruction = fleet.debris;
+            self.keys.clear();
+        }
         self.world = world;
         self.mining = Some(mining);
         self.play_water = Some(water);
@@ -168,13 +193,18 @@ impl Viewer {
             // A scripted camera would overwrite the restored pose next tick.
             self.route = Route::Stationary;
         }
-        if self.aircraft.is_none() && !self.benchmark_input_lock && self.route == Route::Stationary
+        if (self.aircraft.is_none() || crate::shared_world::enabled())
+            && !self.benchmark_input_lock
+            && self.route == Route::Stationary
         {
             slot.deferred_player = None;
             if let Some(player) = player {
                 self.camera = player.camera;
                 self.walking = player.controller;
                 self.visual_settings.walking = player.walking;
+                if let Some(ui) = &mut self.settings_ui {
+                    ui.set_walking(player.walking);
+                }
                 self.visual_settings.step_smoothing = player.smoothing;
             } else if interactive {
                 self.walking.reset();
@@ -189,6 +219,10 @@ impl Viewer {
             self.pointer = None;
             self.torch_check_revision = None;
             eprintln!("Mining restored at {}", slot.path.display());
+            self.throw_started = None;
+            // The new scene owns its solver debts. Discard wall time from the abandoned session.
+            self.presentation = Default::default();
+            self.close_cockpit_cursor();
         }
         Ok(())
     }
@@ -199,7 +233,7 @@ impl Viewer {
             std::fs::create_dir_all(dir)?;
         }
         let player = if self.benchmark_input_lock
-            || self.aircraft.is_some()
+            || (self.aircraft.is_some() && !crate::shared_world::enabled())
             || (!interactive && self.route != Route::Stationary)
         {
             slot.deferred_player.as_ref().map(Player::view)
@@ -222,6 +256,17 @@ impl Viewer {
                 settings: &mut self.visual_settings,
             }),
             player,
+            if crate::shared_world::enabled() {
+                Some(crate::shared_world::View {
+                    boat: &self.rowing.as_ref().ok_or("Missing shared vessel")?.0,
+                    flying: self.aircraft.as_ref(),
+                    parked: self.parked_aircraft.as_ref(),
+                    camera: self.camera,
+                    debris: &self.destruction,
+                })
+            } else {
+                None
+            },
         )?;
         eprintln!("Mining saved at {}", slot.path.display());
         Ok(())
@@ -385,6 +430,7 @@ mod tests {
                 settings: &mut settings,
             }),
             Some(snapshot(camera, &walker)),
+            None,
         )
         .unwrap();
         let cut = Cell {
@@ -400,6 +446,7 @@ mod tests {
             true,
             DVec3::ZERO,
             true,
+            false,
             Atmosphere {
                 session: None,
                 clock: &mut clock,
@@ -457,6 +504,7 @@ mod tests {
             true,
             DVec3::ZERO,
             true,
+            false,
             Atmosphere {
                 session: None,
                 clock: &mut clock,
@@ -467,5 +515,125 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         assert!(legacy.is_none());
         eprintln!("walking record {} bytes, 240 matching movement ticks after step, jump, crouch and swim saves",bytes.len());
+    }
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+    use crate::{
+        aircraft::Aircraft,
+        aircraft_model::ModelKind,
+        destruction::Scene,
+        play_water::Interactions,
+        rowboat::Boat,
+        shared_world::{Fleet, View},
+    };
+    use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+    use glam::{DVec3, Vec3};
+
+    #[test]
+    fn shared_world_occupancy_and_terrain_restore() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let terrain = FbmTerrain::new(
+            19,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail();
+        let base = World::from_fbm_terrain(terrain);
+        let mut world = base.clone();
+        let edit = Cell {
+            x: 0,
+            y: 100000,
+            z: 1,
+        };
+        world.set(edit, Material::Stone);
+        let (mut boat, _) = Boat::river_trial(&world);
+        let mut water = Interactions::default();
+        boat.advance_on(&world, &water.motion, Vec3::ZERO, 1. / 30., [0.2, 0.1]);
+        let mut camera = Camera {
+            position: boat.position() + DVec3::Y * 140.,
+            ..Camera::fixture()
+        };
+        let mut plane = Aircraft::enter_as(&world, &mut camera, ModelKind::Da62);
+        plane.enable_damage();
+        let parked = (plane, camera);
+        let debris = Scene::interactive();
+        let walker = WalkingCamera::default();
+        let mut mining = mining::Mining::new(true);
+        let path = std::env::temp_dir().join(format!("frontier-shared-{}", std::process::id()));
+        for mode in 0..4 {
+            if mode == 1 {
+                boat.disembark(boat.exit_eye(1.)).unwrap();
+            }
+            let fleet = View {
+                boat: &boat,
+                flying: (mode == 2).then_some(&parked.0),
+                parked: (mode == 3).then_some(&parked),
+                camera,
+                debris: &debris,
+            };
+            let player = PlayerView {
+                controller: &walker,
+                camera,
+                walking: mode == 1 || mode == 3,
+                smoothing: true,
+            };
+            mining::session::save_play(
+                &path,
+                &mut world,
+                &mut mining,
+                &mut water,
+                None,
+                Some(player),
+                Some(fleet),
+            )
+            .unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let (loaded, _, mut surface, player) =
+                mining::session::restore_test(base.clone(), true, &bytes).unwrap();
+            assert_eq!(loaded.material(edit), Material::Stone);
+            let mut player = player.unwrap();
+            let mut next = player.fleet.take().unwrap();
+            assert_eq!(next.rowing.0.aboard(), mode == 0);
+            assert_eq!(next.flying.is_some(), mode == 2);
+            assert_eq!(next.parked.is_some(), mode == 3);
+            assert_eq!(
+                next.rowing.0.world_record().unwrap(),
+                boat.world_record().unwrap()
+            );
+            let mut raw = Vec::new();
+            View {
+                boat: &next.rowing.0,
+                flying: next.flying.as_ref(),
+                parked: next.parked.as_ref(),
+                camera,
+                debris: &next.debris,
+            }
+            .write(&loaded, &mut raw)
+            .unwrap();
+            assert!(
+                Fleet::read(&mut &raw[..raw.len() - 1], &loaded, camera, player.walking).is_err()
+            );
+            assert!(Fleet::read(&mut &raw[..], &base, camera, player.walking).is_err());
+            for _ in 0..12 {
+                boat.advance_on(&world, &water.motion, Vec3::ZERO, 1. / 60., [0.; 2]);
+                next.rowing
+                    .0
+                    .advance_on(&loaded, &surface.motion, Vec3::ZERO, 1. / 60., [0.; 2]);
+                assert_eq!(
+                    next.rowing.0.world_record().unwrap(),
+                    boat.world_record().unwrap()
+                );
+            }
+            surface.motion.observe(&loaded);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }

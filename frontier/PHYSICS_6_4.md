@@ -4,6 +4,7 @@ Run these from `frontier/` on branch `6.4-changes`. Build with the Rust toolchai
 
 ```bash
 cargo build --release --locked --bin frontier --bin landscape
+tools/world_64.sh
 tools/hull_64.sh calm
 tools/hull_64.sh beach
 tools/hull_64.sh river
@@ -14,7 +15,28 @@ FRONTIER_PHYSICS_64=1 tools/skip_63.sh flat
 
 For a fresh mining save, `FRONTIER_WATER_ANCHORS=auto:16` requests up to sixteen generated reaches within 6 km of spawn. Availability depends on the seed and site. Existing worlds retain their saved survey. Explicit anchors are semicolon-separated world positions in metres, each in x,y,z order. Choose distinct physical falls. Ordinary nearby discovery stays capped at five. Larger fixed sessions share 3,072 airborne cells and can exceed the 90 Hz tick budget.
 
-Choose one launcher at a time. The river and ocean launches are isolated from the mining world. The hull is a trial fixture. The ordinary boat, weather and flight launchers still accept their 6.3 arguments. Set `FRONTIER_PHYSICS_64=1` to select candidate integrations for an existing launcher. In an unconfigured launch the switch is off. The shared math extraction and shader data layout apply to both modes.
+Choose one launcher at a time. The dedicated hull and mining launches retain independent saves. The hull is a trial fixture. The ordinary boat, weather and flight launchers still accept their 6.3 arguments. Set `FRONTIER_PHYSICS_64=1` to select candidate integrations for an existing launcher. In an unconfigured launch the switch is off. The shared math extraction and shader data layout apply to both modes.
+
+## One shared world
+
+Launch `tools/world_64.sh` after building. Click to capture the mouse. The seed 19 river, its active waterfall, the pickaxe, a rowboat and a parked DA62 share the player, world edits, weather, water and save slot. Custom designs also work with `FRONTIER_HULL_FILE=examples/punt.hull tools/world_64.sh` on a fresh slot.
+
+| Action | Control |
+|---|---|
+| Row and steer | W/S and A/D |
+| Leave the boat or board from alongside | V |
+| Rise in water or dive | Space or Ctrl |
+| Toggle walking and free camera while ashore | F |
+| Mine | Hold middle mouse for repeated swings |
+| Collect or release nearby fragments | Hold [ or ] |
+| Throw a collected fragment | Hold Y for up to 0.8 s and release. A blocked launch leaves it in the bag. |
+| Visit the parked plane or return alongside the boat | F8 or F10 while outside both vehicles. These are explicit sandbox travel shortcuts. |
+| Board the DA62 by the door or exit when stopped | F7 |
+| Checkpoint or reload the entire scene | F5 or F9 |
+
+Use `FRONTIER_SHARED_SAVE=output/play64/another.bin tools/world_64.sh` for a separate slot. Startup loads and clean exit saves `output/play64/shared-19.bin` by default. Only a new world creates both vehicles. The aircraft can be destroyed. To preserve a checkpoint across later play, back up the slot before launching. Keep older worlds in their original launcher.
+
+The shared save includes one vehicle section (`FVFLEET1`) under the mining checksum and atmosphere envelope. It records the unloaded passenger spin or seated mass, hull geometry, oar hinges, aircraft, wreckage and control ownership. The shared water record carries the ocean and wake clocks once. Terrain and runway identity are checked before exchanging the live scene. Active water tiles use `FVPOND02`. Tagged debris stores each material. Use 6.4 to reload new records. An older chip without material metadata retains its earlier mass model.
 
 ## Mining and aircraft controls
 

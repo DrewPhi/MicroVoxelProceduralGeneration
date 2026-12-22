@@ -4,6 +4,7 @@
 use super::*;
 use crate::{spillway::checkpoint::word, Result};
 
+const TIMED: &[u8; 8] = b"FVPOND02";
 const MAGIC: &[u8; 8] = b"FVPOND01";
 
 impl Interactions {
@@ -37,8 +38,13 @@ impl Interactions {
         if self.local.is_none() && pending.is_empty() {
             return Ok(());
         }
-        out.extend(MAGIC);
-        out.extend(u64::from(self.clock.to_bits()).to_le_bytes());
+        if crate::physics::enabled() {
+            out.extend(TIMED);
+            crate::physics::write_clock(self.timeline, out);
+        } else {
+            out.extend(MAGIC);
+            out.extend(u64::from(self.clock.to_bits()).to_le_bytes());
+        }
         out.extend((self.flow_transfers as u64).to_le_bytes());
         out.extend(u64::from(self.awake).to_le_bytes());
         let mut cells = |list: &[Cell]| {
@@ -64,13 +70,22 @@ impl Interactions {
 
     pub(crate) fn read_local(&mut self, world: &World, bytes: &mut &[u8]) -> Result<()> {
         self.observed = Some(world.clone());
-        let Some(rest) = bytes.strip_prefix(MAGIC) else {
+        self.timeline = Default::default();
+        if let Some(rest) = bytes.strip_prefix(TIMED) {
+            if !crate::physics::enabled() {
+                return Err("A timed tile save requires 6.4 physics".into());
+            }
+            *bytes = rest;
+            self.timeline = crate::physics::read_clock(bytes, FLOW_PERIOD)?;
+        } else if let Some(rest) = bytes.strip_prefix(MAGIC) {
+            *bytes = rest;
+            self.clock = f32::from_bits(word(bytes)?.try_into()?);
+            if !(0.0..=FLOW_TICK).contains(&self.clock) {
+                return Err("Invalid tile clock".into());
+            }
+            self.timeline.accrue(self.clock);
+        } else {
             return Ok(());
-        };
-        *bytes = rest;
-        self.clock = f32::from_bits(word(bytes)?.try_into()?);
-        if !(0.0..=FLOW_TICK).contains(&self.clock) {
-            return Err("Invalid tile clock".into());
         }
         self.flow_transfers = word(bytes)?.try_into()?;
         self.awake = match word(bytes)? {
@@ -120,6 +135,42 @@ impl Interactions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_clock_survives_busy_worker_and_round_trips_debt() {
+        if !crate::physics::enabled() { return; }
+        let mut world = World::new(7);
+        let mut live = Interactions::default();
+        live.observed = Some(world.clone());
+        live.busy = true;
+        live.timeline.accrue(FLOW_TICK);
+        let (request, _rx) = mpsc::sync_channel(1);
+        let (send, done) = mpsc::sync_channel(1);
+        live.worker = Some((request, done));
+        // The first pending tick has no published awake flag yet.
+        live.flow(&mut world, DVec3::ZERO, 0.25);
+        assert_eq!(live.timeline.debt, 252);
+        send.send(FlowResult {
+            state: Default::default(), changed: vec![], awake: true, transfers: 0, retry: None,
+        }).unwrap();
+        live.finish_local(&mut world).unwrap();
+        assert_eq!(live.timeline.tick, 72);
+        assert_eq!(live.timeline.debt, 180);
+        let mut saved = vec![];
+        live.write_local(&world, &mut saved).unwrap();
+        let mut next = Interactions::default();
+        next.read_local(&world, &mut saved.as_slice()).unwrap();
+        assert_eq!(next.timeline.tick, live.timeline.tick);
+        assert_eq!(next.timeline.pending_seconds(), live.timeline.pending_seconds());
+        assert_eq!(next.timeline.take(FLOW_PERIOD), 1);
+        assert_eq!(next.timeline.debt, 108);
+        let mut old = MAGIC.to_vec();
+        old.extend(u64::from(0.05f32.to_bits()).to_le_bytes());
+        old.extend([0; 40]);
+        let mut imported = Interactions::default();
+        imported.read_local(&world, &mut old.as_slice()).unwrap();
+        assert_eq!(imported.timeline.debt, 36);
+    }
 
     #[test]
     fn stale_tile_result_cannot_publish_at_checkpoint() {

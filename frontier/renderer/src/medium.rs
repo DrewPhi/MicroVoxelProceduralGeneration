@@ -40,11 +40,28 @@ impl Water<'_> {
     }
 
     pub fn current(self, p: DVec3, stage: f64) -> Vec3 {
-        if stage == 0. {
+        let base = if stage == 0. {
+            Vec3::ZERO
+        } else {
+            let [x, z] = crate::play_water::surface_flow(self.world, p, Some(stage)).velocity_mps;
+            Vec3::new(x as f32, 0., z as f32)
+        };
+        base + self.surface.filter(|_| crate::physics::enabled())
+            .map_or(Vec3::ZERO, |s| s.wake_current(p, stage))
+    }
+
+    // Surface impacts can begin above the undisturbed head. An underwater
+    // centroid instead needs the current of the layer containing that point.
+    pub(crate) fn incident(self, p: DVec3, reach: f64) -> Vec3 {
+        let c = Cell::from_meters(p.to_array());
+        let Some(h) = self.world.column(c.x, c.z).terrain_column() else {
+            return Vec3::ZERO;
+        };
+        let stage = h.visible_top as f64 * voxel_size();
+        if h.visible_top <= h.ground_top || c.y < h.ground_top || p.y > stage + reach {
             return Vec3::ZERO;
         }
-        let [x, z] = crate::play_water::surface_flow(self.world, p, Some(stage)).velocity_mps;
-        Vec3::new(x as f32, 0., z as f32)
+        self.current(p, stage)
     }
 
     /// At depth only buoyancy and drag matter. Do not walk the entire
@@ -56,14 +73,10 @@ impl Water<'_> {
         }
         let top = self.exposed(c, (0.125 / voxel_size()).ceil() as i64);
         let depth = top.map_or(0.125, |head| (head as f64 * voxel_size() - p.y) as f32);
-        let velocity = self
-            .world
-            .column(c.x, c.z)
-            .terrain_column()
-            .filter(|h| h.visible_top > h.ground_top && c.y >= h.ground_top && c.y < h.visible_top)
-            .map_or(Vec3::ZERO, |h| {
-                self.current(p, h.visible_top as f64 * voxel_size())
-            });
+        // A second, explicitly filled layer above a river has no
+        // connection to its current. Only an actual crest may extend it.
+        let crest = self.surface.and_then(|s| s.occupancy(c)) == Some(true);
+        let velocity = self.incident(p, if crest { f64::INFINITY } else { 0. });
         Some(Liquid {
             density: WATER,
             depth,
@@ -106,7 +119,10 @@ pub(crate) fn character(
         return FootWater {
             surface,
             wake_stage,
-            current: crate::play_water::surface_flow(world, eye, wake_stage).velocity_mps,
+            current: wake_stage.map_or([0.; 2], |stage| {
+                let flow = Water { world, surface: Some(&water.motion) }.current(eye, stage);
+                [f64::from(flow.x), f64::from(flow.z)]
+            }),
         };
     }
     FootWater {

@@ -53,13 +53,21 @@ impl Surface {
         }
         out.extend(world.seed().to_le_bytes());
         out.extend(voxel_size().to_le_bytes());
-        out.push(self.secondary.is_some() as u8);
+        // Bits 0 and 1 indicate a second region and integer clocks.
+        // Older records contain only the first flag and a float remainder.
+        let timed = crate::physics::enabled();
+        out.push(self.secondary.is_some() as u8 | ((timed as u8) << 1));
         for s in std::iter::once(&*self).chain(self.secondary.as_deref()) {
             if s.pending.is_some() || !s.impulses.is_empty() {
                 return Err("Wake survey still pending".into());
             }
-            for v in [s.last_wind, s.waterfall_hold, s.clock] {
+            for v in [s.last_wind, s.waterfall_hold] {
                 out.extend(v.to_le_bytes());
+            }
+            if timed {
+                crate::physics::write_clock(s.timeline, out);
+            } else {
+                out.extend(s.clock.to_le_bytes());
             }
             for n in [s.transfers, s.contacts] {
                 out.extend(n.to_le_bytes());
@@ -100,20 +108,29 @@ impl Surface {
         if word(input)? != world.seed() || word(input)? != voxel_size().to_bits() {
             return Err("Wrong wake world".into());
         }
-        let two = flag(input)?;
-        let mut s = Self::read_region(world, input)?;
-        if two {
-            s.secondary = Some(Box::new(Self::read_region(world, input)?));
+        let flags = byte(input)?;
+        let timed = flags & 2 != 0;
+        if flags > 3 || (timed && !crate::physics::enabled()) {
+            return Err("Unsupported wake record flags".into());
+        }
+        let mut s = Self::read_region(world, input, timed)?;
+        if flags & 1 != 0 {
+            s.secondary = Some(Box::new(Self::read_region(world, input, timed)?));
         }
         Ok(s)
     }
 
-    fn read_region(world: &World, input: &mut &[u8]) -> Result<Self> {
+    fn read_region(world: &World, input: &mut &[u8], timed: bool) -> Result<Self> {
         let mut s = Self {
             source: Some(world.clone()),
             last_wind: number(input)?,
             waterfall_hold: number(input)?,
-            clock: number(input)?,
+            clock: if timed { 0. } else { number(input)? },
+            timeline: if timed {
+                crate::physics::read_clock(input, crate::physics::VEHICLE)?
+            } else {
+                Default::default()
+            },
             transfers: word(input)?,
             contacts: word(input)?,
             ..Self::default()
@@ -123,6 +140,10 @@ impl Surface {
             || s.contacts > i64::MAX as u64
         {
             return Err("Invalid wake clock or counters".into());
+        }
+        if !timed && crate::physics::enabled() {
+            s.timeline.accrue(s.clock);
+            s.clock = 0.;
         }
         if !flag(input)? {
             return Ok(s);
@@ -192,6 +213,46 @@ impl Surface {
 mod tests {
     use super::*;
     use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+    #[test]
+    fn wake_hitch_saves_debt_and_replays_all_thirty_ticks() {
+        if !crate::physics::enabled() { return; }
+        let world = World::from_fbm_terrain(
+            FbmTerrain::new(7, FbmParams { recipe: FbmRecipe::Eroded, ..Default::default() })
+                .unwrap().with_native_detail(),
+        );
+        let mut live = Surface::default();
+        live.contact(&world, DVec3::new(0., 0., -5500.), 0., 0.85, 0.22);
+        live.finish_replay_patch(&world);
+        live.advance(0.25);
+        assert_eq!(live.timeline.tick, 72);
+        assert_eq!(live.timeline.debt, 108);
+        let encode = |s: &mut Surface| {
+            let mut out = vec![];
+            s.write_wakes(&world, &mut out).unwrap();
+            out
+        };
+        let saved = encode(&mut live);
+        let mut loaded = Surface::read_wakes(&world, &mut saved.as_slice()).unwrap();
+        for tick in [144, 180] {
+            live.advance(0.);
+            loaded.advance(0.);
+            assert_eq!(live.timeline.tick, tick);
+            assert!(encode(&mut live) == encode(&mut loaded));
+        }
+        assert_eq!(loaded.timeline.debt, 0);
+        assert!((loaded.patch.as_ref().unwrap().age - 0.25).abs() < 1e-6);
+
+        let mut legacy = vec![];
+        legacy.extend(world.seed().to_le_bytes());
+        legacy.extend(voxel_size().to_le_bytes());
+        legacy.push(0);
+        legacy.extend([0; 8]);
+        legacy.extend((0.5 * STEP).to_le_bytes());
+        legacy.extend([0; 17]);
+        let old = Surface::read_wakes(&world, &mut legacy.as_slice()).unwrap();
+        assert_eq!(old.timeline.debt, 3);
+    }
+
     #[test]
     fn both_wakes_resume_fractional_flux_and_reject_edited_beds() {
         if !crate::physics::enabled() {

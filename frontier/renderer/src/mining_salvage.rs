@@ -43,7 +43,30 @@ impl Mining {
         release: bool,
         dt: f32,
     ) {
-        if !crate::physics::enabled() || !dt.is_finite() || dt <= 0. {
+        self.move_piece(world, camera, gather, release, dt, None);
+    }
+
+    /// Charge is normalized grip effort. A failed release never consumes an
+    /// inventory item or creates a body behind an obstruction.
+    pub(crate) fn throw_collected(&mut self, world: &World, camera: Camera, charge: f32) -> bool {
+        if !charge.is_finite() || self.bag.pieces.is_empty() || self.bag.cooldown > 0. {
+            return false;
+        }
+        let count = self.bag.pieces.len();
+        self.move_piece(world, camera, false, true, 0., Some(charge.clamp(0., 1.)));
+        self.bag.pieces.len() < count
+    }
+
+    fn move_piece(
+        &mut self,
+        world: &World,
+        camera: Camera,
+        gather: bool,
+        release: bool,
+        dt: f32,
+        charge: Option<f32>,
+    ) {
+        if !crate::physics::enabled() || !dt.is_finite() || (charge.is_none() && dt <= 0.) {
             return;
         }
         self.bag.cooldown = (self.bag.cooldown - dt.min(0.1)).max(0.);
@@ -139,21 +162,33 @@ impl Mining {
         } else if let Some(chip) = self.bag.pieces.last() {
             // Drop under gravity. Require clearance along the release ray
             // and keep every voxel outside the player hull.
+            let launch = charge.map(|effort| launch_motion(chip, camera.direction(), effort));
             for range in [0.9, 0.7, 1.1, 1.4] {
                 let destination = eye + dir * range;
-                let pose = chip.body.pose;
-                if !chip.body.shape.probes.iter().all(|&local| {
-                    let pt = destination + (pose.orientation * local).as_dvec3();
-                    let d = (pt - eye).abs();
-                    d.x.max(d.z) > 0.225 + f64::from(chip.edge) && visible(pt, None)
-                }) {
+                let orientation = launch.map_or(chip.body.pose.orientation, |(q, _, _)| q);
+                if !visible(destination, None)
+                    || !chip.body.shape.probes.iter().all(|&local| {
+                        let pt = destination + (orientation * local).as_dvec3();
+                        let d = (pt - eye).abs();
+                        d.x.max(d.z) > 0.225 + f64::from(chip.edge) && visible(pt, None)
+                    })
+                {
                     continue;
                 }
                 let mut chip = self.bag.pieces.pop().unwrap();
                 chip.body.pose.center = destination;
+                chip.body.pose.orientation = orientation;
                 chip.previous = chip.body.pose;
-                chip.body.velocity = Vec3::ZERO;
-                chip.body.angular = Vec3::ZERO;
+                chip.body.velocity = launch.map_or(Vec3::ZERO, |(_, v, _)| v);
+                chip.body.angular = launch.map_or(Vec3::ZERO, |(_, _, w)| w);
+                if launch.is_some() && chip.materials.is_some() && chip.edge == voxel_size() as f32
+                {
+                    let body = launch_body(&chip, world.seed());
+                    self.ledger.thrown_cells += chip.voxels.len() as u64;
+                    self.detached.push(body);
+                    self.contacts.edited();
+                    break;
+                }
                 chip.body.clock = 0.;
                 chip.body.sleep = 0.;
                 chip.quiet = 0.;
@@ -164,6 +199,74 @@ impl Mining {
             }
         }
     }
+}
+
+// Align the thinnest native axis with a slightly upturned skipping
+// orientation. The pressure solver alone determines any rebound.
+fn launch_motion(chip: &Loose, aim: Vec3, effort: f32) -> (Quat, Vec3, Vec3) {
+    let size = chip.body.shape.size;
+    let thin = if size.y <= size.x.min(size.z) {
+        Vec3::Y
+    } else if size.x <= size.z {
+        Vec3::X
+    } else {
+        Vec3::Z
+    };
+    let forward = aim.with_y(0.).normalize_or_zero();
+    let up = (Vec3::Y - forward * 0.38).normalize();
+    let orientation = Quat::from_rotation_arc(thin, up);
+    let mass = chip.body.shape.mass;
+    let tensor = chip.body.shape.inverse_inertia.inverse();
+    let inertia = thin.dot(tensor * thin);
+    // External hand work is shared between translation and axial spin.
+    // Limit both linear and angular speeds for very light pieces.
+    let energy = 5. + 135. * effort * effort;
+    let speed = (2. * energy * 0.92 / mass).sqrt().min(6. + 20. * effort);
+    let spin = (2. * energy * 0.08 / inertia)
+        .sqrt()
+        .min(30. + 160. * effort);
+    (orientation, aim * speed, up * spin)
+}
+
+fn launch_body(chip: &Loose, seed: u64) -> crate::falling_body::FallingBody {
+    use frontier_world::{tree_felling::DetachedVoxelBody, vegetation::PlantVoxel};
+    let media = chip.materials.as_ref().unwrap();
+    let pivot = Cell::default();
+    // Reconstruct the original linear pigment from the stored sRGB byte.
+    let linear = |byte: u8| {
+        let x = f32::from(byte) / 255.;
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let voxels = chip
+        .voxels
+        .iter()
+        .zip(media.iter())
+        .map(|(v, &material)| PlantVoxel {
+            cell: offset(pivot, v.cell),
+            color: v.color.0.map(linear),
+            material,
+        })
+        .collect();
+    let mut body = crate::falling_body::FallingBody::new(
+        DetachedVoxelBody {
+            pivot,
+            voxels,
+            module: None,
+        },
+        Vec3::ZERO,
+        seed,
+    );
+    body.launch(
+        chip.body.pose.center,
+        chip.body.pose.orientation,
+        chip.body.velocity,
+        chip.body.angular,
+    );
+    body
 }
 
 #[cfg(test)]
@@ -236,6 +339,184 @@ mod tests {
         assert_eq!(m.fractures[0].voxels[0].cell, IVec3::ZERO);
         m.advance(&mut w, camera, false, 0.05);
         assert!(m.fractures[0].body.velocity.y < 0.);
+    }
+
+    #[test]
+    fn charged_throw_cannot_cross_wall_or_duplicate_material_and_resumes_in_flight() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let cell = Cell {
+            x: 0,
+            y: 1200,
+            z: 0,
+        };
+        let mut w = World::new(17);
+        let mut m = Mining::new(false);
+        let camera = Camera {
+            position: center(cell),
+            yaw: 0.,
+            pitch: 0.,
+            ..Camera::fixture()
+        };
+        let stone = Loose::from_cells(
+            [IVec3::ZERO, IVec3::X]
+                .map(|cell| Voxel {
+                    cell,
+                    color: Rgb::GRAY,
+                    pinned: false,
+                })
+                .to_vec(),
+            Some(vec![Material::Stone; 2].into_boxed_slice()),
+            center(cell),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            voxel_size() as f32,
+        );
+        let mass = stone.body.shape.mass;
+        let (_, slow, _) = launch_motion(&stone, camera.direction(), 0.);
+        let (_, fast, spin) = launch_motion(&stone, camera.direction(), 1.);
+        assert!(fast.length() > slow.length());
+        assert!(spin.length() > 1.);
+        let energy = 0.5
+            * (mass * fast.length_squared()
+                + stone.body.shape.inverse_inertia.inverse().y_axis.y * spin.length_squared());
+        assert!(energy <= 140.01);
+        m.bag.pieces.push(stone);
+        let wall = offset(cell, IVec3::Z * 6);
+        w.set(wall, Material::Stone);
+        assert!(!m.throw_collected(&w, camera, 1.));
+        assert!(m.detached.is_empty() && m.bag.pieces.len() == 1);
+        w.set(wall, Material::Air);
+        m.bag.cooldown = 0.;
+        assert!(m.throw_collected(&w, camera, 1.));
+        assert!(!m.throw_collected(&w, camera, 1.));
+        assert!(m.fractures.is_empty() && m.bag.pieces.is_empty());
+        assert_eq!(m.ledger.thrown_cells, 2);
+        assert_eq!(m.detached.len(), 1);
+        let body = &m.detached[0];
+        assert_eq!(body.native_cells(), 2);
+        let at = body.world_pose().0;
+        assert_eq!(body.world_velocity(at), fast);
+        assert!((body.pick_response(at, Vec3::X).x.recip() - mass).abs() < 1e-5);
+        let point = at + DVec3::X;
+        assert!((body.world_velocity(point) - fast - spin.cross(Vec3::X)).length() < 1e-4);
+        let bytes =
+            session::encode(&w, &m, &mut crate::play_water::Interactions::default()).unwrap();
+        let (_, restored, _) = session::load(World::new(17), false, vec![], Some(&bytes)).unwrap();
+        assert!(restored.bag.pieces.is_empty());
+        assert_eq!(restored.detached.len(), 1);
+        assert_eq!(
+            restored.detached[0].world_velocity(point),
+            body.world_velocity(point)
+        );
+    }
+
+    #[test]
+    fn weighted_chip_keeps_material_and_mass_moments_through_storage_and_release() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let c = Cell {
+            x: 0,
+            y: 1200,
+            z: 0,
+        };
+        let w = World::new(17);
+        let mut m = Mining::new(false);
+        let camera = Camera {
+            position: center(c) - DVec3::Z,
+            yaw: 0.,
+            pitch: 0.,
+            ..Camera::fixture()
+        };
+        let materials = vec![Material::Wood, Material::Stone];
+        let piece = Loose::from_cells(
+            [IVec3::ZERO, IVec3::X]
+                .map(|cell| Voxel {
+                    cell,
+                    color: Rgb::GRAY,
+                    pinned: false,
+                })
+                .to_vec(),
+            Some(materials.clone().into_boxed_slice()),
+            center(c),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            voxel_size() as f32,
+        );
+        let mass = piece.body.shape.mass;
+        let local_center = piece.local_center;
+        let inertia = piece.body.shape.inverse_inertia;
+        m.fractures.push(piece);
+        m.prepare_foot_contact(center(c) + DVec3::Y, [0., 0.], 0.05, 0.);
+        assert_eq!(m.walking_material(c), Some(Material::Wood));
+        assert_eq!(
+            m.walking_material(offset(c, IVec3::X)),
+            Some(Material::Stone)
+        );
+        m.salvage(&w, camera, true, false, 0.05);
+        assert_eq!(m.bag.pieces.len(), 1);
+        let bytes =
+            session::encode(&w, &m, &mut crate::play_water::Interactions::default()).unwrap();
+        let (w, mut m, _) = session::load(World::new(17), false, vec![], Some(&bytes)).unwrap();
+        m.salvage(&w, camera, false, true, 0.05);
+        assert!(m.bag.pieces.is_empty());
+        let p = &m.fractures[0];
+        assert_eq!(p.materials.as_deref(), Some(materials.as_slice()));
+        assert_eq!(p.body.shape.mass, mass);
+        assert_eq!(p.body.shape.inverse_inertia, inertia);
+        assert_eq!(p.local_center, local_center);
+    }
+
+    #[test]
+    fn wet_chip_response_depends_on_density_and_off_axis_center_of_mass() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let c = Cell {
+            x: -11,
+            y: 900,
+            z: 0,
+        };
+        let mut w = World::new(7);
+        w.set_fluid_occupancy(
+            (0..=1).flat_map(|x| (0..=1).map(move |y| (offset(c, IVec3::new(x, y, 0)), true))),
+        );
+        let dt = crate::physics::seconds(crate::physics::VEHICLE);
+        for pair in [
+            [Material::Wood; 2],
+            [Material::Stone; 2],
+            [Material::Wood, Material::Stone],
+        ] {
+            let mut p = Loose::from_cells(
+                [IVec3::ZERO, IVec3::X]
+                    .map(|cell| Voxel {
+                        cell,
+                        color: Rgb::GRAY,
+                        pinned: false,
+                    })
+                    .to_vec(),
+                Some(pair.to_vec().into_boxed_slice()),
+                center(c),
+                Quat::IDENTITY,
+                Vec3::X,
+                Vec3::ZERO,
+                voxel_size() as f32,
+            );
+            p.body.liquid_step(&w, None, dt, &mut p.exchange);
+            let grav = crate::physics::GRAVITY * dt;
+            assert_eq!(p.body.velocity.y > grav, pair == [Material::Wood; 2]);
+            let reaction = p.body.shape.mass * (p.body.velocity.x - 1.);
+            assert!(reaction < 0. && (reaction + p.exchange.impulse.x).abs() < 1e-6);
+            if pair[0] != pair[1] {
+                assert!(p.body.angular.z < 0.);
+            } else {
+                assert!(p.body.angular.z.abs() < 1e-5);
+            }
+        }
     }
 
     #[test]

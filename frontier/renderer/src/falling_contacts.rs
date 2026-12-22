@@ -5,9 +5,13 @@ use destruction::Contact;
 
 #[path = "moving_contacts.rs"]
 mod moving;
+#[path = "rigid_exchange.rs"]
+mod shared;
 
 pub(super) struct SolidBody<'a> {
     collider: BodyCollider<'a>,
+    index: usize,
+    recoil: std::cell::Cell<Option<shared::Motion>>,
     // Native cell coordinates in this body's rest frame are measured from
     // the lower corner of the pivot cell. The model pivots at its center.
     origin: DVec3,
@@ -15,9 +19,11 @@ pub(super) struct SolidBody<'a> {
 }
 
 impl<'a> SolidBody<'a> {
-    fn new(body: &'a FallingBody) -> Self {
+    fn new(index: usize, body: &'a FallingBody) -> Self {
         Self {
             collider: body.collider(),
+            index,
+            recoil: Default::default(),
             origin: body.center_local.as_dvec3() + DVec3::splat(voxel_size() / 2.),
             bounds: body.pose_bounds(Pose { center: body.center, orientation: body.rotation }),
         }
@@ -99,17 +105,22 @@ impl SettledBodies {
     }
 
     fn update(&mut self, i: usize, center: DVec3, radius: f32, resting: bool) {
+        // A vessel or tool can transfer momentum to an already moving
+        // body. Only removal of an actual support invalidates sleepers.
+        let mut removed = false;
         for bucket in Self::buckets(center, radius) {
             if resting {
                 self.buckets.entry(bucket).or_default().push(i);
             } else if let Some(ids) = self.buckets.get_mut(&bucket) {
+                let old = ids.len();
                 ids.retain(|&id| id != i);
+                removed |= ids.len() != old;
                 if ids.is_empty() {
                     self.buckets.remove(&bucket);
                 }
             }
         }
-        if !resting {
+        if removed {
             self.epoch = self.epoch.wrapping_add(1);
         }
     }
@@ -288,8 +299,15 @@ impl SettledBodies {
             });
         }
         let count = if ordered { work.len() } else { bodies_count };
+        // Reactions go live before the next sweep. A sleeper struck partway
+        // through a tick must not also receive a full tick of integration.
+        let mut reactions = Vec::new();
+        let mut struck = HashSet::new();
         for slot in 0..count {
             let i = if ordered { work[slot] } else { slot };
+            if !struck.is_empty() && struck.contains(&i) {
+                continue;
+            }
             if !ordered && idle(&bodies[i], self.epoch) {
                 continue;
             }
@@ -314,6 +332,11 @@ impl SettledBodies {
                 candidates.sort_unstable();
                 candidates.dedup();
             }
+            if ordered && candidates.len() > 1 {
+                // Exact TOI ties against two sleepers choose by identity,
+                // independent of storage slots and bucket insertion order.
+                candidates.sort_unstable_by_key(|&j| self.ids[j]);
+            }
             let nearby: Vec<_> = candidates
                 .iter()
                 .filter_map(|&j| {
@@ -325,7 +348,7 @@ impl SettledBodies {
                     (other.resting
                         && center.distance_squared(other.center)
                             <= f64::from((other.radius + reach).powi(2)))
-                    .then(|| SolidBody::new(other))
+                    .then(|| SolidBody::new(j, other))
                 })
                 .collect();
             let before = moving::State::from_body(body);
@@ -341,6 +364,16 @@ impl SettledBodies {
                     body.resting,
                 );
             }
+            for other in nearby {
+                if let Some(motion) = other.recoil.get() {
+                    reactions.push((other.index, motion));
+                }
+            }
+            for (j, motion) in reactions.drain(..) {
+                motion.apply(&mut bodies[j]);
+                self.wake(j, &bodies[j]);
+                struck.insert(j);
+            }
         }
         self.work = work;
         moving::collide(bodies, &mut self.awake, &mut self.collisions, &mut self.impacts);
@@ -352,7 +385,7 @@ impl SettledBodies {
                     let from = t.before.pose();
                     let to = after.pose();
                     if crate::play_water::near_eye(from.center, to.center, body.radius, eye) {
-                        self.water_motion.push((t.index, from, to, step, body.immersion.hydro.reaction, body.immersion.hydro.contact()));
+                        self.water_motion.push((t.index, from, to, step, body.immersion.hydro.reaction + body.immersion.hydro.drag, body.immersion.hydro.contact()));
                     }
                 }
             }

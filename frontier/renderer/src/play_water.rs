@@ -18,6 +18,7 @@ pub(crate) const WAVE_SIDE: usize = 64;
 const WAVE_PITCH: f64 = 0.125;
 const WAVE_TICK: f32 = 1. / 60.;
 const FLOW_TICK: f32 = 0.1;
+const FLOW_PERIOD: u64 = crate::physics::HZ / 10;
 const TILE: i64 = 16;
 const FLOW_TILES: usize = 8;
 const NEIGHBORS: [[i64; 3]; 6] = [
@@ -411,6 +412,7 @@ pub(crate) struct Interactions {
     busy: bool,
     awake: bool,
     clock: f32,
+    timeline: crate::physics::Clock,
     pub flow_transfers: usize,
 }
 
@@ -424,7 +426,14 @@ impl Interactions {
         stage: Option<f64>,
         dt: f32,
     ) {
-        let movement = after - before;
+        let mut movement = after - before;
+        let coupled = crate::physics::enabled() && physical_surface(world);
+        if coupled && wet > 0.04 && dt > 0. && stage.is_some() {
+            // The walker receives advection from these same faces. A fully
+            // immersed passive rider must not feed that speed back as thrust.
+            let [u, v] = crate::medium::character(world, Some(self), before).current;
+            movement -= DVec3::new(u, 0., v) * f64::from(dt);
+        }
         self.foot_clock = (self.foot_clock - dt).max(0.);
         if let Some(stage) = stage.filter(|&y| (y - after.y).abs() < 2.0) {
             let entering = self.wet < 0.06 && wet > 0.08;
@@ -441,7 +450,9 @@ impl Interactions {
                     .map_or(stage, |c| c.visible_top as f64 * voxel_size());
                 self.motion.push(world, after, base, momentum, 0.19);
             }
-            if entering || (wet > 0.04 && moving && self.foot_clock == 0.) {
+            let walking = !coupled || (wet < 0.80 &&
+                (after - before).xz().length() > f64::from(dt) * 0.14);
+            if entering || (walking && wet > 0.04 && moving && self.foot_clock == 0.) {
                 let speed = (movement.length() / f64::from(dt.max(0.001))) as f32;
                 let impulse = (0.20 + 0.17 * speed + if entering { 0.25 } else { 0. }).min(1.8);
                 let travel = movement.xz().normalize_or_zero();
@@ -479,8 +490,21 @@ impl Interactions {
                 self.local = Some(retry.state);
                 self.deferred.extend(retry.pending);
                 self.awake = true;
+                // A rejected job never consumed the outstanding tick.
+                self.timeline.debt = self.timeline.debt.max(FLOW_PERIOD);
                 self.clock = FLOW_TICK;
                 return;
+            }
+        }
+        if crate::physics::enabled() {
+            // Commit only on publication. A pending, stale or refused job
+            // retains its entire admission in the shared time base.
+            let committed = self.timeline.take(FLOW_PERIOD);
+            debug_assert_eq!(committed, 1);
+            if !result.awake {
+                // No solver work remains. Never charge elapsed idle time
+                // to a future excavation in a newly activated tile.
+                self.timeline = Default::default();
             }
         }
         self.local = Some(result.state);
@@ -502,14 +526,24 @@ impl Interactions {
         let previous = self.observed.as_ref().unwrap();
         // Crash excavations can be thousands of cells. Both the exact edit
         // diff and neighboring wet/solid queries belong on the fluid worker.
-        if !self.awake && self.deferred.is_empty() && world.shares_terrain_edits(previous) {
+        let timed = crate::physics::enabled();
+        if !self.awake && !(timed && self.busy) && self.deferred.is_empty()
+            && world.shares_terrain_edits(previous)
+        {
             return;
         }
-        self.clock = (self.clock + dt).min(FLOW_TICK);
-        if self.busy || self.clock < FLOW_TICK {
-            return;
+        if timed {
+            self.timeline.accrue(dt);
+            if self.busy || self.timeline.debt < FLOW_PERIOD {
+                return;
+            }
+        } else {
+            self.clock = (self.clock + dt).min(FLOW_TICK);
+            if self.busy || self.clock < FLOW_TICK {
+                return;
+            }
+            self.clock = 0.;
         }
-        self.clock = 0.;
         let (tx, _) = self.worker.get_or_insert_with(flow_worker);
         let job = FlowRequest {
             previous: previous.clone(), world: world.clone(), eye,

@@ -30,6 +30,19 @@ impl Boat {
         if !self.initialized || ocean.field.limit() == 0 {
             return Err("Wait for the first ocean tick".into());
         }
+        self.encode_record(Some(ocean))
+    }
+
+    // The shared world owns the surface and the walking controller. Record
+    // passenger spin here only while the rider is outside the hull.
+    pub(crate) fn world_record(&self) -> Result<Vec<u8>> {
+        if !self.initialized {
+            return Err("Wait for the first vessel tick".into());
+        }
+        self.encode_record(None)
+    }
+
+    fn encode_record(&self, ocean: Option<&Ocean>) -> Result<Vec<u8>> {
         let hold = self.hull.hold.as_ref().ok_or("No trial hold")?;
         let mut out = Vec::new();
         if let Some(air) = &self.air {
@@ -90,7 +103,15 @@ impl Boat {
         {
             out.extend(f.to_le_bytes());
         }
-        ocean.write_state(&mut out);
+        if let Some(ocean) = ocean {
+            ocean.write_state(&mut out);
+        } else if let Some(spin) = self.ashore_spin {
+            if !spin.is_finite() { return Err("Invalid passenger spin".into()); }
+            out.push(1);
+            for v in spin.to_array() { out.extend(v.to_le_bytes()); }
+        } else {
+            out.push(0);
+        }
         out.extend(fingerprint(&out).to_le_bytes());
         Ok(out)
     }
@@ -100,6 +121,21 @@ impl Boat {
     }
 
     pub(super) fn decode_mode(bytes: &[u8], allow_hinges: bool) -> Result<(Self, Mining, Ocean)> {
+        Self::decode_record(bytes, allow_hinges, false)
+    }
+
+    pub(crate) fn from_world_record(bytes: &[u8], seed: u64) -> Result<(Self, Mining)> {
+        let (boat, mut models, _) = Self::decode_record(bytes, oar_hinge::enabled(), true)?;
+        if seed != if boat.stage() > 0. {19} else {7} {
+            return Err("Vessel launch differs from world seed".into());
+        }
+        for (model, (pivot, rotation)) in models.detached.iter_mut().zip(boat.poses()) {
+            model.set_model_pose(pivot, rotation);
+        }
+        Ok((boat, models))
+    }
+
+    fn decode_record(bytes: &[u8], allow_hinges: bool, shared: bool) -> Result<(Self, Mining, Ocean)> {
         let (payload, check) = bytes
             .split_at_checked(bytes.len().saturating_sub(8))
             .ok_or("Missing trial state")?;
@@ -266,7 +302,33 @@ impl Boat {
         boat.peak_tilt = f[16];
         boat.capsize = (f[17] >= 0.).then_some(f[17]);
         boat.initialized = true;
-        let ocean = Ocean::read_state(&mut data, seed)?;
+        let ocean = if shared {
+            let mut tag = [0];
+            data.read_exact(&mut tag)?;
+            match tag[0] {
+                0 => (),
+                1 => {
+                    let mut spin = DVec3::ZERO;
+                    for i in 0..3 {
+                        let mut b = [0;8];
+                        data.read_exact(&mut b)?;
+                        spin[i] = f64::from_le_bytes(b);
+                    }
+                    if !spin.is_finite() || spin.abs().max_element() > 1e7 {
+                        return Err("Invalid passenger spin".into());
+                    }
+                    boat.ashore_spin = Some(spin);
+                    boat.update_payload(boat.hull.com);
+                    // The record already uses the unloaded mass frame.
+                    boat.center = p;
+                    boat.vel = Vec3::from_slice(&f[4..]);
+                }
+                _ => return Err("Invalid passenger flag".into()),
+            }
+            Ocean::default()
+        } else {
+            Ocean::read_state(&mut data, seed)?
+        };
         if !data.is_empty() {
             return Err("Trailing trial bytes".into());
         }

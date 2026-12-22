@@ -9,7 +9,7 @@ const MAX_POWER: f32 = 240.;
 
 #[derive(Default)]
 pub(super) struct Foot {
-    pub(super) cells: HashSet<Cell>,
+    pub(super) cells: HashMap<Cell, Material>,
     candidates: Vec<usize>,
     pub(super) impulses: u64,
     pub(super) supplied_j: f64,
@@ -18,7 +18,7 @@ pub(super) struct Foot {
 impl Mining {
     pub(crate) fn walking_material(&self, cell: Cell) -> Option<Material> {
         self.settled_material(cell)
-            .or_else(|| self.foot.cells.contains(&cell).then_some(Material::Stone))
+            .or_else(|| self.foot.cells.get(&cell).copied())
     }
 
     pub(crate) fn prepare_foot_contact(
@@ -62,10 +62,16 @@ impl Mining {
                 continue;
             }
             let mut hit = None;
-            for voxel in &chip.voxels {
+            for (index, voxel) in chip.voxels.iter().enumerate() {
                 let arm = pose.orientation * (voxel.cell.as_vec3() * chip.edge - chip.local_center);
                 let cell = Cell::from_meters((pose.center + arm.as_dvec3()).to_array());
-                foot.cells.insert(cell);
+                // Several rotated centres can quantize to one walking
+                // cell. Keep the first occurrence in stable candidate order.
+                let material = chip
+                    .materials
+                    .as_ref()
+                    .map_or(Material::Stone, |m| m[index]);
+                foot.cells.entry(cell).or_insert(material);
                 if speed < 0.01 || pushes >= MAX_PUSHES || impulse_budget <= 0. || work_budget <= 0.
                 {
                     continue;

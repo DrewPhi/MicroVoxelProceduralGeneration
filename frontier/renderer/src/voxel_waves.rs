@@ -117,6 +117,7 @@ pub(crate) struct Surface {
     last_wind: f32,
     waterfall_hold: f32,
     clock: f32,
+    timeline: crate::physics::Clock,
     generation: u64,
     bounds: Option<Bounds>,
     positions: Vec<i8>,
@@ -150,6 +151,34 @@ impl Surface {
             let residual = ((height * units - f32::from(cells)) * 8.).round().clamp(-4., 3.) as i8;
             *byte = (cells as u8 & 31) | ((residual as u8) << 5);
         }
+    }
+
+    // Reconstruct the horizontal flow between staggered faces. Edge
+    // velocities are perturbations. The solver adds river advection
+    // separately, so callers must supply the background flow only once.
+    pub(crate) fn wake_current(&self, point: DVec3, stage: f64) -> Vec3 {
+        let c = Cell::from_meters(point.to_array());
+        let Some(p) = self.patch_at(c) else { return Vec3::ZERO };
+        let Some(i) = p.index([c.x, c.z]) else { return Vec3::ZERO };
+        let col = p.columns[i];
+        let dx = voxel_size();
+        let base = f64::from(col.head) * dx;
+        if p.age >= LIFE || col.depth == 0 || (stage - base).abs() > 0.5 * dx {
+            return Vec3::ZERO;
+        }
+        // The shallow-water solver only represents its coupled top layer.
+        // Suppress unrelated lower aquifers, including under solid shelves.
+        let top = base + f64::from(p.occupied[i]) * dx;
+        let immersion = ((top - point.y).max(0.) as f32 / p.depth[i].max(1e-6)).min(1.);
+        let sample = |axis: usize, stride: usize, inside: bool, fraction: f32| {
+            let speed = |e: Edge| if e.section > 0. { e.speed.clamp(-3., 3.) } else { 0. };
+            let low = if inside { speed(p.edges[i-stride][axis]) } else { 0. };
+            let high = speed(p.edges[i][axis]);
+            low + (high - low) * fraction
+        };
+        let x = sample(0, 1, i % SIDE != 0, (point.x / dx - c.x as f64) as f32);
+        let z = sample(1, SIDE, i >= SIDE, (point.z / dx - c.z as f64) as f32);
+        Vec3::new(x, 0., z) * (1. - immersion)
     }
 
     pub fn stage(&self, point: DVec3, base: Option<f64>) -> Option<f64> {
@@ -511,8 +540,22 @@ impl Surface {
         if p.age >= LIFE {
             return;
         }
-        p.age += dt;
+        // The viewer can admit 100 ms after a hitch. Eight wake ticks
+        // previously truncated this to 66.7 ms while aging the full 100 ms.
+        let jobs = if crate::physics::enabled() {
+            self.timeline.advance(dt, crate::physics::VEHICLE)
+        } else {
+            self.clock = (self.clock + dt).min(8. * STEP);
+            let mut jobs = 0;
+            while self.clock >= STEP {
+                self.clock -= STEP;
+                jobs += 1;
+            }
+            jobs
+        };
+        p.age += if crate::physics::enabled() { jobs as f32 * STEP } else { dt };
         if p.age >= LIFE {
+            self.timeline = Default::default();
             // The damped disturbance rejoins the resting column reservoir.
             // Added and removed volume counts agree before this publication.
             debug_assert_eq!(p.occupied.iter().map(|&v| i32::from(v)).sum::<i32>(), 0);
@@ -527,14 +570,12 @@ impl Surface {
             self.generation = self.generation.wrapping_add(1);
             return;
         }
-        self.clock = (self.clock + dt).min(8. * STEP);
         let before = p.through;
-        while self.clock >= STEP {
-            self.clock -= STEP;
+        for job in 0..jobs {
             // Only the last tick is observed by the renderer and buoyancy.
             // Wind-driven flux ignores rounding, so intermediate integer
             // surfaces would be discarded without being sampled.
-            p.step(self.clock < STEP);
+            p.step(job + 1 == jobs);
         }
         self.transfers += p.through - before;
         if p.through != before && self.positions != p.occupied {
@@ -1104,6 +1145,31 @@ mod tests {
     }
 
     #[test]
+    fn directed_wake_reconstructs_incident_current_and_respects_boundaries() {
+        let mut patch = flat();
+        let point = DVec3::new(3., 0., 3.);
+        patch.push(Impulse {
+            point,
+            stage: 0.,
+            strength: 0.,
+            radius: 0.22,
+            momentum: Vec3::new(10., 0., -5.),
+        });
+        let mut sea = Surface { patch: Some(patch), ..Default::default() };
+        let v = sea.wake_current(point, 0.);
+        assert!(v.x > 0. && v.z < 0. && v.y == 0.);
+        assert_eq!(sea.wake_current(point, 1.), Vec3::ZERO);
+        assert_eq!(sea.wake_current(point - DVec3::Y, 0.), Vec3::ZERO);
+        assert_eq!(sea.wake_current(DVec3::ZERO, 0.), Vec3::ZERO);
+        let mut pair = Surface { patch: Some(flat()), ..Default::default() };
+        let mut moved = sea.patch.take().unwrap();
+        moved.origin[0] += SIDE as i64;
+        sea.patch = Some(moved);
+        pair.secondary = Some(Box::new(sea));
+        assert_eq!(pair.wake_current(point + DVec3::X * (SIDE as f64 * voxel_size()), 0.), v);
+    }
+
+    #[test]
     fn lighting_residue_keeps_all_native_water_heights() {
         let mut p = flat();
         for i in 0..COUNT {
@@ -1123,6 +1189,30 @@ mod tests {
             assert_eq!(((byte << 3) as i8) >> 3, water.positions[i]);
             assert_eq!((byte as i8) >> 5, (i / 17 % 8) as i8 - 4);
         }
+    }
+
+    #[test]
+    fn passive_swimmer_does_not_reinject_advection() {
+        if !crate::physics::enabled() { return; }
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+        let world = World::from_fbm_terrain(FbmTerrain::new(7, FbmParams {
+            recipe: FbmRecipe::Eroded, ..Default::default()
+        }).unwrap().with_native_detail());
+        let p = DVec3::new(0., 0., -5500.);
+        let dt = 1. / 30.;
+        let mut water = crate::play_water::Interactions::default();
+        water.player(&world, p, p, 1., None, dt);
+        water.motion.patch = Some(Patch::build(&world, p, 0.));
+        water.motion.push(&world, p, 0., Vec3::X * 32., 0.3);
+        let flow = crate::medium::character(&world, Some(&water), p).current;
+        assert!(flow[0] > 0.14);
+        let n = water.motion.contacts;
+        let q = p + DVec3::new(flow[0], 0., flow[1]) * f64::from(dt);
+        water.player(&world, p, q, 1., Some(0.), dt);
+        assert_eq!(water.motion.contacts, n);
+        water.player(&world, p, p, 1., Some(0.), dt);
+        assert_eq!(water.motion.contacts, n + 1);
+        assert!(water.motion.wake_current(p, 0.).x < flow[0] as f32);
     }
 
     #[test]

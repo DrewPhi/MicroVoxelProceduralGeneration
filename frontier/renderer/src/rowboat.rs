@@ -8,6 +8,8 @@ use std::f32::consts::TAU;
 mod boat_air;
 #[path = "boat_bank.rs"]
 mod boat_bank;
+#[path = "boat_contact.rs"]
+mod boat_contact;
 #[path = "boat_boarding.rs"]
 mod boat_boarding;
 #[path = "boat_river.rs"]
@@ -561,6 +563,31 @@ impl Boat {
         drive: [f32; 2],
         world: Option<&frontier_world::World>,
     ) {
+        self.advance_medium(field, wind, dt, drive, world, None);
+    }
+
+    pub(crate) fn advance_on(
+        &mut self,
+        world: &frontier_world::World,
+        surface: &crate::voxel_waves::Surface,
+        wind: Vec3,
+        dt: f32,
+        drive: [f32; 2],
+    ) {
+        // Preserve the stock trial's open-water boundary conditions.
+        let coast = self.trial().then_some(world);
+        self.advance_medium(&surface.ocean.field, wind, dt, drive, coast, Some(surface));
+    }
+
+    fn advance_medium(
+        &mut self,
+        field: &Field,
+        wind: Vec3,
+        dt: f32,
+        drive: [f32; 2],
+        world: Option<&frontier_world::World>,
+        surface: Option<&crate::voxel_waves::Surface>,
+    ) {
         if !self.initialized {
             let wave = if self.stage() > 0. {
                 0.
@@ -593,6 +620,10 @@ impl Boat {
             }
             .current(self.center, stage)
         });
+        // Read the incident wake before publishing any hull or blade
+        // reactions. Use only horizontal velocities in dissipative loads.
+        // The free surface for lift stays independent of our own splash.
+        let flow = |point| current + surface.map_or(Vec3::ZERO, |s| s.wake_current(point, stage));
         let mut channel = std::mem::take(&mut self.channel);
         let mut heights = [i16::MIN; 64 * 64];
         let mut height = |c: Cell| -> i16 {
@@ -634,7 +665,7 @@ impl Boat {
                 center: self.center,
                 orientation: self.rot,
             };
-            self.step(field, wind, drive, current, stage > 0., &mut sample);
+            self.step(field, wind, drive, &flow, stage > 0., &mut sample);
             if let Some(w) = world {
                 self.bank_contact(w, before);
             }
@@ -646,13 +677,13 @@ impl Boat {
         field: &Field,
         wind: Vec3,
         drive: [f32; 2],
-        current: Vec3,
+        incident: &impl Fn(DVec3) -> Vec3,
         inland: bool,
         sample: &mut impl FnMut(DVec3) -> f32,
     ) {
         let inv = self.rot.conjugate();
         let up = inv * Vec3::Y;
-        let velocity = inv * (self.vel - current);
+        let velocity = inv * (self.vel - incident(self.center));
         let mut loads = physics::Load {
             force: -up * G * self.hull.mass,
             moment: Vec3::ZERO,
@@ -758,6 +789,7 @@ impl Boat {
             let tip = Vec3::X * if i == 0 { -21. * E } else { 21. * E };
             let arm = pin + r * tip;
             let p = self.center + (self.rot * arm).as_dvec3();
+            let velocity = inv * (self.vel - incident(p));
             let wet = ((sample(p) - p.y as f32) / (3. * E) + 0.5).clamp(0., 1.);
             if let Some(oars) = &mut self.oars {
                 let desired = if self.capsize.is_some() {
@@ -970,6 +1002,27 @@ mod tests {
         assert_eq!(boat.refit_overflow, 81. * edge3);
         assert_eq!(boat.carried_water() + boat.refit_overflow, full);
         assert!(boat.flood < 1.);
+    }
+
+    #[test]
+    fn incident_wake_drifts_a_passive_hull_and_receives_drag() {
+        if !physics::enabled() { return; }
+        use frontier_world::{FbmParams, FbmRecipe, FbmTerrain, World};
+        use crate::voxel_waves::Surface;
+        let world = World::from_fbm_terrain(FbmTerrain::new(7, FbmParams {
+            recipe: FbmRecipe::Eroded, ..Default::default()
+        }).unwrap().with_native_detail());
+        let mut water = Surface::default();
+        let mut boat = Boat::configured(false, false).0;
+        let mut still = Boat::configured(false, false).0;
+        still.advance_on(&world, &water, Vec3::ZERO, DT * 2., [0.; 2]);
+        water.push(&world, START, 0., Vec3::X * 64., 0.35);
+        water.finish_replay_patch(&world);
+        water.advance(DT);
+        assert!(water.wake_current(START, 0.).x > 0.);
+        boat.advance_on(&world, &water, Vec3::ZERO, DT * 2., [0.; 2]);
+        assert!(boat.vel.x > still.vel.x);
+        assert!(boat.wake[0].1.x < still.wake[0].1.x);
     }
 
     #[test]

@@ -67,7 +67,10 @@ use glam::IVec3;
 #[derive(Default)]
 pub(super) struct Impact {
     faces: Option<Vec<Face>>,
+    // Keep pressure separate for impact and skip detection. A continuously
+    // submerged body can produce a wake without a new impact.
     pub(super) reaction: Vec3,
+    pub(super) drag: Vec3,
     center: DVec3,
     weight: f32,
 }
@@ -75,12 +78,22 @@ pub(super) struct Impact {
 impl Impact {
     pub(super) fn clear(&mut self) {
         self.reaction = Vec3::ZERO;
+        self.drag = Vec3::ZERO;
         self.weight = 0.;
         self.center = DVec3::ZERO;
     }
 
     pub(super) fn contact(&self) -> Option<DVec3> {
         (self.weight > 0.).then_some(self.center)
+    }
+
+    pub(super) fn record_drag(&mut self, point: DVec3, impulse: Vec3) {
+        let w = impulse.length();
+        if w > 0. {
+            self.drag += impulse;
+            self.weight += w;
+            self.center = self.center.lerp(point, f64::from(w) / f64::from(self.weight));
+        }
     }
 
     // Combine pressure centroids across substeps by impulse magnitude.
@@ -301,19 +314,12 @@ impl FallingBody {
         if self.immersion.hydro.faces.is_none() {
             self.immersion.hydro.faces = Some(self.exposed_faces());
         }
-        let mut relative = self.velocity;
-        if crate::physics::enabled() {
-            let c = Cell::from_meters(self.center.to_array());
-            if let Some(h) = world.column(c.x, c.z).terrain_column().filter(|h| {
-                h.visible_top > h.ground_top
-                    && h.visible_top != 0
-                    && (self.center.y - h.visible_top as f64 * voxel_size()).abs()
-                        <= f64::from(self.radius) + 0.125
-            }) {
-                relative -= crate::medium::Water { world, surface }
-                    .current(self.center, h.visible_top as f64 * voxel_size());
-            }
-        }
+        let relative = if crate::physics::enabled() {
+            self.velocity - crate::medium::Water { world, surface }
+                .incident(self.center, f64::from(self.radius) + 0.125)
+        } else {
+            self.velocity
+        };
         let faces = self.immersion.hydro.faces.as_ref().unwrap();
         if faces.len() > 256 && cache.wide.is_empty() && crate::physics::enabled() {
             cache.wide.resize(4096, None);
@@ -367,6 +373,27 @@ mod tests {
     use super::*;
     use crate::falling_body::skip_trial::Trial;
     use frontier_world::Material;
+
+    #[test]
+    fn underwater_drag_returns_opposite_impulse_without_a_false_skip() {
+        if !crate::physics::enabled() { return; }
+        let mut world = World::new(7);
+        let mut trial = Trial::new("flat");
+        let b = &mut trial.models.detached[0];
+        b.center = DVec3::Y * (900. * voxel_size());
+        world.set_fluid_occupancy((-6..=6).flat_map(|x| {
+            (-6..=6).flat_map(move |z| (894..906).map(move |y| (Cell { x, y, z }, true)))
+        }));
+        b.velocity = Vec3::X;
+        b.apply_water_forces(&world, None);
+        assert!(b.velocity.x > 0. && b.velocity.x < 1.);
+        let impact = &b.immersion.hydro;
+        assert!(impact.drag.x > 0.);
+        assert!((b.mass * (b.velocity.x - 1.) + impact.drag.x).abs() < 1e-5);
+        assert_eq!(impact.drag.y, 0.);
+        assert_eq!(impact.reaction, Vec3::ZERO);
+        assert!(impact.contact().is_some());
+    }
 
     #[test]
     fn pressure_is_dissipative_and_acts_at_the_wet_face() {

@@ -104,10 +104,10 @@ fn cell(out: &mut Vec<u8>, c: Cell) {
 
 #[cfg(test)]
 pub(crate) fn encode(world: &World, m: &Mining, water: &mut Interactions) -> Result<Vec<u8>> {
-    encode_player(world, m, water, None)
+    encode_player(world, m, water, None, None)
 }
 
-fn encode_player(world: &World, m: &Mining, water: &mut Interactions, player: Option<PlayerView<'_>>) -> Result<Vec<u8>> {
+fn encode_player(world: &World, m: &Mining, water: &mut Interactions, player: Option<PlayerView<'_>>, fleet: Option<crate::shared_world::View<'_>>) -> Result<Vec<u8>> {
     let mut out = identity(world);
     out.extend(grid_checkpoint::header(
         MAGIC,
@@ -152,13 +152,19 @@ fn encode_player(world: &World, m: &Mining, water: &mut Interactions, player: Op
         if let Some(c) = p.support_cell {
             cell(&mut out, c);
         }
-        out.extend((p.voxels.len() as u64).to_le_bytes());
-        for v in &p.voxels {
+        // A chip count is bounded by 65,536. Its high bit tags per-cell
+        // materials. Old tool and terrain records remain byte-identical.
+        let tagged = (p.materials.is_some() as u64) << 63;
+        out.extend((tagged | p.voxels.len() as u64).to_le_bytes());
+        for (index, v) in p.voxels.iter().enumerate() {
             for n in v.cell.to_array() {
                 out.extend(n.to_le_bytes());
             }
             out.extend(v.color.0);
             out.push(v.pinned as u8);
+            if let Some(materials) = &p.materials {
+                out.push(materials[index] as u8);
+            }
         }
     }
     tool_save::write(&mut out, m);
@@ -174,6 +180,11 @@ fn encode_player(world: &World, m: &Mining, water: &mut Interactions, player: Op
     water.write_motion(world, &mut out)?;
     if let Some(player) = player {
         player.write(&mut out)?;
+        if let Some(fleet) = fleet {
+            fleet.write(world, &mut out)?;
+        }
+    } else if fleet.is_some() {
+        return Err("A shared checkpoint requires an active player".into());
     }
     if water.rubble.enabled {
         if !water.rubble.selected.is_empty() {
@@ -268,10 +279,19 @@ impl Reader<'_> {
         {
             return Err("Invalid chip state".into());
         }
-        let n = self.count(16)?;
-        if n == 0 || n > 65536 {
+        let count = word(&mut self.0)?;
+        let tagged = count >> 63 != 0;
+        let n = usize::try_from(count & !(1u64 << 63))?;
+        if tagged && !crate::physics::enabled() {
+            return Err("Material-bearing debris requires FRONTIER_PHYSICS_64=1".into());
+        }
+        if n == 0 || n > 65536 || n > self.0.len() / (16 + usize::from(tagged)) {
             return Err("Invalid chip volume".into());
         }
+        if tagged && edge != voxel_size() as f32 {
+            return Err("Loose terrain must use the native cell size".into());
+        }
+        let mut materials = tagged.then(|| Vec::with_capacity(n));
         let mut voxels = Vec::with_capacity(n);
         for _ in 0..n {
             let mut c = [0; 3];
@@ -283,8 +303,22 @@ impl Reader<'_> {
                 color: Rgb(self.bytes()?),
                 pinned: self.boolean()?,
             });
+            if let Some(media) = &mut materials {
+                let material = self.material()?;
+                // Terrain chips originate inside the strike patch. Guard
+                // that native frame before computing moments or repacking.
+                if !material.is_blocking() || c.iter().any(|x| x.unsigned_abs() > PICK_PATCH as u32) {
+                    return Err("Invalid loose terrain material or coordinate".into());
+                }
+                media.push(material);
+            }
         }
-        let mut p = Loose::new(voxels, DVec3::ZERO, rotation, Vec3::ZERO, angular, edge);
+        let mut p = Loose::from_cells(voxels, materials.map(Vec::into_boxed_slice),
+            DVec3::ZERO, rotation, Vec3::ZERO, angular, edge);
+        if !(p.body.shape.mass > 0. && p.body.shape.mass.is_finite()
+            && p.body.shape.inverse_inertia.is_finite()) {
+            return Err("Invalid chip inertia".into());
+        }
         p.body.pose.center = center;
         p.previous = p.body.pose;
         p.body.velocity = velocity;
@@ -300,6 +334,11 @@ impl Reader<'_> {
 pub(crate) fn load(world: World, red: bool, anchors: Vec<DVec3>, file: Option<&[u8]>) -> Result<(World, Mining, Interactions)> {
     let (world, mining, water, _) = load_player(world, red, anchors, file)?;
     Ok((world, mining, water))
+}
+
+#[cfg(test)]
+pub(crate) fn restore_test(world: World, red: bool, bytes: &[u8]) -> Result<(World, Mining, Interactions, Option<Player>)> {
+    load_player(world, red, vec![], Some(bytes))
 }
 
 fn load_player(
@@ -368,6 +407,9 @@ fn load_player(
         water.read_local(&world, &mut reader.0)?;
         water.read_motion(&world, &mut reader.0)?;
         player = Player::read(&mut reader.0)?;
+        if let Some(person) = &mut player {
+            person.read_fleet(&mut reader.0, &world)?;
+        }
         if let Some(rest) = reader.0.strip_prefix(SURVEY) {
             reader.0 = rest;
             let count = reader.count(24)?;
@@ -419,6 +461,7 @@ pub(crate) fn start(
     red: bool,
     spawn: DVec3,
     require_save: bool,
+    shared: bool,
     mut sky: crate::save_file::Atmosphere,
 ) -> Result<(World, Mining, Interactions, Option<Player>)> {
     let exists = path.try_exists()?;
@@ -461,6 +504,9 @@ pub(crate) fn start(
         }
         eprintln!("Persistent waterfalls at {:?}", water.rubble.selected);
     }
+    if exists && shared != player.as_ref().is_some_and(|p|p.fleet.is_some()) {
+        return Err("Use the matching shared or mining launcher for this checkpoint".into());
+    }
     sky.restore(climate)?;
     Ok((world, m, water, player))
 }
@@ -469,7 +515,7 @@ pub(crate) fn start(
 pub(crate) fn save(
     path: &Path, world: &mut World, m: &mut Mining, water: &mut Interactions,
 ) -> Result<()> {
-    save_play(path, world, m, water, None, None)
+    save_play(path, world, m, water, None, None, None)
 }
 
 pub(crate) fn save_play(
@@ -479,10 +525,11 @@ pub(crate) fn save_play(
     water: &mut Interactions,
     sky: Option<crate::save_file::Atmosphere>,
     player: Option<PlayerView<'_>>,
+    fleet: Option<crate::shared_world::View<'_>>,
 ) -> Result<()> {
     m.finish_pending(world)?;
     water.finish_local(world)?;
-    let bytes = encode_player(world, m, water, player)?;
+    let bytes = encode_player(world, m, water, player, fleet)?;
     if let Some(sky) = sky {
         sky.publish(path, &bytes)?;
     } else {
@@ -500,6 +547,38 @@ mod tests {
     }
     use super::*;
     use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+
+    #[test]
+    fn mixed_density_chip_and_tool_piece_restore_their_distinct_mass_and_spin() {
+        if !crate::physics::enabled() { return; }
+        let world = World::new(19);
+        let mut m = Mining::new(false);
+        let voxels = [IVec3::ZERO, IVec3::X].map(|cell| Voxel {
+            cell, color: Rgb::GRAY, pinned: false,
+        });
+        let edge = voxel_size() as f32;
+        for media in [Some(vec![Material::Stone, Material::Wood].into_boxed_slice()), None] {
+            m.fractures.push(Loose::from_cells(voxels.to_vec(), media, DVec3::Y * 800.,
+                Quat::IDENTITY, Vec3::X, Vec3::Z, edge));
+        }
+        let chip = &m.fractures[0];
+        assert!((chip.local_center.x / edge - 600. / 3250.).abs() < 1e-6);
+        assert_eq!(chip.body.shape.mass, 3250. * edge.powi(3));
+        let tool = &m.fractures[1];
+        assert_eq!(tool.local_center.x, edge / 2.);
+        assert_eq!(tool.body.shape.mass, 2. * VOXEL_MASS * (edge / EDGE).powi(3));
+        let bytes = encode(&world, &m, &mut Interactions::default()).unwrap();
+        let (_, restored, _) = load(World::new(19), false, vec![], Some(&bytes)).unwrap();
+        assert_eq!(restored.fractures.len(), 2);
+        for (a, b) in m.fractures.iter().zip(&restored.fractures) {
+            assert_eq!(a.materials, b.materials);
+            assert_eq!(a.body.shape.mass, b.body.shape.mass);
+            assert_eq!(a.local_center, b.local_center);
+            assert_eq!(a.body.shape.inverse_inertia, b.body.shape.inverse_inertia);
+            assert_eq!(a.body.velocity, b.body.velocity);
+            assert_eq!(a.body.angular, b.body.angular);
+        }
+    }
 
     #[test]
     fn damaged_terrain_loose_rock_and_wet_cells_resume_together() {

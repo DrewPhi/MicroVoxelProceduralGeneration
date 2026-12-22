@@ -5,6 +5,7 @@ mod adaptive_stream;
 mod adaptive_view;
 mod aircraft;
 mod save_file;
+mod shared_world;
 mod aircraft_damage;
 mod aircraft_model;
 mod aircraft_shadow;
@@ -915,7 +916,11 @@ impl Gpu {
     }
 
     fn update_mining(&mut self, mining: Option<&mining::Mining>, camera: Camera, aspect: f32, active: bool, now: Instant) {
-        let Some(mining) = mining.filter(|mining| mining.has_models(active)) else {
+        self.update_scene_models(mining, None, camera, aspect, active, now);
+    }
+
+    fn update_scene_models(&mut self, mining: Option<&mining::Mining>, vessel: Option<&mining::Mining>, camera: Camera, aspect: f32, active: bool, now: Instant) {
+        let Some(mining) = mining.filter(|mining| mining.has_models(active) || vessel.is_some()) else {
             // The compositor restores the cached standing-only depth after
             // the last detached caster disappears from the scene.
             if let Some(display)=&mut self.mining_display { display.clear(); }
@@ -926,7 +931,7 @@ impl Gpu {
             self.mining_display = Some(mining_gpu::Display::new(&self.device, self.scene_format, self.sample_count, receiver));
         }
         let receiver = self.rolling.as_ref().map(|rolling| &rolling.woodland_shadow().receiver);
-        self.mining_display.as_mut().unwrap().update(&self.device, &self.queue, mining, camera, aspect, active, now, receiver);
+        self.mining_display.as_mut().unwrap().update(&self.device, &self.queue, mining, vessel, camera, aspect, active, now, receiver);
     }
 
     fn draw(
@@ -2244,6 +2249,7 @@ struct Viewer {
     camera: Camera,
     walking: walking::WalkingCamera,
     mine_slot: Option<walking::save::Slot>,
+    throw_started: Option<Instant>,
     frame_trace: playability::FrameTrace,
     shadow_trace: playability::ShadowTrace,
     keys: HashSet<KeyCode>,
@@ -2296,6 +2302,7 @@ struct Viewer {
 }
 impl Viewer {
     fn set_walking(&mut self, walking: bool) {
+        self.throw_started = None;
         self.visual_settings.walking = walking;
         self.walking.reset();
         if let Some(ui) = &mut self.settings_ui {
@@ -2866,13 +2873,14 @@ impl Viewer {
 
     fn can_mine(&self) -> bool {
         self.grabbed && self.mining.as_ref().is_some_and(|m| m.accepts_input)
-            && self.aircraft.is_none() && self.pending_teleport.is_none()
+            && self.aircraft.is_none() && self.rowing.as_ref().is_none_or(|(boat,_)| !boat.aboard()) && self.pending_teleport.is_none()
             && self.settings_ui.as_ref().is_none_or(|ui| !ui.owns_cursor())
     }
 
     fn grab(&mut self, grabbed: bool) {
         self.pointer = None;
         if !grabbed {
+            self.throw_started = None;
             self.player_edit.cancel();
             if let Some(mining) = self.mining.as_mut().filter(|_| !self.pick_replay) {
                 mining.cancel();
@@ -3163,7 +3171,7 @@ impl Viewer {
                         3.
                     }
                 };
-                if (self.visual_settings.walking || swimming_beside_boat) && self.world.fbm_terrain().is_some() {
+                if (self.visual_settings.walking || (swimming_beside_boat && !shared_world::enabled())) && self.world.fbm_terrain().is_some() {
                     let before = self.walking.physical_eye()
                         .map_or(self.camera.position, DVec3::from_array);
                     let sample = medium::character(&self.world, self.play_water.as_ref(), before);
@@ -3457,7 +3465,12 @@ impl Viewer {
                     boat.bail=boat.elapsed>=7.;
                 } else {boat.bail=key(KeyCode::KeyB)>0.;}
             }
-            if boat.trial() {
+            if physics::enabled() {
+                boat.advance_on(&self.world, water, wind, dt, drive);
+                if let Some(mining) = &mut self.mining {
+                    mining.vessel_contact(boat);
+                }
+            } else if boat.trial() {
                 boat.advance_in(&water.ocean.field, wind, dt, drive, Some(&self.world));
             } else {
                 boat.advance(&water.ocean.field, wind, dt, drive);
@@ -3512,10 +3525,13 @@ impl Viewer {
                 gpu.update_airborne_water(&[], display_camera);
             }
 
+            // The vessel has a separate rigid solver. Share its native
+            // draw list without inserting the hull into mining gravity.
+            let vessel = self.rowing.as_ref().map(|(_, models)| models);
             let models = self.skipping.as_ref().map(|trial| &trial.models)
-                .or_else(|| self.rowing.as_ref().map(|(_, models)| models))
-                .or(self.mining.as_ref());
-            gpu.update_mining(models, display_camera, self.width as f32 / self.height as f32, mining_active, now);
+                .or(self.mining.as_ref()).or(vessel);
+            gpu.update_scene_models(models, vessel.filter(|_| self.mining.is_some()), display_camera,
+                self.width as f32 / self.height as f32, mining_active, now);
             gpu.weather_fraction = weather_fraction;
             gpu.weather_frame = weather_frame;
             if let (Some(model), Some(weather)) = (&mut gpu.airframe, &self.world_weather) {
@@ -4296,9 +4312,55 @@ impl ApplicationHandler for Viewer {
                         }
                         return;
                     }
+                    if physics::enabled() && key == KeyCode::KeyY && self.aircraft.is_none() {
+                        if !self.can_mine() {
+                            self.throw_started = None;
+                        } else if !event.repeat {
+                            match event.state {
+                                ElementState::Pressed => self.throw_started = Some(Instant::now()),
+                                ElementState::Released => {
+                                    if let Some(start) = self.throw_started.take() {
+                                        let charge = (start.elapsed().as_secs_f32() / 0.8).min(1.);
+                                        if !self.mining.as_mut().unwrap().throw_collected(&self.world, self.camera, charge) {
+                                            eprintln!("Throw requires a collected fragment and a clear launch");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
                     if event.state == ElementState::Pressed {
-                        if self.rowing.is_some() && matches!(key, KeyCode::KeyV | KeyCode::KeyF) {
-                            if self.grabbed && key == KeyCode::KeyV && !event.repeat {
+                        let shared = shared_world::enabled();
+                        let seated = self.rowing.as_ref().is_some_and(|(boat,_)| boat.aboard());
+                        if shared && matches!(key, KeyCode::F5 | KeyCode::F9) {
+                            if !event.repeat {
+                                if let Err(e) = self.mine_checkpoint(key == KeyCode::F9) {
+                                    eprintln!("World checkpoint failed: {e}");
+                                }
+                            }
+                            return;
+                        }
+                        if shared && matches!(key, KeyCode::F8 | KeyCode::F10) {
+                            if self.grabbed && !event.repeat && !seated && self.aircraft.is_none() {
+                                if let Err(e) = self.visit_vehicle(key == KeyCode::F8) {
+                                    eprintln!("Cannot reach vehicle: {e}");
+                                }
+                            }
+                            return;
+                        }
+                        if shared && key == KeyCode::F7 {
+                            if self.grabbed && !event.repeat && !seated {
+                                if self.aircraft.is_some() || self.parked_aircraft.is_some() {
+                                    self.use_aircraft();
+                                } else {
+                                    eprintln!("No intact aircraft in this world");
+                                }
+                            }
+                            return;
+                        }
+                        if self.rowing.is_some() && (key == KeyCode::KeyV || (key == KeyCode::KeyF && (!shared || seated))) {
+                            if self.grabbed && self.aircraft.is_none() && key == KeyCode::KeyV && !event.repeat {
                                 self.change_seat();
                             }
                             return;
@@ -4328,7 +4390,7 @@ impl ApplicationHandler for Viewer {
                             return;
                         }
                         self.keys.insert(key);
-                        if key == KeyCode::KeyR && !event.repeat {
+                        if key == KeyCode::KeyR && !event.repeat && (!shared || seated) {
                             if let Some((boat, models)) = &mut self.rowing {
                                 let ashore = !boat.aboard();
                                 boat.reset(models);
@@ -4700,7 +4762,7 @@ pub fn run() -> Result<()> {
         } else {
             terrain
         };
-        Some(if flight_parked {
+        Some(if flight_parked || shared_world::enabled() {
             let near = eye.map_or(start_xz, |eye| [eye[0], eye[2]]);
             let runway = aircraft::find_dirt_runway(&terrain, near)
                 .ok_or("no dry aerodrome site near spawn; pick another --start-xz or seed")?;
@@ -5589,6 +5651,7 @@ pub fn run() -> Result<()> {
         camera,
         walking: Default::default(),
         mine_slot: None,
+        throw_started: None,
         frame_trace: Default::default(),
         shadow_trace: Default::default(),
         terrain_data,
@@ -5685,6 +5748,13 @@ pub fn run() -> Result<()> {
         viewer.mining.get_or_insert_with(Default::default)
             .ingest_detached(vec![raft], Vec3::ZERO, viewer.world.seed());
     }
+    if shared_world::enabled() && (!physics::enabled() || !boarding::enabled()
+        || play_path.is_none() || viewer.benchmark_input_lock || viewer.route != frontier_runtime::routes::Route::Stationary
+        || viewer.world.seed() != 19 || viewer.aircraft.is_some() || viewer.parked_aircraft.is_some()
+        || !play_water::physical_surface(&viewer.world) || !ocean::coastal()
+        || std::env::var_os("FRONTIER_ROWBOAT").is_some()) {
+        return Err("Use tools/world_64.sh with interactive seed 19 and native water".into());
+    }
     if play_path.is_some() || (physics::enabled() && viewer.mining.is_some()
         && viewer.play_water.is_some() && water_path.is_none() && viewer.live_water.is_none()
         && !viewer.fixed_replay)
@@ -5695,6 +5765,15 @@ pub fn run() -> Result<()> {
         viewer.mine_slot = Some(walking::save::Slot::new(&viewer.world, viewer.camera, red_pickaxe, play_path.as_deref()));
         if play_path.is_some() {
             viewer.load_mine(false)?;
+            if shared_world::enabled() && viewer.rowing.is_none() {
+                let (mut boat, pieces) = rowboat::Boat::from_launch(false)?;
+                boat.launch_river(&viewer.world)?;
+                let mut models = mining::Mining::default();
+                models.ingest_detached(pieces, Vec3::ZERO, viewer.world.seed());
+                viewer.rowing = Some((boat,models));
+                viewer.park_aircraft_on_strip()?;
+                viewer.set_walking(false);
+            }
         }
     }
     if let (Some(path), Some(water)) = (&water_path, &mut viewer.play_water) {

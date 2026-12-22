@@ -46,22 +46,7 @@ impl Rgb {
     // Continuous ranges in the authored palette, evaluated before illumination.
     // Return the breaking load for one full native face, in newtons.
     pub fn strength(self) -> f32 {
-        let [r, g, b] = self.0.map(|c| f32::from(c) / 255.);
-        let light = (r + g + b) / 3.;
-        let chroma = r.max(g).max(b) - r.min(g).min(b);
-        let blend = |lo, hi, t: f32| lo + (hi - lo) * t.clamp(0., 1.);
-        let gray = blend(5100., 8800., light / 0.38);
-        let pale = blend(2400., 95., (light - 0.65) / 0.23);
-        let neutral = blend(gray, pale, (light - 0.46) / 0.18);
-        let loose = blend(690., 340., (light - 0.52) / 0.25);
-        let amber = ((r - g.max(b) - 0.08) / 0.12).clamp(0., 1.)
-            * ((g - b - 0.09) / 0.055).clamp(0., 1.);
-        let dense = ((0.50 - light) / 0.14).clamp(0., 1.);
-        let earth = blend(loose, 6700., amber * dense);
-        let colorful = blend(neutral, earth, (chroma - 0.035) / 0.135);
-        // Reserve the reinforcement range for reds with very little green or blue.
-        let red = (r - g.max(b) - 0.66) / 0.29;
-        blend(colorful, 12500., red)
+        frontier_world::mechanics::face_load(self.0)
     }
 }
 

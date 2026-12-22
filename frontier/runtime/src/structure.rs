@@ -118,6 +118,35 @@ impl<const N: usize> Structure<N> {
         detached: &mut Vec<u64>,
         order: impl DoubleEndedIterator<Item = usize> + Clone,
     ) -> bool {
+        self.solve_budgeted(nodes, active, loads, dt, detached, order, None)
+    }
+
+    /// For an impulse-driven structure, debit only the irreversible joint
+    /// deformation. The caller has already paid for the opposing surface.
+    /// Continuous, externally driven loads keep their original yield law.
+    pub fn solve_impact(
+        &mut self,
+        nodes: &[Node; N],
+        active: u64,
+        loads: &[Load; N],
+        dt: f32,
+        detached: &mut Vec<u64>,
+        order: impl DoubleEndedIterator<Item = usize> + Clone,
+        remaining_j: &mut f64,
+    ) -> bool {
+        self.solve_budgeted(nodes, active, loads, dt, detached, order, Some(remaining_j))
+    }
+
+    fn solve_budgeted(
+        &mut self,
+        nodes: &[Node; N],
+        active: u64,
+        loads: &[Load; N],
+        dt: f32,
+        detached: &mut Vec<u64>,
+        order: impl DoubleEndedIterator<Item = usize> + Clone,
+        mut remaining_j: Option<&mut f64>,
+    ) -> bool {
         self.reactions = *loads;
         self.peak_utilization = 0.;
         let mut changed = false;
@@ -160,7 +189,27 @@ impl<const N: usize> Structure<N> {
                     * (share / total);
                 self.peak_utilization = self.peak_utilization.max(utilization);
                 let plastic = (utilization - 1.).max(0.);
-                state.work[i] = (state.work[i] + plastic * (1. + plastic) * dt).min(m.toughness);
+                let before = state.work[i];
+                let proposed = (before + plastic * (1. + plastic) * dt).min(m.toughness);
+                if let Some(budget) = remaining_j.as_deref_mut() {
+                    // Calibrated failure displacement of 10 mm at the
+                    // member's rated force. Charge only *new* yield. Keep
+                    // exact stored f32 endpoints when debiting f64 joules.
+                    let unit = 0.010 * f64::from(m.force.max_element()) / f64::from(m.toughness);
+                    if proposed > before && unit > 0. && budget.is_finite() && *budget > 0. {
+                        let mut paid = proposed.min((f64::from(before) + *budget / unit) as f32);
+                        let cost = |end: f32| (f64::from(end) - f64::from(before)) * unit;
+                        if cost(paid) > *budget {
+                            paid = f32::from_bits(paid.to_bits() - 1);
+                        }
+                        if paid > before && cost(paid) <= *budget {
+                            *budget -= cost(paid);
+                            state.work[i] = paid;
+                        }
+                    }
+                } else {
+                    state.work[i] = proposed;
+                }
             }
             if state
                 .work
@@ -198,5 +247,60 @@ impl<const N: usize> Structure<N> {
         }
         detached.retain(|mask| *mask != 0);
         true
+    }
+}
+
+#[cfg(test)]
+mod impact_tests {
+    use super::*;
+
+    #[test]
+    fn partial_yield_recharges_only_the_remaining_bond_after_restore() {
+        let root = Node {
+            center: Vec3::ZERO,
+            mass: 1.,
+            joint: None,
+        };
+        let member = Member {
+            force: Vec3::splat(100.),
+            moment: Vec3::splat(100.),
+            stiffness: 1.,
+            toughness: 1.,
+        };
+        let joint = Joint {
+            parent: 0,
+            anchor: Vec3::ZERO,
+            axes: glam::Mat3::IDENTITY,
+            members: [member; 3],
+        };
+        let nodes = [
+            root,
+            Node {
+                joint: Some(joint),
+                ..root
+            },
+        ];
+        let mut loads = [Load::default(); 2];
+        loads[1].force = Vec3::Y * 30_000.;
+        let mut s = Structure::default();
+        let mut split = Vec::new();
+        let hit = |s: &mut Structure<2>, budget: &mut f64, split: &mut Vec<u64>| {
+            s.solve_impact(&nodes, 3, &loads, 0.01, split, 1..2, budget)
+        };
+        let mut work = 1.25;
+        assert!(!hit(&mut s, &mut work, &mut split));
+        assert_eq!(work, 0.);
+        let (damage, failed) = s.joint_state(1);
+        assert_eq!(damage, [1., 0.25, 0.]);
+        let mut restored = Structure::default();
+        assert!(restored.restore_joint(1, Some(&joint), damage, failed));
+        assert!(!hit(&mut restored, &mut work, &mut split));
+        assert_eq!(restored.joint_state(1), (damage, failed));
+        work = 2.;
+        assert!(hit(&mut restored, &mut work, &mut split));
+        assert_eq!(work, 0.25);
+        assert_eq!(split, vec![1, 2]);
+        assert!(!hit(&mut restored, &mut work, &mut split));
+        assert_eq!(work, 0.25);
     }
 }

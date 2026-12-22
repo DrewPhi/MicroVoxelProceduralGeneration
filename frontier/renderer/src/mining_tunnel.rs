@@ -425,7 +425,7 @@ fn push_through(mining: &mut Mining, world: &mut World, foot: DVec3, goal: f64) 
                         ))
                     .to_array(),
                 );
-                if mining.foot.cells.contains(&c) {
+                if mining.foot.cells.contains_key(&c) {
                     chips += 1;
                 }
                 if world.blocking_material(c).is_blocking() || mining.settled_material(c).is_some()

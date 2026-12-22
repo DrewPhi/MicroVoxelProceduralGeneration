@@ -1424,6 +1424,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
         flight_chase = Some(false);
     }
     if flight_aircraft != crate::aircraft_model::ModelKind::Skyhawk
+        && !crate::shared_world::enabled()
         && !flight_parked
         && flight_chase.is_none()
     {

@@ -35,6 +35,27 @@ pub struct Exchange {
 }
 
 impl Exchange {
+    /// Off-axis drag can close a previously stopped contact again. Remove
+    /// that inward component once, increasing the normal impulse and keeping
+    /// the tangential impulse inside its original friction bound.
+    pub fn stop(a: Site, b: Site, normal: DVec3, friction: f64) -> Self {
+        let mut hit = Self::solve(a, b, normal, 0., friction);
+        if hit.impulse == DVec3::ZERO {
+            return hit;
+        }
+        let n = normal.normalize_or_zero();
+        let response = |j| a.response(j) + b.response(j);
+        let inward = -n.dot(a.velocity - b.velocity + response(hit.impulse));
+        if inward > 0. {
+            let correction = inward / n.dot(response(n));
+            hit.impulse += n * correction;
+            let work = 0.5 * inward * correction;
+            hit.normal_loss += work;
+            hit.loss += work;
+        }
+        hit
+    }
+
     /// Sequential normal and tangential impulses. The tangential part is
     /// limited both by the Coulomb cone and by the speed at the contact
     /// after the normal impulse, so it cannot add kinetic energy.

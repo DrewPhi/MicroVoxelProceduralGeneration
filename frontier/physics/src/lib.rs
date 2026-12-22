@@ -35,12 +35,22 @@ pub struct Clock {
 
 impl Clock {
     pub fn advance(&mut self, seconds: f32, period: u64) -> u64 {
-        assert!(period > 0 && period <= HZ / 10);
+        self.accrue(seconds);
+        self.take(period)
+    }
+
+    /// Workers accrue time even while the previous request is in flight.
+    pub fn accrue(&mut self, seconds: f32) {
         if seconds.is_finite() && seconds > 0. {
             let ticks = seconds as f64 * HZ as f64 + self.fraction;
             self.fraction = ticks.fract();
             self.debt = self.debt.saturating_add(ticks as u64);
         }
+    }
+
+    /// Commit up to one admission window of complete ticks.
+    pub fn take(&mut self, period: u64) -> u64 {
+        assert!(period > 0 && period <= HZ / 10);
         let jobs = self.debt.min(HZ / 10) / period;
         self.debt -= jobs * period;
         self.tick = self.tick.saturating_add(jobs * period);

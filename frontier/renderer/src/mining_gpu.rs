@@ -169,6 +169,7 @@ impl Display {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mining: &Mining,
+        vessel: Option<&Mining>,
         camera: Camera,
         aspect: f32,
         active: bool,
@@ -176,16 +177,20 @@ impl Display {
         receiver: Option<&AircraftShadow>,
     ) {
         self.eye = split_position(camera.position);
-        if self.shadows.is_none() && !mining.detached.is_empty() {
+        // Keep stable vessel slots as the number of loose bodies changes.
+        let extra = vessel.map_or(&[][..], |v| v.detached.as_slice());
+        let count = extra.len() + mining.detached.len();
+        let bodies = || extra.iter().chain(&mining.detached);
+        if self.shadows.is_none() && count != 0 {
             self.shadows = receiver
                 .filter(|r| r.texture.width() > 1)
                 .map(|r| falling_shadow::Shadows::new(device, r));
         }
-        if self.bodies.len() > mining.detached.len() {
-            self.bodies.truncate(mining.detached.len());
+        if self.bodies.len() > count {
+            self.bodies.truncate(count);
             self.pose_revision = self.pose_revision.wrapping_add(1);
         }
-        for (index, body) in mining.detached.iter().enumerate() {
+        for (index, body) in bodies().enumerate() {
             if self.bodies.get(index).is_some_and(|gpu| gpu.id == body.id) {
                 continue;
             }
@@ -238,7 +243,7 @@ impl Display {
                 self.bodies.push(buffers);
             }
         }
-        for (body, gpu) in mining.detached.iter().zip(&mut self.bodies) {
+        for (body, gpu) in bodies().zip(&mut self.bodies) {
             let (visible, caster) = body.visibility(camera);
             let world_pose = body.world_pose();
             let changed = gpu.world_pose != Some(world_pose);

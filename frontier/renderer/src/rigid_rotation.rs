@@ -151,6 +151,10 @@ impl Inertia {
         let r = DMat3::from_quat(rotation.as_dquat());
         r * self.tensor * r.transpose()
     }
+    pub(super) fn world_inverse(self, rotation: Quat) -> DMat3 {
+        let r = DMat3::from_quat(rotation.as_dquat().normalize());
+        r * self.inverse * r.transpose()
+    }
     pub(super) fn inverse_world(self, rotation: Quat, value: Vec3) -> Vec3 {
         let q = rotation.as_dquat();
         (q * (self.inverse * (q.conjugate() * value.as_dvec3()))).as_vec3()

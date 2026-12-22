@@ -1190,6 +1190,23 @@ impl Aircraft {
     }
     /// Find a standing position clear of canonical voxels beside either cabin door.
     pub(crate) fn step_out(&mut self, world: &World, camera: Camera) -> Option<(Camera, Camera)> {
+        let seat = self.doorway(world,camera)?;
+        self.pilot = None;
+        self.set_looking(false);
+        self.dynamics.velocity = Vec3::ZERO;
+        self.dynamics.angular_velocity = Vec3::ZERO;
+        self.throttle = 0.;
+        self.right_power = 0.;
+        self.controls = Vec3::ZERO;
+        self.rudder = 0.;
+        self.brake_pressure = 0.;
+        self.gear_compression = [0.; 3];
+        self.door_open = true;
+        self.door = 1.;
+        Some(seat)
+    }
+
+    pub(crate) fn doorway(&self, world: &World, camera: Camera) -> Option<(Camera, Camera)> {
         if !self.grounded || self.dynamics.velocity.length() > 0.35 {
             return None;
         }
@@ -1219,18 +1236,6 @@ impl Aircraft {
                 continue;
             }
             let toward = pose.position - eye;
-            self.pilot = None;
-            self.set_looking(false);
-            self.dynamics.velocity = Vec3::ZERO;
-            self.dynamics.angular_velocity = Vec3::ZERO;
-            self.throttle = 0.;
-            self.right_power = 0.;
-            self.controls = Vec3::ZERO;
-            self.rudder = 0.;
-            self.brake_pressure = 0.;
-            self.gear_compression = [0.; 3];
-            self.door_open = true;
-            self.door = 1.;
             return Some((
                 pose,
                 Camera {

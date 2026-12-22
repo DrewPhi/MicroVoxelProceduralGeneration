@@ -8,6 +8,29 @@ use crate::{
 };
 use aircraft_damage::{asset_for, live, COUNT};
 
+// Preserve separated contact locations. A single force centroid can land
+// on a dry fuselage between wet wings and erase both reactions.
+#[derive(Default, Clone, Copy)]
+struct Reaction {
+    first: Vec3,
+    force: Vec3,
+    weight: f32,
+}
+
+impl Reaction {
+    fn add(&mut self, station: Vec3, f: Vec3) {
+        let weight = f.length();
+        self.first += station * weight;
+        self.force += f;
+        self.weight += weight;
+    }
+
+    fn resolve(self, frame: Mat3, dt: f32) -> Option<(Vec3, Vec3)> {
+        if self.weight <= 0. { return None; }
+        Some((frame * (self.first / self.weight), -(frame * self.force) * dt))
+    }
+}
+
 impl Aircraft {
     pub(super) fn water_loads(
         &mut self,
@@ -50,7 +73,7 @@ impl Aircraft {
         let dry = *total;
         let mut drag = Forces::default();
         let mut nodes = [Forces::default(); COUNT];
-        let mut weighted = Vec3::ZERO;
+        let mut reactions = [Reaction::default(); 3];
         let mut current = Vec3::ZERO;
         let mut weight = 0.;
         let asset = asset_for(self.kind());
@@ -99,7 +122,8 @@ impl Aircraft {
                 nodes[i].apply(f, station - node.center);
                 drag.apply(f, arm);
                 let w = f.length();
-                weighted += station * w;
+                let band = if station.x < -1. { 0 } else if station.x > 1. { 2 } else { 1 };
+                reactions[band].add(station, f);
                 current += liquid.velocity * w;
                 weight += w;
             }
@@ -126,9 +150,12 @@ impl Aircraft {
         #[cfg(test)]
         self.check_water_resultant(dry, *total);
         if let Some(s) = surface.as_mut() {
-            let p = start + (frame * (weighted / weight)).as_dvec3();
-            if let Some(head) = crate::play_water::surface(world, p, p.y) {
-                s.push(world, p, head, -(frame * drag.force) * (scale * STEP), 0.45);
+            for reaction in reactions {
+                let Some((offset, impulse)) = reaction.resolve(frame, scale * STEP) else { continue };
+                let p = start + offset.as_dvec3();
+                if let Some(head) = crate::play_water::surface(world, p, p.y) {
+                    s.push(world, p, head, impulse, 0.45);
+                }
             }
         }
     }
@@ -167,6 +194,26 @@ impl Aircraft {
 mod tests {
     use super::*;
     use frontier_world::Cell;
+    #[test]
+    fn separated_wing_reactions_return_scaled_drag_and_roll_moment() {
+        let frame = Mat3::from_rotation_z(0.19);
+        let dt = STEP * 0.4;
+        let mut sum = Forces::default();
+        let mut reaction = Forces::default();
+        for x in [-4., 4.] {
+            let station = Vec3::X * x;
+            let force = Vec3::Y * (15. + x);
+            sum.apply(frame * force * dt, frame * station);
+            let mut region = Reaction::default();
+            region.add(station, force);
+            let (arm, impulse) = region.resolve(frame, dt).unwrap();
+            reaction.apply(impulse, arm);
+        }
+        assert!(sum.moment.length() > 0.);
+        assert!((sum.force + reaction.force).length() < 1e-6);
+        assert!((sum.moment + reaction.moment).length() < 1e-6);
+    }
+
     #[test]
     fn water_only_loads_attached_wet_voxels() {
         if !physics::enabled() {

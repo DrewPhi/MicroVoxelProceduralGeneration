@@ -403,6 +403,8 @@ struct Contact {
 
 struct Loose {
     voxels: Vec<Voxel>,
+    // Tool fragments and pre-material checkpoints keep their authored mass.
+    materials: Option<Box<[Material]>>,
     body: Fragment,
     local_center: Vec3,
     edge: f32,
@@ -421,17 +423,37 @@ impl Loose {
         angular: Vec3,
         edge: f32,
     ) -> Self {
-        let local_center =
-            voxels.iter().map(|v| v.cell.as_vec3() * edge).sum::<Vec3>() / voxels.len() as f32;
-        let voxel_mass = VOXEL_MASS * (edge / EDGE).powi(3);
+        Self::from_cells(voxels, None, origin, rotation, velocity, angular, edge)
+    }
+
+    fn from_cells(
+        voxels: Vec<Voxel>,
+        materials: Option<Box<[Material]>>,
+        origin: DVec3,
+        rotation: Quat,
+        velocity: Vec3,
+        angular: Vec3,
+        edge: f32,
+    ) -> Self {
+        let (local_center, mass, inverse) = if let Some(media) = &materials {
+            debug_assert_eq!(media.len(), voxels.len());
+            let size = DVec3::splat(f64::from(edge));
+            let properties = voxels.iter().zip(media.iter()).map(|(v, &material)| {
+                crate::physics::Mass::block(
+                    frontier_world::mechanics::density(material), v.cell.as_dvec3() * size, size,
+                )
+            }).reduce(crate::physics::Mass::join).expect("empty terrain chip");
+            (properties.center.as_vec3(), properties.kg as f32, properties.inertia.inverse().as_mat3())
+        } else {
+            let center = voxels.iter().map(|v| v.cell.as_vec3() * edge).sum::<Vec3>()
+                / voxels.len() as f32;
+            let voxel_mass = VOXEL_MASS * (edge / EDGE).powi(3);
+            let inverse = pickaxe::inertia_scaled(
+                voxels.iter().map(|v| v.cell.as_vec3() * edge - center), edge, voxel_mass,
+            );
+            (center, voxel_mass * voxels.len() as f32, inverse)
+        };
         let (probes, min, max) = debris::chip_probes(&voxels, local_center, edge);
-        let inverse = pickaxe::inertia_scaled(
-            voxels
-                .iter()
-                .map(|v| v.cell.as_vec3() * edge - local_center),
-            edge,
-            voxel_mass,
-        );
         let arm = rotation * local_center;
         let body = Fragment {
             shape: Arc::new(destruction::Shape {
@@ -440,7 +462,7 @@ impl Loose {
                 probes,
                 center: Vec3::ZERO,
                 size: max - min + edge,
-                mass: voxel_mass * voxels.len() as f32,
+                mass,
                 inverse_inertia: inverse,
                 pressure_centers: [Vec3::ZERO; 6],
             }),
@@ -456,6 +478,7 @@ impl Loose {
         };
         Self {
             voxels,
+            materials,
             body,
             local_center,
             edge,
@@ -546,6 +569,15 @@ impl Mining {
             pick: red_pickaxe.then(Pick::reinforced),
             accepts_input: true,
             ..Default::default()
+        }
+    }
+
+    pub(crate) fn vessel_contact(&mut self, boat: &mut crate::rowboat::Boat) {
+        // Six metres bounds the entire supported construction grid, even
+        // when ballast shifts the centre of mass to the opposite corner.
+        let candidates = self.contacts.near(&self.detached, boat.position(), 6.);
+        for index in boat.contact_bodies(&mut self.detached, &candidates) {
+            self.contacts.wake(index, &self.detached[index]);
         }
     }
 
@@ -905,7 +937,27 @@ impl Mining {
             .flatten()
             .map(|v| offset(root, v.cell))
             .collect();
-        let mass = removed.len() as f32 * VOXEL_MASS * (edge / EDGE).powi(3);
+        // Capture the native material before deleting terrain. Use the
+        // actual detached mass for both launch work and subsequent motion.
+        let chips: Vec<_> = outcome.loose.into_iter().map(|voxels| {
+            let media = crate::physics::enabled().then(|| {
+                voxels.iter().map(|v| {
+                    // snapshot walks X, Z, Y. Filtering preserves that order
+                    // even after detached indices leave the fracture lattice.
+                    let key = |p: IVec3| (p.x, p.z, p.y);
+                    let i = records.binary_search_by_key(&key(v.cell), |(v, _)| key(v.cell))
+                        .expect("detached cell in original sample");
+                    records[i].1
+                }).collect::<Box<[_]>>()
+            });
+            Loose::from_cells(voxels, media, center(root), Quat::IDENTITY,
+                Vec3::ZERO, Vec3::ZERO, edge)
+        }).collect();
+        let mass = if crate::physics::enabled() {
+            chips.iter().map(|chip| chip.body.shape.mass).sum::<f32>()
+        } else {
+            removed.len() as f32 * VOXEL_MASS * (edge / EDGE).powi(3)
+        };
         self.ledger.terrain_cells += removed.len() as u64;
         self.remove_terrain(world, removed, impulse);
         // Reaction from the backing sends the broken flake out of the face.
@@ -921,17 +973,10 @@ impl Mining {
         let ejection = 0.5 * mass * velocity.length_squared();
         self.ledger.ejection_j += f64::from(ejection);
         *work = (*work - ejection).max(0.);
-        self.fractures
-            .extend(outcome.loose.into_iter().map(|voxels| {
-                Loose::new(
-                    voxels,
-                    center(root),
-                    Quat::IDENTITY,
-                    velocity,
-                    Vec3::ZERO,
-                    edge,
-                )
-            }));
+        self.fractures.extend(chips.into_iter().map(|mut chip| {
+            chip.body.velocity = velocity;
+            chip
+        }));
     }
 
     fn step_stroke(&mut self, world: &mut World, stroke: &mut Stroke) -> bool {
@@ -1562,6 +1607,14 @@ mod tests {
             1
         );
         mining.ledger.check(&mining);
+        if crate::physics::enabled() {
+            let chip = &mining.fractures[0];
+            assert_eq!(chip.materials.as_deref().unwrap(), &[Material::Snow]);
+            let kg = frontier_world::mechanics::density(Material::Snow) * voxel_size().powi(3);
+            assert!((f64::from(chip.body.shape.mass) - kg).abs() < 1e-6);
+            let launch = 0.5 * kg * f64::from(chip.body.velocity.length_squared());
+            assert!((launch - mining.ledger.ejection_j).abs() < 1e-5);
+        }
         assert_eq!(world.material(offset(root, IVec3::Z)), Material::Stone);
     }
 

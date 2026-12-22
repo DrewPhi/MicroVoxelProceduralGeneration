@@ -61,7 +61,7 @@ impl Progress {
             1. / 60.,
             false,
             |c| {
-                self.queried_chips += usize::from(m.foot.cells.contains(&c));
+                self.queried_chips += usize::from(m.foot.cells.contains_key(&c));
                 m.walking_material(c)
                     .unwrap_or_else(|| w.blocking_material(c))
             },
@@ -109,7 +109,7 @@ fn report_stall(run: &Progress, m: &Mining, w: &World, foot: DVec3, front: i32, 
             let cell = Cell { x, y, z: lo.z };
             fixed += usize::from(w.blocking_material(cell).is_blocking());
             settled += usize::from(m.settled_material(cell).is_some());
-            loose += usize::from(m.foot.cells.contains(&cell));
+            loose += usize::from(m.foot.cells.contains_key(&cell));
         }
     }
     eprintln!("live tunnel stalled at tick={} feet_m={:?} hull_height_m={h:.3} face_m={:.4} dry_streak={misses} leading_plane={lo:?}..{hi:?} terrain={fixed} rigid={settled} loose={loose}",run.frames,toes-foot,front as f64*voxel_size());

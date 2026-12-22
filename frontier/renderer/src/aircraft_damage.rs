@@ -932,6 +932,7 @@ pub fn separate(
 pub fn fracture_fragment(
     body: &mut destruction::Fragment,
     hit: destruction::Impact,
+    remaining_j: &mut f64,
     spawned: &mut Vec<destruction::Fragment>,
 ) {
     let Some(source) = &mut body.source else {
@@ -967,14 +968,17 @@ pub fn fracture_fragment(
     }
     loads[node].apply(impulse / DURATION, point - asset.structure[node].center);
     let mut components = Vec::new();
-    if !source.structure.solve_in_order(
-        &asset.structure,
-        source.mask,
-        &loads,
-        DURATION,
-        &mut components,
-        asset.order.iter().copied(),
-    ) {
+    let order = asset.order.iter().copied();
+    let changed = if crate::physics::enabled() {
+        source.structure.solve_impact(
+            &asset.structure, source.mask, &loads, DURATION, &mut components, order, remaining_j,
+        )
+    } else {
+        source.structure.solve_in_order(
+            &asset.structure, source.mask, &loads, DURATION, &mut components, order,
+        )
+    };
+    if !changed {
         return;
     }
     let origin = body.pose.center - (orientation * body.shape.center).as_dvec3();

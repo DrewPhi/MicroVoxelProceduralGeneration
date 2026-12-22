@@ -15,6 +15,41 @@ pub const fn density(material: Material) -> f64 {
     }
 }
 
+/// Work density (J/m³) required to crush a volume under a blunt impact.
+/// Fracture along individual joints uses the face rating instead.
+pub fn toughness(material: Material) -> f32 {
+    match material {
+        Material::Snow => 38_000.,
+        Material::Ice => 180_000.,
+        Material::Sand => 108_000.,
+        Material::Grass | Material::Soil => 194_000.,
+        Material::Wood => 1_800_000.,
+        Material::Stone => 12_000_000.,
+        _ => f32::INFINITY,
+    }
+}
+
+/// Breaking load (N) for one 62.5 mm face in the authored sRGB palette.
+/// Tools and cross-material native joints take the weaker face rating.
+pub fn face_load(pigment: [u8; 3]) -> f32 {
+    let [r, g, b] = pigment.map(|c| f32::from(c) / 255.);
+    let light = (r + g + b) / 3.;
+    let chroma = r.max(g).max(b) - r.min(g).min(b);
+    let blend = |lo, hi, t: f32| lo + (hi - lo) * t.clamp(0., 1.);
+    let gray = blend(5100., 8800., light / 0.38);
+    let pale = blend(2400., 95., (light - 0.65) / 0.23);
+    let neutral = blend(gray, pale, (light - 0.46) / 0.18);
+    let loose = blend(690., 340., (light - 0.52) / 0.25);
+    let amber =
+        ((r - g.max(b) - 0.08) / 0.12).clamp(0., 1.) * ((g - b - 0.09) / 0.055).clamp(0., 1.);
+    let dense = ((0.50 - light) / 0.14).clamp(0., 1.);
+    let earth = blend(loose, 6700., amber * dense);
+    let colorful = blend(neutral, earth, (chroma - 0.035) / 0.135);
+    // Reserve the reinforcement range for reds with very little green or blue.
+    let red = (r - g.max(b) - 0.66) / 0.29;
+    blend(colorful, 12500., red)
+}
+
 /// Effective compressive/tensile strength (Pa) of weathered joints, not the
 /// pristine bulk material. Gameplay calibration independent of display detail.
 pub fn joint_strength(m: Material) -> (f64, f64) {

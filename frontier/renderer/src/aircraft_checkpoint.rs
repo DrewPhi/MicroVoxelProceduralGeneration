@@ -560,7 +560,7 @@ mod tests {
 
 // The world stays external. A detached part may be asleep on a previously
 // excavated face, so check the complete terrain and vegetation history first.
-pub(super) fn terrain_key(world: &World) -> u64 {
+pub(crate) fn terrain_key(world: &World) -> u64 {
     let mut data = Vec::new();
     world.seed().write_field(&mut data);
     voxel_size().write_field(&mut data);

@@ -828,7 +828,18 @@ impl FallingBody {
             self.anchors.clear();
         }
         if self.anchors.is_empty() {
-            self.velocity = self.velocity * decay + lift;
+            if crate::physics::enabled() {
+                // Damp in the incident water frame. Return only the impulse
+                // from drag to the surface, never a static buoyancy force.
+                let point = self.center + arm.as_dvec3();
+                let current = crate::medium::Water { world, surface }
+                    .incident(point, f64::from(self.radius) + 0.125);
+                let dv = (current - self.velocity) * (1. - decay);
+                self.immersion.hydro.record_drag(point, -dv * self.mass);
+                self.velocity += dv + lift;
+            } else {
+                self.velocity = self.velocity * decay + lift;
+            }
             self.angular =
                 self.angular * decay + self.inertia.inverse_world(self.rotation, arm.cross(lift));
         } else {
@@ -900,6 +911,10 @@ impl FallingBody {
             .dot(hit.normal)
             .min(0.);
         let side = hit.normal.y < 0.45;
+        if side && crate::physics::enabled() {
+            self.strike_side(hit, target, impacts);
+            return;
+        }
         let mut landing = None;
         if side || impact::CollisionWork::active(closing_speed, self.mass * closing_speed) {
             let lever = r.cross(hit.normal);

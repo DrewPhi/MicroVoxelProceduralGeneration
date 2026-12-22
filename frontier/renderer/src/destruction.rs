@@ -250,11 +250,6 @@ pub fn collide(
     let v = *velocity + angular.cross(r);
     let n = contact.normal;
     let vn = v.dot(n).min(0.);
-    let tangent = v - n * v.dot(n);
-    let mass_along = |direction: Vec3| {
-        (mass.recip() + (inverse * r.cross(direction)).cross(r).dot(direction)).recip()
-    };
-    let effective_mass = mass_along(n);
     let bounce = if vn < -2. {
         if contact.hit.material == Material::Stone {
             0.21
@@ -264,6 +259,30 @@ pub fn collide(
     } else {
         0.
     };
+    if crate::physics::enabled() {
+        // Tangential motion after an eccentric normal impulse can reverse.
+        // Solve in the same frame as freely moving voxel bodies and spend
+        // only the energy dissipated by the combined impulse.
+        use crate::physics::contact::{Exchange as ContactExchange, Site};
+        let site = Site {
+            arm: r.as_dvec3(),
+            velocity: v.as_dvec3(),
+            inverse_mass: f64::from(mass).recip(),
+            inverse_inertia: inverse.as_dmat3(),
+        };
+        let exchange = ContactExchange::solve(
+            site, Site::FIXED, n.as_dvec3(), f64::from(bounce), 0.53,
+        );
+        let impulse = exchange.impulse.as_vec3();
+        *velocity += impulse / mass;
+        *angular += inverse * r.cross(impulse);
+        return Impact { contact, energy: exchange.loss as f32, impulse };
+    }
+    let tangent = v - n * v.dot(n);
+    let mass_along = |direction: Vec3| {
+        (mass.recip() + (inverse * r.cross(direction)).cross(r).dot(direction)).recip()
+    };
+    let effective_mass = mass_along(n);
     let impulse_n = -(1. + bounce) * vn * effective_mass;
     let t = tangent.normalize_or_zero();
     let tangent_mass = mass_along(t);
@@ -279,17 +298,7 @@ pub fn collide(
     }
 }
 
-pub(crate) fn toughness(material: Material) -> f32 {
-    match material {
-        Material::Snow => 38_000.,
-        Material::Ice => 180_000.,
-        Material::Sand => 108_000.,
-        Material::Grass | Material::Soil => 194_000.,
-        Material::Wood => 1_800_000.,
-        Material::Stone => 12_000_000.,
-        _ => f32::INFINITY,
-    }
-}
+pub(crate) use frontier_world::mechanics::toughness;
 
 /// Excavate a connected patch below the actual contact. Each removed voxel
 /// spends fracture work scaled by its physical volume and remaining support.
@@ -319,7 +328,12 @@ pub(crate) fn excavate_accounted(
             Material::Grass | Material::Soil => 0.21,
             _ => 0.055,
         };
-    if work < toughness(material) * edge.powi(3) as f32 {
+    let budget = work;
+    let volume = edge.powi(3) as f32;
+    // The minimum cost is an isolated voxel. A precheck at full support
+    // would silently reject affordable exposed lips and single cells.
+    let minimum = if crate::physics::enabled() { 0.7 } else { 1. };
+    if !work.is_finite() || work < toughness(material) * volume * minimum {
         return (0, 0.);
     }
     let origin = impact.contact.hit.cell;
@@ -349,8 +363,8 @@ pub(crate) fn excavate_accounted(
             .into_iter()
             .filter(|c| sample(*c).is_blocking())
             .count() as f32;
-        let cost = toughness(material) * edge.powi(3) as f32 * (0.7 + 0.10 * support);
-        if work < cost {
+        let cost = toughness(material) * volume * (0.7 + 0.10 * support);
+        if work < cost || spent + f64::from(cost) > f64::from(budget) {
             continue;
         }
         sampled.insert(cell, Material::Air);
@@ -616,7 +630,27 @@ impl CollisionCells {
 }
 
 #[derive(Default)]
+struct ImpactWork {
+    contact_j: f64,
+    excavation_j: f64,
+    joints_j: f64,
+    heat_j: f64,
+}
+
+impl ImpactWork {
+    fn book(&mut self, input: f32, terrain: f64, remaining: f64) {
+        let spent = f64::from(input) - terrain - remaining;
+        debug_assert!(spent >= -1e-6 && remaining >= 0.);
+        self.contact_j += f64::from(input);
+        self.excavation_j += terrain;
+        self.joints_j += spent.max(0.);
+        self.heat_j += remaining;
+    }
+}
+
+#[derive(Default)]
 pub struct Scene {
+    work: ImpactWork,
     pub bodies: Vec<Fragment>,
     pub removed_cells: usize,
     // Only interactive worlds hand these cuts to the structural-gravity worker.
@@ -658,9 +692,11 @@ impl Scene {
             })
             .collect();
         format!(
-            "{{\"removed_terrain_cells\":{},\"fragments\":[{}]}}",
-            self.removed_cells,
-            bodies.join(",")
+            concat!("{{\"removed_terrain_cells\":{},\"fragments\":[{}],",
+                "\"secondary_contact_j\":{},\"secondary_excavation_j\":{},",
+                "\"secondary_joints_j\":{},\"secondary_heat_j\":{}}}"),
+            self.removed_cells, bodies.join(","), self.work.contact_j,
+            self.work.excavation_j, self.work.joints_j, self.work.heat_j
         )
     }
 
@@ -736,14 +772,17 @@ impl Scene {
                         self.collision_cells.blocking(world, cell)
                     });
                     if let Some(hit) = contact {
-                        self.removed_cells += excavate(world, hit, body.shape.size.max_element(),
+                        let (removed, terrain_j) = excavate_accounted(world, hit, body.shape.size.max_element(),
                             |cell| {
                                 self.collision_cells.mark_excavated(cell);
                                 if let Some(cuts) = &mut self.support_cuts { cuts.push(cell); }
                             });
+                        self.removed_cells += removed;
+                        let mut remaining_j = (f64::from(hit.energy) - terrain_j).max(0.);
                         if hit.energy > 280. {
-                            crate::aircraft_damage::fracture_fragment(body, hit, &mut spawned);
+                            crate::aircraft_damage::fracture_fragment(body, hit, &mut remaining_j, &mut spawned);
                         }
+                        self.work.book(hit.energy, terrain_j, remaining_j);
                         // Use actual motion around a contact. A one-point
                         // impulse can leave residual angular velocity while
                         // a small cubical shard is visibly staying in place.
@@ -796,3 +835,79 @@ fn supported_below(world: &World, point: DVec3) -> bool {
 
 #[path = "scene_checkpoint.rs"]
 mod scene_checkpoint;
+
+#[cfg(test)]
+mod contact_work_tests {
+    use super::*;
+
+    fn contact(cell: Cell) -> Contact {
+        Contact {
+            hit: RayHit {
+                cell,
+                material: Material::Stone,
+                distance: 0.,
+                normal: [0, 1, 0],
+            },
+            point: DVec3::new(1., 0.5, -0.25),
+            normal: Vec3::Y,
+            local: Vec3::ZERO,
+            node: 0,
+            fraction: 0.,
+        }
+    }
+
+    #[test]
+    fn eccentric_impact_can_only_spend_lost_kinetic_energy() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let hit = contact(Cell { x: 1, y: 2, z: 3 });
+        let inertia = Mat3::from_diagonal(Vec3::new(1., 3., 0.5));
+        let energy = |v: Vec3, spin: Vec3| v.length_squared() + 0.5 * spin.dot(inertia * spin);
+        for i in -24..=24 {
+            let mut v = Vec3::new(i as f32, -8., 1.);
+            let mut spin = Vec3::new(2., 1., 0.);
+            let before = energy(v, spin);
+            let result = collide(
+                2.,
+                inertia.inverse(),
+                Quat::IDENTITY,
+                DVec3::ZERO,
+                &mut v,
+                &mut spin,
+                hit,
+            );
+            assert!(result.energy > 0.);
+            assert!((before - energy(v, spin) - result.energy).abs() < 0.0003);
+        }
+    }
+
+    #[test]
+    fn exposed_cell_can_break_below_bulk_crush_cost_and_cannot_be_charged_twice() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let cell = Cell {
+            x: 0,
+            y: 100000,
+            z: 0,
+        };
+        let mut world = World::new(7);
+        world.set(cell, Material::Stone);
+        let bulk = toughness(Material::Stone) * frontier_world::voxel_size().powi(3) as f32;
+        let impact = Impact {
+            contact: contact(cell),
+            energy: 0.8 * bulk / 0.055,
+            impulse: Vec3::Y,
+        };
+        let mut exported = Vec::new();
+        let (n, paid) = excavate_accounted(&mut world, impact, 1., |c| exported.push(c));
+        assert_eq!(n, 1);
+        assert_eq!(exported, [cell]);
+        assert_eq!(paid, f64::from(0.7 * bulk));
+        assert_eq!(
+            excavate_accounted(&mut world, impact, 1., |_| panic!()),
+            (0, 0.)
+        );
+    }
+}
