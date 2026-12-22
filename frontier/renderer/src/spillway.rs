@@ -682,14 +682,13 @@ impl Spillway {
                 }
             }
         }
-        // Removing dry columns must preserve the exact iteration order.
-        // Most steps change only a fraction of the active set.
-        if !incremental || self.dirty.iter().any(|&i| self.cells[i].depth>0 && self.cells[i].depth as i16+self.cells[i].delta<=0) {
-            self.active.retain(|&i| self.cells[i].depth as i16 + self.cells[i].delta > 0);
-        }
+        // Track drying while committing the dirty inventory. Appending
+        // newly wet columns before stable compaction keeps donor order.
+        let mut dried = false;
         for i in self.dirty.drain(..) {
             let old = self.cells[i].depth;
             let new = (old as i16 + self.cells[i].delta) as u16;
+            dried |= old != 0 && new == 0;
             if old == 0 && new != 0 {
                 self.active.push(i);
             }
@@ -697,6 +696,9 @@ impl Spillway {
             self.cells[i].available = new;
             self.cells[i].delta = 0;
             self.cells[i].dirty_mark = false;
+        }
+        if dried || !incremental {
+            self.active.retain(|&i| self.cells[i].depth != 0);
         }
         self.outflow += std::mem::take(&mut self.pool);
     }
@@ -926,11 +928,21 @@ impl Spillway {
     // offset and a 7-bit count. Each occupied block retains all 64 columns.
     pub(super) fn publish_layout(&self, words: &mut Vec<u32>, sparse: bool) -> Option<FlowMap> {
         if self.active.is_empty() { return None; }
+        // The solver bounds both the row stride and the cell count
+        // by 750,000. A rounded-up reciprocal therefore overestimates
+        // i/stride by less than 1/stride (750000² < 2^40). Truncation
+        // recovers the exact integer quotient for both publication passes.
+        let stride = self.size[0];
+        let reciprocal = (1u64 << 40).div_ceil(stride as u64);
+        let coords = |i: usize| {
+            let z = (i as u64 * reciprocal >> 40) as usize;
+            [i - z * stride, z]
+        };
         let mut low = [usize::MAX; 2];
         let mut high = [0; 2];
         let mut vertical = [i32::MAX, i32::MIN];
         for &i in &self.active {
-            let cell = [i % self.size[0], i / self.size[0]];
+            let cell = coords(i);
             for axis in 0..2 {
                 low[axis] = low[axis].min(cell[axis]);
                 high[axis] = high[axis].max(cell[axis] + 1);
@@ -951,11 +963,11 @@ impl Spillway {
         let end = bounds + 3 * (width / FLOW_BLOCK) * (height / FLOW_BLOCK);
         if end > MAX_FLOW_WORDS { return None; }
         words.resize(end, 0);
-        let row_stride = self.size[0];
         let crop = [self.origin[0] - origin[0], self.origin[1] - origin[1]];
         for &i in &self.active {
-            let x = ((i % row_stride) as i64 + crop[0]) as usize;
-            let z = ((i / row_stride) as i64 + crop[1]) as usize;
+            let [x, z] = coords(i);
+            let x = (x as i64 + crop[0]) as usize;
+            let z = (z as i64 + crop[1]) as usize;
             let bed = (self.cols[i].bottom - vertical[0]) as u32;
             let depth = u32::from(self.cells[i].depth);
             if sparse {

@@ -85,6 +85,18 @@ def summarize(data, seconds, samples):
     require(p["requested_ns"] >= p["admitted_ns"] > 0
             and p["requested_ns"] - p["admitted_ns"] == p["outstanding_ns"],
             "Invalid scene clock")
+    work = data["water_work"]
+    stream = data["spillway_water"]
+    drops = data["airborne_water"]
+    require(work["sources"] and work["ticks"] and work["active_columns"],
+            "Missing active waterfall")
+    require(drops["supplied_voxels"] == drops["airborne_voxels"] + drops["returned_voxels"],
+            "Airborne water imbalance")
+    require(stream["inflow"] + stream["initial_backwater"] + stream["pool_imported"]
+            == stream["upstream_storage"] + stream["film_voxels"] + stream["pool_storage"]
+            + stream["exported"] + drops["airborne_voxels"], "Waterfall volume imbalance")
+    wake_error = max(map(abs, data["wake_impulses"]["balance_error_ns"]))
+    require(wake_error < 1e-5, "Unbalanced wake impulses")
     frames = data["frames"]
     require(frames["sample_count"] and not frames["rejected_inputs"], "Missing frame timings")
     # Route elapsed includes the final checkpoint. Clock throughput instead
@@ -105,8 +117,9 @@ def summarize(data, seconds, samples):
         accepted_intervals_per_route_second=frames["accepted_frames"] / wall,
         simulated_s=simulated, admitted_per_requested_second=simulated * 1e9 / p["requested_ns"],
         interactive_physics=p, final_overdue_steps=debt, caught_up=debt == 0,
-        weather_time=data["weather_time"],
-        scene_cpu_ms_per_simulated_second={
+        weather_time=data["weather_time"], water_work=work, spillway_water=stream,
+        airborne_water=drops, max_wake_error_ns=wake_error,
+        scene_wall_ms_per_simulated_second={
             k: v / simulated for k, v in data["scene_cpu_ms"].items()},
         frame_totals_and_rolling_percentiles=frames,
         observation_tail=dict(intervals=len(intervals), seconds=sum(intervals) / 1000,

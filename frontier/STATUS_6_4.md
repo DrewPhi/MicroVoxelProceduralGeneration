@@ -2,11 +2,48 @@
 
 **Decision — keep the trial opt-in.** The playable branch is `6.4-changes`. The [launch guide, ownership and rollback notes](PHYSICS_6_4.md) cover controls, persistence and system boundaries. The [original plan](PLAN_6_4.md) is the acceptance contract. A checked box below applies to the named experiment only. Full retirement of the old paths requires the remaining gates and player review.
 
+## Waterfall performance and replay
+
+[Run data and frame digests](reference/physics64/waterfall-64.json) · [Controls and sustained test](PHYSICS_6_4.md)
+
+### Interactive river
+
+Seed 19, Radeon 760M, 1280×720, native 6.25 cm grid, 6 km, one source, no input, no discarded frames at startup. The six processes used the constrained resource profile, a fresh save and 180 uncapped frames each in A B C C B A order. Times in milliseconds are means of each build's two per-run statistics. Full GPU includes the visibility pass. These launches preceded the replay scheduling fix below.
+
+| Build | Frame p50 | Frame p95 | Frame p99 | Full GPU p50 | CPU preparation p50 |
+|---|---:|---:|---:|---:|---:|
+| A · be9f752 | 33.61 | 46.29 | 61.73 | 32.29 | 18.54 |
+| B · 6b547cb | 37.42 | 54.78 | 68.52 | 35.54 | 22.68 |
+| C · optimized | 32.79 | 35.73 | 60.47 | 31.98 | 14.27 |
+
+C recovered the short-run deficit on this scene. Only two runs per build are available here, and frame count fixes neither simulated duration nor camera pose. The 16.67 ms p95 target remains out of reach. A separate 60-second development-profile run completed 2,208 measured intervals, 5,398 waterfall steps and reached 77,951 active columns. It ended with 5.86 ms of fractional time and zero delayed frames. Frame p50/p95/p99 were 26.12/47.45/57.13 ms. Peak process RSS was 610 MiB. The longer moving view and different resource profile preclude direct comparisons with the table.
+
+### Longer river comparison
+
+Three fresh 90-second pairs against A alternated launch order AB, BA, AB. These used the development profile with unchanged native grid, scale and distance. Frame statistics below exclude the first 10 seconds. GPU statistics include startup frames. The table gives the median of the three per-run percentiles. Throughput and hitch counts combine all measured intervals.
+
+| Build | Frame p50 | Frame p95 | Frame p99 | GPU p50 | Frames/s | Frames over 50 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| A · be9f752 | 22.56 | 58.38 | 69.84 | 22.36 | 36.93 | 970 of 8,859 |
+| Final trial | 22.87 | 44.18 | 56.41 | 22.01 | 39.54 | 227 of 9,487 |
+
+The first longer trial at `9422850` had a 1.44% slower median and 22.72% lower p95. The final build keeps landing and publication work on the same worker, removes a redundant scan for drying columns and uses exact integer coordinates when preparing the GPU buffer. Its median paired change was +1.39% for p50, −24.32% for p95 and −20.15% for p99. The 95% upper bound for p50 was +3.67%. **The strict median gate remains open.** This sample is useful for triage. It cannot establish release parity across routes or hardware. The older build and the trial drift through slightly different views. All three final runs balanced the water inventory and wake impulses with zero delayed frames.
+
+### Changes and checks
+
+* Wet interior columns skip faces owned by their neighbours. Reverse flow, cliffs, dry edges and reservoirs use the full transfer rules. The paired solver compared every update, emitted unit and five checkpoints over 900 steps. Cardinal drops use the same cell boundary and tie rules as the general ray query.
+* One sufficiently busy pinned source can advance alongside wakes and rowing on a reusable worker. No tick stays in flight across a scene boundary. On landing ticks the main thread joins after advancing waves and before moving the boat. Changed beds and small jobs use serial ordering. Spawning a new thread per tick made the frame tail worse and was discarded. In reports, the falls bucket measures exposed wall time, including the wait for completion. Some water computation overlaps the wake and boat buckets.
+* Boat probes reuse static column support and validated empty cells. Wake sampling keeps all four regions, native seam lookups and signed sub-cell lighting. Empty holds cannot introduce liquid in front of land or sky. The model pass still draws the solid hull.
+* All 12 protected views matched at 720p and 1080p. Six hardware GPU tests passed, including the walking routes under the waterfall. The rotated hull checks reported zero material mismatches in 3,028 rays. The 330-frame custom punt sequence matched the previous build frame for frame. The existing 96-tick input trace and a new 18-tick recording both replayed successfully.
+* The first river captures ran 984 versus 987 water steps over 330 frames. Background discovery finished on different frames and the cameras separated by up to 1.56 mm. Fixed replays now wait for outstanding surveys before the next slice. Interactive discovery remains asynchronous. Two fixed reruns and the final build each completed 987 ticks and matched all 330 camera positions and image hashes.
+* The final check passed 2,154 Rust test executions across configurations, 11 Python tests and two additional solver and scaling tests. The last paired interval reached 71,699 active columns with reference and optimized step medians of 3.22 and 2.59 ms. The 360-tick source ramp had p95 times of 1.80, 6.61, 13.86 and 15.27 ms at 1, 2, 5 and 16 sources. The last two exceed 11.11 ms. These are diagnostic CPU-profile results with publication on every tick. Source count alone does not specify the wet area or number of active drops.
+* The abrupt green edge at the river bend follows a generated sand-to-soil boundary on the riverbed. A refracted ray probe located it at the same pixel on four image rows. Terrain generation is unchanged.
+
 ## Integration at 6b547cb
 
 [Watch the 29-second review](reference/physics64/review-8b77e2e.mp4) · [Results by build and route](reference/physics64/integration.json) · [Controls and replay](PHYSICS_6_4.md)
 
-The clip was recorded at `8b77e2e`. It shows mining at 0:00, the flat throw at 0:04, the custom punt taking cargo, flooding and bailing at 0:07, river travel at 0:18 and the broadside storm at 0:23. There is a sharp green boundary left of the hull at 0:19.5. The older preview shows the same feature at 0:12.5. Its cause is unresolved. The recording does not establish input feel or frame rate. Rebuild it with the commands below, using the 6.3 control and the recorded revision as A and B.
+The clip was recorded at `8b77e2e`. It shows mining at 0:00, the flat throw at 0:04, the custom punt taking cargo, flooding and bailing at 0:07, river travel at 0:18 and the broadside storm at 0:23. There is a sharp green boundary left of the hull at 0:19.5. The older preview shows the same feature at 0:12.5. The later riverbed probe above identifies the material boundary. The recording does not establish input feel or frame rate. Rebuild it with the commands below, using the 6.3 control and the recorded revision as A and B.
 
 ```bash
 python3 -B tools/record_64.py output/review "$A" "$B" --scenes pick flat hull-punt hull-river beam
@@ -213,7 +250,7 @@ python3 -B tools/report_routes_64.py output/hulls.json output/hulls
 | Phase | Implemented and exercised | Remaining release gate |
 |---|---|---|
 | 00 · Reference | Preserved local 6.3 binaries at `7de96c5`, hashes, lock, adapter, contact sheet and 36 native captures. Ten alternating identical-build pairs at two resolutions on 14 short routes plus sustained walking. Tests reject injected delays, frame-count changes and changed views. | B01–B15 still need sustained coverage, instrumentation overhead and input latency. Some reference boat trajectories vary between launches. |
-| 01 · Ownership | Headless physics crate and [writer map](PHYSICS_6_4.md). Compare first differing samples at 30, 60, 90, 120 Hz and irregular cadence for free fall, tool, throw, boat and runway. Seek through a saved throw. Record and check shared game inputs at 30 Hz. | End-to-end input recording for arbitrary sessions, every worker order and field-level divergence tracing. |
+| 01 · Ownership | Headless physics crate and [writer map](PHYSICS_6_4.md). Compare first differing samples at 30, 60, 90, 120 Hz and irregular cadence for free fall, tool, throw, boat and runway. Seek through a saved throw. Record and check shared game inputs at 30 Hz, including held controls, weather, walking, wakes and falling cells. | End-to-end input recording for arbitrary sessions, every worker order and field-level divergence tracing. |
 | 02 · Time and units | Integer 720 Hz clock with 8, 6 and 3 unit intervals for 90, 120 and 240 Hz. Presentation debt survives a 250 ms stall. Boat elapsed time reaches 1,800.00 s at 54,000 presentations. Shared play uses 120 Hz scene slices and saves residual time on the 720 Hz clock. | Standalone modes retain compatibility timing. Audit slow displays and remaining controller calibrations. |
 | 03 · Mass | Shared mass moments, parallel-axis and rigid rotation calculations. Preserve compact stone spans. Tagged fragments use material density, centre of mass and inertia through reload and throw. Test shifted cargo and carried liquid. F6 reports totals for loaded hull, plane, loose solids, chips and wreckage. Each has a fresh runtime ID and shares the contact node format. | Persistent inspection labels still cover detached solids only. Revision tracking differs between shape representations. |
 | 04 · Queries | Compare the moving index against 3,840 exhaustive pairs, including fast rotation. All 349 contact pairs and fractions match. Real supports retain collision for 10,000 sleepers. A 6 km observation jump wakes none. The moving index supplies swept candidates for aircraft, hull and wreckage interactions. | Some character and chip queries use separate indices. Rotational sweeps have bounded subdivisions. |
@@ -226,7 +263,7 @@ python3 -B tools/report_routes_64.py output/hulls.json output/hulls
 | 11 · Aircraft | Flight loads, damaged station masks, attached and detached water interactions, runway trace and existing wreckage tests. Airframe stations, chips, loose solids and wreckage use the same atmospheric samples. Rocks can damage the parked DA62 and knock it into motion. | The parked sweep follows the moving aircraft until first contact. Joint transforms and subsequent impacts in the same slice remain approximate. |
 | 12 · Mining | Pigment and tool geometry, support and recoil checks, native chips, ledge, slab and tunnel fixtures. Reopening a plugged inlet after restore works. A moving controller dug over ten metres with live debris. Shared impacts emit native terrain pieces. Cracks transfer across detachment. Split work and motion residuals are recorded. Section checks continue past eight searches. | The secondary ejection model is approximate. Compare human aim and tool feel across terrain and pick designs. |
 | 13 · Persistence | Versioned rigid, tool and trial hull records. Restored 6.3 ledge, interrupted a temporary write, checked unchanged source, rejected invalid inputs, and obtained identical migrated bytes after reload. The shared save now keeps the scene clock, loads and independent compartments. Stale support answers retry and a failed worker restores its outstanding cuts. | Standalone trials retain independent files. Exercise more worker orderings, restart points and interactive load tails. |
-| 14 · Capacity | Settling and wet-face profiles, two-hour mining and a 30-minute river simulation including save, restore, a 6 km camera excursion and two concurrent histories. | Rendered interactive soak, remaining load doublings, worker starvation, memory pressure and sustained throughput limits. |
+| 14 · Capacity | Settling and wet-face profiles, two-hour mining and a 30-minute river simulation including save, restore, a 6 km camera excursion and two concurrent histories. Rendered river runs reached 90 seconds. | Longer rendered mixed soak, remaining load doublings, worker starvation, memory pressure and sustained throughput limits. |
 | 15 · Qualification | Published reproducible tests, matched captures, hardware comparisons, launch controls and known failures. | Performance gates below, explicit player review and missed tests above block changing defaults, deleting compatibility paths or merging. |
 
 ## What the measurements mean

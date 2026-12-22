@@ -3630,7 +3630,7 @@ impl Viewer {
                 .is_some_and(|rolling| rolling.lattice.is_some());
             let bed = water.rubble.update(&self.world, self.mining.as_ref(), &water.voxels);
             let eye = self.camera.position;
-            let overlapped = water.voxels.with_surface_step(&mut water.falls, bed, eye, dt, native, last, |serial| {
+            let overlapped = water.voxels.with_surface_step(&mut water.falls, bed, eye, dt, native, last, |falls| {
                 if play_water::physical_surface(&self.world) {
                     let wind=weather_frame.as_ref().map_or(Vec3::new(2.7,0.,1.2),
                         |frame|frame.interpolate_wind(eye,weather_fraction));
@@ -3642,9 +3642,10 @@ impl Viewer {
                     water.motion.advance(dt);
                 }
                 record(5);
-                if let Some(voxels) = serial {
+                if let Some(voxels) = falls.before_boat(|voxels| {
                     if self.fixed_replay { voxels.finish_survey(bed, eye, true); }
                     voxels.advance_scene(bed, eye, dt, &water.motion, native, last);
+                }) {
                     voxels.apply_landings(&self.world, &mut water.motion, eye, dt);
                 }
                 record(6);

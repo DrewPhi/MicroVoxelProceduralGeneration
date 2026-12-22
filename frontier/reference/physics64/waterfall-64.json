@@ -1,0 +1,934 @@
+{
+  "guide": "STATUS_6_4.md",
+  "short_settings": "tools/world_64.sh --frames 180 --uncapped --warmup 0 with private fresh saves. Each row is a separate process. gpu_ms is the isolated render pass p50. full_gpu_ms includes all passes. Worker time overlaps wakes and rowing. falls shows only exposed time.",
+  "sides": {
+    "old": "be9f752",
+    "previous": "6b547cb",
+    "current": "optimized before fixed replay survey synchronization"
+  },
+  "short": [
+    {
+      "side": "old",
+      "sha256": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+      "p50_ms": 32.850414,
+      "p95_ms": 42.322964999999996,
+      "p99_ms": 61.725497999999995,
+      "gpu_ms": 17.748883097682953,
+      "prep_ms": 17.317816,
+      "rss": 604520448,
+      "full_gpu_ms": 31.845386628959655,
+      "repair_ms": 11.246248010490417,
+      "exposed_falls_ms_per_sim_s": 0.0
+    },
+    {
+      "side": "previous",
+      "sha256": "a686761f05c3454ca17a078ac16701649c36a8e4b87347dc53fb0d0fcf48ce00",
+      "p50_ms": 37.26563,
+      "p95_ms": 53.500263,
+      "p99_ms": 69.085255,
+      "gpu_ms": 19.025268245269775,
+      "prep_ms": 22.546263,
+      "rss": 631291904,
+      "cpu_ms_per_frame": {
+        "ocean": 0.14080056111111122,
+        "controls": 0.0018554333333333328,
+        "solids": 0.006662811111111119,
+        "mining": 0.011085983333333337,
+        "flow": 0.0027329499999999966,
+        "wakes": 2.483018927777777,
+        "falls": 16.43959141111113,
+        "boat": 3.013906538888886
+      },
+      "water_work": {
+        "sources": 1,
+        "active_columns": 59520,
+        "ticks": 599
+      },
+      "clock": {
+        "requested_ns": 6660439302,
+        "admitted_ns": 6658333333,
+        "peak_debt_ns": 8293903,
+        "outstanding_ns": 2105969,
+        "delayed_frames": 0
+      },
+      "full_gpu_ms": 35.35228978839111,
+      "repair_ms": 13.54385348935318,
+      "exposed_falls_ms_per_sim_s": 444.4244987456538,
+      "max_wake_error_ns": 3.4870023535304995e-13
+    },
+    {
+      "side": "current",
+      "sha256": "0ac861082cf55d646052de083c83fc488998585ce6760e1cec264b840ca9fc17",
+      "p50_ms": 32.528608,
+      "p95_ms": 35.501712,
+      "p99_ms": 60.582478,
+      "gpu_ms": 17.671175452194213,
+      "prep_ms": 12.617854,
+      "rss": 761143296,
+      "cpu_ms_per_frame": {
+        "ocean": 0.15279157222222214,
+        "controls": 0.0022344999999999986,
+        "solids": 0.00785704444444444,
+        "mining": 0.013003288888888886,
+        "flow": 0.002814594444444445,
+        "wakes": 2.3640137055555552,
+        "falls": 10.405024650000001,
+        "boat": 1.7091699500000004
+      },
+      "water_work": {
+        "sources": 1,
+        "active_columns": 55434,
+        "ticks": 527
+      },
+      "clock": {
+        "requested_ns": 5863066499,
+        "admitted_ns": 5858333333,
+        "peak_debt_ns": 8310609,
+        "outstanding_ns": 4733166,
+        "delayed_frames": 0
+      },
+      "full_gpu_ms": 31.619998388511657,
+      "repair_ms": 11.328484260383606,
+      "exposed_falls_ms_per_sim_s": 319.69919267821905,
+      "max_wake_error_ns": 4.15863524172444e-13
+    },
+    {
+      "side": "current",
+      "sha256": "0ac861082cf55d646052de083c83fc488998585ce6760e1cec264b840ca9fc17",
+      "p50_ms": 33.049548,
+      "p95_ms": 35.950035,
+      "p99_ms": 60.354578,
+      "gpu_ms": 17.9123937699852,
+      "prep_ms": 15.923787999999998,
+      "rss": 619679744,
+      "cpu_ms_per_frame": {
+        "ocean": 0.1628052333333331,
+        "controls": 0.00221333888888889,
+        "solids": 0.008351394444444432,
+        "mining": 0.014289922222222232,
+        "flow": 0.0024536,
+        "wakes": 2.5898064611111096,
+        "falls": 10.932376105555544,
+        "boat": 1.8443729499999983
+      },
+      "water_work": {
+        "sources": 1,
+        "active_columns": 55987,
+        "ticks": 536
+      },
+      "clock": {
+        "requested_ns": 5959685866,
+        "admitted_ns": 5958333333,
+        "peak_debt_ns": 8258853,
+        "outstanding_ns": 1352533,
+        "delayed_frames": 0
+      },
+      "full_gpu_ms": 32.3452563876915,
+      "repair_ms": 11.552790444911956,
+      "exposed_falls_ms_per_sim_s": 330.26478866183265,
+      "max_wake_error_ns": 6.304158584047315e-13
+    },
+    {
+      "side": "previous",
+      "sha256": "a686761f05c3454ca17a078ac16701649c36a8e4b87347dc53fb0d0fcf48ce00",
+      "p50_ms": 37.581514000000006,
+      "p95_ms": 56.062313,
+      "p99_ms": 67.963733,
+      "gpu_ms": 19.34928387898636,
+      "prep_ms": 22.807208000000003,
+      "rss": 620285952,
+      "cpu_ms_per_frame": {
+        "ocean": 0.15239161111111116,
+        "controls": 0.0014849333333333344,
+        "solids": 0.006107255555555555,
+        "mining": 0.010450650000000014,
+        "flow": 0.002666811111111109,
+        "wakes": 2.640997977777778,
+        "falls": 17.722872311111132,
+        "boat": 3.345133749999995
+      },
+      "water_work": {
+        "sources": 1,
+        "active_columns": 59958,
+        "ticks": 606
+      },
+      "clock": {
+        "requested_ns": 6744432200,
+        "admitted_ns": 6741666666,
+        "peak_debt_ns": 8327080,
+        "outstanding_ns": 2765534,
+        "delayed_frames": 0
+      },
+      "full_gpu_ms": 35.7221525321846,
+      "repair_ms": 13.839294831562043,
+      "exposed_falls_ms_per_sim_s": 473.1941186129245,
+      "max_wake_error_ns": 3.8421956588541306e-13
+    },
+    {
+      "side": "old",
+      "sha256": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+      "p50_ms": 34.371215,
+      "p95_ms": 50.248886,
+      "p99_ms": 61.737930000000006,
+      "gpu_ms": 18.382847638160705,
+      "prep_ms": 19.7547705,
+      "rss": 610320384,
+      "full_gpu_ms": 32.731911036312106,
+      "repair_ms": 11.727041524120331,
+      "exposed_falls_ms_per_sim_s": 0.0
+    }
+  ],
+  "soak": {
+    "adapter": "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+    "output": {
+      "width": 1280,
+      "height": 720
+    },
+    "vsync": false,
+    "settings_may_have_changed": true,
+    "resources": {
+      "profile": "Development",
+      "available_mib": 9965,
+      "process_mib": 580.9921875,
+      "background_paused": false,
+      "native_radius_m": 4,
+      "vegetation_near_m": 12,
+      "terrain_cpu_mib": 2233,
+      "build_mib": 2233,
+      "terrain_gpu_mib": 1489,
+      "plant_cpu_mib": 595,
+      "plant_gpu_mib": 893,
+      "plant_triangle_budget": 4000000,
+      "native_geometry": "conforming-v1"
+    },
+    "route_elapsed_including_save_s": 60.112655111,
+    "accepted_intervals_per_route_second": 36.73103435412818,
+    "simulated_s": 59.983333333,
+    "admitted_per_requested_second": 0.9999023487420338,
+    "interactive_physics": {
+      "requested_ns": 59989191353,
+      "admitted_ns": 59983333333,
+      "peak_debt_ns": 8311514,
+      "outstanding_ns": 5858020,
+      "delayed_frames": 0
+    },
+    "final_overdue_steps": 0,
+    "caught_up": true,
+    "weather_time": {
+      "outstanding_s": 0,
+      "peak_debt_s": 0.06666666665211475,
+      "cancelled_on_pause_s": 0
+    },
+    "scene_cpu_ms_per_simulated_second": {
+      "ocean": 1.7126020894788205,
+      "controls": 0.06702805223710474,
+      "solids": 0.2427127535440006,
+      "mining": 0.3966724701327966,
+      "flow": 0.06931588774698168,
+      "wakes": 96.71029118697822,
+      "falls": 699.0739084006607,
+      "boat": 37.58552817470175
+    },
+    "frame_totals_and_rolling_percentiles": {
+      "sample_count": 2208,
+      "accepted_frames": 2208,
+      "missed_budget_frames": 1851,
+      "rejected_inputs": 0,
+      "p50_ms": 26.123512,
+      "p95_ms": 47.454037,
+      "p99_ms": 57.131814000000006
+    },
+    "observation_tail": {
+      "intervals": 2208,
+      "seconds": 59.985659729,
+      "fps": 36.80879746884813,
+      "worst_ms": 71.665648,
+      "over_50_ms": 77,
+      "over_100_ms": 0
+    },
+    "gpu_full_render": {
+      "supported": true,
+      "samples": 1990,
+      "p50_ms": 23.116802210472105,
+      "p95_ms": 31.516040867935182,
+      "p99_ms": 34.2670678532753,
+      "scope": "GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps"
+    },
+    "process_memory": {
+      "rss_bytes": 622153728,
+      "peak_rss_bytes": 639746048,
+      "scope": "Linux whole-process RSS and high-water RSS including startup and active workers; not GPU allocation accounting or a hard memory bound"
+    },
+    "second_half_rss_trend": {
+      "samples": 6,
+      "span_s": 25.00240237498656,
+      "bytes_per_minute": 7622052.711599053
+    },
+    "sha256": "0ac861082cf55d646052de083c83fc488998585ce6760e1cec264b840ca9fc17",
+    "save_bytes": 9961721,
+    "water_work": {
+      "sources": 1,
+      "active_columns": 77951,
+      "ticks": 5398
+    }
+  },
+  "protected_views": [
+    "walk-720-0-0",
+    "woods-720-0-0",
+    "coast-720-0-0",
+    "snow-720-0-0",
+    "falls-720-0-0",
+    "spawn-720-0-0",
+    "walk-1080-0-0",
+    "woods-1080-0-0",
+    "coast-1080-0-0",
+    "snow-1080-0-0",
+    "falls-1080-0-0",
+    "spawn-1080-0-0"
+  ],
+  "clips": {
+    "hull-punt-start": {
+      "binary": "a686761f05c3454ca17a078ac16701649c36a8e4b87347dc53fb0d0fcf48ce00",
+      "ticks": 0,
+      "frames": 330,
+      "frame_list_digest": "8bd4e80fd4ee18e487793a8c52d04c51bcc530375b95df8788af85b181fb8bfa",
+      "camera_digest": "654ea86608695ea7971a12beaa11568c8184be42f639628d58f678201a42f99a"
+    },
+    "hull-punt-new": {
+      "binary": "0ac861082cf55d646052de083c83fc488998585ce6760e1cec264b840ca9fc17",
+      "ticks": 0,
+      "frames": 330,
+      "frame_list_digest": "8bd4e80fd4ee18e487793a8c52d04c51bcc530375b95df8788af85b181fb8bfa",
+      "camera_digest": "654ea86608695ea7971a12beaa11568c8184be42f639628d58f678201a42f99a"
+    },
+    "hull-river-start": {
+      "binary": "a686761f05c3454ca17a078ac16701649c36a8e4b87347dc53fb0d0fcf48ce00",
+      "ticks": 984,
+      "frames": 330,
+      "frame_list_digest": "93715c83a422f90b2b2ac3c17067e9fba4f48a04ea07690f10a8567795c38cc2",
+      "camera_digest": "25c886f9cdce0d7a83cde8a5cd1ee28f1c113dfc528437fafcfbadde16ed34d0"
+    },
+    "hull-river-new": {
+      "binary": "0ac861082cf55d646052de083c83fc488998585ce6760e1cec264b840ca9fc17",
+      "ticks": 987,
+      "frames": 330,
+      "frame_list_digest": "b0308dfb6ba14238d759d833a41d6066dc4be015a747bdadbd5683ee667f3bd6",
+      "camera_digest": "0691f8c902803a6a4b6a6e68d8febd21c23c9c31f44eb92cc965b4c0362d98c4"
+    },
+    "hull-river-fixed1": {
+      "binary": "fadc2b1adc1901403b4dad2d0357bf55712bb554ffdd92eafd50aa8c2626de4e",
+      "ticks": 987,
+      "frames": 330,
+      "frame_list_digest": "b0308dfb6ba14238d759d833a41d6066dc4be015a747bdadbd5683ee667f3bd6",
+      "camera_digest": "0691f8c902803a6a4b6a6e68d8febd21c23c9c31f44eb92cc965b4c0362d98c4"
+    },
+    "hull-river-fixed2": {
+      "binary": "fadc2b1adc1901403b4dad2d0357bf55712bb554ffdd92eafd50aa8c2626de4e",
+      "ticks": 987,
+      "frames": 330,
+      "frame_list_digest": "b0308dfb6ba14238d759d833a41d6066dc4be015a747bdadbd5683ee667f3bd6",
+      "camera_digest": "0691f8c902803a6a4b6a6e68d8febd21c23c9c31f44eb92cc965b4c0362d98c4"
+    },
+    "hull-river-final": {
+      "binary": "ba45761de1323cde7edc1d936d0374a466bcbde6299534500491fb545a3b38c0",
+      "ticks": 987,
+      "frames": 330,
+      "frame_list_digest": "b0308dfb6ba14238d759d833a41d6066dc4be015a747bdadbd5683ee667f3bd6",
+      "camera_digest": "0691f8c902803a6a4b6a6e68d8febd21c23c9c31f44eb92cc965b4c0362d98c4"
+    }
+  },
+  "long_settings": "tools/world_64.sh --route static --route-clock realtime --resource-profile development --warmup 0 --seconds 90 --uncapped --report <report>. Isolated fresh saves. Each pair is [be9f752, trial]. Launch order AB BA AB. First 10s of summed frame intervals excluded. Frame percentiles are nearest ranks. GPU statistics include warmup. RSS includes startup. tools/compare_64.py evaluate with 10000 resamples and seed 6400. Three pairs are exploratory.",
+  "first_long": {
+    "pairs": [
+      [
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+          "frame_p50": 22.409572999999998,
+          "frame_p95": 58.668191,
+          "frame_p99": 70.515161,
+          "hitches": 340,
+          "peak_rss": 635682816,
+          "gpu_p50": 22.23789227070236,
+          "gpu_p95": 33.53892437164307,
+          "intervals": 2945,
+          "seconds": 79.92667728800001,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89999249727,
+            "admitted_ns": 89999249727,
+            "peak_debt_ns": 0,
+            "outstanding_ns": 0,
+            "delayed_frames": 0
+          },
+          "work": null
+        },
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "fadc2b1adc1901403b4dad2d0357bf55712bb554ffdd92eafd50aa8c2626de4e",
+          "frame_p50": 22.946212,
+          "frame_p95": 45.337189,
+          "frame_p99": 55.653186,
+          "hitches": 77,
+          "peak_rss": 640860160,
+          "gpu_p50": 22.07542357817459,
+          "gpu_p95": 30.974451842079162,
+          "intervals": 3164,
+          "seconds": 79.978899016,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89996578448,
+            "admitted_ns": 89991666666,
+            "peak_debt_ns": 8332683,
+            "outstanding_ns": 4911782,
+            "delayed_frames": 0
+          },
+          "work": {
+            "sources": 1,
+            "active_columns": 77778,
+            "ticks": 8099
+          },
+          "spillway_water": {
+            "inflow": 2033703,
+            "upstream_storage": 84,
+            "film_voxels": 938830,
+            "pool_storage": 0,
+            "exported": 1366499,
+            "pool_received": 1366499,
+            "initial_backwater": 241978,
+            "pool_imported": 32691
+          },
+          "airborne_water": {
+            "supplied_voxels": 271972,
+            "airborne_voxels": 2959,
+            "returned_voxels": 269013
+          },
+          "max_wake_error_ns": 2.7727126150622894e-13
+        }
+      ],
+      [
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+          "frame_p50": 22.710126,
+          "frame_p95": 58.824961,
+          "frame_p99": 68.695222,
+          "hitches": 322,
+          "peak_rss": 638087168,
+          "gpu_p50": 22.53625917150879,
+          "gpu_p95": 34.33888430542374,
+          "intervals": 2910,
+          "seconds": 79.966242852,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89992054058,
+            "admitted_ns": 89992054058,
+            "peak_debt_ns": 0,
+            "outstanding_ns": 0,
+            "delayed_frames": 0
+          },
+          "work": null
+        },
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "fadc2b1adc1901403b4dad2d0357bf55712bb554ffdd92eafd50aa8c2626de4e",
+          "frame_p50": 23.038164,
+          "frame_p95": 46.092108,
+          "frame_p99": 55.489478,
+          "hitches": 91,
+          "peak_rss": 645357568,
+          "gpu_p50": 22.18322840868759,
+          "gpu_p95": 30.858752010967255,
+          "intervals": 3129,
+          "seconds": 79.95695916,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89981457991,
+            "admitted_ns": 89975000000,
+            "peak_debt_ns": 8332260,
+            "outstanding_ns": 6457991,
+            "delayed_frames": 0
+          },
+          "work": {
+            "sources": 1,
+            "active_columns": 77740,
+            "ticks": 8097
+          },
+          "spillway_water": {
+            "inflow": 2033207,
+            "upstream_storage": 78,
+            "film_voxels": 938775,
+            "pool_storage": 0,
+            "exported": 1366052,
+            "pool_received": 1366052,
+            "initial_backwater": 241978,
+            "pool_imported": 32680
+          },
+          "airborne_water": {
+            "supplied_voxels": 271916,
+            "airborne_voxels": 2960,
+            "returned_voxels": 268956
+          },
+          "max_wake_error_ns": 1.1202948291266779e-12
+        }
+      ],
+      [
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+          "frame_p50": 22.572317,
+          "frame_p95": 58.775457,
+          "frame_p99": 69.684522,
+          "hitches": 338,
+          "peak_rss": 642936832,
+          "gpu_p50": 22.301292732364654,
+          "gpu_p95": 34.51061058748627,
+          "intervals": 2931,
+          "seconds": 79.952314011,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89979152224,
+            "admitted_ns": 89979152224,
+            "peak_debt_ns": 0,
+            "outstanding_ns": 0,
+            "delayed_frames": 0
+          },
+          "work": null
+        },
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "fadc2b1adc1901403b4dad2d0357bf55712bb554ffdd92eafd50aa8c2626de4e",
+          "frame_p50": 22.885395,
+          "frame_p95": 44.739461,
+          "frame_p99": 55.532826,
+          "hitches": 75,
+          "peak_rss": 639762432,
+          "gpu_p50": 22.084200253967285,
+          "gpu_p95": 30.88251716505432,
+          "intervals": 3169,
+          "seconds": 79.941562613,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89969336132,
+            "admitted_ns": 89966666666,
+            "peak_debt_ns": 8331352,
+            "outstanding_ns": 2669466,
+            "delayed_frames": 0
+          },
+          "work": {
+            "sources": 1,
+            "active_columns": 77743,
+            "ticks": 8096
+          },
+          "spillway_water": {
+            "inflow": 2032955,
+            "upstream_storage": 71,
+            "film_voxels": 938741,
+            "pool_storage": 0,
+            "exported": 1365829,
+            "pool_received": 1365829,
+            "initial_backwater": 241978,
+            "pool_imported": 32678
+          },
+          "airborne_water": {
+            "supplied_voxels": 271892,
+            "airborne_voxels": 2970,
+            "returned_voxels": 268922
+          },
+          "max_wake_error_ns": 1.38834603535809e-12
+        }
+      ]
+    ],
+    "results": {
+      "frame_p50": {
+        "median_pct": 1.4444569792347206,
+        "upper95_pct": 2.3946864137036394,
+        "within": false
+      },
+      "frame_p95": {
+        "median_pct": -22.72270846053528,
+        "upper95_pct": -21.645323317766408,
+        "within": true
+      },
+      "frame_p99": {
+        "median_pct": -20.30823430201617,
+        "upper95_pct": -19.223671771524376,
+        "within": true
+      },
+      "gpu_p50": {
+        "median_pct": -0.9734524406395217,
+        "upper95_pct": -0.7305939364668057,
+        "within": true
+      },
+      "gpu_p95": {
+        "median_pct": -10.134669092632132,
+        "upper95_pct": -7.6462575279610085,
+        "within": true
+      },
+      "peak_rss": {
+        "median_pct": 0.8144539807727114,
+        "upper95_pct": 1.1394054550239785,
+        "within": true
+      },
+      "hitches": -757,
+      "within": false,
+      "sustained": false
+    }
+  },
+  "final_long": {
+    "pairs": [
+      [
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+          "frame_p50": 22.558389000000002,
+          "frame_p95": 58.182229,
+          "frame_p99": 68.348175,
+          "hitches": 324,
+          "peak_rss": 641994752,
+          "gpu_p50": 22.36152717855835,
+          "gpu_p95": 32.9291257467041,
+          "intervals": 2961,
+          "seconds": 79.922635756,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89958928823,
+            "admitted_ns": 89958928823,
+            "peak_debt_ns": 0,
+            "outstanding_ns": 0,
+            "delayed_frames": 0
+          },
+          "work": null
+        },
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "ba45761de1323cde7edc1d936d0374a466bcbde6299534500491fb545a3b38c0",
+          "frame_p50": 22.871237999999998,
+          "frame_p95": 42.981151000000004,
+          "frame_p99": 56.407861,
+          "hitches": 60,
+          "peak_rss": 638124032,
+          "gpu_p50": 22.0255287774353,
+          "gpu_p95": 30.7537525106163,
+          "intervals": 3192,
+          "seconds": 79.980117459,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89983658972,
+            "admitted_ns": 89983333333,
+            "peak_debt_ns": 8330289,
+            "outstanding_ns": 325639,
+            "delayed_frames": 0
+          },
+          "work": {
+            "sources": 1,
+            "active_columns": 77759,
+            "ticks": 8098
+          },
+          "spillway_water": {
+            "inflow": 2033443,
+            "upstream_storage": 79,
+            "film_voxels": 938784,
+            "pool_storage": 0,
+            "exported": 1366276,
+            "pool_received": 1366276,
+            "initial_backwater": 241978,
+            "pool_imported": 32685
+          },
+          "airborne_water": {
+            "supplied_voxels": 271951,
+            "airborne_voxels": 2967,
+            "returned_voxels": 268984
+          },
+          "max_wake_error_ns": 3.3709276689442014e-13
+        }
+      ],
+      [
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+          "frame_p50": 22.375716,
+          "frame_p95": 58.380241,
+          "frame_p99": 69.839349,
+          "hitches": 320,
+          "peak_rss": 636067840,
+          "gpu_p50": 22.268390217178343,
+          "gpu_p95": 33.507344369247434,
+          "intervals": 2965,
+          "seconds": 79.954110266,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89990409213,
+            "admitted_ns": 89990409213,
+            "peak_debt_ns": 0,
+            "outstanding_ns": 0,
+            "delayed_frames": 0
+          },
+          "work": null
+        },
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "ba45761de1323cde7edc1d936d0374a466bcbde6299534500491fb545a3b38c0",
+          "frame_p50": 23.19699,
+          "frame_p95": 44.182370999999996,
+          "frame_p99": 54.985564000000004,
+          "hitches": 71,
+          "peak_rss": 625119232,
+          "gpu_p50": 22.00977885238266,
+          "gpu_p95": 30.933413869422914,
+          "intervals": 3151,
+          "seconds": 79.97198330399999,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89983043569,
+            "admitted_ns": 89975000000,
+            "peak_debt_ns": 8331378,
+            "outstanding_ns": 8043569,
+            "delayed_frames": 0
+          },
+          "work": {
+            "sources": 1,
+            "active_columns": 77740,
+            "ticks": 8097
+          },
+          "spillway_water": {
+            "inflow": 2033207,
+            "upstream_storage": 78,
+            "film_voxels": 938775,
+            "pool_storage": 0,
+            "exported": 1366052,
+            "pool_received": 1366052,
+            "initial_backwater": 241978,
+            "pool_imported": 32680
+          },
+          "airborne_water": {
+            "supplied_voxels": 271916,
+            "airborne_voxels": 2960,
+            "returned_voxels": 268956
+          },
+          "max_wake_error_ns": 6.700005134030462e-13
+        }
+      ],
+      [
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+          "frame_p50": 22.689045,
+          "frame_p95": 58.71509,
+          "frame_p99": 71.028606,
+          "hitches": 326,
+          "peak_rss": 638992384,
+          "gpu_p50": 22.46404195790863,
+          "gpu_p95": 34.15613708343887,
+          "intervals": 2933,
+          "seconds": 79.994548402,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89998910986,
+            "admitted_ns": 89998910986,
+            "peak_debt_ns": 0,
+            "outstanding_ns": 0,
+            "delayed_frames": 0
+          },
+          "work": null
+        },
+        {
+          "identity": [
+            "AdapterInfo { name: \"AMD Radeon 760M Graphics (RADV PHOENIX)\", vendor: 4098, device: 5567, device_type: IntegratedGpu, driver: \"radv\", driver_info: \"Mesa 25.2.8-0ubuntu0.24.04.2\", backend: Vulkan }",
+            19,
+            {
+              "width": 1280,
+              "height": 720
+            },
+            "realtime"
+          ],
+          "binary": "ba45761de1323cde7edc1d936d0374a466bcbde6299534500491fb545a3b38c0",
+          "frame_p50": 22.727726999999998,
+          "frame_p95": 45.550294,
+          "frame_p99": 56.715649,
+          "hitches": 96,
+          "peak_rss": 643149824,
+          "gpu_p50": 22.007334207527162,
+          "gpu_p95": 31.07768799204254,
+          "intervals": 3144,
+          "seconds": 79.95934241100001,
+          "warm_seconds": 10,
+          "debt": {
+            "requested_ns": 89997674399,
+            "admitted_ns": 89991666666,
+            "peak_debt_ns": 8329990,
+            "outstanding_ns": 6007733,
+            "delayed_frames": 0
+          },
+          "work": {
+            "sources": 1,
+            "active_columns": 77778,
+            "ticks": 8099
+          },
+          "spillway_water": {
+            "inflow": 2033703,
+            "upstream_storage": 84,
+            "film_voxels": 938830,
+            "pool_storage": 0,
+            "exported": 1366499,
+            "pool_received": 1366499,
+            "initial_backwater": 241978,
+            "pool_imported": 32691
+          },
+          "airborne_water": {
+            "supplied_voxels": 271972,
+            "airborne_voxels": 2959,
+            "returned_voxels": 269013
+          },
+          "max_wake_error_ns": 7.863007120412213e-13
+        }
+      ]
+    ],
+    "results": {
+      "frame_p50": {
+        "median_pct": 1.3868410550061716,
+        "upper95_pct": 3.6703808718344444,
+        "within": false
+      },
+      "frame_p95": {
+        "median_pct": -24.319649519775023,
+        "upper95_pct": -22.421486537787803,
+        "within": true
+      },
+      "frame_p99": {
+        "median_pct": -20.150975509782633,
+        "upper95_pct": -17.469835880767846,
+        "within": true
+      },
+      "gpu_p50": {
+        "median_pct": -1.5025735873944512,
+        "upper95_pct": -1.1613383916551978,
+        "within": true
+      },
+      "gpu_p95": {
+        "median_pct": -7.681690531663965,
+        "upper95_pct": -6.606228336643694,
+        "within": true
+      },
+      "peak_rss": {
+        "median_pct": -0.6029208163994437,
+        "upper95_pct": 0.6506243429655667,
+        "within": true
+      },
+      "hitches": -743,
+      "within": false,
+      "sustained": false
+    }
+  },
+  "final_cpu_diagnostics": [
+    "Ran 7 tests in 0.019s",
+    "Ran 4 tests in 0.414s",
+    "test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+    "test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+    "test result: ok. 895 passed; 0 failed; 104 ignored; 0 measured; 0 filtered out; finished in 22.14s",
+    "test result: ok. 45 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.85s",
+    "test result: ok. 270 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 14.47s",
+    "test result: ok. 895 passed; 0 failed; 104 ignored; 0 measured; 0 filtered out; finished in 21.91s",
+    "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s",
+    "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+    "film tick=360 active=43494 room=256 reference/optimized p50 p95 ms [[1.411379, 1.736105], [1.0770039999999999, 1.347298]]",
+    "film tick=540 active=53177 room=32 reference/optimized p50 p95 ms [[2.0628550000000003, 2.3647389999999997], [1.6334710000000001, 1.873386]]",
+    "film tick=720 active=62900 room=0 reference/optimized p50 p95 ms [[2.634671, 2.9099429999999997], [2.083996, 2.340332]]",
+    "film tick=900 active=71699 room=128 reference/optimized p50 p95 ms [[3.221565, 3.557633], [2.587932, 2.857344]]",
+    "pinned=1 ticks=360 p50_ms=1.0274 p95_ms=1.8046 max_ms=2.0432 peak=1796 maps=1 bytes=1328744 runs=0 checkpoint=640282",
+    "pinned=2 ticks=360 p50_ms=2.6877 p95_ms=6.6126 max_ms=7.2876 peak=3072 maps=2 bytes=1972212 runs=0 checkpoint=1458924",
+    "pinned=5 ticks=360 p50_ms=8.0577 p95_ms=13.8559 max_ms=14.4358 peak=3072 maps=5 bytes=4865808 runs=0 checkpoint=3406228",
+    "pinned=16 ticks=360 p50_ms=8.5452 p95_ms=15.2669 max_ms=16.1901 peak=3070 maps=16 bytes=4484032 runs=0 checkpoint=13424744",
+    "dense comparison 4269056 columns",
+    "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 997 filtered out; finished in 40.37s"
+  ]
+}

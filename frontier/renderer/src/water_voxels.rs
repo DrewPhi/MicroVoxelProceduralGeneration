@@ -120,6 +120,30 @@ pub(crate) struct FallWorker {
     receive: Receiver<WaterVoxels>,
 }
 
+// A landing is the only same-slice dependency between a pinned
+// waterfall and the surface solver. Resolve it after waves, before rowing.
+pub(crate) enum FallStep<'a> {
+    Local(&'a mut WaterVoxels),
+    Landing(&'a mut WaterVoxels, &'a FallWorker),
+    Independent,
+}
+
+impl<'a> FallStep<'a> {
+    pub(crate) fn before_boat(self, local: impl FnOnce(&mut WaterVoxels)) -> Option<&'a mut WaterVoxels> {
+        match self {
+            Self::Local(state) => {
+                local(state);
+                Some(state)
+            }
+            Self::Landing(state, worker) => {
+                *state = worker.receive.recv().expect("waterfall solver panicked");
+                Some(state)
+            }
+            Self::Independent => None,
+        }
+    }
+}
+
 impl FallWorker {
     fn start() -> Option<Self> {
         if std::thread::available_parallelism().ok()?.get() < 2 {
@@ -347,13 +371,13 @@ impl WaterVoxels {
         dt: f32,
         native: bool,
         publish: bool,
-        mut step: impl FnMut(Option<&mut Self>),
+        step: impl FnOnce(FallStep),
     ) -> bool {
         let independent = crate::physics::enabled()
             && self.fixed
             && self.pinned == 1
-            && self.landing_clock + dt < LANDING_PERIOD
-            && self.time + Self::elapsed(dt) >= STEP
+            && (self.time + Self::elapsed(dt) >= STEP
+                || (publish && self.published != Some((self.ticks, bed.revision(), native))))
             && self.world.as_ref().is_some_and(|old| {
                 old.revision() == bed.revision() && bed.shares_terrain_source_lineage(old)
             })
@@ -363,6 +387,7 @@ impl WaterVoxels {
                 *worker = FallWorker::start();
             }
             if let Some(w) = worker {
+                let landing_due = self.landing_clock + dt >= LANDING_PERIOD;
                 let job = FallJob {
                     state: std::mem::take(self),
                     bed: bed.clone(),
@@ -373,7 +398,11 @@ impl WaterVoxels {
                 };
                 match w.send.send(job) {
                     Ok(()) => {
-                        step(None);
+                        if landing_due {
+                            step(FallStep::Landing(self, w));
+                            return false;
+                        }
+                        step(FallStep::Independent);
                         *self = w.receive.recv().expect("waterfall solver panicked");
                         self.landing_clock += dt;
                         return true;
@@ -385,7 +414,7 @@ impl WaterVoxels {
                 }
             }
         }
-        step(Some(self));
+        step(FallStep::Local(self));
         false
     }
 
@@ -1388,8 +1417,9 @@ mod tests {
             serial.advance_scene(&world, anchor, dt, &waves, true, publish);
             serial.apply_landings(&world, &mut reference, anchor, dt);
             water.with_surface_step(&mut worker, &world, anchor, dt, true, publish, |fallback| {
-                if let Some(w) = fallback {
+                if let Some(w) = fallback.before_boat(|w| {
                     w.advance_scene(&world, anchor, dt, &motion, true, publish);
+                }) {
                     w.apply_landings(&world, &mut motion, anchor, dt);
                 }
             });
