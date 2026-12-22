@@ -49,6 +49,8 @@ struct LatticeView {
 fn voxel_water_overlap(lo:vec2i,hi:vec2i) -> bool {
     let b=lattice_view.water_bounds;
     if !(b.x<b.z && all(lo<b.zw) && all(hi>b.xy)) {return false;}
+    // The single region already has tight occupied bounds.
+    if lattice_view.other_wakes[0].z==0 {return true;}
     // Reject empty space between distant surveys without visiting voxels.
     let first=lattice_view.water_origin.xy;
     if all(lo<first+128) && all(hi>first) {return true;}

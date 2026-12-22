@@ -102,6 +102,7 @@ struct Patch {
     pressure: Vec<f32>,
     basins: Vec<Vec<usize>>,
     candidates: Vec<(f32, usize)>,
+    crest_cells: Vec<usize>,
     uniform_sea: bool,
     weather_driven: bool,
     age: f32,
@@ -668,6 +669,7 @@ impl Patch {
             pressure: vec![0.; COUNT],
             basins: Vec::new(),
             candidates: Vec::new(),
+            crest_cells: Vec::new(),
             uniform_sea: false,
             weather_driven: false,
             age: LIFE,
@@ -727,6 +729,9 @@ impl Patch {
                     }
                 }
             }
+            // Flood fill visits diagonals. Publish in memory order on every
+            // subsequent tick. Rounding ties already use the cell index.
+            basin.sort_unstable();
             self.basins.push(basin);
         }
     }
@@ -738,7 +743,14 @@ impl Patch {
         }
         for basin in &self.basins {
             let mut net = 0i32;
+            self.crest_cells.clear();
             for &i in basin {
+                // A sub-half-cell height rounds to zero. Keep integrating
+                // its full pressure and velocity, and clear any prior lift.
+                if self.height[i].abs() < edge * 0.5 && self.occupied[i] == 0 {
+                    continue;
+                }
+                self.crest_cells.push(i);
                 let col = self.columns[i];
                 let floor = -(col.depth.saturating_sub(1).min(MAX_LIFT as u8) as i8);
                 let cells = ((self.height[i] / edge).round() as i8).clamp(floor, col.room as i8);
@@ -751,7 +763,7 @@ impl Patch {
             let mut left = net.unsigned_abs() as usize;
             while left > 0 {
                 self.candidates.clear();
-                for &i in basin {
+                for &i in &self.crest_cells {
                     let n = self.step_height[i];
                     if n * sign > 0. {
                         self.candidates
@@ -769,7 +781,7 @@ impl Patch {
                 }
                 left -= take;
             }
-            for &i in basin {
+            for &i in &self.crest_cells {
                 let n = self.step_height[i] as i8;
                 self.through += (n - self.occupied[i]).max(0) as u64;
                 self.occupied[i] = n;

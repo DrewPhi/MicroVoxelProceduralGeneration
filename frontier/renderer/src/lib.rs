@@ -3719,6 +3719,18 @@ impl Viewer {
             } else {
                 self.scene_time.advance(interval)
             };
+            // Report from the authoritative clock, including any restored
+            // time. Only a complete overdue slice counts as a delayed frame.
+            let (tick, pending) = self.scene_time.parts();
+            let hz = physics::HZ as u128;
+            let nanos = |ns: u128| std::time::Duration::new(
+                (ns / 1_000_000_000) as u64, (ns % 1_000_000_000) as u32);
+            let elapsed = u128::from(tick) * 1_000_000_000;
+            let stats = &mut self.presentation;
+            stats.admitted = nanos(elapsed / hz);
+            stats.requested = nanos((elapsed + pending) / hz);
+            stats.peak_debt = stats.peak_debt.max(stats.outstanding());
+            stats.delayed += u64::from(pending >= physics::VEHICLE as u128 * 1_000_000_000);
             (count, physics::SceneTime::DT,
              count as f64 * physics::VEHICLE as f64 / physics::HZ as f64)
         } else {
