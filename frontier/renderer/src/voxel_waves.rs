@@ -9,12 +9,21 @@ use std::{
 };
 
 
-pub(crate) fn sea_level(world:&World,field:&crate::ocean::Field,cell:Cell,local:i32)->Option<(i64,i64)> {
-        let column = world.column(cell.x,cell.z);
+/// Static part of the native water query for a given wave excursion
+/// limit and world column. Local wakes and wave phase remain dynamic.
+#[derive(Clone, Copy)]
+pub(crate) struct SeaColumn {
+    bed: i64,
+    support: i32,
+}
+
+impl SeaColumn {
+    pub(crate) fn resolve(world: &World, limit: i32, cell: Cell) -> Option<Self> {
+        let column = world.column(cell.x, cell.z);
         let base = column.terrain_column()?;
         let bed = base.ground_top;
         let coast = crate::ocean::coastal();
-        if base.visible_top != bed.max(0) || bed >= i64::from(field.limit())
+        if base.visible_top != bed.max(0) || bed >= i64::from(limit)
             || (bed >= 0 && !coast) || (bed < 0 && column.material(-1) != Material::Water) {
             return None;
         }
@@ -22,16 +31,27 @@ pub(crate) fn sea_level(world:&World,field:&crate::ocean::Field,cell:Cell,local:
             && !world.edit_boundaries_in_columns([cell.x,cell.z],[cell.x+1,cell.z+1]).is_empty() {
             return None;
         }
-        if coast && bed >= -3 * i64::from(field.limit()) {
-            let terrain = world.fbm_terrain()?;
-            let support = frontier_world::native_lattice::ocean_support(terrain,[cell.x,cell.z]);
-            if support > 0 {
-                let top = field.coast_head(cell.x,cell.z,bed as i32,support,local);
-                return Some((bed,i64::from(top)));
-            }
-            if bed >= 0 { return None; }
+        let mut support = 0;
+        if coast && bed >= -3 * i64::from(limit) {
+            support = frontier_world::native_lattice::ocean_support(world.fbm_terrain()?, [cell.x,cell.z]);
+            if support <= 0 && bed >= 0 { return None; }
         }
-        Some((bed, i64::from(local + field.delta(cell.x,cell.z,-bed)).max(bed+1)))
+        Some(Self { bed, support })
+    }
+
+    #[inline]
+    pub(crate) fn level(self, field: &crate::ocean::Field, cell: Cell, local: i32) -> (i64,i64) {
+        let top = if self.support > 0 {
+            i64::from(field.coast_head(cell.x,cell.z,self.bed as i32,self.support,local))
+        } else {
+            i64::from(local + field.delta(cell.x,cell.z,-self.bed)).max(self.bed + 1)
+        };
+        (self.bed, top)
+    }
+}
+
+pub(crate) fn sea_level(world:&World,field:&crate::ocean::Field,cell:Cell,local:i32)->Option<(i64,i64)> {
+    Some(SeaColumn::resolve(world, field.limit(), cell)?.level(field, cell, local))
 }
 
 pub(crate) const SIDE: usize = 128;
@@ -727,6 +747,12 @@ impl Patch {
     // then assign whole-cell displacements within each connected basin.
     fn build_basins(&mut self) {
         self.basins.clear();
+        if self.uniform_sea {
+            // Every interior face has the same positive section. This is
+            // exactly the one sorted basin a flood fill would produce.
+            self.basins.push((0..COUNT).collect());
+            return;
+        }
         let mut seen = vec![false; COUNT];
         for seed in 0..COUNT {
             if seen[seed] || self.depth[seed] == 0. {
@@ -760,15 +786,36 @@ impl Patch {
             self.weather_driven = true;
         }
         for basin in &self.basins {
-            let mut net = 0i32;
             self.crest_cells.clear();
-            for &i in basin {
-                // A sub-half-cell height rounds to zero. Keep integrating
-                // its full pressure and velocity, and clear any prior lift.
-                if self.height[i].abs() < edge * 0.5 && self.occupied[i] == 0 {
-                    continue;
+            // A sub-half-cell height rounds to zero. Keep integrating
+            // its full pressure and velocity, and clear any prior lift.
+            let threshold = edge * 0.5;
+            if basin.len() == COUNT {
+                // Dense basins are sorted in memory order. Reject whole
+                // groups with no lift without gathering through the index
+                // array. Test strictly below threshold to preserve ties.
+                let limit = glam::Vec4::splat(threshold);
+                for (k, (h, old)) in self.height.chunks_exact(4)
+                    .zip(self.occupied.chunks_exact(4)).enumerate()
+                {
+                    if old == [0; 4] && glam::Vec4::from_slice(h).abs().cmplt(limit).all() {
+                        continue;
+                    }
+                    for lane in 0..4 {
+                        if !(h[lane].abs() < threshold && old[lane] == 0) {
+                            self.crest_cells.push(4 * k + lane);
+                        }
+                    }
                 }
-                self.crest_cells.push(i);
+            } else {
+                for &i in basin {
+                    if !(self.height[i].abs() < threshold && self.occupied[i] == 0) {
+                        self.crest_cells.push(i);
+                    }
+                }
+            }
+            let mut net = 0i32;
+            for &i in &self.crest_cells {
                 let col = self.columns[i];
                 let floor = -(col.depth.saturating_sub(1).min(MAX_LIFT as u8) as i8);
                 let cells = ((self.height[i] / edge).round() as i8).clamp(floor, col.room as i8);
@@ -1000,45 +1047,39 @@ impl Patch {
     }
 
     // Flat deep water has identical sections, no banks and no current.
-    // Integrate velocities then take their divergence without scattering
-    // to neighbouring heights. Absorb outgoing waves near the open edges.
+    // Each face reads only its own cell and the next cell in x or z.
+    // After updating those faces, the old height is dead. Store the new
+    // height immediately and carry just one row of incoming velocities.
     fn sea_step(&mut self, friction: f32, dt_dx: f32) {
         let accel = 9.81 * dt_dx;
-        for z in 0..SIDE {
+        let decay: [f32; 15] = std::array::from_fn(|distance| {
+            let sponge = (1. - distance as f32 / 14.).max(0.);
+            friction - 0.28 * sponge * sponge
+        });
+        let mut back = [0.; SIDE];
+        for (z, faces) in self.edges.chunks_exact_mut(SIDE).enumerate() {
             let row = z * SIDE;
-            let hz = (row + SIDE).min(COUNT - SIDE);
-            let border = z.min(SIDE - 1 - z);
-            for x in 0..SIDE {
-                let i = row + x;
-                let distance = border.min(x.min(SIDE - 1 - x));
-                let sponge = (1. - distance as f32 / 14.).max(0.);
-                let decay = friction - 0.28 * sponge * sponge;
-                let h = self.height[i];
-                let e = &mut self.edges[i];
-                e[0].speed =
-                    ((e[0].speed - accel * (self.height[row + (x + 1).min(SIDE - 1)] - h)) * decay)
-                        .clamp(-3., 3.);
-                e[1].speed =
-                    ((e[1].speed - accel * (self.height[hz + x] - h)) * decay).clamp(-3., 3.);
-            }
-            self.edges[row + SIDE - 1][0].speed = 0.;
-        }
-        for e in &mut self.edges[COUNT - SIDE..] {
-            e[1].speed = 0.;
-        }
-        for z in 0..SIDE {
-            let row = z * SIDE;
+            let (current, next) = self.height[row..].split_at_mut(SIDE);
+            let border = z.min(SIDE - 1 - z).min(14);
             let mut left = 0.;
-            for x in 0..SIDE {
-                let i = row + x;
-                let back = if z == 0 {
+            for (x, e) in faces.iter_mut().enumerate() {
+                let damping = decay[border.min(x.min(SIDE - 1 - x))];
+                let h = current[x];
+                let right = if x + 1 < SIDE {
+                    ((e[0].speed - accel * (current[x + 1] - h)) * damping).clamp(-3., 3.)
+                } else {
+                    0.
+                };
+                let forward = if next.is_empty() {
                     0.
                 } else {
-                    self.edges[i - SIDE][1].speed
+                    ((e[1].speed - accel * (next[x] - h)) * damping).clamp(-3., 3.)
                 };
-                let right = self.edges[i][0].speed;
-                let change = (left - right + back - self.edges[i][1].speed) * (0.42 * dt_dx);
-                self.height[i] = (self.height[i] + change) * 0.996;
+                e[0].speed = right;
+                e[1].speed = forward;
+                let change = (left - right + back[x] - forward) * (0.42 * dt_dx);
+                current[x] = (h + change) * 0.996;
+                back[x] = forward;
                 left = right;
             }
         }
@@ -1498,6 +1539,41 @@ mod tests {
             assert!(p.fits(pos, pos.y, 7));
             assert!(p.fits(pos, 0., 7));
             assert!(!p.fits(pos, -pos.y, 7));
+        }
+    }
+
+    #[test]
+    fn fused_sea_tick_matches_snapshot_at_every_face() {
+        let mut p = flat();
+        let dt_dx = STEP / voxel_size() as f32;
+        let friction = 0.973;
+        for i in 0..COUNT {
+            p.height[i] = (i % 47) as f32 * 0.007 - 0.18;
+            p.edges[i][0].speed = (i % 31) as f32 * 0.23 - 3.5;
+            p.edges[i][1].speed = (i % 19) as f32 * 0.41 - 3.8;
+        }
+        let old = p.height.clone();
+        let speeds = p.edges.clone();
+        p.sea_step(friction, dt_dx);
+        for i in 0..COUNT {
+            let (x, z) = (i % SIDE, i / SIDE);
+            let distance = x.min(SIDE - 1 - x).min(z).min(SIDE - 1 - z);
+            let sponge = (1. - distance as f32 / 14.).max(0.);
+            let decay = friction - 0.28 * sponge * sponge;
+            for (axis, coord, stride) in [(0, x, 1), (1, z, SIDE)] {
+                let expected = if coord + 1 == SIDE {
+                    0.
+                } else {
+                    let gradient = (9.81 * dt_dx) * (old[i + stride] - old[i]);
+                    ((speeds[i][axis].speed - gradient) * decay).clamp(-3., 3.)
+                };
+                assert_eq!(p.edges[i][axis].speed.to_bits(), expected.to_bits());
+            }
+            let left = if x == 0 { 0. } else { p.edges[i - 1][0].speed };
+            let back = if z == 0 { 0. } else { p.edges[i - SIDE][1].speed };
+            let flux = left - p.edges[i][0].speed + back - p.edges[i][1].speed;
+            let expected = (old[i] + flux * (0.42 * dt_dx)) * 0.996;
+            assert_eq!(p.height[i].to_bits(), expected.to_bits());
         }
     }
 

@@ -3228,6 +3228,7 @@ impl Viewer {
         };
         let air = aircraft::Air { frame: weather_frame, fraction: weather_fraction, fallback: self.flight_wind };
         if let Some(water) = &mut self.play_water {
+            if self.fixed_replay { water.motion.finish_replay_patch(&self.world); }
             water.motion.dry_hull = self.rowing.as_ref().and_then(|(b,_)| b.dry_hull());
         }
         if let Some(water) = self.play_water.as_mut().filter(|_| play_water::physical_surface(&self.world)) {
@@ -3625,80 +3626,90 @@ impl Viewer {
             water.waves.apply_edits(&self.world);
             water.waves.advance(dt);
             record(4);
-            if play_water::physical_surface(&self.world) {
-                let eye=self.camera.position;
-                let wind=weather_frame.as_ref().map_or(Vec3::new(2.7,0.,1.2),
-                    |frame|frame.interpolate_wind(eye,weather_fraction));
-                water.motion.observe(&self.world);
-                water.motion.ambient(
-                    &self.world, eye, self.camera.direction().as_dvec3(),
-                    [wind.x,wind.z], weather_frame.is_some(), dt,
-                );
-                water.motion.advance(dt);
-            }
-            record(5);
             let native = self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref())
                 .is_some_and(|rolling| rolling.lattice.is_some());
             let bed = water.rubble.update(&self.world, self.mining.as_ref(), &water.voxels);
-            water.voxels.advance_scene(bed, self.camera.position, dt, &water.motion, native, last);
-            water.voxels.apply_landings(&self.world, &mut water.motion, self.camera.position, dt);
-        }
-        record(6);
-        if let Some((boat, models)) = &mut self.rowing {
-            let key = |code| f32::from(piloting && !swimming_beside_boat && self.keys.contains(&code));
-            let drive = if swimming_beside_boat || (seat_replay && boat.elapsed < 4.5) {
-                [0.; 2]
-            } else if self.fixed_replay { [1.; 2] } else {
-                let row = key(KeyCode::KeyW) - key(KeyCode::KeyS);
-                let turn = key(KeyCode::KeyA) - key(KeyCode::KeyD);
-                [(row+turn).clamp(-1.,1.), (row-turn).clamp(-1.,1.)]
-            };
-            let mut wind = weather_frame.as_ref().map_or(Vec3::ZERO, |frame| {
-                frame.interpolate_wind(boat.position(), weather_fraction)
-            });
-            wind.y = 0.;
-            let water = &mut self.play_water.as_mut().unwrap().motion;
-            if boat.trial() {
-                if self.fixed_replay && !seat_replay {
-                    let layout=rowboat::Layout {
-                        cargo: if boat.elapsed<1. {0} else if boat.elapsed<5. {1} else {-1},
-                        breach:(2.0..6.0).contains(&boat.elapsed),
+            let eye = self.camera.position;
+            let overlapped = water.voxels.with_surface_step(&mut water.falls, bed, eye, dt, native, last, |serial| {
+                if play_water::physical_surface(&self.world) {
+                    let wind=weather_frame.as_ref().map_or(Vec3::new(2.7,0.,1.2),
+                        |frame|frame.interpolate_wind(eye,weather_fraction));
+                    water.motion.observe(&self.world);
+                    water.motion.ambient(
+                        &self.world, eye, self.camera.direction().as_dvec3(),
+                        [wind.x,wind.z], weather_frame.is_some(), dt,
+                    );
+                    water.motion.advance(dt);
+                }
+                record(5);
+                if let Some(voxels) = serial {
+                    if self.fixed_replay { voxels.finish_survey(bed, eye, true); }
+                    voxels.advance_scene(bed, eye, dt, &water.motion, native, last);
+                    voxels.apply_landings(&self.world, &mut water.motion, eye, dt);
+                }
+                record(6);
+                if let Some((boat, models)) = &mut self.rowing {
+                    let key = |code| f32::from(piloting && !swimming_beside_boat && self.keys.contains(&code));
+                    let drive = if swimming_beside_boat || (seat_replay && boat.elapsed < 4.5) {
+                        [0.; 2]
+                    } else if self.fixed_replay { [1.; 2] } else {
+                        let row = key(KeyCode::KeyW) - key(KeyCode::KeyS);
+                        let turn = key(KeyCode::KeyA) - key(KeyCode::KeyD);
+                        [(row+turn).clamp(-1.,1.), (row-turn).clamp(-1.,1.)]
                     };
-                    boat.refit(layout,models);
-                    boat.bail=boat.elapsed>=7.;
-                } else {boat.bail=key(KeyCode::KeyB)>0.;}
-            }
-            if physics::enabled() {
-                let before = boat.contact_pose();
-                boat.advance_on(&self.world, water, wind, dt, drive);
-                if let Some(mining) = &mut self.mining {
-                    let vessel = models.detached.first_mut().map(|grid| (&mut *boat, before, grid));
-                    self.destruction.resolve_actors_in(&mut mining.detached, &mut mining.contacts, vessel, &self.world, dt);
+                    let mut wind = weather_frame.as_ref().map_or(Vec3::ZERO, |frame| {
+                        frame.interpolate_wind(boat.position(), weather_fraction)
+                    });
+                    wind.y = 0.;
+                    let water = &mut water.motion;
+                    if boat.trial() {
+                        if self.fixed_replay && !seat_replay {
+                            let layout=rowboat::Layout {
+                                cargo: if boat.elapsed<1. {0} else if boat.elapsed<5. {1} else {-1},
+                                breach:(2.0..6.0).contains(&boat.elapsed),
+                            };
+                            boat.refit(layout,models);
+                            boat.bail=boat.elapsed>=7.;
+                        } else {boat.bail=key(KeyCode::KeyB)>0.;}
+                    }
+                    if physics::enabled() {
+                        let before = boat.contact_pose();
+                        boat.advance_on(&self.world, water, wind, dt, drive);
+                        if let Some(mining) = &mut self.mining {
+                            let vessel = models.detached.first_mut().map(|grid| (&mut *boat, before, grid));
+                            self.destruction.resolve_actors_in(&mut mining.detached, &mut mining.contacts, vessel, &self.world, dt);
+                        }
+                        if !boat.aboard() && self.visual_settings.walking {
+                            boat.sweep_swimmer(before, &mut self.walking);
+                        }
+                    } else if boat.trial() {
+                        boat.advance_in(&water.ocean.field, wind, dt, drive, Some(&self.world));
+                    } else {
+                        boat.advance(&water.ocean.field, wind, dt, drive);
+                    }
+                    water.track(&self.world, boat.position(), boat.stage());
+                    for (i, (point, momentum)) in boat.wake.into_iter().enumerate() {
+                        let radius = match i { 0 => 0.24, 1 | 2 => 0.14, _ => 0.18 };
+                        water.push(&self.world, point, boat.stage(), momentum, radius);
+                    }
+                    for (body, (pivot, rotation)) in models.detached.iter_mut().zip(boat.poses()) {
+                        body.set_model_pose(pivot, rotation);
+                    }
+                    // Orbit the centre of mass without inheriting the boat's roll.
+                    if boat.aboard() {
+                        self.camera.pitch = self.camera.pitch.clamp(-1.3, -0.23);
+                        let focus = boat.position() + DVec3::Y * 0.25;
+                        self.camera.position = focus - self.camera.direction().as_dvec3() * 4.8;
+                    }
                 }
-                if !boat.aboard() && self.visual_settings.walking {
-                    boat.sweep_swimmer(before, &mut self.walking);
-                }
-            } else if boat.trial() {
-                boat.advance_in(&water.ocean.field, wind, dt, drive, Some(&self.world));
-            } else {
-                boat.advance(&water.ocean.field, wind, dt, drive);
-            }
-            water.track(&self.world, boat.position(), boat.stage());
-            for (i, (point, momentum)) in boat.wake.into_iter().enumerate() {
-                let radius = match i { 0 => 0.24, 1 | 2 => 0.14, _ => 0.18 };
-                water.push(&self.world, point, boat.stage(), momentum, radius);
-            }
-            for (body, (pivot, rotation)) in models.detached.iter_mut().zip(boat.poses()) {
-                body.set_model_pose(pivot, rotation);
-            }
-            // Orbit the centre of mass without inheriting the boat's roll.
-            if boat.aboard() {
-                self.camera.pitch = self.camera.pitch.clamp(-1.3, -0.23);
-                let focus = boat.position() + DVec3::Y * 0.25;
-                self.camera.position = focus - self.camera.direction().as_dvec3() * 4.8;
-            }
+                record(7);
+            });
+            // Charge only the exposed wait to waterfall wall time.
+            if overlapped { record(6); }
+        } else {
+            record(6);
+            record(7);
         }
-        record(7);
         for (total, cost) in self.scene_cost.iter_mut().zip(costs) {
             *total += cost;
         }

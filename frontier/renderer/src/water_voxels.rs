@@ -11,6 +11,8 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
 };
 
+#[path = "parcel_ray.rs"]
+mod parcel_ray;
 #[path = "water_resume.rs"]
 mod resume;
 #[path = "reach_jobs.rs"]
@@ -18,6 +20,7 @@ mod reach_jobs;
 
 const ACTIVE_RANGE: f64 = 68.;
 const RESURVEY_DISTANCE: f64 = 18.;
+const LANDING_PERIOD: f32 = 0.10;
 const STEP: f64 = 1. / 90.;
 const PARCEL_LIFETIME: f64 = 5.;
 // Pinning is explicit. Keep ordinary camera discovery at its original budget.
@@ -25,6 +28,24 @@ pub(super) const MAX_SOURCES: usize = 16;
 pub(super) const LOCAL_SOURCES: usize = 5;
 pub(super) const MAX_AIRBORNE: usize = 3072;
 const MAX_CACHE_CELLS: usize = 32768;
+
+// The airborne set is bounded by MAX_AIRBORNE. It is queried by
+// generated lattice coordinates only, never iterated to decide motion.
+// A bucket collision still compares the complete signed Cell.
+#[derive(Default)]
+struct ParcelHash(u64);
+
+impl std::hash::Hasher for ParcelHash {
+    fn finish(&self) -> u64 { self.0 ^ (self.0 >> 32) }
+    #[inline]
+    fn write_i64(&mut self, v: i64) {
+        self.0 = self.0.rotate_left(21).wrapping_add(v as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &v in bytes { self.write_i64(i64::from(v)); }
+    }
+}
 
 #[derive(Default)]
 struct BedCells {
@@ -85,6 +106,43 @@ struct Parcel {
     owner: Option<Cell>,
 }
 
+struct FallJob {
+    state: WaterVoxels,
+    bed: World,
+    eye: DVec3,
+    dt: f32,
+    native: bool,
+    publish: bool,
+}
+
+pub(crate) struct FallWorker {
+    send: mpsc::Sender<FallJob>,
+    receive: Receiver<WaterVoxels>,
+}
+
+impl FallWorker {
+    fn start() -> Option<Self> {
+        if std::thread::available_parallelism().ok()?.get() < 2 {
+            return None;
+        }
+        let (send, jobs) = mpsc::channel::<FallJob>();
+        let (done, receive) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("waterfall".into())
+            .spawn(move || {
+                for mut job in jobs {
+                    job.state
+                        .advance_inner(&job.bed, job.eye, job.dt, None, job.native, job.publish);
+                    if done.send(job.state).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { send, receive })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WaterVoxels {
     survey: Option<DVec3>,
@@ -112,7 +170,7 @@ pub(crate) struct WaterVoxels {
     landing_clock: f32,
     landing_anchor: Option<DVec3>,
     landing_misses: u8,
-    unique: HashSet<Cell>,
+    unique: HashSet<Cell, std::hash::BuildHasherDefault<ParcelHash>>,
     #[cfg(test)]
     pub(crate) cost: [f64; 3],
     supplied: u64,
@@ -200,10 +258,10 @@ impl WaterVoxels {
         dt: f32,
     ) {
         self.landing_clock += dt;
-        if self.landing_clock < 0.10 {
+        if self.landing_clock < LANDING_PERIOD {
             return;
         }
-        self.landing_clock %= 0.10;
+        self.landing_clock %= LANDING_PERIOD;
         let mut hits = Vec::new();
         for spillway in self.sources.iter_mut().filter_map(|s| s.spillway.as_mut()) {
             hits.extend(
@@ -275,6 +333,72 @@ impl WaterVoxels {
     }
 
     pub(crate) fn advance_scene(&mut self, world:&World, eye:DVec3, dt:f32, surface:&Surface, native:bool, publish:bool) {
+        self.advance_inner(world, eye, dt, Some(surface), native, publish);
+    }
+
+    // Only the immutable, pinned bed is independent of local wake samples.
+    // Keep the active arrays on the same worker between ticks. There is
+    // exactly one owner and no outstanding job at a scene boundary.
+    pub(crate) fn with_surface_step(
+        &mut self,
+        worker: &mut Option<FallWorker>,
+        bed: &World,
+        eye: DVec3,
+        dt: f32,
+        native: bool,
+        publish: bool,
+        mut step: impl FnMut(Option<&mut Self>),
+    ) -> bool {
+        let independent = crate::physics::enabled()
+            && self.fixed
+            && self.pinned == 1
+            && self.landing_clock + dt < LANDING_PERIOD
+            && self.time + Self::elapsed(dt) >= STEP
+            && self.world.as_ref().is_some_and(|old| {
+                old.revision() == bed.revision() && bed.shares_terrain_source_lineage(old)
+            })
+            && self.spillway_work().1 >= 8192;
+        if independent {
+            if worker.is_none() {
+                *worker = FallWorker::start();
+            }
+            if let Some(w) = worker {
+                let job = FallJob {
+                    state: std::mem::take(self),
+                    bed: bed.clone(),
+                    eye,
+                    dt,
+                    native,
+                    publish,
+                };
+                match w.send.send(job) {
+                    Ok(()) => {
+                        step(None);
+                        *self = w.receive.recv().expect("waterfall solver panicked");
+                        self.landing_clock += dt;
+                        return true;
+                    }
+                    Err(err) => {
+                        *self = err.0.state;
+                        *worker = None;
+                    }
+                }
+            }
+        }
+        step(Some(self));
+        false
+    }
+
+    fn elapsed(dt: f32) -> f64 {
+        if dt == crate::physics::SceneTime::DT {
+            crate::physics::VEHICLE as f64 / crate::physics::HZ as f64
+        } else {
+            f64::from(dt).clamp(0., 0.10)
+        }
+    }
+
+    fn advance_inner(&mut self, world: &World, eye: DVec3, dt: f32,
+                     surface: Option<&Surface>, native: bool, publish: bool) {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| {
             std::env::var_os("FRONTIER_WATER_VOXELS").is_none_or(|value| value != "0")
@@ -338,12 +462,10 @@ impl WaterVoxels {
             self.flow_maps = Default::default();
             return;
         }
-        self.time += if dt == crate::physics::SceneTime::DT {
-            crate::physics::VEHICLE as f64 / crate::physics::HZ as f64
-        } else { f64::from(dt).clamp(0., 0.10) };
+        self.time += Self::elapsed(dt);
         // A viewer-local wave patch must never alter pinned parcel paths.
         let surface = if self.pinned == 0 {
-            surface.regions().next().map(|_| surface)
+            surface.filter(|s| s.regions().next().is_some())
         } else {
             None
         };
@@ -397,9 +519,16 @@ impl WaterVoxels {
         debug_assert_eq!(self.supplied, self.returned + self.airborne.len() as u64);
     }
 
-    fn survey(&mut self, world: &World, eye: DVec3) {
+    // A fixed-input replay must accept a completed survey at a fixed
+    // simulation boundary. Live frames continue to poll without blocking.
+    pub(crate) fn finish_survey(&mut self, world: &World, eye: DVec3, wait: bool) {
         if let Some(pending) = &self.pending {
-            match pending.try_recv() {
+            let result = if wait {
+                pending.recv().map_err(|_| TryRecvError::Disconnected)
+            } else {
+                pending.try_recv()
+            };
+            match result {
                 Ok((origin, revision, sources)) => {
                     self.pending = None;
                     if revision == world.revision()
@@ -440,6 +569,11 @@ impl WaterVoxels {
                 Err(TryRecvError::Disconnected) => self.pending = None,
             }
         }
+    }
+
+    fn survey(&mut self, world: &World, eye: DVec3) {
+        self.finish_survey(world, eye, false);
+        if self.pending.is_some() { return; }
         if self
             .survey
             .is_some_and(|p| p.distance_squared(eye) <= RESURVEY_DISTANCE.powi(2))
@@ -587,9 +721,10 @@ impl WaterVoxels {
             let hit = if outside {
                 None
             } else {
-                raycast_cells(
-                    position.to_array(),
-                    increment.to_array(),
+                parcel_ray::cast(
+                    from_cell,
+                    position,
+                    increment,
                     increment.length(),
                     |cell| {
                         let material = sample(&mut self.solids, world, cell, surface);
@@ -597,7 +732,8 @@ impl WaterVoxels {
                     },
                 )
             };
-            if let Some(key) = owner {
+            // A clear flight cannot return volume or attach to the bed.
+            if let Some(key) = owner.filter(|_| outside || hit.is_some()) {
                 if let Some(s) = self
                     .sources
                     .iter_mut()
@@ -1239,6 +1375,32 @@ mod tests {
         let restored = water.flow_generation;
         assert_ne!(restored, second);
         assert_ne!(restored, first);
+        // Cross landing boundaries on both schedules, including slices
+        // with no transport tick or no presentation. Compare the CPU
+        // continuation as well as what actually reaches the renderer.
+        let mut serial = WaterVoxels::fixed_reaches(&world, vec![anchor]).unwrap();
+        let mut motion = Surface::default();
+        let mut reference = Surface::default();
+        let mut worker = None;
+        let dt = crate::physics::SceneTime::DT;
+        for tick in 0..32 {
+            let publish = tick % 4 == 3;
+            serial.advance_scene(&world, anchor, dt, &waves, true, publish);
+            serial.apply_landings(&world, &mut reference, anchor, dt);
+            water.with_surface_step(&mut worker, &world, anchor, dt, true, publish, |fallback| {
+                if let Some(w) = fallback {
+                    w.advance_scene(&world, anchor, dt, &motion, true, publish);
+                    w.apply_landings(&world, &mut motion, anchor, dt);
+                }
+            });
+            assert_eq!(water.landing_clock, serial.landing_clock);
+            if publish {
+                assert_eq!(water.flow_words, serial.flow_words);
+                assert_eq!(water.render_cells, serial.render_cells);
+            }
+        }
+        assert!(water.checkpoint(&world).unwrap() == serial.checkpoint(&world).unwrap());
+        let restored = water.flow_generation;
         let edit = Cell { x: 1, y: 10000, z: 0 };
         let revision = world.revision();
         let material = if world.material(edit) == Material::Stone { Material::Air } else { Material::Stone };

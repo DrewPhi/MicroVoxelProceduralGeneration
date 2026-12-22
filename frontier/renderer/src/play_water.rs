@@ -398,6 +398,7 @@ pub(crate) struct Interactions {
     pub waves: Waves,
     pub motion: crate::voxel_waves::Surface,
     pub voxels: crate::water_voxels::WaterVoxels,
+    pub falls: Option<crate::water_voxels::FallWorker>,
     pub rubble: crate::mining::session::RubbleBed,
     impact:impact::Detector,
     wet: f64,

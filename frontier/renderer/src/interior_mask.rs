@@ -50,8 +50,8 @@ impl Interior {
                 .is_some_and(|(a, b, l, m)| self.bits[a][b][l] & m != 0)
     }
 
-    pub(super) fn with_optics(mut self) -> Self {
-        self.origin[3] = 1;
+    pub(super) fn with_optics(mut self, empty: bool) -> Self {
+        self.origin[3] = if empty { 2 } else { 1 };
         self
     }
 

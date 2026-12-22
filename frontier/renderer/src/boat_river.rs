@@ -1,27 +1,72 @@
 //! Seed 19 river launch. Resolve the real connected column at the hull
 //! height, so a cave below a shelf cannot support the boat above it.
 use super::*;
-use frontier_world::World;
+use crate::voxel_waves::SeaColumn;
+use frontier_world::{EditCursor, World};
+
+#[derive(Clone, Copy)]
+enum Column {
+    River(Option<i64>),
+    Sea(Option<SeaColumn>),
+}
+
+fn slot(c: Cell) -> usize {
+    (c.x as usize & 127) + 128 * (c.z as usize & 127)
+}
 
 #[derive(Default)]
 pub(super) struct Channel {
     source: Option<World>,
     stage: i64,
     current: Option<([i64; 2], u64, Vec3)>,
-    columns: Vec<Option<(i64, i64, i64)>>,
+    columns: Vec<Option<(i64, i64, Column)>>,
+    limit: i32,
+    cursor: Option<(u64, EditCursor)>,
 }
 
 impl Channel {
-    pub(super) fn observe(&mut self, w: &World, stage: i64) {
-        if self.stage != stage || self.source.as_ref().is_none_or(|old| {
-            old.revision() != w.revision() || !w.shares_terrain_source_lineage(old)
-        }) {
+    pub(super) fn observe(&mut self, w: &World, stage: i64, limit: i32) {
+        if self.stage != stage
+            || self.limit != limit
+            || self
+                .source
+                .as_ref()
+                .is_none_or(|old| !w.shares_source_lineage(old))
+        {
             self.source = Some(w.clone());
             self.stage = stage;
+            self.limit = limit;
             self.current = None;
             self.columns.resize(128 * 128, None);
             self.columns.fill(None);
+        } else if let Some((revision, cursor)) = &self.cursor {
+            if *revision == w.revision() {
+                return;
+            }
+            // Invalidate touched columns, including edits reverted on a
+            // divergent branch. Evicted journal history requires a full reset.
+            if let Some(changed) = w.edit_candidates(cursor) {
+                for c in changed {
+                    self.columns[slot(c)] = None;
+                }
+            } else {
+                self.columns.fill(None);
+            }
         }
+        self.cursor = Some((w.revision(), w.edit_cursor()));
+    }
+
+    pub(super) fn sea(&mut self, w: &World, field: &Field, c: Cell) -> Option<(i64, i64)> {
+        let entry = &mut self.columns[slot(c)];
+        let column = match *entry {
+            Some((x, z, Column::Sea(col))) if x == c.x && z == c.z => col,
+            _ => {
+                let col = SeaColumn::resolve(w, field.limit(), c);
+                *entry = Some((c.x, c.z, Column::Sea(col)));
+                col
+            }
+        };
+        Some(column?.level(field, c, 0))
     }
 
     // The generated channel flow is constant within a native column.
@@ -34,19 +79,22 @@ impl Channel {
                 return velocity;
             }
         }
-        let velocity = crate::medium::Water { world: w, surface: None }.current(p, stage);
+        let velocity = crate::medium::Water {
+            world: w,
+            surface: None,
+        }
+        .current(p, stage);
         self.current = Some((key, stage.to_bits(), velocity));
         velocity
     }
 
-    pub(super) fn head(&mut self, c: Cell) -> Option<i64> {
+    pub(super) fn head(&mut self, w: &World, c: Cell) -> Option<i64> {
         // Observe once at the start of the immutable sampling pass.
-        let w = self.source.as_ref()?;
         let stage = self.stage;
-        let slot = &mut self.columns[(c.x as usize & 127) + 128 * (c.z as usize & 127)];
-        if let Some((x, z, value)) = *slot {
+        let slot = &mut self.columns[slot(c)];
+        if let Some((x, z, Column::River(value))) = *slot {
             if x == c.x && z == c.z {
-                return (value != i64::MIN).then_some(value);
+                return value;
             }
         }
         let col = w.column(c.x, c.z);
@@ -59,7 +107,7 @@ impl Channel {
             let top = col.water_top(base.visible_top - 1)?;
             (!col.material(top).is_blocking()).then_some(top)
         });
-        *slot = Some((c.x, c.z, top.unwrap_or(i64::MIN)));
+        *slot = Some((c.x, c.z, Column::River(top)));
         top
     }
 }

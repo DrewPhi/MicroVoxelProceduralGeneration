@@ -660,6 +660,16 @@ impl Spillway {
         for n in 0..self.active.len() {
             let i = self.active[n];
             if FAST {
+                if self.cells[i].neighbors == 15 {
+                    let row = self.size[0];
+                    if self.cells[i + 1].depth != 0 && self.cells[i - 1].depth != 0
+                        && self.cells[i + row].depth != 0 && self.cells[i - row].depth != 0
+                    {
+                        self.wet_face(i, i + 1, 0, seconds, cfl_speed, edge, &mut slots, drops);
+                        self.wet_face(i, i + row, 1, seconds, cfl_speed, edge, &mut slots, drops);
+                        continue;
+                    }
+                }
                 // Keep the old donor order. Specializing by direction removes
                 // per-face axis selection, parity and neighbor-offset branches.
                 self.face_step::<FAST>(i,0,seconds,cfl_speed,edge,&mut slots,drops);
@@ -689,6 +699,64 @@ impl Spillway {
             self.cells[i].dirty_mark = false;
         }
         self.outflow += std::mem::take(&mut self.pool);
+    }
+
+    // A wet column always owns its positive faces. For an ordinary
+    // downhill transfer between two wet columns there is no reservoir
+    // or drop, and the sender is known. Route exceptions through the
+    // complete solver before changing either face or inventory.
+    #[inline(always)]
+    fn wet_face(
+        &mut self,
+        i: usize,
+        j: usize,
+        axis: usize,
+        seconds: f32,
+        cfl: f32,
+        edge: f32,
+        slots: &mut usize,
+        drops: &mut Vec<Drop>,
+    ) {
+        let a = self.cells[i];
+        let b = self.cells[j];
+        let f = self.faces[i][axis];
+        let bed = self.cols[i].bottom;
+        let target = self.cols[j];
+        let step = bed - target.bottom;
+        let diff = step + i32::from(a.depth) - i32::from(b.depth);
+        if diff == 0 && f.speed == 0. && f.credit == 0. {
+            return;
+        }
+        let speed = ((f.speed + G * diff as f32 * seconds) / (1. + seconds * 2.8 * f.speed.abs()))
+            .clamp(-cfl, cfl);
+        if speed < 0. || step - i32::from(b.depth) > 20 {
+            return self.face_step::<true>(i, axis * 2, seconds, cfl, edge, slots, drops);
+        }
+        let face = &mut self.faces[i][axis];
+        face.speed = speed;
+        let depth = i32::from(a.depth) + step.min(0);
+        if a.available == 0 || depth <= 0 {
+            face.credit = 0.;
+            return;
+        }
+        let total = f.credit + depth as f32 * speed.abs() * seconds / edge;
+        if total < 1. {
+            face.credit = total;
+            return;
+        }
+        let whole = total as u16;
+        face.credit = total - f32::from(whole);
+        let difference = diff + i32::from(a.delta) - i32::from(b.delta);
+        let advection = i32::from(difference == 0 && speed.abs() * seconds > edge * 0.28);
+        let spare = i32::from(target.room) - i32::from(b.depth) - i32::from(b.delta);
+        let n = whole
+            .min(a.available)
+            .min(spare.min(((difference + 1) >> 1).max(advection)).max(0) as u16);
+        if n != 0 {
+            self.change(i, -(n as i16));
+            self.change(j, n as i16);
+            self.cells[i].available -= n;
+        }
     }
 
     #[inline(always)]

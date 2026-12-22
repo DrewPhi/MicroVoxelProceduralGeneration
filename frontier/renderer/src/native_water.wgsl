@@ -321,8 +321,12 @@ fn hull_optical(origin:vec3f,d:vec3f,end:f32,wet:bool,outer:WaterSegment)->Water
     let offset=vec3f(dot(a,point),dot(b,point),dot(c,point))+vec3f(10.5,.5,26.5);
     let dir=vec3f(dot(a.xyz,d),dot(b.xyz,d),dot(c.xyz,d));
     let extent=vec3f(21.,10.,53.);
+    // A ray outside any slab must travel toward it. Reject outward
+    // rays here as well as parallel ones before computing reciprocals.
+    // Use the same parallel threshold as the full interval test.
+    if any(((offset<vec3f(0.)) & (dir<vec3f(1e-9))) |
+           ((offset>=extent) & (dir>vec3f(-1e-9)))) {return outer;}
     let parallel=abs(dir)<vec3f(1e-9);
-    if any(parallel & ((offset<vec3f(0.)) | (offset>=extent))) {return outer;}
     let inv=1./select(dir,vec3f(1.),parallel);
     let t0=-offset*inv;
     let t1=(extent-offset)*inv;
@@ -331,8 +335,8 @@ fn hull_optical(origin:vec3f,d:vec3f,end:f32,wet:bool,outer:WaterSegment)->Water
     var t=max(0.,max(max(near.x,near.y),near.z));
     let stop=min(end,min(min(far.x,far.y),far.z));
     if t>=stop || t>outer.distance {return outer;}
-    let axes=mat3x3f(a.xyz,b.xyz,c.xyz)*.0625;
     let positive=dir>vec3f(0.);
+    let sign_=select(vec3f(.0625),vec3f(-.0625),positive);
     let step=select(vec3i(-1),vec3i(1),positive);
     var cell=clamp(vec3i(floor(fma(dir,vec3f(t),offset))),vec3i(0),vec3i(20,9,52));
     let edge=vec3f(cell+select(vec3i(0),vec3i(1),positive));
@@ -361,7 +365,7 @@ fn hull_optical(origin:vec3f,d:vec3f,end:f32,wet:bool,outer:WaterSegment)->Water
                 if dir.y!=0. && ((dir.y>0.)==wet) && level> -100. {
                     let plane=t+(level-local_y)/dir.y;
                     if plane>t+at && plane<next && dry_interior(origin+d*((plane+next)*.5))==wet {
-                        return WaterSegment(plane,axes[1],select(7u,WATER_CLEAR,wet));
+                        return WaterSegment(plane,b.xyz*.0625,select(7u,WATER_CLEAR,wet));
                     }
                 }
                 if outer.distance<next && (outer.material==7u || outer.material==WATER_CLEAR) {masked=true;}
@@ -369,8 +373,9 @@ fn hull_optical(origin:vec3f,d:vec3f,end:f32,wet:bool,outer:WaterSegment)->Water
             }
         }
         let crossed=times<=vec3f(next);
-        let axis=select(select(2u,1u,crossed.y),0u,crossed.x);
-        n=-axes[axis]*f32(step[axis]);
+        // Keep x then y precedence on ties without dynamic indexing of
+        // a per-fragment matrix inside the DDA.
+        n=select(select(c.xyz*sign_.z,b.xyz*sign_.y,crossed.y),a.xyz*sign_.x,crossed.x);
         cell+=select(vec3i(0),step,crossed);
         times+=select(vec3f(0.),abs(inv),crossed);
         t=next;
@@ -818,16 +823,32 @@ fn native_water_color(ray:vec3f,position:vec3f,center:vec3f,face:vec3f,hit:Latti
     }
     // Tilt reflected light with the pressure wave even while it is
     // smaller than one cell. Geometry and refraction retain the voxel face.
-    if geometric && face.y>.5 && voxel_water_overlap(cell,cell+1) {
-        let wake_cell=wake_location(cell).xy;
-        if all(vec2u(wake_cell)<vec2u(128u)) {
-            let x=vec2i(1,0);
-            let z=vec2i(0,1);
-            let slope=.5*vec2f(wake_height(cell+x)-wake_height(cell-x),
-                               wake_height(cell+z)-wake_height(cell-z));
-            let edge=min(wake_cell,127-wake_cell);
-            let weight=smoothstep(0.,10.,f32(min(edge.x,edge.y)));
-            light_normal=normalize(light_normal-vec3f(slope.x,0.,slope.y)*weight);
+    // Share the address between foam and lighting. The primary patch
+    // takes priority everywhere in its interior, so its four neighbours
+    // can be read directly. Keep full lookup at seams and in satellites.
+    var disturbed=0.;
+    let bounds=lattice_view.water_bounds;
+    if geometric && all(cell>=bounds.xy) && all(cell<bounds.zw) {
+        let loc=wake_location(cell);
+        if loc.z>=0 {
+            let addr=u32(loc.x+128*loc.y+16384*loc.z);
+            disturbed=f32(abs((wake_word(addr)<<27u)>>27u));
+            if face.y>.5 {
+                let edge=min(loc.xy,127-loc.xy);
+                let margin=min(edge.x,edge.y);
+                var slope:vec2f;
+                if loc.z==0 && margin>0 {
+                    slope=.5*vec2f(wake_word_height(wake_word(addr+1u))-wake_word_height(wake_word(addr-1u)),
+                                   wake_word_height(wake_word(addr+128u))-wake_word_height(wake_word(addr-128u)));
+                } else {
+                    let x=vec2i(1,0);
+                    let z=vec2i(0,1);
+                    slope=.5*vec2f(wake_height(cell+x)-wake_height(cell-x),
+                                   wake_height(cell+z)-wake_height(cell-z));
+                }
+                let weight=smoothstep(0.,10.,f32(margin));
+                light_normal=normalize(light_normal-vec3f(slope.x,0.,slope.y)*weight);
+            }
         }
     }
     let incident=max(0.,-dot(ray,light_normal));
@@ -844,7 +865,6 @@ fn native_water_color(ray:vec3f,position:vec3f,center:vec3f,face:vec3f,hit:Latti
         // Supported water aerates under steep flow. Receiving water lights
         // up where an impact actually displaced its native surface. Use the
         // signed field's magnitude so peaks and troughs both scatter light.
-        let disturbed=f32(abs(voxel_water_delta(cell)));
         let core=smoothstep(.08,.55,hit.water_depth);
         let impact=max(pool*smoothstep(.5,3.0,disturbed),smoothstep(.2,2.6,disturbed));
         let air=max(cascade*(.09+.27*core),.46*impact);

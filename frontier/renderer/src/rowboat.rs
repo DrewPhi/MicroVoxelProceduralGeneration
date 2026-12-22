@@ -102,6 +102,7 @@ struct Hull {
     optical: Optical,
     air_volume: f32,
     samples: Vec<Sample>,
+    solid_arms: Vec<Vec3>,
     mass: f32,
     com: Vec3,
     inertia: Vec3,
@@ -287,11 +288,13 @@ impl Geometry {
             .map(|(h, v)| (!v).then(|| boat_air::Air::ambient(h)))
             .collect();
         let air_volume = (points.len() - voxels.len()) as f32 * E.powi(3);
+        let mut solid_arms = Vec::with_capacity(voxels.len());
         let samples = points
             .into_iter()
             .map(|(v, solid, rim)| {
                 let arm = v - com;
                 if solid {
+                    solid_arms.push(arm);
                     inertia += moment(arm) * plank;
                 }
                 let mut receivers = [u16::MAX; 4];
@@ -342,6 +345,7 @@ impl Geometry {
                 interior,
                 air_volume,
                 samples,
+                solid_arms,
                 mass,
                 com,
                 inertia,
@@ -668,7 +672,7 @@ impl Boat {
             return HullMask {
                 rows,
                 sections: Sections::default(),
-                interior: self.interior_mask().with_optics(),
+                interior: self.interior_mask().with_optics(self.hull.holds.iter().all(|h| h.fluid.water() == 0.)),
                 optical: self.hull.optical,
             };
         }
@@ -753,8 +757,11 @@ impl Boat {
         let origin = Cell::from_meters(self.center.to_array());
         let stage = self.stage();
         let river = world.filter(|_| stage > 0.);
+        if let Some(w) = world {
+            let limit = if river.is_some() { 0 } else { field.limit() };
+            self.channel.observe(w, (stage / f64::from(E)).round() as i64, limit);
+        }
         let current = river.map_or(Vec3::ZERO, |w| {
-            self.channel.observe(w, (stage / f64::from(E)).round() as i64);
             self.channel.current(w, self.center, stage)
         });
         // Read the incident wake before publishing any hull or blade
@@ -764,22 +771,33 @@ impl Boat {
         let mut channel = std::mem::take(&mut self.channel);
         let mut heights = [i16::MIN; 64 * 64];
         let mut height = |c: Cell| -> i16 {
-            if river.is_some() {
+            if let Some(w) = river {
                 return channel
-                    .head(c)
+                    .head(w, c)
                     .map_or(-512, |h| h as i16);
             }
             if let Some(w) = world {
                 // Consult the canonical undisturbed coast. A boat cannot
                 // propel itself with the wave it emitted last frame.
-                return crate::voxel_waves::sea_level(w, field, c, 0)
+                return channel.sea(w, field, c)
                     .filter(|(bed, top)| top > bed)
                     .map_or(-512, |(_, top)| top as i16);
             }
             field.delta(c.x, c.z, 1000) as i16
         };
+        // Heights only depend on x,z. Scaling by the native binary edge
+        // is exact, even at negative faces. Keep decimal grids canonical.
+        let native = frontier_world::voxel_size() == f64::from(E);
         let mut sample = |p: DVec3| {
-            let c = Cell::from_meters(p.to_array());
+            let c = if native {
+                Cell {
+                    x: (p.x / f64::from(E)).floor() as i64,
+                    y: 0,
+                    z: (p.z / f64::from(E)).floor() as i64,
+                }
+            } else {
+                Cell::from_meters(p.to_array())
+            };
             let x = (c.x - origin.x + 32) as usize;
             let z = (c.z - origin.z + 32) as usize;
             if x >= 64 || z >= 64 {

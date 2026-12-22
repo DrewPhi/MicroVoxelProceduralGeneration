@@ -47,39 +47,56 @@ struct LatticeView {
 @group(0) @binding(32) var<uniform> lattice_view:LatticeView;
 @group(0) @binding(59) var<uniform> water_surface_cells: array<vec4u,4096>;
 
+fn wake_box(lo:vec2i,hi:vec2i,origin:vec2i) -> bool {
+    return all(lo<origin+128) & all(hi>origin);
+}
+
 fn voxel_water_overlap(lo:vec2i,hi:vec2i) -> bool {
     let b=lattice_view.water_bounds;
-    if !(b.x<b.z && all(lo<b.zw) && all(hi>b.xy)) {return false;}
-    // The single region already has tight occupied bounds.
-    if lattice_view.other_wakes[0].z==0 {return true;}
-    // Reject empty space between distant surveys without visiting voxels.
-    let first=lattice_view.water_origin.xy;
-    if all(lo<first+128) && all(hi>first) {return true;}
-    for (var i=0u;i<3u;i++) {
-        let region=lattice_view.other_wakes[i];
-        if region.z==0 {break;}
-        if all(lo<region.xy+128) && all(hi>region.xy) {return true;}
-    }
-    return false;
+    let inside=(b.x<b.z) & all(lo<b.zw) & all(hi>b.xy);
+    // Empty and single-region frames need only the tight occupied bounds.
+    let second=lattice_view.other_wakes[0];
+    if second.z==0 {return inside;}
+    if !inside {return false;}
+    // Constant uniform offsets keep the four tests out of dynamic loops
+    // in the terrain traversal. Slots are packed in priority order.
+    let third=lattice_view.other_wakes[1];
+    let fourth=lattice_view.other_wakes[2];
+    return wake_box(lo,hi,lattice_view.water_origin.xy) |
+           wake_box(lo,hi,second.xy) |
+           ((third.z!=0) & (wake_box(lo,hi,third.xy) |
+                            ((fourth.z!=0) & wake_box(lo,hi,fourth.xy))));
+}
+
+fn wake_inside(xy:vec2i) -> bool {
+    // Either negative coordinate also sets a bit above the low seven.
+    return u32(xy.x | xy.y)<128u;
 }
 
 // Common slot lookup for native occupancy and the reflected-light slope.
 fn wake_location(cell:vec2i) -> vec3i {
-    var xy=cell-lattice_view.water_origin.xy;
-    if all(vec2u(xy)<vec2u(128u)) {return vec3i(xy,0);}
-    for (var i=0u;i<3u;i++) {
-        let region=lattice_view.other_wakes[i];
-        if region.z==0 {break;}
-        xy=cell-region.xy;
-        if all(vec2u(xy)<vec2u(128u)) {return vec3i(xy,i32(i+1u));}
-    }
-    return vec3i(-1);
+    let first=cell-lattice_view.water_origin.xy;
+    if wake_inside(first) {return vec3i(first,0);}
+    let second=lattice_view.other_wakes[0];
+    if second.z==0 {return vec3i(-1);}
+    let third=lattice_view.other_wakes[1];
+    let fourth=lattice_view.other_wakes[2];
+    let b=cell-second.xy;
+    let c=cell-third.xy;
+    let d=cell-fourth.xy;
+    let last=select(vec3i(-1),vec3i(d,3),(third.z!=0) & (fourth.z!=0) & wake_inside(d));
+    let tail=select(last,vec3i(c,2),(third.z!=0) & wake_inside(c));
+    return select(tail,vec3i(b,1),wake_inside(b));
 }
 
 fn water_sample(cell:vec2i) -> i32 {
     let loc=wake_location(cell);
     if loc.z<0 {return 0;}
     let addr=u32(loc.x+128*loc.y+16384*loc.z);
+    return wake_word(addr);
+}
+
+fn wake_word(addr:u32) -> i32 {
     let leaf=water_surface_cells[addr>>4u][(addr>>2u)&3u];
     let shift=(addr&3u)*8u;
     return (i32(leaf<<(24u-shift)))>>24u;
@@ -87,12 +104,17 @@ fn water_sample(cell:vec2i) -> i32 {
 
 // The lower five bits alone control ray traversal and occupancy.
 fn voxel_water_delta(cell:vec2i) -> i32 {
-    if !voxel_water_overlap(cell,cell+1) {return 0;}
+    // water_sample already rejects cells between the active patches.
+    let b=lattice_view.water_bounds;
+    if !(all(cell>=b.xy) & all(cell<b.zw)) {return 0;}
     return (water_sample(cell)<<27u)>>27u;
 }
 
 fn wake_height(cell:vec2i) -> f32 {
-    let word=water_sample(cell);
+    return wake_word_height(water_sample(cell));
+}
+
+fn wake_word_height(word:i32) -> f32 {
     return f32((word<<27u)>>27u)+.125*f32(word>>5u);
 }
 
@@ -1773,7 +1795,10 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
     if liquid.t>=0. {hit=liquid;}
     var carried=false;
     var carried_normal=vec3f(0.);
-    if lattice_view.hold_origin.w!=0 && !CAPTURE_DISTANCE && (native_view.source.w&5u)==0u {
+    // A dry vessel cannot introduce liquid in front of land or sky.
+    // Solid pigment and depth are owned by the separate model pass.
+    let hull_mode=lattice_view.hold_origin.w;
+    if (hull_mode==1 || (hull_mode==2 && hit.material==7u)) && !CAPTURE_DISTANCE && (native_view.source.w&5u)==0u {
         let outer=WaterSegment(select(far*scale,hit.t,hit.t>=0.),vec3f(0.),select(15u,hit.material,hit.t>=0.));
         let cell_hit=hull_optical(vec3f(0.),ray,far*scale,false,outer);
         if cell_hit.material==7u && dot(cell_hit.normal,cell_hit.normal)>.5 {

@@ -9,7 +9,72 @@ use physics::contact::{Exchange, Site};
 #[derive(Default)]
 pub(super) struct Bank {
     cells: crate::collision_cache::CollisionCache,
+    terrain: Option<World>,
+    clear_centers: Vec<DVec3>,
     pub(super) contacts: u64,
+}
+
+impl Bank {
+    fn sweep(
+        &mut self,
+        world: &World,
+        before: Pose,
+        after: Pose,
+        segments: usize,
+        arms: &[Vec3],
+        shift: Vec3,
+    ) -> Option<crate::destruction::Contact> {
+        // blocking_material reads the terrain and wood, never fluid edits.
+        // Keep the same snapshot through fluid-only revisions.
+        if self
+            .terrain
+            .as_ref()
+            .is_none_or(|old| !world.shares_terrain_edits(old) || !world.shares_source_lineage(old))
+        {
+            self.terrain = Some(world.clone());
+            self.clear_centers.clear();
+            self.cells = Default::default();
+        }
+        let mut sample = self.cells.begin(self.terrain.as_ref().unwrap());
+        let probes = arms.iter().map(|&arm| (0, arm + shift));
+        if segments != 1 || frontier_world::voxel_size() != f64::from(E) {
+            return rigid_rotation::sweep_arc(before, after, segments, probes, sample);
+        }
+
+        // A short chord wholly inside a previously sampled empty cell is
+        // clear by convexity. Each certificate is independent of probe
+        // identity, so changing hull geometry or COM needs no invalidation.
+        // Boundary ties and all uncertain chords use the regular traversal.
+        self.clear_centers.resize(arms.len(), DVec3::INFINITY);
+        let half = 0.5 * f64::from(E) - 1e-8;
+        let mut earliest: Option<crate::destruction::Contact> = None;
+        for ((node, local), center) in probes.zip(&mut self.clear_centers) {
+            let lo = before.center + (before.orientation * local).as_dvec3();
+            let hi = after.center + (after.orientation * local).as_dvec3();
+            if (lo - *center).abs().max((hi - *center).abs()).max_element() < half {
+                continue;
+            }
+            let hit = crate::destruction::sweep_segment(lo, hi, node, local, |cell| {
+                let material = sample(cell);
+                if material.is_none() {
+                    let xyz = DVec3::new(cell.x as f64, cell.y as f64, cell.z as f64);
+                    if xyz.abs().max_element() < (1u64 << 50) as f64 {
+                        *center = (xyz + 0.5) * f64::from(E);
+                    }
+                }
+                material
+            });
+            if let Some(hit) = hit {
+                if earliest.is_none_or(|e| hit.fraction < e.fraction) {
+                    earliest = Some(hit);
+                    if hit.fraction == 0. {
+                        break;
+                    }
+                }
+            }
+        }
+        earliest
+    }
 }
 
 impl Boat {
@@ -53,19 +118,10 @@ impl Boat {
         let radius = self.shell.as_ref().map_or(2.1, |s| s.radius);
         let segments = rigid_rotation::arc_segments(before.orientation, after.orientation, radius);
         let shift = self.hull.dry.center.as_vec3() - self.hull.com;
-        let probes = self
-            .hull
-            .samples
-            .iter()
-            .filter(|s| s.solid)
-            .map(|s| (0, s.arm + shift));
-        let Some(hit) = rigid_rotation::sweep_arc(
-            before,
-            after,
-            segments,
-            probes,
-            self.bank.cells.begin(world),
-        ) else {
+        let Some(hit) =
+            self.bank
+                .sweep(world, before, after, segments, &self.hull.solid_arms, shift)
+        else {
             return;
         };
         self.bank.contacts += 1;
