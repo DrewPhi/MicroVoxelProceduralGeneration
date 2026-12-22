@@ -565,6 +565,9 @@ impl SettledBodies {
                 &mut self.impacts,
                 &mut self.batch,
             );
+            moving::carry_islands(
+                bodies, &self.awake, &self.collisions, world, &mut self.collision_cells,
+            );
             self.trace.record(bodies, &self.collisions);
         }
         if let Some(eye) = eye {

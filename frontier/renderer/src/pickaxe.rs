@@ -638,7 +638,7 @@ fn separation(a: Vec3, a_axes: Mat3, b: Vec3, b_axes: Mat3) -> (f32, Vec3) {
     separation_scaled(a, a_axes, b, b_axes, EDGE)
 }
 
-fn separation_scaled(
+pub(crate) fn separation_scaled(
     a: Vec3,
     a_axes: Mat3,
     b: Vec3,

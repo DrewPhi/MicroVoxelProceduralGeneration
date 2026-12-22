@@ -154,13 +154,20 @@ impl ChangeJournal {
         }
         token
     }
-    fn candidates(&self, mut a: u64, mut b: u64) -> Option<Vec<Cell>> {
+    fn candidates(&self, a: u64, b: u64) -> Option<Vec<Cell>> {
+        self.bounded_candidates(a, b, usize::MAX)
+    }
+
+    fn bounded_candidates(&self, mut a: u64, mut b: u64, limit: usize) -> Option<Vec<Cell>> {
         let mut cells = Vec::new();
         // Tokens strictly increase across every branch, so walking the newer
         // side reaches the common ancestor without scanning unrelated records.
         while a != b {
             let newer = if a > b { &mut a } else { &mut b };
             let (parent, delta) = self.records.get(newer)?;
+            if delta.len() > limit - cells.len() {
+                return None;
+            }
             cells.extend_from_slice(delta);
             *newer = *parent;
         }
@@ -551,6 +558,16 @@ impl World {
         self.override_differences(other, false)
     }
 
+    /// Conservative terrain and fluid journal, excluding separate tree masks.
+    /// Abandon speculative reuse without scanning the full edit maps when
+    /// history has expired or the unsorted candidate budget is exhausted.
+    pub fn bounded_override_candidates(&self, other: &Self, limit: usize) -> Option<Vec<Cell>> {
+        if !self.shares_terrain_source_lineage(other) {
+            return None;
+        }
+        self.changes.lock().unwrap().bounded_candidates(self.change_token, other.change_token, limit)
+    }
+
     fn override_differences(&self, other: &Self, include_fluid: bool) -> Vec<Cell> {
         let recent = self.shares_terrain_source_lineage(other).then(|| {
             self.changes.lock().unwrap().candidates(self.change_token, other.change_token)
@@ -594,6 +611,37 @@ impl World {
     /// Stored wet and dry overrides, including drained generated water.
     pub fn fluid_edits(&self) -> impl ExactSizeIterator<Item = (Cell, bool)> + '_ {
         self.fluid.iter().map(|(&c, &wet)| (c, wet))
+    }
+
+    /// Conservative broad phase for a swept body crossing live or placed water.
+    /// Bounds are inclusive. Skip unrelated X planes and cap work in dense
+    /// channels. True still requires narrow-phase occupancy and solid checks.
+    pub fn may_touch_live_water(&self, lo: Cell, hi: Cell) -> bool {
+        if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+            return false;
+        }
+        if self.edits.may_touch_water(lo, hi) {
+            return true;
+        }
+        if self.fluid.is_empty() { return false; }
+        let mut cursor = lo;
+        let mut remaining = 128;
+        while let Some((&first, _)) = self.fluid.range(cursor..=hi).next() {
+            let x = first.x;
+            let start = Cell { x, ..lo };
+            let end = Cell { x, ..hi };
+            for (c, &wet) in self.fluid.range(start..=end) {
+                if remaining == 0 || (wet && (lo.z..=hi.z).contains(&c.z)) {
+                    return true;
+                }
+                remaining -= 1;
+            }
+            if x == hi.x { break; }
+            if remaining == 0 { return true; }
+            remaining -= 1;
+            cursor.x = x + 1;
+        }
+        false
     }
 
     /// Globally sorted, nonempty leaves of at most 512 consecutive overrides.

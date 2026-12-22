@@ -213,6 +213,12 @@ impl FloraVisibility {
                     && crate::woodland_volume::render_option("FRONTIER_FLORA_TILE_ENTRY", false),
             ),
         );
+        // The compact sorted references have spare high bits only when
+        // tile-entry distance keys are off. Banded bins bypass sorting.
+        let tile_slabs = pooled && !depth_bands && !masks
+            && mask_constants["FLORA_TILE_ENTRY"] == 0.
+            && crate::woodland_volume::render_option("FRONTIER_FLORA_TILE_SLABS", true);
+        mask_constants.insert("FLORA_TILE_SLABS".to_owned(), f64::from(tile_slabs));
         let profile_work =
             crate::woodland_volume::render_option("FRONTIER_FLORA_TRACE_PROFILE", false);
         let mut trace_constants = constants.clone();
@@ -360,6 +366,7 @@ impl FloraVisibility {
                     buffer(32, lattice),
                     buffer(41, atlas),
                     buffer(43, instances),
+                    buffer(45, edits),
                     buffer(53, depth_tiles),
                     buffer(64, &self.table),
                 ],

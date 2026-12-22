@@ -288,10 +288,14 @@ fn local_visibility(@builtin(global_invocation_id) invocation:vec3u, @builtin(wo
     let ray=screen_ray(id.xy);
     let scale=length(ray);
     var start=near_prefix;
-    if LATTICE_BEAMS && all(view.size.xy<=vec2u(LATTICE_BEAM_MAX_EXTENT)) {start=max(start,lattice_prefix(id.xy));}
+    var beam=0.;
+    if LATTICE_BEAMS && all(view.size.xy<=vec2u(LATTICE_BEAM_MAX_EXTENT)) {
+        beam=lattice_prefix(id.xy);
+        start=max(start,beam);
+    }
     let dir=ray/scale;
     let limit=lattice_trace_limit(id.xy,scale);
-    if !LATTICE_AIRFRAME && lattice_view.visibility_water_min.w>.5 {
+    if !LATTICE_AIRFRAME && lattice_wave_reuse(id.xy) {
         let low=lattice_view.visibility_water_min.xyz;
         let high=lattice_view.visibility_water_max.xyz;
         let parallel=abs(dir)<vec3f(1e-10);
@@ -321,6 +325,12 @@ fn local_visibility(@builtin(global_invocation_id) invocation:vec3u, @builtin(wo
     if hit.t>=0. {
         lattice_store_primary(id.xy,hit,limit);
     } else {
-        lattice_store_primary(id.xy,lattice_trace(dir,max(start*scale,hit.water_depth-.004),limit,LATTICE_SPLIT),limit);
+        // Local misses return the first unverified distance. Never bridge
+        // a gap from an edited or unsupported near column to the far proof.
+        var resume=max(start*scale,hit.water_depth-.004);
+        if beam<0. && resume>=LATTICE_TAIL_START*scale+.004 {
+            resume=max(resume,-beam*scale-.025);
+        }
+        lattice_store_primary(id.xy,lattice_trace(dir,resume,limit,LATTICE_SPLIT),limit);
     }
 }

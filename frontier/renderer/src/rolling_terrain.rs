@@ -386,6 +386,7 @@ struct ExactColumns {
     datum: i64,
     side: usize,
     revision: Option<u64>,
+    gpu_current: bool,
     sampled: Option<Arc<BaseColumns>>,
     pending: Option<JoinHandle<PendingColumns>>,
     prepare_upload: bool,
@@ -416,6 +417,7 @@ impl ExactColumns {
             datum: 0,
             side,
             revision: None,
+            gpu_current: false,
             sampled: None,
             pending: None,
             prepare_upload: detail,
@@ -439,6 +441,7 @@ impl ExactColumns {
         queue: &wgpu::Queue,
         world: &World,
         eye: DVec3,
+        need_columns: bool,
     ) -> Result<bool> {
         let side = self.side;
         let size = voxel_size();
@@ -522,7 +525,7 @@ impl ExactColumns {
             if origin != target {
                 let previous = Arc::clone(sampled);
                 let terrain = terrain.clone();
-                let prepare_upload = self.prepare_upload && world.revision() == 0;
+                let prepare_upload = need_columns && self.prepare_upload && world.revision() == 0;
                 self.pending = Some(std::thread::spawn(move || {
                     let base = BaseColumns::sample(&terrain, side, target, Some(&previous));
                     let upload = prepare_upload
@@ -533,7 +536,20 @@ impl ExactColumns {
             }
         }
         self.proxy_fallback_updates += u64::from(margin(origin) < 0);
-        if self.base == origin && self.datum == datum && self.revision == Some(world.revision()) {
+        if self.base == origin && self.datum == datum && self.revision == Some(world.revision())
+            && (!need_columns || self.gpu_current)
+        {
+            return Ok(false);
+        }
+        // Both lattice fragment entry points use the packed lattice overlay.
+        // Only rolling_fragment and NAADF's rolling_water sample bindings
+        // 10..12. Preserve the exact window and revision for edit ownership
+        // and precision even when neither consumer needs this second copy.
+        if !need_columns {
+            self.base = origin;
+            self.datum = datum;
+            self.revision = Some(world.revision());
+            self.gpu_current = false;
             return Ok(false);
         }
         if let Some(prepared) = prepared.filter(|p| p.datum == datum && world.revision() == 0) {
@@ -607,6 +623,7 @@ impl ExactColumns {
         self.base = origin;
         self.datum = datum;
         self.revision = Some(revision);
+        self.gpu_current = true;
         self.publications += 1;
     }
 }
@@ -1158,6 +1175,20 @@ impl RollingTerrain {
         camera: Camera,
         curve: &LodCurve,
     ) -> Result<()> {
+        // A settings replacement can be published before the pending
+        // consumers are known. Always prepare its full fallback.
+        self.update_for_view(device, queue, world, camera, curve, true)
+    }
+
+    fn update_for_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &World,
+        camera: Camera,
+        curve: &LodCurve,
+        naadf: bool,
+    ) -> Result<()> {
         let eye = DVec2::new(camera.position.x, camera.position.z);
         if !self.horizon_only {
             self.outer.update(device, queue, eye, rolling_cache::Sampling::Surface)?;
@@ -1214,7 +1245,8 @@ impl RollingTerrain {
         } else {
             self.profile_detail_ready_at = None;
         }
-        if self.exact.update(device, queue, world, camera.position)? || self.bind.is_none() {
+        let need_columns = self.lattice.is_none() || naadf;
+        if self.exact.update(device, queue, world, camera.position, need_columns)? || self.bind.is_none() {
             let maxima = self.exact.maxima.create_view(&Default::default());
             let columns = self.exact.columns.create_view(&Default::default());
             let mut resources = vec![
@@ -1718,12 +1750,14 @@ impl Gpu {
                 .visual_settings
                 .as_ref()
                 .expect("rolling visual settings");
-            rolling.update(
+            // Match update_naadf, including an experiment still retiring.
+            rolling.update_for_view(
                 &self.device,
                 &self.queue,
                 world,
                 camera,
                 &settings.terrain_lod_curve,
+                settings.naadf_enabled || self.naadf.is_some(),
             )?;
         }
         let gray = self

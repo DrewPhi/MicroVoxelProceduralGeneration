@@ -23,6 +23,7 @@ pub(super) struct StrikeLedger {
     pub pry_contacts: u64,
     pub pry_terrain_cells: usize,
     pub pry_j: f64,
+    pub follow_drive_j: f64,
     pub dissipated_j: f64,
     pub peak_excess_j: f64,
 }
@@ -56,7 +57,7 @@ impl StrikeLedger {
             concat!(
                 "{{\"contact_input_j\":{},\"bond_j\":{},\"motion_j\":{},",
                 "\"excavation_j\":{},\"crush_j\":{},\"grip_dissipation_j\":{},",
-                "\"pry_work_j\":{},\"pry_contacts\":{},",
+                "\"pry_work_j\":{},\"pry_contacts\":{},\"follow_drive_j\":{},",
                 "\"unallocated_or_pending_j\":{},\"impact_retained_cells\":{},",
                 "\"impact_exported_cells\":{},\"splits\":{},\"peak_split_mass_error_kg\":{},",
                 "\"peak_split_linear_error_ns\":{},\"peak_split_angular_error_nms\":{},",
@@ -70,6 +71,7 @@ impl StrikeLedger {
             self.dissipated_j,
             self.pry_j,
             self.pry_contacts,
+            self.follow_drive_j,
             remainder,
             rigid.retained_cells,
             rigid.exported_cells,

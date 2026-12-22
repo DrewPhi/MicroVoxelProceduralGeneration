@@ -775,25 +775,21 @@ impl Boat {
         // The free surface for lift stays independent of our own splash.
         let flow = |point| current + surface.map_or(Vec3::ZERO, |s| s.wake_current(point, stage));
         let mut channel = std::mem::take(&mut self.channel);
-        let mut heights = [i16::MIN; 64 * 64];
-        let mut height = |c: Cell| -> i16 {
-            if let Some(w) = river {
-                return channel
-                    .head(w, c)
-                    .map_or(-512, |h| h as i16);
-            }
+        let mut heights = [None; 64 * 64];
+        let mut height = |c: Cell| {
             if let Some(w) = world {
-                // Consult the canonical undisturbed coast. A boat cannot
-                // propel itself with the wave it emitted last frame.
-                return channel.sea(w, field, c)
-                    .filter(|(bed, top)| top > bed)
-                    .map_or(-512, |(_, top)| top as i16);
+                // Cache the undisturbed head, never the wake we just emitted.
+                // Edited columns resolve individual water runs per probe.
+                return channel.head(w, field, c);
             }
-            field.delta(c.x, c.z, 1000) as i16
+            boat_river::Head::Stage(field.delta(c.x, c.z, 1000) as i16)
         };
-        // Heights only depend on x,z. Scaling by the native binary edge
-        // is exact, even at negative faces. Keep decimal grids canonical.
+        // Scaling by the native binary edge is exact even at negative faces.
+        // Keep decimal grids canonical.
         let native = frontier_world::voxel_size() == f64::from(E);
+        // This integration batch shares one immutable world. A Y-sensitive
+        // cache keeps stacked runs distinct, even for a capsized hull.
+        let mut edited = std::collections::HashMap::new();
         let mut sample = |p: DVec3| {
             let c = if native {
                 Cell {
@@ -806,14 +802,18 @@ impl Boat {
             };
             let x = (c.x - origin.x + 32) as usize;
             let z = (c.z - origin.z + 32) as usize;
-            if x >= 64 || z >= 64 {
-                return f32::from(height(c)) * E;
+            let h = if x >= 64 || z >= 64 {
+                height(c)
+            } else {
+                *heights[x + 64 * z].get_or_insert_with(|| height(c))
+            };
+            if matches!(h, boat_river::Head::Edited) {
+                let key = Cell::from_meters(p.to_array());
+                let level = edited.entry(key).or_insert_with(|| h.sample(world, key, p.y));
+                (*level, false)
+            } else {
+                (h.sample(world, c, p.y), true)
             }
-            let h = &mut heights[x + 64 * z];
-            if *h == i16::MIN {
-                *h = height(c);
-            }
-            *h as f32 * E
         };
         for remaining in (0..steps).rev() {
             if physics::enabled() {
@@ -840,7 +840,7 @@ impl Boat {
         drive: [f32; 2],
         incident: &impl Fn(DVec3) -> Vec3,
         inland: bool,
-        sample: &mut impl FnMut(DVec3) -> f32,
+        sample: &mut impl FnMut(DVec3) -> (f32, bool),
     ) {
         let inv = self.rot.conjugate();
         let up = inv * Vec3::Y;
@@ -849,6 +849,7 @@ impl Boat {
             force: -up * G * self.hull.mass,
             moment: Vec3::ZERO,
         };
+        let mut wave_volume = 0.;
         let mut volume = 0.;
         let mut first = Vec3::ZERO;
         let mut ingress = 0.;
@@ -858,7 +859,8 @@ impl Boat {
         for s in &self.hull.samples {
             let arm = s.arm + shift;
             let p = self.center + (self.rot * arm).as_dvec3();
-            let head = sample(p) - p.y as f32;
+            let (level, generated) = sample(p);
+            let head = level - p.y as f32;
             if s.rim && head > 0. {
                 let flow = E * head * (2. * G * head).sqrt() * 0.58;
                 if carried {
@@ -876,6 +878,9 @@ impl Boat {
                 } else {
                     1. - self.flood
                 };
+            if generated {
+                wave_volume += share;
+            }
             volume += share;
             first += arm * share;
         }
@@ -890,7 +895,7 @@ impl Boat {
                 (level(field, self.center + r) - level(field, self.center - r)) / (2. * a.length())
             };
             let pressure = up * G * displaced;
-            let gradient = if inland {
+            let gradient = if inland || wave_volume == 0. {
                 Vec3::ZERO
             } else {
                 Vec3::new(slope(Vec3::X * 0.55), 0., slope(Vec3::Z * 1.25))
@@ -935,7 +940,7 @@ impl Boat {
                     wake.1 += impulse * end;
                 }
             }
-            let water = pressure + drag - gradient * G * displaced * 0.5;
+            let water = pressure + drag - gradient * G * displaced * (0.5 * wave_volume / volume);
             loads.apply(water, cb);
             loads.moment -= self.omega
                 * Vec3::new(1.5, 1.2, 0.85)
@@ -959,7 +964,7 @@ impl Boat {
             let (tip, area) = if let Some(oars) = &self.oars {
                 oars[i].immersed(|q| {
                     let p = self.center + (self.rot * (pin + r * q)).as_dvec3();
-                    (sample(p) - p.y as f32) / E + 0.5
+                    (sample(p).0 - p.y as f32) / E + 0.5
                 })
             } else {
                 (Vec3::X * if i == 0 { -21. * E } else { 21. * E }, 0.)
@@ -989,7 +994,7 @@ impl Boat {
                 self.wake[i + 1].1 -= self.rot * j;
                 continue;
             }
-            let wet = ((sample(p) - p.y as f32) / (3. * E) + 0.5).clamp(0., 1.);
+            let wet = ((sample(p).0 - p.y as f32) / (3. * E) + 0.5).clamp(0., 1.);
             let speed = velocity + self.omega.cross(arm) + (r * tip - previous[i].1 * tip) / DT;
             let normal = r * Vec3::Z;
             let vn = speed.dot(normal);
@@ -1029,7 +1034,7 @@ impl Boat {
             if !hold.ports().is_empty() {
                 let head = |hole: DVec3| {
                     let p = self.center + (self.rot * (hole.as_vec3() - self.hull.com)).as_dvec3();
-                    f64::from(sample(p)) - p.y
+                    f64::from(sample(p).0) - p.y
                 };
                 if let Some(air) = &mut self.hull.air[i] {
                     air.exchange(hold, f64::from(DT), head);

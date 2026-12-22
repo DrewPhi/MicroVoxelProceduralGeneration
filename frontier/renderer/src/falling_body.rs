@@ -945,6 +945,7 @@ impl FallingBody {
         let pinned_energy =
             (!self.anchors.is_empty() && crate::physics::enabled()).then(|| self.kinetic_energy());
         let (next_rotation, next_center) = self.predict_for(dt);
+        let pinned_energy = pinned_energy.filter(|_| !self.anchors.is_empty());
         let before = Pose {
             orientation: rotation,
             center: self.center,
@@ -1087,11 +1088,17 @@ impl FallingBody {
                 });
             }
         }
-        candidates.push(Support {
-            world: self.center + r.as_dvec3(),
-            local: hit.local,
-            cell: hit.hit.cell,
-        });
+        // An initial overlap has no entering face. A buried probe may
+        // provide a temporary pivot if there are no other contacts, but
+        // cannot turn a real supporting edge into a false sleep polygon.
+        // Exposed contacts from this probe are already in candidates.
+        if candidates.is_empty() || hit.hit.normal != [0; 3] || !crate::physics::enabled() {
+            candidates.push(Support {
+                world: self.center + r.as_dvec3(),
+                local: hit.local,
+                cell: hit.hit.cell,
+            });
+        }
         let (anchors, stable) = rigid_rotation::support_manifold(&mut candidates, self.center);
         self.anchors = anchors;
         if stable {
@@ -1119,6 +1126,17 @@ impl FallingBody {
                 self.anchors.clear();
             } else {
                 self.resting = true;
+                if self.grids.cells.len() > 20_000
+                    && std::env::var("FRONTIER_CONTACT_TRACE").is_ok_and(|v| v == "1")
+                {
+                    let bearings = self.anchors.iter().map(|s| {
+                        let under = s.world - DVec3::Y * 0.003;
+                        let material = world.blocking_material(Cell::from_meters(under.to_array()));
+                        let body = nearby.iter().find(|b| b.contains(under)).map(|b| b.body_id());
+                        (s.world, material, body)
+                    }).collect::<Vec<_>>();
+                    eprintln!("support_sleep id={} center={:?} bearings={bearings:?}", self.id, self.center);
+                }
                 self.refresh_axes();
                 self.velocity = Vec3::ZERO;
                 self.angular = Vec3::ZERO;

@@ -43,6 +43,16 @@ pub struct RotorControl {
     pub brake_torque: f64,
 }
 
+/// Limited hinge, symmetric about a rest angle (radians). Stiffness is
+/// N m/rad and damping is N m s/rad. Stops are inelastic.
+#[derive(Clone, Copy, Debug)]
+pub struct Travel {
+    pub rest: f64,
+    pub half_angle: f64,
+    pub stiffness: f64,
+    pub damping: f64,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RotorStep {
     pub angle: f64,
@@ -54,6 +64,11 @@ pub struct RotorStep {
     pub brake_torque: f64,
     pub motor_work: f64,
     pub brake_loss: f64,
+    pub stop_loss: f64,
+    pub spring_energy: f64,
+    /// Physical damping, backward Euler dissipation and any spring energy
+    /// removed by clipping the proposed angle to its travel limits.
+    pub passive_loss: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -180,6 +195,18 @@ impl Rotor {
         &mut self,
         dt: f64,
         control: RotorControl,
+        wind: impl FnMut(DVec3) -> Option<air::Sample>,
+    ) -> Result<RotorStep, RotorError> {
+        self.step_hinge(dt, control, None, wind)
+    }
+
+    /// Resolve gravity, drag and the drive before applying the passive
+    /// hinge. An invalid installation leaves the prior pose unchanged.
+    pub fn step_hinge(
+        &mut self,
+        dt: f64,
+        control: RotorControl,
+        travel: Option<Travel>,
         mut wind: impl FnMut(DVec3) -> Option<air::Sample>,
     ) -> Result<RotorStep, RotorError> {
         if !(dt.is_finite() && dt > 0.) {
@@ -250,6 +277,24 @@ impl Rotor {
         let driven = 0.5 * lo + 0.5 * hi;
         let wind_torque = (driven - free) * self.inertia / dt;
 
+        let spring = if let Some(t) = travel {
+            if !t.rest.is_finite()
+                || !(0.0..TAU / 2.).contains(&t.half_angle)
+                || [t.stiffness, t.damping]
+                    .iter()
+                    .any(|v| !v.is_finite() || *v < 0.)
+            {
+                return Err(RotorError::InvalidControl);
+            }
+            let rest = t.rest.rem_euclid(TAU);
+            let x = (self.angle - rest + TAU / 2.).rem_euclid(TAU) - TAU / 2.;
+            if x.abs() > t.half_angle + 1e-10 {
+                return Err(RotorError::InvalidState);
+            }
+            Some((t, rest, x))
+        } else {
+            None
+        };
         // With a grounded axle, the free degree of freedom has the moment
         // of inertia about that axle. Share the engine hinge motor work limit.
         let braking = control.brake_torque > 0.;
@@ -271,27 +316,83 @@ impl Rotor {
             inverse_inertia: DMat3::IDENTITY * self.inertia.recip(),
             ..Site::FIXED
         };
-        let result = hinge::solve(axle, Site::FIXED, self.axis * driven, self.axis, motor)
+        // Brake the spring-loaded momentum. A static brake must oppose
+        // the preload even when the axle starts at rest. A powered motor
+        // still acts before the spring under its own work budget.
+        let preload = if braking {
+            spring.map_or(0., |(t, _, x)| dt * t.stiffness * x)
+        } else {
+            0.
+        };
+        let drive = driven - preload / self.inertia;
+        let result = hinge::solve(axle, Site::FIXED, self.axis * drive, self.axis, motor)
             .ok_or(RotorError::IntegrationFailed)?;
-        let angle = self.angle + result.speed * dt;
+        let mut brake_loss = if braking {
+            -result.motor_work.min(0.)
+        } else {
+            0.
+        };
+        let mut speed = result.speed;
+        let mut angle = self.angle + speed * dt;
+        let (mut stop_loss, mut spring_energy, mut passive_loss) = (0., 0., 0.);
+        if let Some((t, rest, x)) = spring {
+            // Backward Euler for a torsion spring, including the damping
+            // force at the end speed. A stiff return cannot inject energy.
+            let den = self.inertia + dt * (t.damping + dt * t.stiffness);
+            if !den.is_finite() {
+                return Err(RotorError::IntegrationFailed);
+            }
+            let incoming = if braking { driven } else { speed };
+            let initial = self.inertia * incoming * incoming + t.stiffness * x * x;
+            if preload != 0. {
+                // The spring offset is already in the hinge input.
+                // Snap a statically supported load to exact rest.
+                speed = if (self.inertia * driven - preload).abs() <= motor.impulse_limit {
+                    0.
+                } else {
+                    self.inertia * speed / den
+                };
+            } else {
+                speed = (self.inertia * speed - dt * t.stiffness * x) / den;
+            }
+            let proposed = x + dt * speed;
+            let y = proposed.clamp(-t.half_angle, t.half_angle);
+            angle = rest + y;
+            spring_energy = 0.5 * t.stiffness * y * y;
+            if preload != 0. {
+                // The virtual preload speed is not usable work. Charge
+                // friction only for actual slip up to a mechanical stop.
+                let slip = if y == proposed { speed } else { (y - x) / dt };
+                brake_loss = (-result.motor_impulse * slip).max(0.);
+            }
+            passive_loss =
+                (0.5 * (initial - self.inertia * speed * speed) - spring_energy - brake_loss)
+                    .max(0.);
+            if proposed.abs() >= t.half_angle && proposed * speed >= 0. {
+                stop_loss = 0.5 * self.inertia * speed * speed;
+                speed = 0.;
+            }
+            if !initial.is_finite() || !proposed.is_finite() || !spring_energy.is_finite() {
+                return Err(RotorError::IntegrationFailed);
+            }
+        }
         if !angle.is_finite() {
             return Err(RotorError::IntegrationFailed);
         }
-        self.restore(angle, result.speed)?;
+        self.restore(angle, speed)?;
         let torque = result.motor_impulse / dt;
         Ok(RotorStep {
             angle: self.angle,
             speed: self.speed,
+            stop_loss,
+            spring_energy,
+            passive_loss,
             wind_torque,
             gravity_torque,
             motor_torque: if braking { 0. } else { torque },
             brake_torque: if braking { torque } else { 0. },
             motor_work: if braking { 0. } else { result.motor_work },
-            brake_loss: if braking {
-                -result.motor_work.min(0.)
-            } else {
-                0.
-            },
+            brake_loss,
         })
     }
 
@@ -387,6 +488,66 @@ mod tests {
         let stopped = rotor.step(dt, brake, |_| None).unwrap();
         assert!(stopped.speed.abs() < 1e-10 && stopped.brake_loss > 0.);
         assert_eq!(stopped.motor_torque, 0.);
+    }
+
+    #[test]
+    fn loaded_spring_holds_until_the_brake_limit_is_exceeded() {
+        let geometry = Blueprint::new(vec![(Cell::default(), Material::Stone)]).unwrap();
+        let mut rotor = Rotor::new(&geometry, DVec3::ZERO, DVec3::Y).unwrap();
+        rotor.restore(0.5, 0.).unwrap();
+        let travel = Travel {
+            rest: 0.,
+            half_angle: 1.,
+            stiffness: 16.,
+            damping: 3.,
+        };
+        let brake = |brake_torque| RotorControl {
+            brake_torque,
+            ..Default::default()
+        };
+        let dt = 1. / 120.;
+        let held = rotor
+            .step_hinge(dt, brake(110.), Some(travel), |_| None)
+            .unwrap();
+        assert_eq!((held.angle, held.speed), (0.5, 0.));
+        assert!((held.brake_torque - 8.).abs() < 1e-10);
+        assert_eq!(held.brake_loss, 0.);
+        let slip = rotor
+            .step_hinge(dt, brake(4.), Some(travel), |_| None)
+            .unwrap();
+        assert!(slip.speed < 0. && slip.brake_loss > 0.);
+        assert!((slip.brake_torque - 4.).abs() < 1e-10);
+        let final_energy = slip.spring_energy + 0.5 * rotor.inertia() * slip.speed.powi(2);
+        assert!(
+            (final_energy + slip.brake_loss + slip.passive_loss - held.spring_energy).abs() < 1e-10
+        );
+    }
+
+    #[test]
+    fn travel_stops_wrap_and_spring_returns_without_creating_energy() {
+        let shape = Blueprint::new(vec![(Cell::default(), Material::Stone)]).unwrap();
+        let mut rotor = Rotor::new(&shape, DVec3::ZERO, DVec3::Y).unwrap();
+        let i = rotor.inertia();
+        let t = Travel {
+            rest: 0.,
+            half_angle: 0.4,
+            stiffness: 100. * i,
+            damping: 15. * i,
+        };
+        rotor.restore(-0.39, -8.).unwrap();
+        let mut e = 0.5 * (i * 64. + t.stiffness * 0.39f64.powi(2));
+        for n in 0..180 {
+            let r = rotor
+                .step_hinge(1. / 60., Default::default(), Some(t), |_| None)
+                .unwrap();
+            if n == 0 {
+                assert!(r.stop_loss > 0. && r.speed == 0.);
+            }
+            let next = r.spring_energy + 0.5 * i * r.speed * r.speed;
+            assert!((next + r.passive_loss + r.stop_loss - e).abs() < 1e-10);
+            e = next;
+        }
+        assert!(e < 1e-10);
     }
 
     #[test]

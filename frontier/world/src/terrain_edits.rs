@@ -12,6 +12,7 @@ struct Contents {
     // Zero marks an empty slot. The other values are one-based indices into
     // ordered. Native ray and collision queries need just one material.
     slots: Vec<u16>,
+    water: usize,
 }
 
 impl Contents {
@@ -19,6 +20,7 @@ impl Contents {
         let mut data = Self {
             ordered,
             slots: Vec::new(),
+            water: 0,
         };
         data.index();
         data
@@ -44,7 +46,9 @@ impl Contents {
         let capacity = (2 * self.ordered.len()).max(8).next_power_of_two();
         self.slots.clear();
         self.slots.resize(capacity, 0);
-        for (i, &(cell, _)) in self.ordered.iter().enumerate() {
+        self.water = 0;
+        for (i, &(cell, material)) in self.ordered.iter().enumerate() {
+            self.water += usize::from(material == Material::Water);
             let slot = self.slot(cell);
             self.slots[slot] = i as u16 + 1;
         }
@@ -63,6 +67,7 @@ impl Contents {
         if self.ordered.len() * 2 > self.slots.len() {
             self.index();
         } else {
+            self.water += usize::from(edit.1 == Material::Water);
             let slot = self.slot(edit.0);
             self.slots[slot] = i as u16 + 1;
         }
@@ -88,6 +93,7 @@ impl Leaf {
 pub(crate) struct TerrainEdits {
     leaves: Vec<Leaf>,
     count: usize,
+    water: usize,
     // Inclusive endpoints are also point edits. This keeps the spatial
     // index, native profile edges and column invalidation proportional to
     // the number of runs, while newer point writes can refill any voxel.
@@ -139,6 +145,35 @@ impl TerrainEdits {
 
     pub fn contains_key(&self, cell: &Cell) -> bool {
         self.get(cell).is_some()
+    }
+
+    // Placed water also lives in terrain snapshots. Skip unrelated leaves
+    // by key and dry leaves by count. Running out of work budget must
+    // request a narrow-phase check, never discard a possible contact.
+    pub(crate) fn may_touch_water(&self, lo: Cell, hi: Cell) -> bool {
+        if self.water == 0 { return false; }
+        let begin = self.leaf(&lo);
+        let end = (self.leaf(&hi) + 1).min(self.leaves.len());
+        let mut budget = 1024;
+        for leaf in &self.leaves[begin..end] {
+            if budget == 0 { return true; }
+            budget -= 1;
+            if leaf.data.water == 0 { continue; }
+            let entries = &leaf.data.ordered;
+            let first = entries.partition_point(|e| e.0 < lo);
+            let last = entries.partition_point(|e| e.0 <= hi);
+            for &(c, material) in &entries[first..last] {
+                if budget == 0 { return true; }
+                budget -= 1;
+                if material == Material::Water
+                    && (lo.y..=hi.y).contains(&c.y)
+                    && (lo.z..=hi.z).contains(&c.z)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &Cell> {
@@ -204,6 +239,7 @@ impl TerrainEdits {
     }
 
     fn insert(&mut self, edit: Edit) {
+        self.water += usize::from(edit.1 == Material::Water);
         let index = self.leaf(&edit.0);
         if index == self.leaves.len() {
             if let Some(last) = self
@@ -223,7 +259,11 @@ impl TerrainEdits {
         let values = Arc::make_mut(&mut leaf.data);
         let entry = values.slots[values.slot(edit.0)];
         if entry != 0 {
-            values.ordered[usize::from(entry - 1)].1 = edit.1;
+            let material = &mut values.ordered[usize::from(entry - 1)].1;
+            self.water -= usize::from(*material == Material::Water);
+            values.water -= usize::from(*material == Material::Water);
+            values.water += usize::from(edit.1 == Material::Water);
+            *material = edit.1;
             return;
         }
         self.count += 1;
@@ -257,11 +297,13 @@ impl TerrainEdits {
             let mut source = leaf.data.ordered.as_slice();
             let mut merged = Vec::with_capacity(source.len() + changed.len());
             for &replacement in changed {
+                self.water += usize::from(replacement.1 == Material::Water);
                 while source.first().is_some_and(|e| e.0 < replacement.0) {
                     merged.push(source[0]);
                     source = &source[1..];
                 }
                 if source.first().is_some_and(|e| e.0 == replacement.0) {
+                    self.water -= usize::from(source[0].1 == Material::Water);
                     source = &source[1..];
                 } else {
                     self.count += 1;
@@ -277,6 +319,7 @@ impl TerrainEdits {
             );
         }
         self.count += updates.len();
+        self.water += updates.iter().filter(|e| e.1 == Material::Water).count();
         if let Some(last) = leaves.last_mut().filter(|_| !updates.is_empty()) {
             let n = updates.len().min(LEAF_CAPACITY - last.data.ordered.len());
             if n != 0 {
@@ -380,6 +423,7 @@ mod tests {
         }
         for (snapshot, expected) in snapshots {
             assert_eq!(snapshot.iter().len(), expected.len());
+            assert_eq!(snapshot.water, expected.values().filter(|&&m| m == Material::Water).count());
             assert!(snapshot.iter().eq(expected.iter()));
             assert!(snapshot
                 .leaves
@@ -387,6 +431,7 @@ mod tests {
                 .all(|l| l.data.ordered.len() <= LEAF_CAPACITY));
             for (key, material) in expected {
                 assert_eq!(snapshot.get(&key), Some(&material));
+                assert_eq!(snapshot.may_touch_water(key, key), material == Material::Water);
             }
         }
     }

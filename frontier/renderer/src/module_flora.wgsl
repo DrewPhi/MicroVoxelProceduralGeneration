@@ -603,6 +603,10 @@ fn flora_clip_slabs(pointer:u32,base:i32,top:i32,origin:vec3f,dir:vec3f,inv:vec3
 }
 
 fn flora_trace(root:vec4i,view_origin:vec3f,ray:vec3f,near:f32,far:f32) -> FloraHit {
+    return flora_trace_masked(root,view_origin,ray,near,far,flora_tree_mask(root));
+}
+
+fn flora_trace_masked(root:vec4i,view_origin:vec3f,ray:vec3f,near:f32,far:f32,tree_mask:vec3i) -> FloraHit {
     if FLORA_PROFILE_WORK && flora_work_sample {flora_work.x++;}
     let kind=u32(root.w)&31u;
     let rot=(u32(root.w)>>5u)&3u;
@@ -616,7 +620,6 @@ fn flora_trace(root:vec4i,view_origin:vec3f,ray:vec3f,near:f32,far:f32) -> Flora
     let inv=1./select(dir,vec3f(1.),stationary);
     let lower=flora_vertex_bounds(kind,false);
     var upper=flora_vertex_bounds(kind,true);
-    let tree_mask=flora_tree_mask(root);
     if tree_mask.z==0 {upper.y=min(upper.y,tree_mask.x);}
     let lo=vec3f(lower);
     let hi=vec3f(upper);

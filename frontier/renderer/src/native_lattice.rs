@@ -151,6 +151,7 @@ struct View {
     water_origin: [i32; 4],
     dirty_local: [i32; 4],
     visibility_rect: [u32; 4],
+    visibility_edits: [u32; 4],
     visibility_water_min: [f32; 4],
     visibility_water_max: [f32; 4],
     flowing_water: [FlowView; crate::water_voxels::MAX_SOURCES],
@@ -194,6 +195,21 @@ struct OverlayPatch {
     // Column headers store run offsets local to this patch.
     rows: Vec<[i32; 4]>,
     roof: i32,
+}
+
+impl OverlayPatch {
+    // Mirror lattice_edit_hit, including signed 24-bit packed heights.
+    fn run(&self, [_, start, _, flags]: [i32; 4], i: usize) -> [i32; 3] {
+        if flags & 1 != 0 {
+            let row = self.rows[start as usize + i / 2];
+            let j = (i % 2) * 2;
+            let word = row[j + 1];
+            [row[j], (word << 8) >> 8, (word as u32 >> 24) as i32]
+        } else {
+            let [lo, hi, mat, _] = self.rows[start as usize + i];
+            [lo, hi, mat]
+        }
+    }
 }
 
 struct WindowOverlay {
@@ -246,19 +262,10 @@ impl WindowOverlay {
                 let idx = patch.rows[..patch.columns]
                     .binary_search_by_key(&local, |row| row[0])
                     .ok()?;
-                let [_, start, count, flags] = patch.rows[idx];
+                let header = patch.rows[idx];
                 let mut wet_top = None;
-                for i in 0..count as usize {
-                    // Mirror lattice_edit_hit, including signed packed heights.
-                    let [lo, hi, mat] = if flags & 1 != 0 {
-                        let row = patch.rows[start as usize + i / 2];
-                        let j = (i % 2) * 2;
-                        let word = row[j + 1];
-                        [row[j], (word << 8) >> 8, (word as u32 >> 24) as i32]
-                    } else {
-                        let [lo, hi, mat, _] = patch.rows[start as usize + i];
-                        [lo, hi, mat]
-                    };
+                for i in 0..header[2] as usize {
+                    let [lo, hi, mat] = patch.run(header, i);
                     let wet = mat == Material::Water as i32;
                     // A directly overlying run also stores the water as its bed.
                     if wet || wet_top == Some(lo) {
@@ -281,6 +288,73 @@ impl WindowOverlay {
         })
     }
 
+    // A large release can exhaust the cell journal. Compare the actual
+    // packed GPU columns instead. Require unchanged patch and column ownership
+    // so generated and edited traversal never change places outside the crop.
+    fn solid_bounds(&self, prior: &Self) -> Option<crate::voxel_waves::Bounds> {
+        if self.origin != prior.origin || self.support != prior.support
+            || !self.source.shares_source_lineage(&prior.source)
+            || self.patches.len() != prior.patches.len()
+        {
+            return None;
+        }
+        let mut min = [i32::MAX; 3];
+        let mut max = [i32::MIN; 3];
+        let mut remaining = 65_536usize;
+        for (&key, patch) in &self.patches {
+            let old = prior.patches.get(&key)?;
+            if Arc::ptr_eq(old, patch) {
+                continue;
+            }
+            if patch.columns != old.columns {
+                return None;
+            }
+            remaining = remaining.checked_sub(patch.rows.len().max(old.rows.len()))?;
+            let pitch = PITCH_CELLS as i32;
+            for i in 0..patch.columns {
+                let a = old.rows[i];
+                let b = patch.rows[i];
+                if a[0] != b[0] || a[3] & !1 != b[3] & !1 {
+                    return None;
+                }
+                let common = (0..a[2].min(b[2]) as usize)
+                    .take_while(|&j| old.run(a, j) == patch.run(b, j))
+                    .count();
+                if common == a[2] as usize && common == b[2] as usize {
+                    continue;
+                }
+                let x = key % SIDE as i32 * pitch + a[0] % pitch;
+                let z = key / SIDE as i32 * pitch + a[0] / pitch;
+                min[0] = min[0].min(x);
+                min[2] = min[2].min(z);
+                max[0] = max[0].max(x + 1);
+                max[2] = max[2].max(z + 1);
+                // Include every run from the first difference upward. Even
+                // identical upper runs may have acquired a different bed.
+                for (data, header) in [(old, a), (patch, b)] {
+                    let n = header[2] as usize;
+                    if common < n {
+                        min[1] = min[1].min(data.run(header, common)[0]);
+                        max[1] = max[1].max(data.run(header, n - 1)[1]);
+                    }
+                }
+            }
+        }
+        if min[1] >= max[1] || min[1] == i32::MIN || max[1] == i32::MAX {
+            return None;
+        }
+        Some(crate::voxel_waves::Bounds { origin: self.origin, min, max, rise: 0, fall: 0 })
+    }
+
+    fn can_retain_ground(&self, next: &Self) -> bool {
+        // A high air override can move an entire column from generated
+        // waves and grass to explicit runs even if the cut itself is empty.
+        self.origin == next.origin
+            && self.support == next.support
+            && self.unchanged_ground(&next.source)
+            && self.patches == next.patches
+    }
+
     // The woody layer owns standing trees. Cuts well above ground cover
     // can change its masks without changing a single terrain or water hit.
     // Require identical empty space in both snapshots, including fluid.
@@ -288,9 +362,10 @@ impl WindowOverlay {
         if !self.compatible(world) {
             return false;
         }
-        let cells = world.changed_override_cells(&self.source);
-        cells.len() <= 4096
-            && cells.into_iter().all(|c| {
+        let Some(cells) = world.bounded_override_candidates(&self.source, 4096) else {
+            return false;
+        };
+        cells.into_iter().all(|c| {
                 let old = self.source.column(c.x, c.z);
                 old.terrain_column().is_some_and(|base| {
                     c.y >= base.visible_top + frontier_world::module_flora::GRASS_HEIGHT
@@ -1419,7 +1494,9 @@ pub(crate) struct NativeLattice {
     wet_cache: bool,
     water_local_repair: bool,
     fluid_local_repair: bool,
-    pending_fluid: std::cell::Cell<Option<crate::voxel_waves::Bounds>>,
+    solid_local_repair: bool,
+    pending_edits: std::cell::Cell<Option<crate::voxel_waves::Bounds>>,
+    edit_repair_frames: std::cell::Cell<u64>,
     water_only: std::cell::Cell<bool>,
     prefix: wgpu::Buffer,
     beam_pipeline: Option<wgpu::ComputePipeline>,
@@ -1710,7 +1787,9 @@ impl NativeLattice {
                 "FRONTIER_NATIVE_FLUID_REPAIR",
                 true,
             ),
-            pending_fluid: Default::default(),
+            solid_local_repair: crate::woodland_volume::render_option("FRONTIER_NATIVE_SOLID_REPAIR", true),
+            pending_edits: Default::default(),
+            edit_repair_frames: Default::default(),
             water_local_repair: std::env::var_os("FRONTIER_WATER_LOCAL_REPAIR")
                 .is_none_or(|v| v != "0"),
             pending: None,
@@ -1725,10 +1804,13 @@ impl NativeLattice {
             beam_pipeline: beams.then(|| {
                 pipeline(
                     "lattice_find_prefix",
-                    &HashMap::from([(
-                        "LATTICE_BEAM_WIDTH".to_owned(),
-                        f64::from(config.beam_width),
-                    )]),
+                    &HashMap::from([
+                        ("LATTICE_BEAM_WIDTH".to_owned(), f64::from(config.beam_width)),
+                        ("LATTICE_BEAM_TAIL".to_owned(), f64::from(u32::from(
+                            local && ray_queue_budget == 0
+                                && crate::woodland_volume::render_option("FRONTIER_NATIVE_BEAM_TAIL", true)
+                        ))),
+                    ]),
                     &[0, 32, 34, 35, 37],
                 )
             }),
@@ -2038,19 +2120,22 @@ impl NativeLattice {
                 && self.frame_reuse
                 && !self.audit_hits
                 && self.encoded.get().is_some();
-            let fluid = if retain_view
-                && reuse_edits
-                && self.fluid_local_repair
-                && self.water_local_repair
-                && self.ray_queue.is_none()
-            {
-                previous.and_then(|prior| overlay.fluid_bounds(prior))
+            let repair = if retain_view && self.water_local_repair && self.ray_queue.is_none() {
+                previous.and_then(|prior| {
+                    if reuse_edits && self.fluid_local_repair {
+                        overlay.fluid_bounds(prior)
+                    } else if !reuse_edits && self.solid_local_repair {
+                        overlay.solid_bounds(prior)
+                    } else {
+                        None
+                    }
+                })
             } else {
                 None
             };
-            let retain_ground = fluid.is_none()
+            let retain_ground = repair.is_none()
                 && retain_view
-                && previous.is_some_and(|prior| prior.unchanged_ground(world));
+                && previous.is_some_and(|prior| prior.can_retain_ground(&overlay));
             self.overlay = Some(overlay);
             self.edit_arena = arena;
             let buffers = [controls, roofs, edits];
@@ -2083,17 +2168,20 @@ impl NativeLattice {
             self.revision = Some(world.revision());
             self.cover_enabled = cover_enabled;
             self.edited = edited;
-            if let Some(bounds) = fluid {
+            if let Some(bounds) = repair {
+                if !reuse_edits {
+                    self.flora_dirty.set(true);
+                }
                 // Multiple publications can precede a single encoded frame.
                 let union = self
-                    .pending_fluid
+                    .pending_edits
                     .get()
                     .map_or(bounds, |old| bounds.include(old));
-                self.pending_fluid.set(Some(union));
+                self.pending_edits.set(Some(union));
             } else if retain_ground {
                 self.flora_dirty.set(true);
             } else {
-                self.pending_fluid.set(None);
+                self.pending_edits.set(None);
                 self.encoded.set(None);
             }
             return Ok(rebind);
@@ -2340,8 +2428,8 @@ impl NativeLattice {
         let previous_water = self.encoded_water.get();
         let water = self.water_frame.get();
         let [width, height] = size;
-        let fluid = self.pending_fluid.get();
-        let bounds = [previous_water.map(|v| v.1), water.map(|v| v.1), fluid];
+        let edits = self.pending_edits.get();
+        let bounds = [previous_water.map(|v| v.1), water.map(|v| v.1)];
         let ocean = self.ocean.get();
         // Include old crests in the repair bounds during wind decay.
         let sea_limit = ocean.limit().max(self.encoded_ocean_limit.get());
@@ -2353,15 +2441,18 @@ impl NativeLattice {
             && Some(frame) == self.encoded.get()
             && !self.airframe_active.get()
             && !self.audit_hits
-            && (moving_sea || previous_water != water || fluid.is_some())
+            && (moving_sea || previous_water != water || edits.is_some())
             && width.saturating_mul(height) <= self.compute_pixels;
         self.water_only.set(water_only);
+        let widths = [self.config.tile_width, self.config.far_tile_width];
+        let alignment = [widths[0].max(widths[1]), self.config.group_threads / widths[0].min(widths[1])];
+        let visibility_edits = if water_only && edits.is_some() {
+            water_visibility_rect(camera, size, [None, None, edits], alignment)
+        } else {
+            [0; 4]
+        };
         let rect = if water_only && !moving_sea {
-            let widths = [self.config.tile_width, self.config.far_tile_width];
-            water_visibility_rect(
-                camera, size, bounds,
-                [widths[0].max(widths[1]), self.config.group_threads / widths[0].min(widths[1])],
-            )
+            water_visibility_rect(camera, size, [bounds[0], bounds[1], edits], alignment)
         } else {
             [0, 0, width, height]
         };
@@ -2489,10 +2580,11 @@ impl NativeLattice {
                 (b.origin[0]-x) as i32,(b.origin[1]-z) as i32,b.min[1],b.max[1],
             ]),
             visibility_rect: rect,
-            // Cropped fluid edits use fresh beam proofs only. A prior water
-            // hit cannot certify a restart after column occupancy changes.
+            // Inside this crop use only fresh beam proofs, even during ocean
+            // animation. Outside it the usual stationary wave proof applies.
+            visibility_edits,
             visibility_water_min: (wave_min - VOXEL_SIZE).as_vec3()
-                .extend(f32::from(water_only && fluid.is_none())).to_array(),
+                .extend(f32::from(water_only && (moving_sea || previous_water != water))).to_array(),
             visibility_water_max: (wave_max + VOXEL_SIZE).as_vec3().extend(
                 if self.surf.get() { 1. } else if crate::ocean::coastal() && ocean.limit() > 0 { 2. } else { 0. }
             ).to_array(),
@@ -2592,7 +2684,10 @@ impl NativeLattice {
         let same_water = self.encoded_water.replace(self.water_frame.get()) == self.water_frame.get();
         let [x, y, end_x, end_y] = self.visibility_rect.get();
         let flora_dirty = self.flora_dirty.replace(false);
-        let fluid_dirty = self.pending_fluid.take().is_some();
+        let edits_dirty = self.pending_edits.take().is_some();
+        if edits_dirty && self.water_only.get() {
+            self.edit_repair_frames.set(self.edit_repair_frames.get() + 1);
+        }
         let reuse = !self
             .encoded_with_airframe
             .replace(self.airframe_active.get())
@@ -2600,7 +2695,7 @@ impl NativeLattice {
             && frame.is_some()
             && self.frame_reuse
             && frame == self.encoded.get()
-            && ((!fluid_dirty && same_water && old_limit == 0 && self.ocean.get().limit() == 0)
+            && ((!edits_dirty && same_water && old_limit == 0 && self.ocean.get().limit() == 0)
                 || x == end_x
                 || y == end_y);
         if reuse {
@@ -2818,7 +2913,7 @@ impl NativeLattice {
 
     pub fn report(&self) -> String {
         format!(
-            r#"{{"pitch_m":{PITCH_M},"side":{SIDE},"publications":{},"generated_controls":{},"edited_patches":{},"gpu_bytes":{},"beams":{},"compute":{},"compute_pixels":{},"relief_atlas_bytes":{},"detail_step":{},"visibility_group_width":{},"far_visibility_group_width":{},"visibility_group_threads":{},"beam_width":{},"local_interval_leap":{},"split_wet_and_edits":{},"tight_cover":{},"habitat_roofs":{},"reused_frames":{},"opaque_airframe_frames":{},"local_column_cache_bytes":{},"ray_queue_budget":{},"dry_tuning":{},"far_dry_tuning":{}}}"#,
+            r#"{{"pitch_m":{PITCH_M},"side":{SIDE},"publications":{},"generated_controls":{},"edited_patches":{},"gpu_bytes":{},"beams":{},"compute":{},"compute_pixels":{},"relief_atlas_bytes":{},"detail_step":{},"visibility_group_width":{},"far_visibility_group_width":{},"visibility_group_threads":{},"beam_width":{},"local_interval_leap":{},"split_wet_and_edits":{},"tight_cover":{},"habitat_roofs":{},"reused_frames":{},"edit_repair_frames":{},"opaque_airframe_frames":{},"local_column_cache_bytes":{},"ray_queue_budget":{},"dry_tuning":{},"far_dry_tuning":{}}}"#,
             self.publications,
             self.generated,
             self.edited,
@@ -2841,6 +2936,7 @@ impl NativeLattice {
             self.config.tight_cover,
             self.config.habitat_roofs,
             self.reused_frames.get(),
+            self.edit_repair_frames.get(),
             self.airframe_frames.get(),
             self.local_columns.as_ref().map_or(0, wgpu::Buffer::size),
             self.ray_queue.as_ref().map_or(0, |q| q.budget),
@@ -3086,8 +3182,29 @@ mod tests {
         canopy.replay_terrain_edits([(high, Material::Air)]);
         let live = window.build_overlay(&canopy, Some(&initial));
         assert_eq!(live.patches, initial.patches);
+        assert!(initial.can_retain_ground(&live));
         assert_eq!(live.patches, window.build_overlay(&canopy, None).patches);
         assert_eq!(canopy.edit_cells().collect::<Vec<_>>(), vec![high]);
+
+        // A vanished bearing changes the bed of the run immediately
+        // above it. Both heights must be in the visibility repair.
+        let mut supported = canopy.clone();
+        let cap = Cell { y: high.y + 1, ..high };
+        supported.replay_terrain_edits([(high, Material::Stone), (cap, Material::Wood)]);
+        let intact = window.build_overlay(&supported, Some(&live));
+        assert!(intact.solid_bounds(&live).is_none());
+        supported.replay_terrain_edits([(high, Material::Air)]);
+        let removed = window.build_overlay(&supported, Some(&intact));
+        // A second high air cut in this occupied patch now requires a
+        // new explicit column, despite unchanged terrain at the cut.
+        let mut adjacent = supported.clone();
+        adjacent.replay_terrain_edits([(Cell { x: high.x + 1, ..high }, Material::Air)]);
+        let expanded = window.build_overlay(&adjacent, Some(&removed));
+        assert_ne!(removed.patches, expanded.patches);
+        assert!(!removed.can_retain_ground(&expanded));
+        let crop = removed.solid_bounds(&intact).unwrap();
+        assert_eq!([crop.min[1], crop.max[1]], [high.y as i32, cap.y as i32 + 1]);
+        assert_eq!(intact.solid_bounds(&removed), Some(crop));
 
         let mut wet = canopy.clone();
         wet.set_fluid_occupancy([(high, true)]);

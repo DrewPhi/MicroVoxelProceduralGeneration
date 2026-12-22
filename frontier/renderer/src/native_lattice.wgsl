@@ -28,6 +28,7 @@ struct LatticeView {
     water_origin:vec4i,
     dirty_local:vec4i,
     visibility_rect:vec4u,
+    visibility_edits:vec4u,
     visibility_water_min:vec4f,
     visibility_water_max:vec4f,
     flowing_water:array<FlowView,16>,
@@ -208,6 +209,8 @@ override LATTICE_COMPUTE:bool = false;
 override LATTICE_COMPUTE_ONLY:bool = false;
 override LATTICE_AIRFRAME:bool = false;
 override LATTICE_BEAMS:bool = false;
+override LATTICE_BEAM_TAIL:bool = false;
+const LATTICE_TAIL_START=16.;
 override LATTICE_BEAM_WIDTH:u32 = 8u;
 override LATTICE_LOCAL_LEAP:bool = false;
 override LATTICE_EDIT_CLEARANCE:bool = true;
@@ -1494,6 +1497,11 @@ fn lattice_trace(direction:vec3f,start:f32,far:f32,dry_only:bool)->LatticeHit {
 }
 
 
+fn lattice_wave_reuse(pixel:vec2u) -> bool {
+    let rect=lattice_view.visibility_edits;
+    return lattice_view.visibility_water_min.w>.5 && (any(pixel<rect.xy) || any(pixel>=rect.zw));
+}
+
 fn lattice_prefix(pixel:vec2u) -> f32 {
     let tiles=(view.size.xy+LATTICE_BEAM_WIDTH-1u)/LATTICE_BEAM_WIDTH;
     let tile=pixel/LATTICE_BEAM_WIDTH;
@@ -1566,7 +1574,7 @@ fn lattice_visibility(@builtin(global_invocation_id) invocation:vec3u) {
     // Above the local cache the same conservative test applies. A ray
     // cannot change if the whole eye-to-hit segment lies to one side of
     // the union of the old and new displaced-water volumes.
-    if !LATTICE_AIRFRAME && lattice_view.visibility_water_min.w>.5 {
+    if !LATTICE_AIRFRAME && lattice_wave_reuse(id.xy) {
         let previous=bitcast<f32>(lattice_write_hits[idx].x);
         let end=(ray/scale)*select(limit,previous,previous>=0.);
         if any(max(end,vec3f(0.))<lattice_view.visibility_water_min.xyz) ||
@@ -2164,24 +2172,22 @@ fn lattice_ceiling(cell:vec2i, level:u32) -> f32 {
         origin,origin+(LATTICE_WIDTH<<level));
 }
 
-fn lattice_interval_clear(directions:array<vec3f,4>, start:f32, end:f32) -> bool {
+fn lattice_interval_clear(dmin:vec3f, dmax:vec3f, start:f32, end:f32) -> bool {
     let origin=lattice_view.eye.xz*(16./f32(LATTICE_WIDTH));
-    var lo=vec2f(INF);
-    var hi=vec2f(-INF);
-    var bottom=INF;
-    for(var i=0u;i<4u;i+=1u) {
-        let d=directions[i];
-        let p=fma(vec2f(start*(16./f32(LATTICE_WIDTH))),d.xz,origin);
-        let q=fma(vec2f(end*(16./f32(LATTICE_WIDTH))),d.xz,origin);
-        lo=min(lo,min(p,q));
-        hi=max(hi,max(p,q));
-        bottom=min(bottom,min(fma(start,d.y,lattice_view.eye.y),fma(end,d.y,lattice_view.eye.y)));
-    }
+    // Depth is nonnegative. The same directional extrema bound both
+    // interval ends, so no need to reproject four corners on every step.
+    let a=vec2f(start*(16./f32(LATTICE_WIDTH)));
+    let b=vec2f(end*(16./f32(LATTICE_WIDTH)));
+    let lo=min(fma(a,dmin.xz,origin),fma(b,dmin.xz,origin));
+    let hi=max(fma(a,dmax.xz,origin),fma(b,dmax.xz,origin));
+    let bottom=min(fma(start,dmin.y,lattice_view.eye.y),fma(end,dmin.y,lattice_view.eye.y));
     let lower_cell=vec2i(floor(lo-.002));
     let upper_cell=vec2i(floor(hi+.002));
     if any(lower_cell<vec2i(0)) || any(upper_cell>=vec2i(i32(lattice_view.config.x))) {return false;}
     let span=u32(max(upper_cell.x-lower_cell.x,upper_cell.y-lower_cell.y));
-    let level=select(0u,firstLeadingBit(span)+1u,span>0u);
+    // With index difference <= block width there are at most two
+    // touched blocks per axis, including equality at a power of two.
+    let level=select(0u,firstLeadingBit(max(span,2u)-1u)+1u,span>1u);
     let roof=max(
         max(lattice_ceiling(lower_cell,level),lattice_ceiling(vec2i(lower_cell.x,upper_cell.y),level)),
         max(lattice_ceiling(vec2i(upper_cell.x,lower_cell.y),level),lattice_ceiling(upper_cell,level))
@@ -2200,11 +2206,13 @@ fn lattice_find_prefix(@builtin(global_invocation_id) id:vec3u) {
     let hi=vec2f(min((id.xy+1u)*LATTICE_BEAM_WIDTH,view.size.xy));
     let directions=array(lattice_screen_corner(lo),lattice_screen_corner(vec2f(lo.x,hi.y)),
         lattice_screen_corner(vec2f(hi.x,lo.y)),lattice_screen_corner(hi));
+    let dmin=min(min(directions[0],directions[1]),min(directions[2],directions[3]));
+    let dmax=max(max(directions[0],directions[1]),max(directions[2],directions[3]));
     var t=0.;
     var step=256.;
     for(var i=0u;i<24u;i+=1u) {
         let end=min(t+step,view.eye.w);
-        if lattice_interval_clear(directions,t,end) {
+        if lattice_interval_clear(dmin,dmax,t,end) {
             t=end;
             if end>=view.eye.w {break;}
             step*=2.;
@@ -2212,6 +2220,26 @@ fn lattice_find_prefix(@builtin(global_invocation_id) id:vec3u) {
             step*=.5;
             if step<4.*f32(LATTICE_BEAM_WIDTH) {break;}
         }
+    }
+    // On foot the first 8 m terrain patch often has a higher roof than
+    // the eye. Prove a later interval independently of that obstruction.
+    // A negative word is ignored by ordinary prefix consumers. Only a
+    // ray with its own clear path to TAIL_START can use this interval.
+    if LATTICE_BEAM_TAIL && t==0. && lattice_view.config.w>1u && view.eye.w>LATTICE_TAIL_START {
+        var tail=LATTICE_TAIL_START;
+        var stride=8.;
+        for(var i=0u;i<24u;i+=1u) {
+            let end=min(tail+stride,view.eye.w);
+            if lattice_interval_clear(dmin,dmax,tail,end) {
+                tail=end;
+                if tail>=view.eye.w {break;}
+                stride*=2.;
+            } else {
+                stride*=.5;
+                if stride<4. {break;}
+            }
+        }
+        if tail>LATTICE_TAIL_START {t=-tail;}
     }
     lattice_write_prefix[id.y*pixels.x+id.x]=t;
 }

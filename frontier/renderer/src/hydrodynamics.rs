@@ -287,6 +287,11 @@ impl FallingBody {
                 }
             }
         }
+        // The centroid can stay dry as a wide fragment clips an edited
+        // pool. Test the swept bounds before culling its surface impulses.
+        if !near && crate::physics::enabled() {
+            near = world.may_touch_live_water(lo, hi);
+        }
         let travel = speed * STEP;
         if !near {
             // Endpoints alone can miss a thin edited pool or a generated

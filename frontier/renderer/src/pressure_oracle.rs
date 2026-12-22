@@ -216,3 +216,29 @@ fn a_fast_rock_cannot_jump_an_isolated_sheet_between_steps() {
     assert!(stone.immersion.hydro.reaction.x > 0.);
     assert!(stone.kinetic_energy() < before);
 }
+
+#[test]
+fn off_center_entry_displaces_water_with_a_dry_centroid() {
+    if !crate::physics::enabled() { return; }
+    let c = Cell { x: -8, y: 1532, z: 29 };
+    for placed in [false, true] {
+        let mut world = World::new(7);
+        if placed {
+            world.set(c, Material::Water);
+        } else {
+            world.set_fluid_occupancy([(c, true)]);
+        }
+        let (mut board, _) = prism(IVec3::new(9, 1, 1), Material::Wood);
+        board.center = DVec3::from_array(c.center_m()) + DVec3::X * (4. * voxel_size());
+        board.velocity = Vec3::NEG_Y * 6.;
+        assert!(board.water_steps(&world, None) > 0);
+        board.apply_pressure(&world, None, STEP, &mut DepthCache::new());
+        assert!(board.velocity.y > -6. && board.angular.z < 0.);
+        if placed {
+            world.set(c, Material::Air);
+        } else {
+            world.set_fluid_occupancy([(c, false)]);
+        }
+        assert_eq!(board.water_steps(&world, None), 0);
+    }
+}

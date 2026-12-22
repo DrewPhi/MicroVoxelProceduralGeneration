@@ -15,6 +15,8 @@ For each completed item, link the build and shortest useful evidence beside the 
 
 ## Current engineering work
 
+See [Phase 1 mechanics](MECHANICS.md) for the latest controls, test routes and limits.
+
 [Playable project examples and commands](PROJECTS.md) cover part placement, loading, failure, a finite channel and a driven hinge. [Measurements and remaining limits](PROJECTS.md#qualification) cover movement, repeat cuts, checkpoints and rendering on the reference laptop. These are partial results for Gates 1–3. The startup crash, combined play route, frame time under motion and complete external project API remain open.
 
 ## Evidence already in hand

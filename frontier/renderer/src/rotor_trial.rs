@@ -21,6 +21,8 @@ pub(super) struct Trial {
     brake: bool,
     reverse: bool,
     steady_wind: bool,
+    stops: bool,
+    rest: Option<f64>,
     debt: f64,
     clock: u64,
 }
@@ -177,7 +179,7 @@ impl Mining {
                 return Err("rotor demo requires an unsaved world".into());
             }
             self.rotor.rig = Some(Rig::new(world).map_err(|e| e.to_string())?);
-            eprintln!("Wind rotor controls • M motor • B brake • R reverse wind • N weather or steady test wind");
+            eprintln!("Wind rotor controls • M motor • B brake • R reverse wind • N weather or steady test wind • L spring and stops");
         }
         let rig = self.rotor.rig.as_mut().unwrap();
         // Sample on the existing vehicle clock without depending on presentation rate.
@@ -199,9 +201,21 @@ impl Mining {
             // Native faces still handle individual lever arms and shielding.
             let wind = if steady { GUST } else { air.wind(pivot) } * direction;
             let density = air::density(pivot.y) * air.ratio(pivot);
-            let result = rig
-                .rotor
-                .step(step, control, |_| Some(air::Sample { density, wind }))?;
+            let travel = if self.rotor.stops {
+                let rest = *self.rotor.rest.get_or_insert_with(|| rig.rotor.angle());
+                Some(frontier_runtime::rotor::Travel {
+                    rest,
+                    half_angle: std::f64::consts::FRAC_PI_3,
+                    stiffness: 16.,
+                    damping: 3.,
+                })
+            } else {
+                self.rotor.rest = None;
+                None
+            };
+            let result = rig.rotor.step_hinge(step, control, travel, |_| {
+                Some(air::Sample { density, wind })
+            })?;
             if self.rotor.clock % 120 == 0 {
                 eprintln!(
                     "rotor wind={wind:?} speed={:.2}rad/s wind_torque={:.2}Nm motor={:.2}Nm brake={:.2}Nm",
@@ -225,6 +239,7 @@ impl Mining {
             KeyCode::KeyM => &mut self.rotor.motor,
             KeyCode::KeyB => &mut self.rotor.brake,
             KeyCode::KeyR => &mut self.rotor.reverse,
+            KeyCode::KeyL => &mut self.rotor.stops,
             KeyCode::KeyN => &mut self.rotor.steady_wind,
             _ => return false,
         };

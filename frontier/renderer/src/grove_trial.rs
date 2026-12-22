@@ -104,8 +104,26 @@ impl Mining {
                 }
             }
             let sample = (seconds * 10.) as usize;
-            if sample > self.grove.last && sample <= 200 {
+            if sample > self.grove.last && (sample <= 200 || sample / 10 > self.grove.last / 10) {
                 self.grove.last = sample;
+                if Self::grove_motion() {
+                    let state: Vec<_> = self
+                        .detached
+                        .iter()
+                        .filter(|b| b.grids.cells.len() > 20000)
+                        .map(|b| {
+                            let (p, q) = b.world_pose();
+                            let tilt = (q * Vec3::Y).y.clamp(-1., 1.).acos().to_degrees();
+                            (
+                                b.id,
+                                (p.y * 100.).round() as i64,
+                                (tilt * 10.).round() as i32,
+                                u8::from(b.sleeping()),
+                            )
+                        })
+                        .collect();
+                    eprintln!("grove_state t={seconds:.3} large={state:?}");
+                }
                 let angles: Vec<_> = self
                     .detached
                     .iter()

@@ -13,9 +13,24 @@ pub(in crate::falling_body::contacts) struct Batch {
     parent: Vec<usize>,
     order: Vec<(usize, usize)>,
     sorted: Vec<Event>,
+    applied: Vec<Event>,
     shifts: Vec<DVec3>,
 }
 impl Batch {
+    // One overflow event disables continuation without duplicating a
+    // dense pile's entire contact list. Recycle the buffers across ticks.
+    pub(super) fn record(&mut self, event: Event) {
+        if self.applied.len() <= MAX_CARRY_EVENTS {
+            self.applied.push(event);
+        }
+    }
+
+    pub(super) fn publish(&mut self, events: &mut Vec<Event>) {
+        events.clear();
+        events.extend_from_slice(&self.applied);
+        self.applied.clear();
+    }
+
     fn sample(&mut self, bodies: &[FallingBody], travel: Travel, fraction: f64) -> usize {
         let slot = travel.index;
         if let Some(&i) = self.slots.get(&slot) {
@@ -24,13 +39,14 @@ impl Batch {
         let i = self.nodes.len();
         let b = &bodies[slot];
         let center = travel.before.center.lerp(b.center, fraction);
-        let (rotation, spin) = b.contact_spin(travel.before.rotation, b.rotation, fraction as f32);
+        let (motion, rotation) =
+            shared::Motion::rewound(b, travel.before.pose(), center, fraction as f32);
         let inverse_mass = f64::from(b.mass).recip();
         self.nodes.push(Node {
             id: b.id,
             center,
-            velocity: b.velocity_at_drop(center.y - b.center.y, STEP).as_dvec3(),
-            spin: spin.as_dvec3(),
+            velocity: motion.velocity.as_dvec3(),
+            spin: motion.angular.as_dvec3(),
             inverse_mass,
             inverse_inertia: b.inertia.world_inverse(rotation) * inverse_mass,
         });
@@ -70,7 +86,9 @@ impl Batch {
         }
         if !joined {
             for e in events {
-                resolve_pair(bodies, e, impacts);
+                if let Some(event) = resolve_pair(bodies, e, impacts) {
+                    self.record(event);
+                }
             }
             return;
         }
@@ -91,7 +109,9 @@ impl Batch {
             let group = &sorted[start..end];
             if group.len() == 1 || !self.solve(bodies, group, impacts) {
                 for e in group {
-                    resolve_pair(bodies, e, impacts);
+                    if let Some(event) = resolve_pair(bodies, e, impacts) {
+                        self.record(event);
+                    }
                 }
             }
             start = end;
@@ -138,31 +158,54 @@ impl Batch {
             });
         }
         let reactions = self.graph.solve(&mut self.nodes, &self.edges, 24);
-        let overlap = events.iter().any(|e| e.hit.penetration > 0.);
-        if overlap {
-            self.shifts.clear();
-            self.shifts.resize(self.nodes.len(), DVec3::ZERO);
-        }
+        let mut overlap = false;
         for ((edge, r), e) in self.edges.iter().zip(reactions).zip(events) {
             if r.impulse != DVec3::ZERO {
-                if e.hit.penetration > 0. {
-                    let [da, db] = overlap_shift(&bodies[e.a.index], &bodies[e.b.index], e.hit);
-                    self.shifts[edge.pair[0]] += da;
-                    self.shifts[edge.pair[1]] += db;
+                if self.applied.len() <= MAX_CARRY_EVENTS {
+                    self.applied.push(*e);
                 }
+                overlap |= e.hit.penetration > 0.;
                 for &i in &edge.pair {
                     self.actors[i].2 = true;
                 }
             }
         }
-        // Scale the entire island together. Individual clamping would
-        // translate the mass centre of a body touching several neighbours.
         if overlap {
+            // A pairwise separation can push the middle member of a
+            // stack straight back into its neighbour. Project *residual*
+            // overlaps, sweeping in both directions to propagate that
+            // reaction through a short stack. Never attract two bodies.
+            self.shifts.clear();
+            self.shifts.resize(self.nodes.len(), DVec3::ZERO);
+            for pass in 0..6 {
+                let mut largest = 0f64;
+                for step in 0..events.len() {
+                    let k = if pass % 2 == 0 { step } else { events.len() - 1 - step };
+                    let [i, j] = self.edges[k].pair;
+                    if !self.actors[i].2 || !self.actors[j].2 {
+                        continue;
+                    }
+                    let hit = events[k].hit;
+                    let target = if hit.penetration > 0. { overlap_gap(hit) } else { 0. };
+                    let n = hit.normal.as_dvec3().normalize_or_zero();
+                    let gap = n.dot(self.shifts[i] - self.shifts[j]);
+                    if target > gap {
+                        let a = self.nodes[i].inverse_mass;
+                        let b = self.nodes[j].inverse_mass;
+                        let delta = n * ((target - gap) / (a + b));
+                        self.shifts[i] += a * delta;
+                        self.shifts[j] -= b * delta;
+                        largest = largest.max(target - gap);
+                    }
+                }
+                if largest < 1e-6 {
+                    break;
+                }
+            }
+            // Scale the island together. Individual clamping would move
+            // its centre of mass and change its gravitational energy.
             let limit = voxel_size() / 16.;
-            let peak = self
-                .shifts
-                .iter()
-                .map(|d| d.length_squared())
+            let peak = self.shifts.iter().map(|d| d.length_squared())
                 .fold(limit * limit, f64::max);
             let scale = limit / peak.sqrt();
             for (node, shift) in self.nodes.iter_mut().zip(&self.shifts) {

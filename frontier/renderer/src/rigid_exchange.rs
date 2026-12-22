@@ -17,6 +17,36 @@ impl Motion {
         }
     }
 
+    /// Rewind the same planned fall in both the pair and island solvers.
+    /// A loaded pivot converts gravitational work into *both* translation
+    /// and rotation. Remove work from the cancelled part of that arc in
+    /// the inertia metric, without changing the ratio of spin to velocity.
+    pub(super) fn rewound(body: &FallingBody, start: Pose, center: DVec3, t: f32) -> (Self, Quat) {
+        let (rotation, angular) = body.contact_spin(start.orientation, body.rotation, t);
+        let mut motion = Self {
+            velocity: body.velocity_at_drop(center.y - body.center.y, STEP),
+            angular,
+        };
+        if !body.anchors.is_empty() {
+            // A pair's separation skin can raise its contact center even
+            // at t=1. Only the cancelled fraction of the planned drop
+            // removes gravitational work, exactly as in the island solve.
+            let lost = (start.center.y - body.center.y) * f64::from(1. - t.clamp(0., 1.));
+            if lost > 0. {
+                let w = angular.as_dvec3();
+                let twice_energy = motion.velocity.as_dvec3().length_squared()
+                    + w.dot(body.inertia.world(rotation) * w);
+                if twice_energy > 0. {
+                    let cancelled = 2. * f64::from(destruction::GRAVITY) * lost;
+                    let scale = (1. - cancelled / twice_energy).max(0.).sqrt() as f32;
+                    motion.velocity *= scale;
+                    motion.angular *= scale;
+                }
+            }
+        }
+        (motion, rotation)
+    }
+
     pub(super) fn node(self, body: &FallingBody, pose: Pose) -> crate::physics::contact::graph::Node {
         let inverse_mass = f64::from(body.mass).recip();
         crate::physics::contact::graph::Node {
@@ -117,11 +147,7 @@ pub(super) fn moving_pair(
     cells: [Cell; 2],
 ) -> Option<impact::CollisionWork> {
     let sample = |body: &FallingBody, start: Pose, center: DVec3| {
-        let (orientation, angular) = body.contact_spin(start.orientation, body.rotation, fraction);
-        let motion = Motion {
-            velocity: body.velocity_at_drop(center.y - body.center.y, STEP),
-            angular,
-        };
+        let (motion, orientation) = Motion::rewound(body, start, center, fraction);
         let site = motion.site(
             body,
             Pose {
@@ -191,6 +217,34 @@ mod tests {
             Vec3::ZERO,
             7,
         )
+    }
+
+    #[test]
+    fn moving_contact_at_zero_time_cancels_pivot_gravity() {
+        let mut body = block(Cell::default(), Material::Stone);
+        let local = Vec3::X * (voxel_size() as f32 * 0.49);
+        body.anchors.push(Support {
+            world: body.center + local.as_dvec3(),
+            local,
+            cell: Cell::default(),
+        });
+        let initial = moving::State::from_body(&body).pose();
+        let (q, p) = body.predict_for(STEP);
+        body.rotation = q;
+        body.center = p;
+        body.limit_pivot_work(0., initial.center.y);
+        assert!(body.kinetic_energy() > 0. && p.y < initial.center.y);
+        let (stopped, _) = Motion::rewound(&body, initial, initial.center, 0.);
+        assert!(stopped.velocity.length() < 1e-5);
+        assert!(stopped.angular.length() < 1e-4);
+        let skin = DVec3::Y * 0.00025;
+        let (unblocked, _) = Motion::rewound(&body, initial, p + skin, 1.);
+        assert_eq!(unblocked.velocity, body.velocity);
+        let mid = initial.center.lerp(p, 0.5);
+        let (island, _) = Motion::rewound(&body, initial, mid, 0.5);
+        let (pair, _) = Motion::rewound(&body, initial, mid + skin, 0.5);
+        assert_eq!(pair.velocity, island.velocity);
+        assert_eq!(pair.angular, island.angular);
     }
 
     #[test]

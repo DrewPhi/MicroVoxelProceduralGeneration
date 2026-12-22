@@ -32,7 +32,7 @@ mkdir -p -- "$(dirname -- "$report")"
 log="$report.log"
 ./tools/grove_64.sh "${scene[@]}" --walk on --warmup 5 "${limit[@]}" "${args[@]}" --report "$report" 2>&1 | tee "$log"
 python3 - "$report" "$log" "$count" <<'PY'
-import json, math, os, pathlib, re, statistics, sys
+import ast, json, math, os, pathlib, re, statistics, sys
 report, log, n = sys.argv[1:]
 data = json.loads(pathlib.Path(report).read_text())
 text = pathlib.Path(log).read_text()
@@ -49,7 +49,23 @@ yaw = [f["yaw"] for f in frames]
 turn = math.degrees(max(yaw)-min(yaw))
 latencies = [float(t) for t in re.findall(r"grove_motion .*?latency_ms=([0-9.]+)", text)]
 recuts = text.count("grove_recut ")
-summary = dict(trees=int(n), frame_count=len(times), fps=round(1000/statistics.mean(times),2),
+# Report each surviving large fragment separately. A sleeping fallen
+# branch and an awake body pinned at the same pose need different review.
+history = {}
+last = []
+for timestamp, row in re.findall(r"^grove_state t=([0-9.]+) large=(.*)$", text, re.M):
+    last = ast.literal_eval(row)
+    for body, y, tilt, sleeping in last:
+        history.setdefault(body, []).append((float(timestamp), y, tilt, sleeping))
+def describe(body, y, tilt, sleeping):
+    samples = history[body]
+    start = samples[-1][0]
+    for t, h, a, rest in reversed(samples):
+        if rest != sleeping or abs(h-y)>1 or abs(a-tilt)>3: break
+        start = t
+    return dict(body=body, final_deg=tilt/10, max_deg=max(p[2] for p in samples)/10,
+                sleeping=bool(sleeping), stationary_s=round(samples[-1][0]-start,3))
+summary = dict(final_large=[describe(*row) for row in last], trees=int(n), frame_count=len(times), fps=round(1000/statistics.mean(times),2),
                p50_ms=quantile(.5), p95_ms=quantile(.95), p99_ms=quantile(.99),
                max_ms=quantile(1), over_33ms=sum(t>1000/30 for t in times),
                walk_m=round(travel,2), yaw_range_deg=round(turn,2),

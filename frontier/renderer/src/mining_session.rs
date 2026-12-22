@@ -489,23 +489,37 @@ fn intact(bytes: &[u8]) -> bool {
         && word(&mut sum).is_ok_and(|expected| fingerprint(data) == expected)
 }
 
+fn has_generation(path: &Path) -> Result<bool> {
+    Ok(path.try_exists()? || previous(path).try_exists()?)
+}
+
 fn read_play(path: &Path) -> Result<Vec<u8>> {
-    let bytes = crate::save_file::read_bounded(path, FILE_LIMIT)?;
-    if intact(&bytes) {
-        return Ok(bytes);
-    }
-    if bytes.len() >= 8 && !bytes.starts_with(MAGIC) && !bytes.starts_with(b"FVPLAYW1") {
-        return Err("Unrecognized native play format".into());
-    }
-    drop(bytes);
+    let primary_problem = match crate::save_file::read_bounded(path, FILE_LIMIT) {
+        Ok(bytes) if intact(&bytes) => return Ok(bytes),
+        Ok(bytes)
+            if bytes.len() >= 8 && !bytes.starts_with(MAGIC) && !bytes.starts_with(b"FVPLAYW1") =>
+        {
+            return Err("Unrecognized native play format".into());
+        }
+        Ok(_) => "Damaged",
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "Missing",
+        Err(error) => return Err(error.into()),
+    };
     let backup = previous(path);
-    let prior = crate::save_file::read_bounded(&backup, FILE_LIMIT)
-        .map_err(|e| format!("Damaged checkpoint {}. Cannot read {} ({e})", path.display(), backup.display()))?;
+    let prior = crate::save_file::read_bounded(&backup, FILE_LIMIT).map_err(|error| {
+        format!(
+            "{primary_problem} checkpoint {}. Cannot read {} ({error})",
+            path.display(),
+            backup.display()
+        )
+    })?;
     if !intact(&prior) {
-        return Err("Damaged native play checkpoint and invalid previous generation".into());
+        return Err(
+            format!("{primary_problem} native play checkpoint and invalid previous generation").into(),
+        );
     }
     eprintln!(
-        "Damaged checkpoint {}. Loading previous generation {}. Recent edits may be missing.",
+        "{primary_problem} checkpoint {}. Loading previous generation {}. Recent edits may be missing.",
         path.display(),
         backup.display()
     );
@@ -537,7 +551,7 @@ pub(crate) fn start(
     shared: bool,
     mut sky: crate::save_file::Atmosphere,
 ) -> Result<(World, Mining, Interactions, Option<Player>)> {
-    let exists = path.try_exists()?;
+    let exists = has_generation(path)?;
     if require_save && !exists {
         return Err("No mining checkpoint yet".into());
     }
@@ -641,6 +655,29 @@ mod tests {
         assert!(retain_previous(&path).is_err());
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(&backup).unwrap();
+    }
+
+    #[test]
+    fn missing_primary_recovers_previous_without_treating_it_as_a_new_world() {
+        let path = std::env::temp_dir()
+            .join(format!("frontier-missing-primary-{}.bin", std::process::id()));
+        let backup = previous(&path);
+        let world = World::new(19);
+        let bytes = encode(&world, &Mining::new(false), &mut Interactions::default()).unwrap();
+        crate::save_file::publish(&backup, &bytes).unwrap();
+        assert!(!path.exists());
+        assert!(has_generation(&path).unwrap());
+        assert!(read_play(&path).unwrap() == bytes);
+        retain_previous(&path).unwrap();
+        assert!(std::fs::read(&backup).unwrap() == bytes);
+        crate::save_file::publish(&path, b"FVNEWFMT").unwrap();
+        assert!(read_play(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        crate::save_file::publish(&backup, b"broken").unwrap();
+        assert!(has_generation(&path).unwrap());
+        assert!(read_play(&path).is_err());
+        std::fs::remove_file(&backup).unwrap();
+        assert!(!has_generation(&path).unwrap());
     }
 
     #[test]

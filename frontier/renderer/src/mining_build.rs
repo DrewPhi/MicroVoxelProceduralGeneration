@@ -33,6 +33,51 @@ fn native_materials(piece: &Loose) -> Option<&[Material]> {
         .filter(|m| m.len() == piece.voxels.len())
 }
 
+// A ray to the centre can miss a moving corner. Check the entire
+// footprint against the current native pose, irrespective of sleep state.
+fn intersects_deck(
+    body: &crate::falling_body::FallingBody,
+    edit: &EditPreview,
+    eye: DVec3,
+) -> bool {
+    body.lattice_overlap(
+        destruction::Pose {
+            center: eye,
+            orientation: Quat::IDENTITY,
+        },
+        voxel_size() as f32,
+        edit.changes()
+            .iter()
+            .map(|c| (center(c.cell) - eye).as_vec3()),
+    )
+    .is_some()
+}
+
+fn loose_overlap(piece: &Loose, targets: &[DVec3]) -> bool {
+    // Scale the comparison into the tool's units so both native terrain
+    // and smaller instrument fragments use the same 15-axis box test.
+    let scale = EDGE / piece.edge;
+    let edge = voxel_size() as f32;
+    let radius = f64::from((piece.edge + edge) * 0.867);
+    let rotation = Mat3::from_quat(piece.body.pose.orientation);
+    piece.voxels.iter().any(|voxel| {
+        let local = voxel.cell.as_vec3() * piece.edge - piece.local_center;
+        let origin = piece.body.pose.center + (rotation * local).as_dvec3();
+        targets.iter().any(|&p| {
+            let d = p - origin;
+            d.length_squared() < radius * radius
+                && pickaxe::separation_scaled(
+                    Vec3::ZERO,
+                    rotation,
+                    d.as_vec3() * scale,
+                    Mat3::IDENTITY,
+                    edge * scale,
+                )
+                .0 < -1e-6
+        })
+    })
+}
+
 impl Mining {
     fn plan_deck(
         &self,
@@ -57,30 +102,37 @@ impl Mining {
         if reach.blocked(eye, direction, hit.distance) {
             return Err("A vehicle blocks the target".into());
         }
-        let material = self
-            .bag
-            .pieces
-            .iter()
-            .rev()
-            .find_map(|piece| {
-                let materials = native_materials(piece)?;
-                let &material = materials.first()?;
-                (material.is_blocking() && materials.iter().all(|&m| m == material))
-                    .then_some(material)
-            })
-            .ok_or("Collect native fragments of a solid material with [")?;
-        let mut pieces = Vec::new();
-        let mut count = 0;
+        let width = (0.5 / voxel_size()).ceil().clamp(1., MAX_CELLS as f64) as usize;
+        let mut batches: Vec<(Material, Vec<usize>, usize)> = Vec::new();
         for (index, piece) in self.bag.pieces.iter().enumerate().rev() {
-            if native_materials(piece).is_some_and(|m| m.iter().all(|&m| m == material))
-                && !piece.voxels.is_empty()
-                && count + piece.voxels.len() <= MAX_CELLS
-            {
+            let Some(media) = native_materials(piece) else {
+                continue;
+            };
+            let Some(&material) = media.first() else {
+                continue;
+            };
+            if !material.is_blocking() || !media.iter().all(|&m| m == material) {
+                continue;
+            }
+            let i = batches
+                .iter()
+                .position(|b| b.0 == material)
+                .unwrap_or_else(|| {
+                    batches.push((material, vec![], 0));
+                    batches.len() - 1
+                });
+            let (_, pieces, count) = &mut batches[i];
+            if *count + media.len() <= MAX_CELLS {
                 pieces.push(index);
-                count += piece.voxels.len();
+                *count += media.len();
             }
         }
-        let width = (0.5 / voxel_size()).ceil().clamp(1., MAX_CELLS as f64) as usize;
+        // A single recently collected stone must not hide a full row of timber.
+        let i = batches.iter().position(|b| b.2 >= width).unwrap_or(0);
+        if batches.is_empty() {
+            return Err("Collect native fragments of a solid material with [".into());
+        }
+        let (material, pieces, count) = batches.swap_remove(i);
         if count < width {
             return Err(format!(
                 "Need {width} {material:?} cells for one deck row. Carrying {count}."
@@ -130,7 +182,7 @@ impl Mining {
             .map_err(|e| e.to_string())?;
         let bodies: Vec<_> = self
             .contacts
-            .near(&self.detached, eye, REACH as f32)
+            .near(&self.detached, eye, (REACH + voxel_size()) as f32)
             .into_iter()
             .map(|i| &self.detached[i])
             .collect();
@@ -141,20 +193,27 @@ impl Mining {
             self.fractures.len(),
             &mut loose,
         );
+        // near_walk includes all awake and newly restored debris. Only
+        // nearby pieces should participate in the preview's work limit.
+        loose.retain(|&i| {
+            let chip = &self.fractures[i].body;
+            chip.pose.center.distance(eye)
+                <= REACH + voxel_size() + f64::from(chip.shape.size.length())
+        });
         if bodies.len() > 128 || loose.len() > 128 {
             return Err("Clear nearby debris before building".into());
         }
-        let targets: HashSet<_> = edit.changes().iter().map(|change| change.cell).collect();
-        for index in loose {
-            let piece = &self.fractures[index];
-            for voxel in &piece.voxels {
-                let local = voxel.cell.as_vec3() * piece.edge - piece.local_center;
-                let center =
-                    piece.body.pose.center + (piece.body.pose.orientation * local).as_dvec3();
-                if targets.contains(&Cell::from_meters(center.to_array())) {
-                    return Err("Move the loose debris out of the deck footprint".into());
-                }
-            }
+        let targets = edit
+            .changes()
+            .iter()
+            .map(|c| center(c.cell))
+            .collect::<Vec<_>>();
+        if loose
+            .iter()
+            .any(|&index| loose_overlap(&self.fractures[index], &targets))
+            || bodies.iter().any(|b| intersects_deck(b, &edit, eye))
+        {
+            return Err("Move the debris out of the deck footprint".into());
         }
         for change in edit.changes() {
             let cell = change.cell;
@@ -172,11 +231,9 @@ impl Mining {
             let range = delta.length() + voxel_size() * 0.5;
             if reach.parked_solid(cell)
                 || reach.blocked(eye, direction, range)
-                || bodies.iter().any(|b| {
-                    b.walking_collider(eye)
-                        .is_some_and(|c| c.material(cell).is_some())
-                        || b.ray(eye, direction, range).is_some()
-                })
+                || bodies
+                    .iter()
+                    .any(|b| b.ray(eye, direction, range).is_some())
             {
                 return Err("A vehicle or detached body blocks the footprint".into());
             }
@@ -189,6 +246,21 @@ impl Mining {
     }
 
     fn place_deck(&mut self, world: &mut World, deck: Deck) -> Result<(), String> {
+        // Validate all deductions before committing even one cell. An
+        // inventory change does not advance the terrain revision.
+        let mut count = 0;
+        for &index in &deck.pieces {
+            let Some(media) = self.bag.pieces.get(index).and_then(native_materials) else {
+                return Err("Carried materials changed".into());
+            };
+            if !media.iter().all(|&m| m == deck.material) {
+                return Err("Carried materials changed".into());
+            }
+            count += media.len();
+        }
+        if count != deck.edit.changes().len() {
+            return Err("Carried materials changed".into());
+        }
         let cells = deck
             .edit
             .changes()
@@ -258,6 +330,14 @@ impl crate::Viewer {
             |cell| rolling.owns_column(cell),
             Reach::near(eye, self.rowing.as_ref(), self.parked_aircraft.as_ref()),
         )?;
+        if self.rowing.as_ref().is_some_and(|(_, models)| {
+            models
+                .detached
+                .iter()
+                .any(|b| intersects_deck(b, &deck.edit, eye))
+        }) {
+            return Err("A vessel blocks the footprint".into());
+        }
         if let Some(project) = &self.project {
             if deck
                 .edit
@@ -393,6 +473,16 @@ mod tests {
         let preview = |mining: &Mining, world: &World| {
             mining.plan_deck(world, camera, eye.to_array(), |_| true, Reach::default())
         };
+        // An incomplete stack of another material does not hide the wood.
+        mining.bag.pieces.push(fragment(1, Material::Ice));
+        let invalid = preview(&mining, &world).unwrap();
+        assert_eq!(invalid.material, Material::Wood);
+        mining.bag.pieces.pop();
+        let moved = mining.bag.pieces.pop().unwrap();
+        let revision = world.revision();
+        assert!(mining.place_deck(&mut world, invalid).is_err());
+        assert_eq!(world.revision(), revision);
+        mining.bag.pieces.push(moved);
         let stale = preview(&mining, &world).unwrap();
         assert_eq!(stale.edit.changes().len(), wood_cells);
         assert!(stale
@@ -401,6 +491,12 @@ mod tests {
             .iter()
             .all(|c| c.cell.y == bank.y && c.cell.z > 0));
         let obstruction = stale.edit.changes()[0].cell;
+        let mut chip = fragment(1, Material::Stone);
+        chip.body.pose.center = center(obstruction) + DVec3::Y * edge * 0.8;
+        chip.body.pose.orientation = Quat::from_rotation_z(0.3);
+        mining.fractures.push(chip);
+        assert!(preview(&mining, &world).is_err());
+        mining.fractures.clear();
         world.set(obstruction, Material::Stone);
         assert!(preview(&mining, &world).is_err());
         assert!(mining.place_deck(&mut world, stale).is_err());

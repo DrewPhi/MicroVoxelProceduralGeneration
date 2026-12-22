@@ -201,6 +201,13 @@ pub(in crate::falling_body) fn sampled_sweep<const TERRAIN: bool>(
 }
 
 fn sweep(mover: &FallingBody, from: State, shape: &FallingBody, previous: State) -> Option<Hit> {
+    sweep_to(mover, from, State::from_body(mover), shape, previous, State::from_body(shape))
+}
+
+fn sweep_to(
+    mover: &FallingBody, from: State, to: State,
+    shape: &FallingBody, previous: State, target: State,
+) -> Option<Hit> {
     let origin = shape.center_local.as_dvec3() + DVec3::splat(voxel_size() / 2.);
     let local = |p: Pose, s: Pose| {
         let inverse = s.orientation.conjugate();
@@ -210,9 +217,9 @@ fn sweep(mover: &FallingBody, from: State, shape: &FallingBody, previous: State)
         }
     };
     let shape_from = previous.pose();
-    let shape_to = State::from_body(shape).pose();
+    let shape_to = target.pose();
     let mover_from = from.pose();
-    let mover_to = State::from_body(mover).pose();
+    let mover_to = to.pose();
     let before = local(mover_from, shape_from);
     let after = local(mover_to, shape_to);
     let reach = before
@@ -335,7 +342,7 @@ fn sweep(mover: &FallingBody, from: State, shape: &FallingBody, previous: State)
         penetration,
         cells: [mover.impact_cell(contact.local), contact.hit.cell],
         fraction: contact.fraction,
-        point: previous.center.lerp(shape.center, contact.fraction)
+        point: previous.center.lerp(shape_to.center, contact.fraction)
             + (rotation * (point - origin).as_vec3()).as_dvec3(),
         normal: rotation * contact.normal,
     })
@@ -410,9 +417,13 @@ fn contact(a: &FallingBody, pa: State, b: &FallingBody, pb: State) -> Option<Hit
 // Resolve position separately from restitution and fracture work. Inverse
 // mass weighting leaves the centre of mass (and thus potential energy)
 // unchanged. Bound this correction to 1/16 of a native cell.
+fn overlap_gap(hit: Hit) -> f64 {
+    (hit.penetration + voxel_size() * 0.002).min(voxel_size() / 16.)
+}
+
 fn overlap_shift(a: &FallingBody, b: &FallingBody, hit: Hit) -> [DVec3; 2] {
     let n = hit.normal.as_dvec3().normalize_or_zero();
-    let length = (hit.penetration + 0.000125).min(voxel_size() / 16.);
+    let length = overlap_gap(hit);
     let ma = f64::from(a.mass);
     let mb = f64::from(b.mass);
     let delta = n * (length / (ma + mb));
@@ -650,13 +661,170 @@ pub(super) fn collide(
             batch.resolve(bodies, group, impacts);
         } else {
             for e in group {
-                resolve_pair(bodies, e, impacts);
+                if let Some(event) = resolve_pair(bodies, e, impacts) {
+                    batch.record(event);
+                }
+            }
+        }
+    }
+    // Later predictions can disappear when an earlier contact shortens
+    // a path. Only applied contacts constrain residual motion or count
+    // towards the contact trace.
+    batch.publish(events);
+}
+
+const MAX_CARRY_EVENTS: usize = 128;
+const EARLY_CONTACT: f64 = 0.25;
+
+// An early collision constrains relative motion only. Rewinding both
+// endpoints on every step can suspend an entire falling stack mid-air.
+// Recover the common translation of a compact, fully rewound island, with
+// no relative motion, new impulse, or additional gravity step. Dense scenes
+// retain the ordinary CCD solve rather than adding an unbounded second pass.
+pub(super) fn carry_islands(
+    bodies: &mut [FallingBody],
+    active: &[Travel],
+    events: &[Event],
+    world: &World,
+    cells: &mut destruction::CollisionCells,
+) {
+    if events.is_empty() || bodies.len() > 64 || events.len() > MAX_CARRY_EVENTS
+        || !crate::physics::enabled() || !events.iter().any(|e| e.hit.fraction <= EARLY_CONTACT)
+    {
+        return;
+    }
+    let mut links = [0u64; 64];
+    let mut rejected = 0u64;
+    let mut last = [0f64; 64];
+    let mut omitted = [DVec3::ZERO; 64];
+    for e in events {
+        let pair = (1u64 << e.a.index) | (1u64 << e.b.index);
+        if e.hit.fraction > EARLY_CONTACT {
+            rejected |= pair;
+            continue;
+        }
+        for (i, end) in [(e.a.index, e.after_a), (e.b.index, e.after_b)] {
+            let body = &bodies[i];
+            if body.resting || !body.anchors.is_empty() || State::from_body(body) == end {
+                rejected |= pair;
+            }
+            links[i] |= pair;
+            last[i] = last[i].max(e.hit.fraction);
+            omitted[i] = end.center - body.center;
+        }
+    }
+    let mut visited = 0u64;
+    // Iterate in solver order, independent of storage slots. Re-swept
+    // contacts can have a different fraction from the original prediction.
+    for e in events.iter().filter(|e| e.hit.fraction <= EARLY_CONTACT) {
+        let mut pending = links[e.a.index];
+        if pending & visited != 0 {
+            continue;
+        }
+        let mut group = 0u64;
+        let mut members = Vec::new();
+        while pending != 0 {
+            let i = pending.trailing_zeros() as usize;
+            group |= 1u64 << i;
+            members.push(i);
+            pending = (pending | links[i]) & !group;
+        }
+        visited |= group;
+        if group & rejected != 0 || members.len() > 8 {
+            continue;
+        }
+        members.sort_unstable_by_key(|&i| bodies[i].id);
+        let begin = members.iter().map(|&i| last[i]).fold(0., f64::max);
+        let mut mass = 0.;
+        let mut momentum = DVec3::ZERO;
+        let mut missed = DVec3::ZERO;
+        for &i in &members {
+            let m = f64::from(bodies[i].mass);
+            mass += m;
+            momentum += m * bodies[i].velocity.as_dvec3();
+            missed += m * omitted[i];
+        }
+        // Parallel to total momentum so orbital angular momentum is
+        // unchanged. Never raise the centre of mass or spend more travel
+        // than was actually discarded by the contact solver.
+        let axis = momentum.normalize_or_zero();
+        let length = (missed.dot(axis) / mass)
+            .min(momentum.length() * (1. - begin) * f64::from(STEP) / mass)
+            .min(voxel_size() * 0.5);
+        if axis.y > 0. || length < 1e-6 {
+            continue;
+        }
+        // Clip against stationary obstacles first. Moving third bodies
+        // must then be tested against the *shortened* trajectory. A shorter
+        // path through a crossing is not necessarily collision free.
+        let mut limit = length;
+        for &i in &members {
+            let body = &bodies[i];
+            let start = State::from_body(body);
+            let end = State { center: start.center + axis * limit, ..start };
+            // Match the primary terrain sweep's pre-existing overlap mask.
+            let probes = body.probes.iter().copied().enumerate()
+                .filter(|&(k, _)| !body.overlapping[k]);
+            if let Some(h) = sampled_sweep::<true>(start.pose(), end.pose(), 1, probes, |cell| {
+                cells.blocking_with(cell, |c| world.blocking_material(c))
+            }) {
+                limit = (limit * h.fraction - 0.00025).max(0.);
+            }
+            if limit <= 1e-6 { break; }
+        }
+        if limit <= 1e-6 { continue; }
+        // A fixed support can clip both members. A moving non-member
+        // instead vetoes this optional continuation, keeping the primary
+        // impulse and its original collision pose.
+        for moving in [false, true] {
+            for &i in &members {
+                let body = &bodies[i];
+                let start = State::from_body(body);
+                let end = State { center: start.center + axis * limit, ..start };
+                let (lo, hi) = body.swept_bounds(start.pose(), end.pose());
+                for (j, other) in bodies.iter().enumerate() {
+                    if group & (1u64 << j) != 0 {
+                        continue;
+                    }
+                    let latest = State::from_body(other);
+                    let mut prior = active.iter().find(|t| t.index == j).map_or(latest, |t| t.before);
+                    if (prior != latest) != moving { continue; }
+                    if moving && begin > 0. {
+                        let pose = rigid_rotation::interpolate(prior.pose(), latest.pose(), begin as f32);
+                        prior = State { center: pose.center, rotation: pose.orientation };
+                    }
+                    let (min, max) = other.swept_bounds(prior.pose(), latest.pose());
+                    if lo.cmpgt(max).any() || hi.cmplt(min).any() {
+                        continue;
+                    }
+                    let hits = [
+                        sweep_to(body, start, end, other, prior, latest),
+                        sweep_to(other, prior, latest, body, start, end),
+                    ];
+                    for h in hits.into_iter().flatten() {
+                        limit = if moving {
+                            0.
+                        } else {
+                            limit.min(((end.center - start.center).length() * h.fraction - 0.00025).max(0.))
+                        };
+                    }
+                    if limit <= 1e-6 { break; }
+                }
+                if limit <= 1e-6 { break; }
+            }
+            if limit <= 1e-6 { break; }
+        }
+        if limit > 1e-6 {
+            for i in members {
+                bodies[i].center += axis * limit;
             }
         }
     }
 }
 
-fn resolve_pair(bodies:&mut [FallingBody], e:&Event, impacts:&mut Vec<impact::CollisionWork>) {
+fn resolve_pair(
+    bodies: &mut [FallingBody], e: &Event, impacts: &mut Vec<impact::CollisionWork>,
+) -> Option<Event> {
     let (a, b) = if e.a.index < e.b.index {
         let (l, r) = bodies.split_at_mut(e.b.index);
         (&mut l[e.a.index], &mut r[0])
@@ -671,11 +839,13 @@ fn resolve_pair(bodies:&mut [FallingBody], e:&Event, impacts:&mut Vec<impact::Co
     } else {
         contact(a, e.a.before, b, e.b.before)
     };
-    if let Some(h) = hit {
-        if let Some(work) = impact(a, e.a.before, b, e.b.before, h) {
-            impacts.push(work);
-        }
+    let hit = hit?;
+    let previous = (State::from_body(a), State::from_body(b), a.velocity, b.velocity, a.angular, b.angular);
+    if let Some(work) = impact(a, e.a.before, b, e.b.before, hit) {
+        impacts.push(work);
     }
+    let now = (State::from_body(a), State::from_body(b), a.velocity, b.velocity, a.angular, b.angular);
+    (previous != now).then_some(Event { hit, ..*e })
 }
 
 #[cfg(test)]
@@ -915,10 +1085,58 @@ mod tests {
         );
         assert_eq!(events.len(), 2);
         assert!(events.iter().all(|e| e.hit.penetration > 0.));
-        assert!(bodies[1].center.x - bodies[0].center.x > gap);
-        assert!(bodies[2].center.x - bodies[1].center.x > gap);
+        // Independent pair shifts leave both contacts interlocked.
+        // Both sides must clear the inset native corner probes.
+        let clearance = voxel_size() * 0.998;
+        assert!(bodies[1].center.x - bodies[0].center.x > clearance);
+        assert!(bodies[2].center.x - bodies[1].center.x > clearance);
         let (c, p, k) = totals(&bodies);
         assert!(c.distance(centre) < 1e-10 && p.distance(momentum) < 1e-5 && k <= energy);
+    }
+
+    #[test]
+    fn a_zero_time_pair_can_descend_together_but_cannot_cross_a_floor() {
+        if !crate::physics::enabled() { return; }
+        let c = Cell { x: 1, y: 1900, z: 1 };
+        let floor = Cell { y: c.y - 1, ..c };
+        for (obstacle, fraction) in [(0, 0.), (0, 0.125), (1, 0.), (2, 0.), (1, 0.125), (2, 0.125)] {
+            let mut world = World::new(7);
+            let mut pair = vec![
+                block(c, Material::Stone),
+                block(Cell { x: 2, ..c }, Material::Wood),
+            ];
+            for b in &mut pair { b.velocity = -Vec3::Y; }
+            if obstacle == 1 { world.set(floor, Material::Stone); }
+            if obstacle == 2 { pair.push(block(floor, Material::Stone)); }
+            let initial = [0, 1].map(|i| State::from_body(&pair[i]));
+            let distance = f64::from(STEP).min(voxel_size() * 0.5);
+            let predicted = initial.map(|p| State {
+                center: p.center - DVec3::Y * distance, ..p
+            });
+            let travels = [0, 1].map(|i| Travel::new(i, initial[i], &pair[i]));
+            let event = Event {
+                a: travels[0], b: travels[1], after_a: predicted[0], after_b: predicted[1],
+                hit: Hit {
+                    samples: 1, penetration: 0., cells: [Cell::default(); 2], fraction,
+                    point: (pair[0].center + pair[1].center) * 0.5, normal: -Vec3::X,
+                },
+            };
+            // The prior positions no longer reach this predicted hit.
+            // Such an event must not veto a different real interaction.
+            assert!(resolve_pair(&mut pair, &event, &mut Vec::new()).is_none());
+            carry_islands(&mut pair, &travels, &[event], &world,
+                &mut destruction::CollisionCells::default());
+            for i in 0..2 {
+                let residual = if obstacle == 0 {
+                    distance.min(f64::from(STEP) * (1. - fraction))
+                } else {
+                    0.
+                };
+                let expected = initial[i].center - DVec3::Y * residual;
+                assert!(pair[i].center.distance(expected) < 1e-9);
+                assert_eq!(pair[i].velocity, -Vec3::Y);
+            }
+        }
     }
 
     #[test]

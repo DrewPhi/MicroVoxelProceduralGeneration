@@ -19,6 +19,8 @@ use std::{
 mod debris;
 #[path = "grove_trial.rs"]
 mod grove_trial;
+#[path = "mining_drive.rs"]
+mod drive;
 #[path = "mining_pry.rs"]
 mod pry;
 #[path = "mining_build.rs"]
@@ -245,6 +247,12 @@ impl Pick {
         pick
     }
 
+    fn strike_point(&self) -> Vec3 {
+        self.lattice.voxels.iter().flatten()
+            .max_by_key(|voxel| (voxel.cell.z, -voxel.cell.x.abs(), voxel.cell.y))
+            .copied().map_or(Vec3::ZERO, Voxel::center)
+    }
+
     fn refresh_inertia(&mut self) {
         let centers = || {
             self.lattice
@@ -288,11 +296,10 @@ impl Stroke {
         t * t * (3. - 2. * t)
     }
 
-    fn new(camera: Camera, aim: Option<Aim>, charge: f32, revision: u64) -> Self {
+    fn new(camera: Camera, aim: Option<Aim>, charge: f32, revision: u64, tip: Vec3) -> Self {
         // Bring the beak down from the player's right shoulder. Rotate
         // around the viewing axis so the point still crosses the aim ray.
         let basis = grip_basis(camera) * Quat::from_rotation_z(0.5);
-        let tip = Vec3::new(0., (DEFAULT_HANDLE_VOXELS - 1) as f32, PICK_POINT_Z as f32) * EDGE;
         let aim_point = aim.map_or(
             camera.position + camera.direction().as_dvec3() * 1.35,
             |a| a.point + camera.direction().as_dvec3() * 0.025,
@@ -330,6 +337,11 @@ impl Stroke {
             cursor: None,
             revision,
         }
+    }
+
+    fn advance_to(&mut self, time: f32) {
+        self.angle += self.motion.angular.dot(self.swing_axis) * time;
+        self.motion.start = self.motion.at(time);
     }
 
     fn relative_pose(&self, camera: Camera) -> Pose {
@@ -859,8 +871,10 @@ impl Mining {
         self.held = None;
         self.physics_time = 0.;
         self.aim_at(world, camera);
-        if self.pick.is_some() {
-            self.stroke = Some(Stroke::new(camera, self.aim, charge, world.revision()));
+        if let Some(pick) = &self.pick {
+            self.stroke = Some(Stroke::new(
+                camera, self.aim, charge, world.revision(), pick.strike_point(),
+            ));
         } else if let Some(aim) = self.aim {
             // Represent the hand by its effective striking mass and the
             // straight path from the aim ray. Keep the ordinary fracture solver.
@@ -1089,6 +1103,13 @@ impl Mining {
                     .clamp_length_max(38. * stroke.power)
         };
         stroke.motion.angular = (stroke.motion.angular + dt * acceleration).clamp_length_max(36.);
+        if stroke.follow.is_some() && stroke.power >= 2.95 && drive::enabled() {
+            let (spin, work) = drive::drive(
+                stroke.motion.angular, stroke.swing_axis, stroke.inertia(pick), stroke.angle, dt,
+            );
+            stroke.motion.angular = spin;
+            self.ledger.follow_drive_j += f64::from(work);
+        }
         // Use the same swept trajectory for geometry, velocity and impulse
         // response, including a collision that interrupts the backswing.
         let travel = stroke.motion.angular.dot(stroke.swing_axis) * dt;
@@ -1096,7 +1117,6 @@ impl Mining {
             let change = Stroke::draw(stroke.angle + travel) - Stroke::draw(stroke.angle);
             stroke.grip_travel += stroke.shoulder * (change / travel);
         }
-        stroke.angle += travel;
         stroke.motion.linear = stroke.grip_velocity(stroke.motion.angular);
         let mut hit = stroke.collide(pick, world, dt);
         let origin = center(stroke.anchor);
@@ -1140,10 +1160,12 @@ impl Mining {
             }
         }
         let Some(hit) = hit else {
-            stroke.motion.start = stroke.motion.at(dt);
+            stroke.advance_to(dt);
             return true;
         };
-        stroke.motion.start = stroke.motion.at(hit.time);
+        // Only the admitted part of the swing uses shoulder travel and
+        // the powered follow-through arc. Collision can truncate a tick.
+        stroke.advance_to(hit.time);
         let arm = hit.point - stroke.motion.start.position;
         let inertia = stroke.inertia(pick);
         let inverse = inertia.inverse();
@@ -1302,7 +1324,9 @@ impl Mining {
             let seconds = self.repeat_charge.unwrap() + dt;
             if seconds >= CHARGE_SECONDS {
                 self.aim_at(world, camera);
-                self.stroke = Some(Stroke::new(camera, self.aim, 1., world.revision()));
+                self.stroke = self.pick.as_ref().map(|pick| {
+                    Stroke::new(camera, self.aim, 1., world.revision(), pick.strike_point())
+                });
                 self.repeat_charge = Some(0.);
                 // Only the remainder after windup belongs to this swing.
                 // Subtracting dt and adding it back can leave a negative
@@ -1480,7 +1504,7 @@ impl Mining {
                     rest
                 };
                 if let Some(draw_back) = self.charge(now) {
-                    let stroke = Stroke::new(camera, self.aim, draw_back, 0);
+                    let stroke = Stroke::new(camera, self.aim, draw_back, 0, pick.strike_point());
                     let ready = (center(stroke.anchor) - camera.position).as_vec3()
                         + stroke.motion.start.position;
                     let blend = ease((draw_back * 2.4).clamp(0., 1.));
@@ -1553,6 +1577,41 @@ fn face_outline(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn damaged_pick_aims_its_remaining_frontmost_voxel() {
+        let mut pick = Pick::reinforced();
+        let expected = Vec3::new(0., (DEFAULT_HANDLE_VOXELS - 1) as f32, PICK_POINT_Z as f32) * EDGE;
+        assert_eq!(pick.strike_point(), expected);
+        for voxel in &mut pick.lattice.voxels {
+            if voxel.is_some_and(|v| v.cell.z == PICK_POINT_Z) {
+                *voxel = None;
+            }
+        }
+        let aim = pick.strike_point();
+        assert!(aim.z < expected.z);
+        assert!(pick.lattice.voxels.iter().flatten().any(|voxel| voxel.center() == aim));
+    }
+
+    #[test]
+    fn swing_clock_spends_only_admitted_contact_travel() {
+        let mut stroke = Stroke::new(Camera::fixture(), None, 1., 0, Vec3::Y * EDGE);
+        stroke.motion.angular = stroke.swing_axis * 8.;
+        stroke.motion.linear = Vec3::Z * 2.;
+        let angle = stroke.angle;
+        let pose = stroke.motion.start;
+        stroke.advance_to(0.);
+        assert_eq!(stroke.angle, angle);
+        assert_eq!(stroke.motion.start.position, pose.position);
+
+        let full_tick = pickaxe::STEP;
+        let time_of_impact = full_tick * 0.25;
+        let expected = stroke.motion.at(time_of_impact);
+        stroke.advance_to(time_of_impact);
+        assert!((stroke.angle - (angle + 8. * time_of_impact)).abs() < 1e-6);
+        assert_eq!(stroke.motion.start.position, expected.position);
+        assert!(stroke.motion.start.rotation.dot(expected.rotation) > 1. - 1e-6);
+    }
 
     fn supported_voxel(material: Material) -> (World, Cell, Camera) {
         let mut world = World::new(7);

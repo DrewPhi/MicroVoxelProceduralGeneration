@@ -10,6 +10,8 @@ override FLORA_OVERDRAW_GATE:u32=0u;
 override FLORA_BIN_MASKS:bool=false;
 override FLORA_HIT_BOUND:bool=false;
 override FLORA_TILE_ENTRY:bool=false;
+override FLORA_TILE_SLABS:bool=false;
+const FLORA_UNCUT=1u<<22u;
 override FLORA_PROFILE_BINS:bool=false;
 override FLORA_SPILL_LOCAL:bool=false;
 override FLORA_CLOSEST_CLIP:bool=false;
@@ -281,6 +283,56 @@ fn flora_tile_entry(bin:vec2u,instance:FloraInstance)->u32 {
     return u32(clamp(i32(bitcast<u32>(entry)>>18u)-3584,0,1023));
 }
 
+// Test an entire scheduling tile against the occupied native 32-cell
+// bands used by flora_trace. Evaluate in the same root-local frame, with
+// unnormalized ray directions. A positive scalar absorbs normalization.
+// Reject only if every band misses the entire angular interval.
+fn flora_tile_occupied(bin:vec2u,root:vec4i,mask:vec3i)->bool {
+    let kind=u32(root.w)&31u;
+    let lower=flora_vertex_bounds(kind,false);
+    let upper=flora_vertex_bounds(kind,true);
+    // Exceptions can leave individual cells above a severed trunk.
+    let top=select(upper.y,min(upper.y,mask.x),mask.z==0);
+    if top<=lower.y {return false;}
+    if max(upper.x-lower.x,upper.z-lower.z)<72 && top==upper.y {return true;}
+    let rot=(4u-((u32(root.w)>>5u)&3u))&3u;
+    let delta=flora_eye_delta(root.xyz);
+    let offset=flora_rotate(-delta.xz-.5,rot)+.5;
+    let origin=vec3f(offset.x,-delta.y,offset.y);
+    let edge=f32(FLORA_BIN_EDGE);
+    let center=flora_sample_position((vec2f(bin)+.5)*edge);
+    let d=view.forward.xyz+center.x*view.right.xyz+center.y*view.up.xyz;
+    let radius=vec2f(edge)/vec2f(view.size.xy);
+    let spread=radius.x*abs(view.right.xyz)+radius.y*abs(view.up.xyz)+.00002;
+    let mid=flora_rotate(d.xz,rot);
+    let half=abs(flora_rotate(spread.xz,rot));
+    let low=vec3f(mid.x-half.x,d.y-spread.y,mid.y-half.y);
+    let high=vec3f(mid.x+half.x,d.y+spread.y,mid.y+half.y);
+    let pos=1./max(high,vec3f(1e-12));
+    let neg=1./min(low,vec3f(-1e-12));
+    let leave_pos=1./select(vec3f(1.),low,low>vec3f(0.));
+    let leave_neg=1./select(vec3f(-1.),high,high<vec3f(0.));
+    let pad=.25+.00002*max(abs(origin.x),max(abs(origin.y),abs(origin.z)));
+    let base=i32(flora_atlas[kind*16u+1u]);
+    let slabs=flora_atlas[kind*16u+7u];
+    for(var y=base;y<top;y+=32) {
+        let index=slabs+2u*u32((y-base)>>5u);
+        let packed=flora_atlas[index];
+        if packed==0x7fff7fffu {continue;}
+        let a=flora_unpack_xz(packed);
+        let b=flora_unpack_xz(flora_atlas[index+1u]);
+        let lo=vec3f(a.x,f32(y),a.y)-origin-pad;
+        let hi=vec3f(b.x,f32(min(y+32,top)),b.y)-origin+pad;
+        if any((lo>vec3f(0.))&(high<=vec3f(0.))) ||
+           any((hi<vec3f(0.))&(low>=vec3f(0.))) {continue;}
+        let before=max(lo*pos,hi*neg);
+        let after=min(select(vec3f(INF),hi*leave_pos,low>vec3f(0.)),
+                      select(vec3f(INF),lo*leave_neg,high<vec3f(0.)));
+        if max(before.x,max(before.y,before.z))<=min(after.x,min(after.y,after.z)) {return true;}
+    }
+    return false;
+}
+
 @compute @workgroup_size(64)
 fn flora_bin_sort(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32) {
     let bin=group.x+group.y*flora_bin_dimensions().x;
@@ -319,6 +371,16 @@ fn flora_bin_sort(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_i
         if index!=FLORA_BIN_INVALID {
             let instance=flora_read[index];
             key=flora_instance_minimum(instance);
+            if FLORA_TILE_SLABS {
+                let root=vec4i(instance.x,instance.y,instance.z,instance.flags);
+                let mask=flora_tree_mask(root);
+                if !flora_tile_occupied(group.xy,root,mask) {
+                    key=FLORA_BIN_INVALID;
+                    flora_wg_ids[slot]=FLORA_BIN_INVALID;
+                } else if mask.x==2147483647 && mask.z==0 {
+                    flora_wg_ids[slot]=index|FLORA_UNCUT;
+                }
+            }
             if FLORA_TILE_ENTRY {
                 key=flora_tile_entry(group.xy,instance);
                 if key==FLORA_BIN_INVALID {flora_wg_ids[slot]=FLORA_BIN_INVALID;}
@@ -337,7 +399,9 @@ fn flora_bin_sort(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_i
                 let other=flora_wg_ids[pair];
                 let depth=flora_wg_depths[i];
                 let far=flora_wg_depths[pair];
-                let more=depth>far || (depth==far && id>other);
+                // Cached mask metadata must never change the order of ties.
+                let more=depth>far || (depth==far &&
+                    (id&FLORA_TILE_INSTANCE_MASK)>(other&FLORA_TILE_INSTANCE_MASK));
                 let increasing=(i&length)==0u;
                 if more==increasing {
                     flora_wg_ids[i]=other;
@@ -503,7 +567,11 @@ fn flora_bin_trace(@builtin(global_invocation_id) invocation:vec3u, @builtin(wor
         }
         if any(screen<unpack2x16snorm(model.lower)) || any(screen>unpack2x16snorm(model.upper)) {continue;}
         let root=vec4i(model.x,model.y,model.z,model.flags);
-        let hit=flora_trace(root,vec3f(0.),ray,NEAR*scale,stop);
+        var tree_mask=vec3i(2147483647,0,0);
+        if !FLORA_TILE_SLABS || full_scan || (word&FLORA_UNCUT)==0u {
+            tree_mask=flora_tree_mask(root);
+        }
+        let hit=flora_trace_masked(root,vec3f(0.),ray,NEAR*scale,stop,tree_mask);
         if hit.t<0. {continue;}
         let depth=projected_depth(hit.t/scale,view.eye.w);
         if FLORA_STABLE_HITS {

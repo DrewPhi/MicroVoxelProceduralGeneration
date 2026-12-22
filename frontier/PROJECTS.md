@@ -15,7 +15,7 @@ An experimental project is a JSON file containing a generated site, a camera, a 
 
 These scenes are separate from your play save. In the bridge project a 9 kN load is applied to the deck twice. Between those measurements a pier is removed. Two subsequent loads test the remaining overhangs. The house project takes out two eastern posts at 2 and 6 seconds. The support solver determines which other cells fall. The dam project removes part of a retaining wall at 2 seconds in a small reserved channel. Its positive X end is a metered outlet.
 
-The rotor is a separate wind fixture with a fixed axle. Press **N** to switch between weather and steady wind, **R** to reverse the wind, **M** to toggle the motor and **B** to brake. Air forces are computed on exposed voxel faces and integrated with the shared hinge motor limits. The demo model does not collide with the player or enter ordinary debris saves.
+The rotor is a separate wind fixture with a fixed axle. Press **L** for spring return with mechanical stops. Press **N** to switch between weather and steady wind, **R** to reverse the wind, **M** to toggle the motor and **B** to brake. Air forces are computed on exposed voxel faces and integrated with the shared hinge motor limits. The demo model does not collide with the player or enter ordinary debris saves.
 
 ## Work without a window
 

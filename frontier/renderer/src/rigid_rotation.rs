@@ -247,13 +247,23 @@ impl FallingBody {
             let rotation =
                 (Quat::from_scaled_axis(spin.as_vec3() * step) * self.rotation).normalize();
             let arm = -(rotation * pivot.local).as_dvec3();
-            self.angular = pinned_spin(
+            let next_angular = pinned_spin(
                 self.inertia.world(rotation) + parallel_axis(arm),
                 momentum,
                 &self.anchors,
             )
             .as_vec3();
-            self.velocity = self.angular.cross(arm.as_vec3());
+            let next_velocity = next_angular.cross(arm.as_vec3());
+            // A landing is unilateral. If staying on the rotating arc
+            // requires a downward reaction, the foot has lifted away.
+            // Restart from the initial velocity so gravity acts just once.
+            let free_y = self.velocity.y - destruction::GRAVITY * step;
+            if crate::physics::enabled() && next_velocity.y < free_y - 1e-5 {
+                self.anchors.clear();
+                return self.predict_for(step);
+            }
+            self.angular = next_angular;
+            self.velocity = next_velocity;
             (rotation, pivot.world + arm)
         } else {
             self.velocity += gravity.as_vec3() * step;
@@ -434,6 +444,26 @@ mod tests {
             Vec3::ZERO,
             7,
         )
+    }
+
+    #[test]
+    fn ground_cannot_pull_a_fast_rotating_foot_down() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let mut b = mixed_rod();
+        b.anchors.push(Support {
+            world: b.center - DVec3::Y,
+            local: -Vec3::Y,
+            cell: Cell { x: 0, y: 0, z: 0 },
+        });
+        b.angular = Vec3::Z * 6.;
+        b.velocity = b.angular.cross(Vec3::Y);
+        let start = b.center;
+        let (_, end) = b.predicted_motion();
+        assert!(b.anchors.is_empty());
+        assert_eq!(b.velocity.y, -destruction::GRAVITY * STEP);
+        assert_eq!(end, start + (b.velocity * STEP).as_dvec3());
     }
 
     #[test]
