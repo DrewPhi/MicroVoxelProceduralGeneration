@@ -1,0 +1,974 @@
+{
+  "notes": "The gallery and fixed-input routes used 8b77e2e. Timings from those concurrent runs are excluded. The last code change affects the wake queue and rigid collision probes.",
+  "visuals": {
+    "binary": "49e1343dd11dfbe5c86d5cb95a2f25e29da488b6859eb50c6c6036c460f4f070",
+    "matched_lock": "reference/gallery/phase0-760m.json",
+    "views": [
+      "walk-720-0-0",
+      "woods-720-0-0",
+      "coast-720-0-0",
+      "snow-720-0-0",
+      "falls-720-0-0",
+      "spawn-720-0-0",
+      "walk-1080-0-0",
+      "woods-1080-0-0",
+      "coast-1080-0-0",
+      "snow-1080-0-0",
+      "falls-1080-0-0",
+      "spawn-1080-0-0"
+    ]
+  },
+  "inputs": {
+    "builds": [
+      "95e6e33ef0c11e9cdb3ffe21525f24f001fe1891bc70840635d3e9fe3ecf8b9a",
+      "49e1343dd11dfbe5c86d5cb95a2f25e29da488b6859eb50c6c6036c460f4f070"
+    ],
+    "pairs": {
+      "flat-720": {
+        "same_camera": false,
+        "baseline": {
+          "skips": 2,
+          "distance_m": 49.28,
+          "elapsed": 3.0,
+          "active_ticks": 270
+        },
+        "candidate": {
+          "skips": 2,
+          "distance_m": 56.39,
+          "elapsed": 3.0,
+          "active_ticks": 270
+        }
+      },
+      "round-720": {
+        "same_camera": false,
+        "baseline": {
+          "skips": 0,
+          "distance_m": 9.12,
+          "elapsed": 0.611,
+          "active_ticks": 55
+        },
+        "candidate": {
+          "skips": 0,
+          "distance_m": 9.18,
+          "elapsed": 0.533,
+          "active_ticks": 48
+        }
+      },
+      "steep-720": {
+        "same_camera": false,
+        "baseline": {
+          "skips": 0,
+          "distance_m": 1.99,
+          "elapsed": 0.144,
+          "active_ticks": 13
+        },
+        "candidate": {
+          "skips": 0,
+          "distance_m": 1.94,
+          "elapsed": 0.133,
+          "active_ticks": 12
+        }
+      },
+      "slow-720": {
+        "same_camera": false,
+        "baseline": {
+          "skips": 0,
+          "distance_m": 2.0,
+          "elapsed": 0.667,
+          "active_ticks": 60
+        },
+        "candidate": {
+          "skips": 0,
+          "distance_m": 2.07,
+          "elapsed": 0.7,
+          "active_ticks": 63
+        }
+      },
+      "nospin-720": {
+        "same_camera": false,
+        "baseline": {
+          "skips": 2,
+          "distance_m": 28.74,
+          "elapsed": 2.067,
+          "active_ticks": 186
+        },
+        "candidate": {
+          "skips": 2,
+          "distance_m": 32.31,
+          "elapsed": 2.0,
+          "active_ticks": 180
+        }
+      },
+      "calm-720": {
+        "same_camera": false,
+        "baseline": {
+          "distance_m": 4.85,
+          "roll": 6.0,
+          "pitch": 3.1,
+          "flood_pct": 0.0,
+          "capsize": "none"
+        },
+        "candidate": {
+          "distance_m": 5.01,
+          "roll": 7.5,
+          "pitch": 3.2,
+          "flood_pct": 0.0,
+          "capsize": "none"
+        }
+      },
+      "storm-720": {
+        "same_camera": false,
+        "baseline": {
+          "distance_m": -0.94,
+          "roll": 35.6,
+          "pitch": 17.1,
+          "flood_pct": 0.1,
+          "capsize": "none"
+        },
+        "candidate": {
+          "distance_m": -1.74,
+          "roll": 19.8,
+          "pitch": 17.2,
+          "flood_pct": 0.0,
+          "capsize": "none"
+        }
+      },
+      "beam-720": {
+        "same_camera": false,
+        "baseline": {
+          "distance_m": 0.31,
+          "roll": 180.0,
+          "pitch": 11.1,
+          "flood_pct": 100.0,
+          "capsize": "1.52s"
+        },
+        "candidate": {
+          "distance_m": -0.42,
+          "roll": 180.0,
+          "pitch": 7.4,
+          "flood_pct": 100.0,
+          "capsize": "1.80s"
+        }
+      },
+      "gale-720": {
+        "same_camera": false,
+        "baseline": {
+          "distance_m": -1.25,
+          "roll": 179.9,
+          "pitch": 20.8,
+          "flood_pct": 100.0,
+          "capsize": "5.41s"
+        },
+        "candidate": {
+          "distance_m": -1.86,
+          "roll": 20.3,
+          "pitch": 21.0,
+          "flood_pct": 0.0,
+          "capsize": "none"
+        }
+      },
+      "pick-720": {
+        "same_camera": true,
+        "baseline": {
+          "impacts": 28,
+          "detached_voxels": 277,
+          "loose_pieces": 15,
+          "active_loose_pieces": 2,
+          "terrain_cracks": 0,
+          "rigid_bodies": 0,
+          "sleeping_bodies": 0,
+          "body_words": 0,
+          "body_upload_words": 0
+        },
+        "candidate": {
+          "impacts": 26,
+          "detached_voxels": 221,
+          "loose_pieces": 12,
+          "active_loose_pieces": 0,
+          "terrain_cracks": 0,
+          "rigid_bodies": 0,
+          "sleeping_bodies": 0,
+          "body_words": 0,
+          "body_upload_words": 0,
+          "session_work": {
+            "contact_input_j": 628.1538683027029,
+            "bond_j": 572.5499703884125,
+            "motion_j": 11.703058332204819,
+            "excavation_j": 0,
+            "crush_j": 0,
+            "grip_dissipation_j": 43.90084110200405,
+            "unallocated_or_pending_j": -1.519918441772461e-06,
+            "impact_retained_cells": 0,
+            "impact_exported_cells": 0,
+            "splits": 0,
+            "peak_split_mass_error_kg": 0,
+            "peak_split_linear_error_ns": 0,
+            "peak_split_angular_error_nms": 0,
+            "peak_split_energy_error_j": 0
+          }
+        }
+      },
+      "shore-720": {
+        "same_camera": true,
+        "baseline": {},
+        "candidate": {}
+      },
+      "open-720": {
+        "same_camera": true,
+        "baseline": {},
+        "candidate": {}
+      },
+      "flight-720": {
+        "same_camera": true,
+        "baseline": {},
+        "candidate": {}
+      },
+      "islands-720": {
+        "same_camera": true,
+        "baseline": {},
+        "candidate": {}
+      }
+    }
+  },
+  "starting_build": {
+    "revision": "8212da1",
+    "mining": [
+      "432000 frames in 217.171120617s, 7 awake, 234475 edits, Some(\"VmHWM:\\t  404220 kB\")",
+      "9000 swings into untouched stone at [1875.03125, 1162.09375, -249.96875]: 234436 voxels, 12132 frames changed cells, 14317 loose pieces (222 peak awake), 32 structural bodies; frame median/p95/p99/max ms [0.33991, 1.606115, 2.166501, 10.908084], excavating frames [1.551592, 2.918988, 3.505793, 10.908084], worker support/preparation total ms [48002.854564999936, 5.366224000000014]",
+      "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 986 filtered out; finished in 218.64s"
+    ],
+    "mixed": [
+      "phase 0 tick 9000 elapsed 177.463423999s p50/p95/max [19.453260999999998, 25.75087, 291.912516] ms, 1 bodies, ledger [6465770, 99, 1015101, 0, 5797237, 5797237, 241978, 107633], Rowboat: 300.00s, 3.34m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none",
+      "phase 1 tick 18000 elapsed 417.569188941s p50/p95/max [22.270278, 53.06326, 117.894295] ms, 1 bodies, ledger [12786572, 86, 1014909, 0, 12224801, 12224801, 241978, 214198], Rowboat: 600.00s, 3.53m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none",
+      "phase 2 tick 27000 elapsed 668.469352277s p50/p95/max [21.307997, 70.410051, 531.1177849999999] ms, 2 bodies, ledger [18770249, 44, 915866, 0, 18415750, 18415750, 241978, 322113], Rowboat: 900.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none",
+      "Mid-breach checkpoint 3533848+4330 bytes, encode 59.627332ms, restore 793.385556ms",
+      "phase 3 tick 36000 elapsed 1104.221060687s p50/p95/max [40.936365, 84.384714, 964.557469] ms, 2 bodies, ledger [24777453, 48, 915039, 0, 24532092, 24532092, 241978, 430359], Rowboat: 1200.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none",
+      "phase 4 tick 45000 elapsed 1751.131988361s p50/p95/max [60.861782000000005, 122.15669199999999, 277.095243] ms, 2 bodies, ledger [30787761, 41, 915880, 0, 30649467, 30649467, 241978, 538295], Rowboat: 1500.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none",
+      "phase 5 tick 54000 elapsed 2067.345664295s p50/p95/max [33.622437, 41.881712, 819.7444820000001] ms, 3 bodies, ledger [37096315, 93, 1012578, 0, 36967904, 36967904, 241978, 645225], Rowboat: 1800.00s, 3.37m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none",
+      "Final gate 534 -> 401 -> 531, released set 2321 cells, wet fraction 1",
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 987 filtered out; finished in 2067.54s"
+    ]
+  },
+  "checks": [
+    "Ran 7 tests in 0.025s",
+    "Ran 4 tests in 0.433s",
+    "test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+    "test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+    "test destruction::contact_work_tests::short_sweeps_keep_native_plane_ownership ... ok",
+    "test play_water::local_flow_save::tests::disconnected_step_retains_fractional_mass_and_retries_once_on_both_paths ... ok",
+    "test voxel_waves::impulses::tests::wake_impulse_budget_survives_worker_loss_and_clipped_survey ... ok",
+    "test water_voxels::tests::pinned_publication_tracks_steps_edits_and_reload ... ok",
+    "test result: ok. 892 passed; 0 failed; 104 ignored; 0 measured; 0 filtered out; finished in 24.11s",
+    "test result: ok. 45 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.86s",
+    "test result: ok. 270 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 14.65s",
+    "test destruction::contact_work_tests::short_sweeps_keep_native_plane_ownership ... ok",
+    "test play_water::local_flow_save::tests::disconnected_step_retains_fractional_mass_and_retries_once_on_both_paths ... ok",
+    "test voxel_waves::impulses::tests::wake_impulse_budget_survives_worker_loss_and_clipped_survey ... ok",
+    "test water_voxels::tests::pinned_publication_tracks_steps_edits_and_reload ... ok",
+    "test result: ok. 892 passed; 0 failed; 104 ignored; 0 measured; 0 filtered out; finished in 23.39s",
+    "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s",
+    "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+  ],
+  "gpu": [
+    "70 water comparisons (rays and any direct height samples), maximum ray error 0.003 mm",
+    "24197 water comparisons (rays and any direct height samples), maximum ray error 0.020 mm",
+    "24197 water comparisons (rays and any direct height samples), maximum ray error 0.022 mm",
+    "24197 water comparisons (rays and any direct height samples), maximum ray error 0.020 mm",
+    "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 989 filtered out; finished in 9.67s"
+  ],
+  "recording": [
+    "Verified 96 shared input ticks"
+  ],
+  "prior_comparison": [
+    {
+      "side": "old",
+      "sha256": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+      "p50_ms": 34.19885,
+      "p95_ms": 49.157836,
+      "p99_ms": 60.993829,
+      "gpu_ms": 18.5349366090889,
+      "prep_ms": 19.287713500000002,
+      "rss": 603406336
+    },
+    {
+      "side": "previous",
+      "sha256": "636a84e6562158c558d41287c646368e519e2a4cd6a7d6613447c8194199033f",
+      "p50_ms": 39.373232,
+      "p95_ms": 53.345956,
+      "p99_ms": 66.45414,
+      "gpu_ms": 20.053541978096007,
+      "prep_ms": 23.6628835,
+      "rss": 601669632
+    },
+    {
+      "side": "current",
+      "sha256": "49e1343dd11dfbe5c86d5cb95a2f25e29da488b6859eb50c6c6036c460f4f070",
+      "p50_ms": 37.970313999999995,
+      "p95_ms": 54.092703,
+      "p99_ms": 69.18199299999999,
+      "gpu_ms": 19.40835611697006,
+      "prep_ms": 23.936128,
+      "rss": 775577600,
+      "cpu_ms_per_frame": {
+        "ocean": 0.14909613888888892,
+        "controls": 0.0020263166666666644,
+        "solids": 0.0066186666666666625,
+        "mining": 0.010890733333333341,
+        "flow": 0.002578999999999999,
+        "wakes": 2.653207361111111,
+        "falls": 17.568590605555556,
+        "boat": 3.628140772222221
+      },
+      "water_work": {
+        "sources": 1,
+        "active_columns": 60075,
+        "ticks": 608
+      },
+      "clock": {
+        "requested_ns": 6764789454,
+        "admitted_ns": 6758333333,
+        "peak_debt_ns": 8289613,
+        "outstanding_ns": 6456121,
+        "delayed_frames": 0
+      },
+      "wake": {
+        "requested": {
+          "events": 4342,
+          "net_ns": [
+            -96.46077548750259,
+            -9.728407956342377,
+            -82.78514481890898
+          ],
+          "sum_magnitudes_ns": 1067.1954479904448
+        },
+        "deposited": {
+          "events": 4295,
+          "net_ns": [
+            -4.898710953518835,
+            0.0,
+            -69.02437724651753
+          ],
+          "sum_magnitudes_ns": 925.4132582195662
+        },
+        "residual": {
+          "events": 4295,
+          "net_ns": [
+            -0.003524310016267992,
+            -11.296825886417764,
+            -0.002661636900478757
+          ],
+          "sum_magnitudes_ns": 141.40210403706763
+        },
+        "rejected": {
+          "events": 47,
+          "net_ns": [
+            -91.55854022396784,
+            1.5684179300753875,
+            -13.75810593549113
+          ],
+          "sum_magnitudes_ns": 124.54696492923935
+        },
+        "queued": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "stalled": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "radial_net_ns": [
+          -0.0004981940775527771,
+          0.0,
+          0.0010851091894436991
+        ],
+        "radial_face_abs_ns": 164.60590435185856,
+        "vertical_residual_abs_ns": 141.40117494368178,
+        "balance_error_ns": [
+          3.552713678800501e-13,
+          0.0,
+          1.652011860642233e-13
+        ],
+        "worker_failures": 0,
+        "rejections": {
+          "tiny": 9,
+          "terrain": 0,
+          "queue_full": 38,
+          "regions_full": 0,
+          "outside_survey": 0,
+          "no_transfer": 0,
+          "reset": 0
+        }
+      }
+    },
+    {
+      "side": "current",
+      "sha256": "49e1343dd11dfbe5c86d5cb95a2f25e29da488b6859eb50c6c6036c460f4f070",
+      "p50_ms": 38.737429,
+      "p95_ms": 53.619568,
+      "p99_ms": 66.03784999999999,
+      "gpu_ms": 19.813726325386046,
+      "prep_ms": 23.248701,
+      "rss": 617062400,
+      "cpu_ms_per_frame": {
+        "ocean": 0.1608875333333334,
+        "controls": 0.0017555722222222234,
+        "solids": 0.006540627777777782,
+        "mining": 0.010707066666666687,
+        "flow": 0.0025475277777777796,
+        "wakes": 2.688930044444445,
+        "falls": 17.706388622222228,
+        "boat": 3.679321888888887
+      },
+      "water_work": {
+        "sources": 1,
+        "active_columns": 60531,
+        "ticks": 617
+      },
+      "clock": {
+        "requested_ns": 6867504675,
+        "admitted_ns": 6866666666,
+        "peak_debt_ns": 8226135,
+        "outstanding_ns": 838009,
+        "delayed_frames": 0
+      },
+      "wake": {
+        "requested": {
+          "events": 4407,
+          "net_ns": [
+            -96.31012790435307,
+            -9.625657563088996,
+            -82.58561497626351
+          ],
+          "sum_magnitudes_ns": 1067.5950925447978
+        },
+        "deposited": {
+          "events": 4361,
+          "net_ns": [
+            -19.41435696889628,
+            0.0,
+            -71.10303059167494
+          ],
+          "sum_magnitudes_ns": 944.8184908787747
+        },
+        "residual": {
+          "events": 4361,
+          "net_ns": [
+            -0.0037874535725652887,
+            -11.665506757972935,
+            -0.0027713845530681607
+          ],
+          "sum_magnitudes_ns": 141.73842467523733
+        },
+        "rejected": {
+          "events": 46,
+          "net_ns": [
+            -76.89198348188438,
+            2.0398491948839386,
+            -11.479813000035847
+          ],
+          "sum_magnitudes_ns": 105.49482411419524
+        },
+        "queued": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "stalled": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "radial_net_ns": [
+          -0.0006148768722457903,
+          0.0,
+          0.0010452330665070588
+        ],
+        "radial_face_abs_ns": 164.99619055430176,
+        "vertical_residual_abs_ns": 141.7374256360714,
+        "balance_error_ns": [
+          1.5631940186722204e-13,
+          0.0,
+          3.375077994860476e-13
+        ],
+        "worker_failures": 0,
+        "rejections": {
+          "tiny": 9,
+          "terrain": 0,
+          "queue_full": 37,
+          "regions_full": 0,
+          "outside_survey": 0,
+          "no_transfer": 0,
+          "reset": 0
+        }
+      }
+    },
+    {
+      "side": "previous",
+      "sha256": "636a84e6562158c558d41287c646368e519e2a4cd6a7d6613447c8194199033f",
+      "p50_ms": 39.293988,
+      "p95_ms": 62.96983,
+      "p99_ms": 70.61346,
+      "gpu_ms": 20.419196726646422,
+      "prep_ms": 24.3704365,
+      "rss": 608919552
+    },
+    {
+      "side": "old",
+      "sha256": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+      "p50_ms": 35.789776,
+      "p95_ms": 51.200882,
+      "p99_ms": 61.748903,
+      "gpu_ms": 19.363591062812805,
+      "prep_ms": 20.161685,
+      "rss": 615006208
+    }
+  ],
+  "film_and_load": [
+    "test falling_body::contacts::moving::scale::sleeper_capacity_and_recovery ... sleep ramp bodies=0 build_ms=0.014 settle_ticks=1 cold_p95_ms=0.0105 cold_max_ms=0.0105 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0001 one_edit_ms=0.0000 exact_queries=0 inline_bytes=1024 process_rss_kib=6592",
+    "sleep ramp bodies=1 build_ms=0.159 settle_ticks=11 cold_p95_ms=0.3664 cold_max_ms=0.3664 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0001 one_edit_ms=0.0114 exact_queries=1 inline_bytes=1024 process_rss_kib=10580",
+    "sleep ramp bodies=8 build_ms=0.033 settle_ticks=11 cold_p95_ms=0.2299 cold_max_ms=0.2299 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0002 one_edit_ms=0.0093 exact_queries=8 inline_bytes=1024 process_rss_kib=10732",
+    "sleep ramp bodies=32 build_ms=0.060 settle_ticks=11 cold_p95_ms=0.3115 cold_max_ms=0.3115 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0004 one_edit_ms=0.0206 exact_queries=32 inline_bytes=1024 process_rss_kib=11276",
+    "sleep ramp bodies=100 build_ms=0.188 settle_ticks=11 cold_p95_ms=1.0262 cold_max_ms=1.0262 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0006 one_edit_ms=0.0300 exact_queries=100 inline_bytes=1024 process_rss_kib=11984",
+    "sleep ramp bodies=128 build_ms=0.133 settle_ticks=11 cold_p95_ms=0.5515 cold_max_ms=0.5515 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0007 one_edit_ms=0.0439 exact_queries=128 inline_bytes=1024 process_rss_kib=12668",
+    "sleep ramp bodies=256 build_ms=0.493 settle_ticks=11 cold_p95_ms=1.0399 cold_max_ms=1.0399 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0013 one_edit_ms=0.1117 exact_queries=256 inline_bytes=1024 process_rss_kib=12928",
+    "sleep ramp bodies=512 build_ms=1.011 settle_ticks=11 cold_p95_ms=2.0506 cold_max_ms=2.0506 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0111 one_edit_ms=0.4421 exact_queries=512 inline_bytes=1024 process_rss_kib=13580",
+    "sleep ramp bodies=1024 build_ms=2.737 settle_ticks=11 cold_p95_ms=4.0418 cold_max_ms=4.0418 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0057 one_edit_ms=0.5957 exact_queries=1024 inline_bytes=1024 process_rss_kib=14908",
+    "sleep ramp bodies=2048 build_ms=4.633 settle_ticks=11 cold_p95_ms=7.9910 cold_max_ms=7.9910 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0131 one_edit_ms=1.3105 exact_queries=2048 inline_bytes=1024 process_rss_kib=17540",
+    "sleep ramp bodies=4096 build_ms=12.064 settle_ticks=11 cold_p95_ms=21.9936 cold_max_ms=21.9936 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0361 one_edit_ms=3.7900 exact_queries=4096 inline_bytes=1024 process_rss_kib=22804",
+    "sleep ramp bodies=8192 build_ms=24.177 settle_ticks=11 cold_p95_ms=34.0104 cold_max_ms=34.0104 residual_ms=55.233 recovery_ticks=5 outstanding_ms=0.000 idle_p95_ms=0.0669 one_edit_ms=5.7910 exact_queries=8192 inline_bytes=1024 process_rss_kib=33112",
+    "sleep ramp bodies=10000 build_ms=15.969 settle_ticks=11 cold_p95_ms=33.5240 cold_max_ms=33.5240 residual_ms=51.018 recovery_ticks=5 outstanding_ms=0.000 idle_p95_ms=0.0946 one_edit_ms=6.3046 exact_queries=10000 inline_bytes=1024 process_rss_kib=37796",
+    "first load carrying debt into idle Some(8192)",
+    "test spillway::film_replay::paired_flow_transport ... film tick=180 active=30051 room=0 reference/optimized p50 p95 ms [[0.625009, 0.97007], [0.551159, 0.860463]]",
+    "film tick=360 active=43494 room=256 reference/optimized p50 p95 ms [[1.4181160000000002, 1.742317], [1.25118, 1.553912]]",
+    "film tick=540 active=53177 room=32 reference/optimized p50 p95 ms [[2.086125, 2.4160190000000004], [1.865751, 2.185333]]",
+    "film tick=720 active=62900 room=0 reference/optimized p50 p95 ms [[2.626887, 2.9990580000000002], [2.34304, 2.667413]]",
+    "film tick=900 active=71699 room=128 reference/optimized p50 p95 ms [[3.226127, 3.6462790000000003], [2.890714, 3.247978]]",
+    "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 992 filtered out; finished in 5.18s"
+  ],
+  "comparison": [
+    {
+      "side": "old",
+      "sha256": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+      "p50_ms": 35.764395,
+      "p95_ms": 52.443007,
+      "p99_ms": 62.751197,
+      "gpu_ms": 19.26079575044632,
+      "prep_ms": 21.432638,
+      "rss": 607612928
+    },
+    {
+      "side": "previous",
+      "sha256": "636a84e6562158c558d41287c646368e519e2a4cd6a7d6613447c8194199033f",
+      "p50_ms": 39.615907,
+      "p95_ms": 59.030590000000004,
+      "p99_ms": 65.561565,
+      "gpu_ms": 20.526119881965638,
+      "prep_ms": 24.682616,
+      "rss": 611479552
+    },
+    {
+      "side": "current",
+      "sha256": "a686761f05c3454ca17a078ac16701649c36a8e4b87347dc53fb0d0fcf48ce00",
+      "p50_ms": 39.098091000000004,
+      "p95_ms": 57.902049999999996,
+      "p99_ms": 63.689324000000006,
+      "gpu_ms": 20.11085086569214,
+      "prep_ms": 22.9388175,
+      "rss": 616280064,
+      "cpu_ms_per_frame": {
+        "ocean": 0.16467987777777793,
+        "controls": 0.0017322333333333357,
+        "solids": 0.006832011111111109,
+        "mining": 0.012003305555555564,
+        "flow": 0.0023667666666666648,
+        "wakes": 2.7227382277777763,
+        "falls": 18.240657938888905,
+        "boat": 3.4336784111111096
+      },
+      "water_work": {
+        "sources": 1,
+        "active_columns": 61123,
+        "ticks": 627
+      },
+      "clock": {
+        "requested_ns": 6979629473,
+        "admitted_ns": 6975000000,
+        "peak_debt_ns": 8279020,
+        "outstanding_ns": 4629473,
+        "delayed_frames": 0
+      },
+      "wake": {
+        "requested": {
+          "events": 4472,
+          "net_ns": [
+            -96.24178036498262,
+            -9.547573450595475,
+            -82.23798626975531
+          ],
+          "sum_magnitudes_ns": 1068.3498765544364
+        },
+        "deposited": {
+          "events": 4462,
+          "net_ns": [
+            -96.23673700219013,
+            0.0,
+            -82.23491978581885
+          ],
+          "sum_magnitudes_ns": 1050.6959322796615
+        },
+        "residual": {
+          "events": 4462,
+          "net_ns": [
+            -0.005113381264047768,
+            -9.547573784934002,
+            -0.0031217343581508034
+          ],
+          "sum_magnitudes_ns": 146.62544576259228
+        },
+        "rejected": {
+          "events": 10,
+          "net_ns": [
+            7.001847160381658e-05,
+            3.3433852664188635e-07,
+            5.52504216102534e-05
+          ],
+          "sum_magnitudes_ns": 0.0007522354891200288
+        },
+        "queued": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "stalled": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "radial_net_ns": [
+          -0.00045012076705968187,
+          0.0,
+          0.0015791472647106502
+        ],
+        "radial_face_abs_ns": 170.69991474145192,
+        "vertical_residual_abs_ns": 146.62147498854733,
+        "balance_error_ns": [
+          -4.778295814578115e-14,
+          0.0,
+          7.58577228809898e-14
+        ],
+        "worker_failures": 0,
+        "rejections": {
+          "tiny": 10,
+          "terrain": 0,
+          "queue_full": 0,
+          "regions_full": 0,
+          "outside_survey": 0,
+          "no_transfer": 0,
+          "reset": 0
+        }
+      }
+    },
+    {
+      "side": "current",
+      "sha256": "a686761f05c3454ca17a078ac16701649c36a8e4b87347dc53fb0d0fcf48ce00",
+      "p50_ms": 39.592493,
+      "p95_ms": 55.025876000000004,
+      "p99_ms": 68.765215,
+      "gpu_ms": 20.357319158500673,
+      "prep_ms": 23.081997,
+      "rss": 604999680,
+      "cpu_ms_per_frame": {
+        "ocean": 0.16275125555555564,
+        "controls": 0.0017918833333333325,
+        "solids": 0.006297050000000003,
+        "mining": 0.0107243388888889,
+        "flow": 0.002494716666666668,
+        "wakes": 2.7436119333333324,
+        "falls": 18.39268626111111,
+        "boat": 3.4495705500000025
+      },
+      "water_work": {
+        "sources": 1,
+        "active_columns": 61114,
+        "ticks": 628
+      },
+      "clock": {
+        "requested_ns": 6988820662,
+        "admitted_ns": 6983333333,
+        "peak_debt_ns": 8308535,
+        "outstanding_ns": 5487329,
+        "delayed_frames": 0
+      },
+      "wake": {
+        "requested": {
+          "events": 4477,
+          "net_ns": [
+            -96.24770619914273,
+            -9.529745867887915,
+            -82.33468331619974
+          ],
+          "sum_magnitudes_ns": 1067.9097179446683
+        },
+        "deposited": {
+          "events": 4468,
+          "net_ns": [
+            -96.24377644441286,
+            0.0,
+            -82.33164623014707
+          ],
+          "sum_magnitudes_ns": 1050.2742343429495
+        },
+        "residual": {
+          "events": 4468,
+          "net_ns": [
+            -0.003929463448319931,
+            -9.529747251477374,
+            -0.0028595433299846884
+          ],
+          "sum_magnitudes_ns": 145.79505356812214
+        },
+        "rejected": {
+          "events": 9,
+          "net_ns": [
+            -2.91281708086899e-07,
+            1.3835894598912546e-06,
+            -0.0001775427228949411
+          ],
+          "sum_magnitudes_ns": 0.00052075329532195
+        },
+        "queued": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "stalled": {
+          "events": 0,
+          "net_ns": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sum_magnitudes_ns": 0
+        },
+        "radial_net_ns": [
+          -0.0005733805169010443,
+          0.0,
+          0.0012407930168542587
+        ],
+        "radial_face_abs_ns": 169.72483527489118,
+        "vertical_residual_abs_ns": 145.79106768531483,
+        "balance_error_ns": [
+          1.6067702723887578e-13,
+          0.0,
+          2.0801806457915184e-13
+        ],
+        "worker_failures": 0,
+        "rejections": {
+          "tiny": 9,
+          "terrain": 0,
+          "queue_full": 0,
+          "regions_full": 0,
+          "outside_survey": 0,
+          "no_transfer": 0,
+          "reset": 0
+        }
+      }
+    },
+    {
+      "side": "previous",
+      "sha256": "636a84e6562158c558d41287c646368e519e2a4cd6a7d6613447c8194199033f",
+      "p50_ms": 39.951349,
+      "p95_ms": 62.68792400000001,
+      "p99_ms": 74.70737,
+      "gpu_ms": 20.63528730141449,
+      "prep_ms": 25.4583735,
+      "rss": 604913664
+    },
+    {
+      "side": "old",
+      "sha256": "1c9c733b580235c5d65a2381e2994379760c3990534c682a9f28a23c80d9159f",
+      "p50_ms": 36.29511299999999,
+      "p95_ms": 53.100784,
+      "p99_ms": 62.962061,
+      "gpu_ms": 19.445506703544616,
+      "prep_ms": 21.155518999999998,
+      "rss": 606547968
+    }
+  ],
+  "wing": [
+    "phase 0 tick 9000 elapsed 309.542355321s p50/p95/max [29.761808000000002, 54.542232000000006, 289.965006] ms, 1 bodies, ledger [6465770, 99, 1015101, 0, 5797237, 5797237, 241978, 107633], Rowboat: 300.00s, 3.34m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none",
+    "phase 1 tick 18000 elapsed 521.559576941s p50/p95/max [15.204996999999999, 52.796003, 60.009183] ms, 1 bodies, ledger [12786572, 86, 1014909, 0, 12224801, 12224801, 241978, 214198], Rowboat: 600.00s, 3.53m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none",
+    "phase 2 tick 27000 elapsed 644.221751897s p50/p95/max [13.379876000000001, 14.753836, 311.53680299999996] ms, 2 bodies, ledger [18770249, 44, 915866, 0, 18415750, 18415750, 241978, 322113], Rowboat: 900.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none",
+    "Mid-breach checkpoint 3533848+4330 bytes, encode 15.77958ms, restore 476.068506ms",
+    "phase 3 tick 36000 elapsed 901.258517145s p50/p95/max [28.261657999999997, 30.74762, 544.7653019999999] ms, 2 bodies, ledger [24777453, 48, 915039, 0, 24532092, 24532092, 241978, 430359], Rowboat: 1200.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none",
+    "phase 4 tick 45000 elapsed 1158.366884782s p50/p95/max [28.2742, 30.800568000000002, 39.880301] ms, 2 bodies, ledger [30787761, 41, 915880, 0, 30649467, 30649467, 241978, 538295], Rowboat: 1500.00s, 3.28m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none",
+    "DA62 wing release over DVec3(1862.40625, 140.625, 3665.84375), 5 kg",
+    "Wing mass 5 kg, accumulated water impulse magnitude 72.51998420206138 N s",
+    "phase 5 tick 54000 elapsed 1474.180475207s p50/p95/max [34.137474, 38.439939, 1115.4950219999998] ms, 2 bodies, ledger [37096315, 93, 1012578, 0, 36967904, 36967904, 241978, 645225], Rowboat: 1800.00s, 3.37m along starting course, peak roll 22.9 deg, peak pitch 2.3 deg, flooded 0.0%, capsize none",
+    "Final gate 534 -> 401 -> 531, released set 2321 cells, wet fraction 1",
+    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 995 filtered out; finished in 1474.37s"
+  ],
+  "load": [
+    "test falling_body::contacts::moving::scale::sleeper_capacity_and_recovery ... sleep ramp bodies=0 build_ms=0.009 settle_ticks=1 cold_p95_ms=0.0110 cold_max_ms=0.0110 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0000 one_edit_ms=0.0000 exact_queries=0 inline_bytes=1024 process_rss_kib=6384",
+    "sleep ramp bodies=1 build_ms=0.111 settle_ticks=11 cold_p95_ms=0.1999 cold_max_ms=0.1999 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0001 one_edit_ms=0.0031 exact_queries=1 inline_bytes=1024 process_rss_kib=10068",
+    "sleep ramp bodies=8 build_ms=0.022 settle_ticks=11 cold_p95_ms=0.1358 cold_max_ms=0.1358 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0001 one_edit_ms=0.0053 exact_queries=8 inline_bytes=1024 process_rss_kib=10220",
+    "sleep ramp bodies=32 build_ms=0.034 settle_ticks=11 cold_p95_ms=0.1597 cold_max_ms=0.1597 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0002 one_edit_ms=0.0116 exact_queries=32 inline_bytes=1024 process_rss_kib=10684",
+    "sleep ramp bodies=100 build_ms=0.098 settle_ticks=11 cold_p95_ms=0.5789 cold_max_ms=0.5789 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0005 one_edit_ms=0.0299 exact_queries=100 inline_bytes=1024 process_rss_kib=11520",
+    "sleep ramp bodies=128 build_ms=0.131 settle_ticks=11 cold_p95_ms=0.5888 cold_max_ms=0.5888 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0006 one_edit_ms=0.0421 exact_queries=128 inline_bytes=1024 process_rss_kib=12068",
+    "sleep ramp bodies=256 build_ms=0.483 settle_ticks=11 cold_p95_ms=0.9822 cold_max_ms=0.9822 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0012 one_edit_ms=0.1061 exact_queries=256 inline_bytes=1024 process_rss_kib=12328",
+    "sleep ramp bodies=512 build_ms=0.993 settle_ticks=11 cold_p95_ms=2.0560 cold_max_ms=2.0560 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0025 one_edit_ms=0.2483 exact_queries=512 inline_bytes=1024 process_rss_kib=12980",
+    "sleep ramp bodies=1024 build_ms=2.191 settle_ticks=11 cold_p95_ms=4.0204 cold_max_ms=4.0204 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0058 one_edit_ms=0.5981 exact_queries=1024 inline_bytes=1024 process_rss_kib=14308",
+    "sleep ramp bodies=2048 build_ms=4.677 settle_ticks=11 cold_p95_ms=8.1900 cold_max_ms=8.1900 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0129 one_edit_ms=1.3193 exact_queries=2048 inline_bytes=1024 process_rss_kib=16940",
+    "sleep ramp bodies=4096 build_ms=9.517 settle_ticks=11 cold_p95_ms=19.8959 cold_max_ms=19.8959 residual_ms=0.000 recovery_ticks=0 outstanding_ms=0.000 idle_p95_ms=0.0412 one_edit_ms=3.7708 exact_queries=4096 inline_bytes=1024 process_rss_kib=22204",
+    "sleep ramp bodies=8192 build_ms=25.713 settle_ticks=11 cold_p95_ms=35.6960 cold_max_ms=35.6960 residual_ms=26.813 recovery_ticks=3 outstanding_ms=0.000 idle_p95_ms=0.0654 one_edit_ms=6.4600 exact_queries=8192 inline_bytes=1024 process_rss_kib=32572",
+    "sleep ramp bodies=10000 build_ms=17.899 settle_ticks=11 cold_p95_ms=39.6928 cold_max_ms=39.6928 residual_ms=37.907 recovery_ticks=4 outstanding_ms=0.000 idle_p95_ms=0.1230 one_edit_ms=6.9933 exact_queries=10000 inline_bytes=1024 process_rss_kib=37264",
+    "first load carrying debt into idle Some(8192)",
+    "test spillway::film_replay::paired_flow_transport ... film tick=180 active=30051 room=0 reference/optimized p50 p95 ms [[0.606744, 0.935835], [0.532034, 0.820918]]",
+    "film tick=360 active=43494 room=256 reference/optimized p50 p95 ms [[1.356929, 1.6901979999999999], [1.202578, 1.501922]]",
+    "film tick=540 active=53177 room=32 reference/optimized p50 p95 ms [[2.126499, 2.510313], [1.8950040000000001, 2.192795]]",
+    "film tick=720 active=62900 room=0 reference/optimized p50 p95 ms [[2.650649, 3.357191], [2.367484, 3.023742]]",
+    "film tick=900 active=71699 room=128 reference/optimized p50 p95 ms [[3.252533, 3.777894], [2.905128, 3.42561]]",
+    "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 993 filtered out; finished in 5.16s"
+  ],
+  "final_code": "6b547cb",
+  "final_binary": "a686761f05c3454ca17a078ac16701649c36a8e4b87347dc53fb0d0fcf48ce00",
+  "previous_to_final": {
+    "builds": [
+      "636a84e6562158c558d41287c646368e519e2a4cd6a7d6613447c8194199033f",
+      "a686761f05c3454ca17a078ac16701649c36a8e4b87347dc53fb0d0fcf48ce00"
+    ],
+    "routes": {
+      "flat-1080": {
+        "same_camera": true,
+        "same_outcome": true
+      },
+      "round-1080": {
+        "same_camera": true,
+        "same_outcome": true
+      },
+      "steep-1080": {
+        "same_camera": true,
+        "same_outcome": true
+      },
+      "slow-1080": {
+        "same_camera": true,
+        "same_outcome": true
+      },
+      "nospin-1080": {
+        "same_camera": true,
+        "same_outcome": true
+      },
+      "calm-1080": {
+        "same_camera": true,
+        "same_outcome": true
+      },
+      "storm-1080": {
+        "same_camera": true,
+        "same_outcome": true
+      },
+      "beam-1080": {
+        "same_camera": true,
+        "same_outcome": true
+      },
+      "gale-1080": {
+        "same_camera": true,
+        "same_outcome": true
+      },
+      "pick-1080": {
+        "same_camera": true,
+        "same_outcome": true
+      },
+      "shore-1080": {
+        "same_camera": true,
+        "same_outcome": true
+      },
+      "open-1080": {
+        "same_camera": true,
+        "same_outcome": true
+      },
+      "flight-1080": {
+        "same_camera": true,
+        "same_outcome": true
+      },
+      "islands-1080": {
+        "same_camera": true,
+        "same_outcome": true
+      }
+    }
+  },
+  "movie_notes": "Review recording at 8b77e2e. Raw PNG hashes of the three frozen control recordings were compared against earlier manifests.",
+  "movie": {
+    "63-beam": {
+      "frames": 240,
+      "fps": 30,
+      "source_sha256": "8cc3dbcbc6749e7dfedace18ad0553782ee8b66fdbdc9de1bc264d66c44bfb8f"
+    },
+    "63-flat": {
+      "frames": 270,
+      "fps": 90,
+      "source_sha256": "1836381b6224375e4cbebc5962a69be7b07e70cef9009015c52b69793e0e3c2f"
+    },
+    "63-pick": {
+      "frames": 210,
+      "fps": 30,
+      "source_sha256": "93d992fece44bdc5d0fc869108ee666ef9a51d1096dec8014e236d0a327ab6f1"
+    },
+    "64-beam": {
+      "frames": 240,
+      "fps": 30,
+      "source_sha256": "9b8126d49d21c25aaf6897499a1b856bc0c4e35ec5ef4874fa3a9bc50b9a451c"
+    },
+    "64-flat": {
+      "frames": 270,
+      "fps": 90,
+      "source_sha256": "6f3cf7073cd995ff3415be691d3801796f61c26796fba5f018efafaa9a252e56"
+    },
+    "64-hull-punt": {
+      "frames": 330,
+      "fps": 30,
+      "source_sha256": "8bd4e80fd4ee18e487793a8c52d04c51bcc530375b95df8788af85b181fb8bfa"
+    },
+    "64-hull-river": {
+      "frames": 330,
+      "fps": 30,
+      "source_sha256": "93715c83a422f90b2b2ac3c17067e9fba4f48a04ea07690f10a8567795c38cc2"
+    },
+    "64-pick": {
+      "frames": 210,
+      "fps": 30,
+      "source_sha256": "398c3b1d21a84ad81d91c62ef72ec28533de69301f0366f6914b12a1cd8f103f"
+    }
+  },
+  "review_sha256": "3abe368abdbe3a3e21f4f130f9ca08c9a83e4c5129c06141612533c9c327db6b"
+}

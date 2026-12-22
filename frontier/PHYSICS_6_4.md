@@ -61,15 +61,15 @@ In interactive shared play, elapsed time enters one scene clock. A clock unit la
 
 For shared play, the JSON interactive_physics totals include restored scene time. Outstanding time includes fractional slices. A delayed frame has at least one complete slice left to process. Peak debt and delayed frame counts cover this process only.
 
-The collision graph stores world-space centres, velocities, spin and inverse inertia. A single process ID namespace covers the loaded vessel, aircraft, loose solids, chips and wreckage. New objects and restored copies get fresh runtime IDs. Persistent inspection numbers continue to refer to detached solids. A moving-body batch groups simultaneous contacts by connected component. A second batch orders the interactions between loose solids, the vessel and wreckage. A hit on the parked DA62 samples the current plane pose and can detach live parts. A knocked plane resumes flight and braking integration. The walker, tool and parked plane still have their own interaction order.
+The collision graph stores world-space centres, velocities, spin and inverse inertia. A single process ID namespace covers the loaded vessel, aircraft, loose solids, chips and wreckage. New objects and restored copies get fresh runtime IDs. Persistent inspection numbers continue to refer to detached solids. A moving-body batch groups simultaneous contacts by connected component. A second batch orders the interactions between loose solids, the vessel and wreckage. A rock can strike a moving, unpiloted DA62. The sweep uses both poses, stops the plane at the first hit and rechecks subsequent paths against that pose. Hits can detach live parts. A knocked plane resumes flight and braking integration. The walker, tool and parked plane still have their own interaction order.
 
 Shared terrain impacts collect pieces from the actual removed cells. The solver carries pre-existing cracks into the new bodies. A stale support answer is retried against the new world. The work report measures the current session. The save stores the resulting physical state.
 
 ### Contacts and restore boundaries
 
-The shared scene checks the space between the hand and target before gathering, dropping or throwing. A pick can push the hull. It cannot cut the vessel. A moving hull can strike a stationary swimmer. The upright character receives friction when standing on a loaded contact and releases it on a jump. Vessel and wreckage sweeps check individual occupied cells against loose rigid solids. Translation uses continuous overlap intervals. Rotation is subdivided and the first impact can shorten the remaining motion. Rapid successive contacts remain approximate.
+The shared scene checks the space between the hand and target before gathering, dropping or throwing. A pick can push the hull. It cannot cut the vessel. A moving hull can strike a stationary swimmer. The upright character receives friction when standing on a loaded contact and releases it on a jump. Vessel and wreckage sweeps check individual occupied cells against loose rigid solids. Translation uses continuous overlap intervals. Rotation is subdivided and the first impact can shorten the remaining motion. An isolated dry rock and wreckage pair can continue to a second stationary target after impact. A conservative volume check stops this continuation near terrain, water, other moving actors or a nearby hull. Longer chains remain approximate.
 
-The checkpoint waits for outstanding support, split and local water work. It keeps admitted solver time. Time spent outside the game, held controls, a partially charged throw, camera pointer grabs and graphics uploads are transient. Reload reconstructs the scene and clears the live controls. A swing that already began has physical state in the tool record. Collected pieces keep their materials and mass. The bag contributes to the seated load and changes the walking speed and reaction to contact.
+The checkpoint drains support, split and local water work. If the local water worker disconnects or misses the five-second checkpoint deadline, its reply channel is retired. The checkpoint retains the original fluid state, pending edits and unspent time for retry. A rejected fresh support computation fails the save and keeps its cuts pending. It keeps admitted solver time. Time spent outside the game, held controls, a partially charged throw, camera pointer grabs and graphics uploads are transient. Reload reconstructs the scene and clears the live controls. A swing that already began has physical state in the tool record. Collected pieces keep their materials and mass. The bag contributes to the seated load and changes the walking speed and reaction to contact.
 
 ## Mining and aircraft controls
 
@@ -127,7 +127,7 @@ Paths under renderer are relative to `renderer/src/`. The core crate `physics/` 
 | Wet occupancy | medium.rs consults Surface plus World. voxel_waves.rs checks the shore and sea bands and falls back to canonical water. A solid lid stops the free-surface search. | A moving interface changes occupancy locally. It does not generate a river source. Drag uses the sampled current. Impact pressure distinguishes translating faces from pure spin. |
 | Local wakes | voxel_waves.rs and wave_regions.rs integrate up to four local 128×128 regions when enabled. Each publishes whole-cell offsets plus a lighting residue. native_lattice.rs uploads changed regions into four 16 KiB slots. | The local domain is bounded. On overlap, the new region inherits heights, edge velocities and fractional transfers where columns agree. Cells outside the retained region are not a persistent global fluid grid. The impact detector still has a distance limit. |
 | Finite flow | water_voxels.rs owns airborne parcels and spillway.rs owns film, inlet supply, pressure storage and downstream outflow. play_water.rs owns the local edit worker. | Pinned reaches run outside the camera. The film tracks debit separately from newly received volume. New and restored observations carry the same pending gate cells. Airborne terrain queries use tagged native pages. |
-| Editable hull | rowboat.rs updates loaded mass and buoyancy. physics/src/hold.rs integrates partially filled layers. boat_river.rs checks generated water depth, and boat_bank.rs resolves soil contact. | boat_save.rs writes layout, water, body pose, angular motion, line state, stroke, integer time and ocean energy. The local liquid surface is level in body axes. Each open floor cell samples its own exterior head. The trial masks exterior water using the same void cells and fill height as the hold. This covers one compartment within a 12,288-cell bounding box. It does not simulate sloshing or draw a separate interior liquid surface. |
+| Editable hull | rowboat.rs updates loaded mass and buoyancy. physics/src/hold.rs integrates partially filled layers. boat_river.rs checks generated water depth, and boat_bank.rs resolves soil contact. | boat_save.rs writes layout, water, body pose, angular motion, line state, stroke, integer time and ocean energy. Each opening samples the exterior head. Native water rays traverse a packed map of solid hull cells and liquid compartments. A single level hold uses a fractional plane. Tilted and divided rooms use the native dry-cell mask. Slosh uses two damped modes. |
 
 ## Save boundaries and rollback
 
@@ -149,8 +149,26 @@ tools/replay_64.sh scale
 tools/replay_64.sh gpu
 tools/replay_64.sh smoke
 tools/replay_64.sh mixed
+tools/replay_64.sh wing-smoke
+tools/replay_64.sh wing-mixed
 ```
 
 The check lane includes both switch states and integration tests. Scale includes expensive ignores. GPU requires real hardware. Smoke runs 1,080 presentations and mixed runs 54,000 at 30 Hz. The renderer library tests use a reduced compiler optimization setting for build turnaround. Only the separate uninstrumented release executables are used in frame-time comparisons.
 
 The mixed run drives a scripted seed 19 reach. It checks the integer water balance every frame. The original and restored histories run together after the breach. The second half's frame times therefore include two worlds. Identical checkpoint bytes are required after each remaining segment, including a segment in which one history observes the river from six kilometres away. This is a headless test with a tethered hull, scripted rock insertion, a constructed slab and partial gate, a wet capsule and a DA62 left aileron lattice with stone material. It does not exercise a player boarding, an inventory transaction, a full aircraft crash, or the camera-dependent rendering path.
+
+
+### Aircraft river replay and work reports
+
+The wing variants keep the same timing and gate sequence. They release a detached DA62 station over water, checkpoint the wreckage in flight, restore it in a separate history and compare the two outcomes through impact. The fixture initiates the detachment. The field tests for a parked wing collision exercise release under contact separately.
+
+A shared-world report uses a fresh save path for each run. For example, run the following commands from this directory.
+
+```bash
+slot=$(mktemp -d)
+FRONTIER_SHARED_SAVE="$slot/river.bin" tools/world_64.sh --frames 180 --uncapped --warmup 0 --report "$slot/report.json"
+```
+
+* `scene_cpu_ms` contains cumulative wall times inside scene updates. The falls group includes transport, parcels, bed updates and packing. These times overlap other threads and GPU work.
+* `water_work` reports active source count, wet film columns and the water tick. The game can publish at 120 Hz while the river transports water at 90 Hz. A fixed river reuses an unchanged publication only while the world revision, water tick and output mode all match. A restored river generates a fresh upload.
+* `wake_impulses` accounts for momentum requested, deposited, rejected and still queued. The residual includes the vertical component the shallow layer cannot store. The radial projection describes lateral motion from a vertical hit. Values in fields ending in `_ns` inside this object are newton-seconds. They describe the initial kick before subsequent damping. Pressure events without a specified impulse are excluded. These session counters reset on restore.
