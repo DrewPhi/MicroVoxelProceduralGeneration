@@ -14,6 +14,9 @@ mod hull;
 #[path = "frigate_rig.rs"]
 mod rig;
 pub(super) use display::Display;
+#[path="watercraft.rs"]
+mod watercraft;
+pub(crate) use watercraft::{Overlay, Trial};
 use dynamics::Ship;
 
 #[derive(Clone, Copy, Default)]

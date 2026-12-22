@@ -2196,7 +2196,7 @@ struct Viewer {
     play_water: Option<play_water::Interactions>,
     player_edit: player_edit::PlayerEdit,
     mining: Option<mining::Mining>,
-    voyage: Option<frigate::Voyage>,
+    voyage: Option<frigate::Trial>,
     rowing: Option<(rowboat::Boat, mining::Mining)>,
     skipping: Option<falling_body::skip_trial::Trial>,
     #[cfg(feature = "skip-camera-replay")]
@@ -4865,9 +4865,11 @@ pub fn run() -> Result<()> {
     };
     let visual_menu_enabled =
         scene == "adaptive" && !benchmark_input_lock && !adaptive_wait_quality;
+    let jet_trial = std::env::var("FRONTIER_JETSKI").as_deref() == Ok("1");
+    let sail_trial = std::env::var("FRONTIER_CONSTITUTION").as_deref() == Ok("1");
     let mining_enabled = rolling_terrain && visual.native_lattice && visual_menu_enabled
         && !live_water_enabled && !player_edit_enabled
-        && std::env::var("FRONTIER_CONSTITUTION").as_deref() != Ok("1");
+        && !jet_trial && !sail_trial;
     if red_pickaxe && !mining_enabled {
         return Err("--red-pickaxe requires the playable native terrain renderer".into());
     }
@@ -5970,15 +5972,14 @@ pub fn run() -> Result<()> {
         models.ingest_detached(pieces, Vec3::ZERO, viewer.world.seed());
         viewer.rowing = Some((boat, models));
     }
-    if std::env::var("FRONTIER_CONSTITUTION").as_deref() == Ok("1") {
+    if jet_trial || sail_trial {
         if viewer.world.seed() != 7 || viewer.play_water.is_none() || !play_water::physical_surface(&viewer.world)
             || viewer.rowing.is_some() || viewer.aircraft.is_some() || viewer.mining.is_some()
-            || !ocean::coastal() || shared_world::enabled() || !physics::enabled() {
-            return Err("Launch the sailing trial with tools/constitution_64.sh".into());
+            || !ocean::coastal() || shared_world::enabled() || !physics::enabled()
+            || (jet_trial && sail_trial) || std::env::var_os("FRONTIER_SKIP_TRIAL").is_some() {
+            return Err("Use tools/jetski_64.sh or tools/constitution_64.sh for the open ocean".into());
         }
-        let voyage = frigate::Voyage::new(&viewer.world);
-        voyage.camera(&mut viewer.camera, 0.);
-        viewer.voyage = Some(voyage);
+        viewer.voyage = Some(frigate::Trial::new(&viewer.world, jet_trial, &mut viewer.camera));
     }
     if let Ok(mode) = std::env::var("FRONTIER_SKIP_TRIAL") {
         if !matches!(mode.as_str(), "flat" | "steep" | "round" | "slow" | "nospin")
@@ -6392,7 +6393,8 @@ pub fn run() -> Result<()> {
         }
         json.pop();
         if let Some(voyage) = &viewer.voyage {
-            json.push_str(&format!(r#","constitution":{}"#, voyage.report()));
+            let (name, data) = voyage.report();
+            json.push_str(&format!(r#","{name}":{data}"#));
         }
         if let Some(water) = &viewer.play_water {
             let [supplied, airborne, returned] = water.voxels.counts();

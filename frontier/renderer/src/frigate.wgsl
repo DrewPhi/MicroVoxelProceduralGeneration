@@ -16,8 +16,11 @@ struct Hit { d:f32, rgba:u32, n:vec3f, cell:vec3i }
 fn trace(o:vec3f,dir:vec3f,limit:f32)->Hit {
     let sign_d=select(vec3f(-1.),vec3f(1.),dir>=vec3f(0.));
     let inv=sign_d/max(abs(dir),vec3f(1e-8));
-    let a=-o*inv;
-    let b=(vec3f(768,1280,2048)-o)*inv;
+    // Limit the personal watercraft to its eight occupied or adjacent pages.
+    let compact=view.eye.w>0.5;
+    let origin=vec3f(384,256,1024);
+    let a=(select(vec3f(0),origin-vec3f(32.),compact)-o)*inv;
+    let b=(select(vec3f(768,1280,2048),origin+vec3f(32.),compact)-o)*inv;
     let lo=min(a,b);
     let hi=max(a,b);
     var t=max(max(lo.x,max(lo.y,lo.z)),0.4);

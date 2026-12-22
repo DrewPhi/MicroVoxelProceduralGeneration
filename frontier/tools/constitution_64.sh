@@ -10,7 +10,7 @@ case "${1:-reach}" in
     *) echo "Usage: $0 [reach|calm|storm|gale] [launcher options]" >&2; exit 2 ;;
 esac
 if (( $# )); then shift; fi
-unset FRONTIER_ROWBOAT FRONTIER_SHARED_WORLD FRONTIER_SKIP_TRIAL FRONTIER_WORLD_SAVE FRONTIER_WATER_SAVE FRONTIER_PICK_REPLAY
+unset FRONTIER_JETSKI FRONTIER_ROWBOAT FRONTIER_SHARED_WORLD FRONTIER_SKIP_TRIAL FRONTIER_WORLD_SAVE FRONTIER_WATER_SAVE FRONTIER_PICK_REPLAY
 export FRONTIER_CONSTITUTION=1 FRONTIER_SURF=1 FRONTIER_OCEAN=1 FRONTIER_PHYSICS_64=1
 exec "${PHYSICS_BENCH_BIN:-./run.sh}" --preset eroded --seed 7 --module-flora \
     --eye 0,35,-5590 --target 0,20,-5500 --weather "$weather" --weather-wind "$wind" \

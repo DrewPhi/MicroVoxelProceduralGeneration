@@ -19,6 +19,16 @@ For a fresh mining save, `FRONTIER_WATER_ANCHORS=auto:16` requests up to sixteen
 
 Choose one launcher at a time. The dedicated hull and mining launches retain independent saves. The hull is a trial fixture. The ordinary boat, weather and flight launchers still accept their 6.3 arguments. Set `FRONTIER_PHYSICS_64=1` to select candidate integrations for an existing launcher. In an unconfigured launch the switch is off. The shared math extraction and shader data layout apply to both modes.
 
+## Ride the Jet Ski
+
+Run `./tools/jetski_64.sh` for a sunny ride or append `calm`, `storm` or `gale`. You start aboard in open water. [Watch a ride](reference/physics64/jetski.mp4).
+
+Hold **W** to accelerate and steer with **A/D**. Hold **Shift** for up to four seconds of boost and release it to recharge over eight seconds. Try tapping **Space** during a hard turn to slide the stern out, then release it to regain grip. **S** brakes and then reverses. **E** raises the bow and **Q** lowers it. Cross a wave at speed for airtime.
+
+**C** toggles chase and handlebar views. Use the mouse to look around, scroll to change chase distance and press **Home** to recenter. **F1** shows controls and **I** hides the instruments. **R** resets the trip at the last deep-water checkpoint and turns you around.
+
+This standalone trial uses a simplified planing model. Five points sample the live ocean, the stern intake loses thrust out of water, and the craft leaves impulses in the local wake simulation. A leading terrain probe stops the ride at shore. The trial has no dismount, hull damage or shared-world save.
+
 ## One shared world
 
 Launch `tools/world_64.sh` after building. Click to capture the mouse. The seed 19 river, its active waterfall, the pickaxe, a rowboat and a parked DA62 share the player, world edits, weather, water and save slot. Custom designs also work with `FRONTIER_HULL_FILE=examples/punt.hull tools/world_64.sh` on a fresh slot.

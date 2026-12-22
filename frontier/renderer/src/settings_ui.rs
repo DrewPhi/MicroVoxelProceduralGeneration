@@ -141,7 +141,7 @@ pub struct SettingsUi {
     started: std::time::Instant,
     settings_error: Option<String>,
     player_overlay: crate::player_edit::Overlay,
-    pub(crate) sailing: Option<crate::frigate::Instruments>,
+    pub(crate) sailing: Option<crate::frigate::Overlay>,
     mining_overlay: crate::mining::Overlay,
     radar: crate::weather_panel::Panel,
 }
@@ -335,7 +335,7 @@ impl SettingsUi {
                 }
                 painter.circle_stroke(rect.center(),3.,egui::Stroke::new(1.,egui::Color32::WHITE));
             }
-            let clean_view = self.sailing.as_ref().is_some_and(|s| s.hidden) && !self.open;
+            let clean_view = self.sailing.as_ref().is_some_and(|s| s.hidden()) && !self.open;
             if !clean_view {
             egui::Area::new(egui::Id::new("frontier telemetry"))
                 .anchor(egui::Align2::LEFT_TOP, [14., 14.])

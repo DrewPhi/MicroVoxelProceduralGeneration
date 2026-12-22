@@ -53,7 +53,7 @@ impl Display {
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
         samples: u32,
-        voyage: &Voyage,
+        voyage: &Trial,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Native frigate"),
@@ -97,10 +97,9 @@ impl Display {
         });
         let mut m = Model::default();
         m.reset();
-        hull::build(&mut m);
-        rig::build(&mut m);
+        voyage.fixed(&mut m);
         eprintln!(
-            "Constitution hull and standing rig: {} cells, {} bytes, {} clipped",
+            "Watercraft fixed volume: {} cells, {} bytes, {} clipped",
             m.count,
             m.words.len() * 4,
             m.clipped
@@ -110,10 +109,9 @@ impl Display {
             contents: bytemuck::cast_slice(&m.words),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let ship = &voyage.ship;
-        m.moving(&ship.rig, ship.rudder, ship.anchor, ship.ports);
+        voyage.moving(&mut m);
         eprintln!(
-            "Constitution canvas: {} cells, {} bytes, {} clipped",
+            "Watercraft moving volume: {} cells, {} bytes, {} clipped",
             m.count,
             m.words.len() * 4,
             m.clipped
@@ -133,14 +131,14 @@ impl Display {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        voyage: &mut Voyage,
+        voyage: &mut Trial,
         camera: Camera,
         aspect: f32,
         sun: Vec3,
         locked: bool,
     ) {
-        let ship = &voyage.ship;
-        let local = ship.rotation.conjugate();
+        let (pos, rotation) = voyage.pose();
+        let local = rotation.conjugate();
         let f = camera.direction();
         let r = f.cross(camera.view_up()).normalize();
         let half = (camera.fov_y.to_radians() * 0.5).tan();
@@ -150,7 +148,7 @@ impl Display {
                 .to_cols_array_2d(),
         );
         for (i, vec) in [
-            (camera.position - ship.pos).as_vec3(),
+            (camera.position - pos).as_vec3(),
             f,
             r * half * aspect,
             r.cross(f) * half,
@@ -161,7 +159,19 @@ impl Display {
         {
             view[4 + i] = (local * vec).extend(0.).to_array();
         }
+        // The Jet Ski and all rider poses fit within two metres of the origin.
+        view[4][3] = f32::from(matches!(voyage, Trial::Jet(_)));
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&view));
+        let voyage = match voyage {
+            Trial::Jet(j) => {
+                if let Some(model) = j.refresh() {
+                    self.upload(device, queue, model);
+                }
+                return;
+            }
+            Trial::Sail(v) => v,
+        };
+        let ship = &voyage.ship;
         let maker = &mut voyage.maker;
         if voyage.clock >= maker.next && maker.spare.is_some() {
             maker.next = voyage.clock + 0.095;
@@ -182,20 +192,23 @@ impl Display {
             maker.done.try_recv().ok()
         };
         if let Some(m) = result {
-            let size = (m.words.len() * 4) as u64;
-            if size > self.canvas.size() {
-                self.canvas = Self::canvas_buffer(device, size);
-                self.group = Self::bind(
-                    device,
-                    &self.pipeline,
-                    &self.uniform,
-                    &self.hull,
-                    &self.canvas,
-                );
-            }
-            queue.write_buffer(&self.canvas, 0, bytemuck::cast_slice(&m.words));
+            self.upload(device, queue, &m);
             maker.spare = Some(m);
         }
+    }
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, m: &Model) {
+        let size = (m.words.len() * 4) as u64;
+        if size > self.canvas.size() {
+            self.canvas = Self::canvas_buffer(device, size);
+            self.group = Self::bind(
+                device,
+                &self.pipeline,
+                &self.uniform,
+                &self.hull,
+                &self.canvas,
+            );
+        }
+        queue.write_buffer(&self.canvas, 0, bytemuck::cast_slice(&m.words));
     }
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_pipeline(&self.pipeline);
