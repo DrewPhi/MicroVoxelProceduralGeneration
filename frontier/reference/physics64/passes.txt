@@ -1,0 +1,57 @@
+6.4 integrated changes. Code revisions be9f752 (baseline), 5c8a53a (first pass),
+8ebc036 (wake optimization and timing report). No changes to ray resolution.
+All commands run in frontier/. Renderer tests use the reduced optimization
+profile below. Measurements use the regular release profiles for both builds.
+
+cargo test --release --locked -p frontier-physics --lib
+cargo test --release --locked -p frontier-world --lib section_load
+FRONTIER_PHYSICS_64=1 cargo test --release --locked -p frontier-renderer --lib --config 'profile.release.package.frontier-renderer.codegen-units=16' --config 'profile.release.package.frontier-renderer.opt-level=1' -- --test-threads=3
+tools/replay_64.sh gpu
+
+The renderer test binary includes the wake optimization. The elapsed-time
+JSON change was made during the test build and checked via release runs.
+CPU results in order, then six selected GPU checks on Radeon 760M Vulkan.
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 275 filtered out; finished in 0.04s
+test result: ok. 886 passed; 0 failed; 102 ignored; 0 measured; 0 filtered out; finished in 23.77s
+test rolling_terrain::water_ray_replay::displaced_voxels_match_both_gpu_interfaces
+70 water comparisons (rays and any direct height samples), maximum ray error 0.003 mm
+test rolling_terrain::water_ray_replay::four_separated_wakes_match_cpu_interfaces
+24197 water comparisons (rays and any direct height samples), maximum ray error 0.020 mm
+test rolling_terrain::water_ray_replay::ocean_gpu_matches_occupancy_and_six_km_phases
+24197 water comparisons (rays and any direct height samples), maximum ray error 0.022 mm
+test rolling_terrain::water_ray_replay::river_and_excavated_water_interfaces_match_native_dda
+test rolling_terrain::water_ray_replay::two_separated_wakes_match_cpu_interfaces
+24197 water comparisons (rays and any direct height samples), maximum ray error 0.020 mm
+test rolling_walk::waterfall_walk_replay::walk_from_bank_under_the_falling_water ... seed 40961 walked 24.14 m to DVec3(3941.976, 64.375, 8528.656); water 4.573 m, roof 1.312 m
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 982 filtered out; finished in 13.09s
+
+cargo build --release --locked --bin frontier
+tools/trace_64.sh play reference/physics64/deck-trip --width 640 --height 360
+636a84e6562158c558d41287c646368e519e2a4cd6a7d6613447c8194199033f  target/release/frontier
+Verified 96 shared input ticks
+Rowboat: 3.20s, 1.45m along starting course, peak roll 21.0 deg, peak pitch 1.0 deg, flooded 0.0%, capsize none, oar input 23.02 J
+FVFLEET1 test copy, 12 frames, then another 12 frames on the converted FVFLEET2 file
+Rowboat: 16.50s, 6.81m along starting course, peak roll 23.5 deg, peak pitch 2.2 deg, flooded 0.0%, capsize none, oar input 0.00 J
+Rowboat: 17.70s, 7.34m along starting course, peak roll 23.5 deg, peak pitch 2.2 deg, flooded 0.0%, capsize none, oar input 0.00 J
+
+Hardware runs on AMD Radeon 760M, RADV PHOENIX Vulkan. Seed 19, native
+1280x720, 6000 m, auto water anchors, clean slot per run, no input.
+Use an absolute binary path for each revision and a new temporary directory.
+FRONTIER_SHARED_SAVE="$dir/local.bin" PHYSICS_BENCH_BIN="$binary" tools/world_64.sh --frames 180 --uncapped --warmup 0 --report "$dir/play.json"
+
+Before = be9f752 in both series. After = 5c8a53a in pairs, 8ebc036 in final.
+Frame intervals include presentation. Isolated GPU time comes from the report.
+Ripple time is reported voxel_ripples.physics_total_ms divided by 180.
+series pairs build p50_ms p95_ms isolated_gpu_ms median_prepare_ms ripple_ms_per_frame
+before 32.398 37.230 17.434 16.327 1.208
+after 36.146 51.120 18.719 20.815 2.205
+after 36.363 55.209 19.151 22.876 2.392
+before 34.115 55.393 18.457 18.751 1.375
+series final build p50_ms p95_ms isolated_gpu_ms median_prepare_ms ripple_ms_per_frame
+before 32.359 35.435 17.326 19.079 1.380
+after 36.668 58.786 19.087 18.023 1.441
+clock {'requested_ns': 6672394662, 'admitted_ns': 6666666666, 'peak_debt_ns': 8316369, 'outstanding_ns': 5727996, 'delayed_frames': 0}
+after 36.894 61.522 19.311 22.755 1.633
+clock {'requested_ns': 6677274239, 'admitted_ns': 6675000000, 'peak_debt_ns': 8299077, 'outstanding_ns': 2274239, 'delayed_frames': 0}
+before 33.266 50.521 18.216 18.894 1.422
