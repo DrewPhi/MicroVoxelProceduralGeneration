@@ -263,21 +263,43 @@ fn build(
         foundation,
     }
 }
+// Prepare immutable density and a private copy source on the worker.
+// The shared slot map must only change when the new view is committed.
+struct Upload {
+    grid: wgpu::Buffer,
+    slots: Option<wgpu::Buffer>,
+}
+impl Grid {
+    fn upload(&self, device: &wgpu::Device) -> Upload {
+        let buffer = |data: &[u32], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                usage,
+                contents: bytemuck::cast_slice(data),
+            })
+        };
+        Upload {
+            grid: buffer(&self.density, wgpu::BufferUsages::STORAGE),
+            slots: (!self.map.is_empty()).then(|| buffer(&self.map, wgpu::BufferUsages::COPY_SRC)),
+        }
+    }
+}
 // Keep the active grid bound until its replacement covers both primary
 // rays and the sun probes. Only the entering slabs need new noise samples.
 #[derive(Default)]
 struct Stream {
     data: Option<Grid>,
-    pending: Option<std::thread::JoinHandle<(IVec3, Grid)>>,
+    pending: Option<std::thread::JoinHandle<(IVec3, Grid, Upload)>>,
 }
 impl Stream {
     fn update(
         &mut self,
+        device: &wgpu::Device,
         base: IVec3,
         origin: IVec3,
         recipe: field::Recipe,
         cached: bool,
-    ) -> Result<Option<IVec3>> {
+    ) -> Result<Option<(IVec3, Upload)>> {
         let desired = IVec3::new(base.x - 112, -24, base.z - 112);
         let shift = |from: IVec3| (desired - from).abs().max_element();
         // Sun and portal lighting need five knots beyond the farthest
@@ -287,7 +309,7 @@ impl Stream {
             if !job.is_finished() && shift(origin) <= margin {
                 return Ok(None);
             }
-            let (ready, grid) = self
+            let (ready, grid, upload) = self
                 .pending
                 .take()
                 .unwrap()
@@ -295,12 +317,12 @@ impl Stream {
                 .map_err(|_| "terrain worker failed")?;
             self.data = Some(grid);
             if shift(ready) <= margin {
-                return Ok(Some(ready));
+                return Ok(Some((ready, upload)));
             }
             // A teleport outran the worker. Refill synchronously at the new eye.
             // The abandoned grid has never populated its GPU slots.
             self.data = Some(build(desired, recipe, cached, None));
-            return Ok(Some(desired));
+            return Ok(Some((desired, self.data.as_ref().unwrap().upload(device))));
         }
         if self.data.is_none() || shift(origin) > margin {
             self.data = Some(build(
@@ -309,17 +331,17 @@ impl Stream {
                 cached,
                 self.data.as_ref().map(|v| (origin, v)),
             ));
-            return Ok(Some(desired));
+            return Ok(Some((desired, self.data.as_ref().unwrap().upload(device))));
         }
         let lead = IVec3::splat(margin / 4);
         if shift(origin) >= margin / 2 {
             let desired = desired + (desired - origin).clamp(-lead, lead);
             let grid = self.data.take().unwrap();
+            let device = device.clone();
             self.pending = Some(std::thread::spawn(move || {
-                (
-                    desired,
-                    build(desired, recipe, cached, Some((origin, &grid))),
-                )
+                let next = build(desired, recipe, cached, Some((origin, &grid)));
+                let upload = next.upload(&device);
+                (desired, next, upload)
             }));
         }
         Ok(None)
@@ -1025,7 +1047,8 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         let start = Instant::now();
         let mut refresh = false;
         let mut bricks = 0;
-        if let Some(next) = stream.update(base, origin, recipe, o.cache)? {
+        let mut slot_upload = None;
+        if let Some((next, upload)) = stream.update(&device, base, origin, recipe, o.cache)? {
             refresh = true;
             origin = next;
             let prepared = stream.data.as_ref().unwrap();
@@ -1034,11 +1057,8 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                 audit_climate.clear();
                 audit_climate.extend_from_slice(&data[SIDE * SIDE * LAYERS..]);
             }
-            let grid = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                usage: wgpu::BufferUsages::STORAGE,
-                contents: bytemuck::cast_slice(data),
-            });
+            let Upload { grid, slots } = upload;
+            slot_upload = slots;
             let map = &prepared.map;
             let mut bytes = 4;
             if o.cache {
@@ -1073,9 +1093,6 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                 }));
             }
             let buffer = cache.as_ref().unwrap();
-            if o.cache {
-                queue.write_buffer(buffer, 0, bytemuck::cast_slice(map));
-            }
             println!("updated_bricks={bricks} cache_bytes={bytes}");
             binding = Some(
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1145,6 +1162,9 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         }
         queue.write_buffer(&camera, 0, bytemuck::bytes_of(&view));
         let mut enc = device.create_command_encoder(&Default::default());
+        if let Some(src) = slot_upload {
+            enc.copy_buffer_to_buffer(&src, 0, cache.as_ref().unwrap(), 0, src.size());
+        }
         if o.split > 0 {
             enc.clear_buffer(&work, 0, Some(4));
         }
