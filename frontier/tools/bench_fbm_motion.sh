@@ -67,3 +67,17 @@ end_frame cold --eye -780,490,-840 --frames 1
 end_frame flight --eye -780,490,-1740 --speed 600 --frames 91 --packed --adaptive --temporal --split 56
 cmp "$out/cold.digest" "$out/flight.digest"
 cmp "$out/cold.png" "$out/flight.png"
+
+# Frame 19 on this descent catches a beam whose predicted origin moved
+# ahead of the empty region it had actually proved. Keep odd edge tiles.
+descent() {
+    local name=$1
+    shift
+    target/release/volume_fbm --highlands --trees --stats --frames 20 --size 321x181 \
+        --seed 899 --eye -384,236,576 --aim -384,200,564 --speed 15 --fps 60 \
+        "$@" --out "$out/$name.png" >"$out/$name.log" 2>&1
+    grep '^geometry_depth_color=' "$out/$name.log" >"$out/$name.digest"
+}
+descent direct --beam 0 --split 100
+descent predicted --beam 4 --temporal --split auto
+cmp "$out/direct.digest" "$out/predicted.digest"

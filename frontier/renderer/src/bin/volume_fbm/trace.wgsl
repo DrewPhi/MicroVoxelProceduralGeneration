@@ -1513,6 +1513,8 @@ fn prove(first:vec2u,width:u32,i:u32,initial:i32,child:bool) {
     high=(high+1023)>>vec3u(10);
     let eye=vec3i(view.eye.xyz);
     var pad=vec3i(0);
+    // The validated slab and the stored origin must use the same
+    // centre. Prediction moves both, with pad covering the current eye.
     var centre=eye;
     if TEMPORAL && !child {
         let old=prefix[i];
@@ -1547,8 +1549,8 @@ fn prove(first:vec2u,width:u32,i:u32,initial:i32,child:bool) {
     loop {
         if start>=96000 {break;}
         let end=min(start+span,96000);
-        let lo=eye-pad+((min(low*start,low*end)-2048)>>vec3u(12));
-        let hi=eye+pad+((max(high*start,high*end)+2048)>>vec3u(12));
+        let lo=centre-pad+((min(low*start,low*end)-2048)>>vec3u(12));
+        let hi=centre+pad+((max(high*start,high*end)+2048)>>vec3u(12));
         let a=lo>>vec3u(10);let b=hi>>vec3u(10);
         if a.y< -24 {break;}
         if any(b-a>vec3i(1)) {
