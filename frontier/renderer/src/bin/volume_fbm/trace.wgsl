@@ -196,6 +196,7 @@ fn sculpt(tile:vec3i,f:vec3i,lane:i32)->vec3i {
     return vec3i(clamp(corrected,start-CURVE,start+CURVE),8*max(0,hi)-14,cliff>>6u);
 }
 
+var<workgroup> unfiltered:array<i32,125>;
 var<workgroup> knots:array<i32,126>;
 @compute @workgroup_size(125)
 fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) idx:u32) {
@@ -232,7 +233,23 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
         let spare=(3*max(0,abs((value64>>8u)+relief)-15))>>2u;
         relief=max(-96,relief-min(spare,(cliff*cut)>>6u));
     }
-    let knot=min(ceiling,(value64>>8u)+relief);
+    var knot=min(ceiling,(value64>>8u)+relief);
+    if HIGHLANDS {
+        unfiltered[j]=knot;
+        workgroupBarrier();
+        // Match Recipe::quarter_knot. A face shared with another brick
+        // must use only neighbors on that face. Reading a separate array
+        // makes this one simultaneous test, independent of lane order.
+        if knot> -14 && knot<=14 {
+            let f=vec3i(j%5,j/25,j/5%5);
+            let step=select(vec3i(0),vec3i(1,25,5),(f>vec3i(0))&(f<vec3i(4)));
+            let lo=vec3i(unfiltered[j-step.x],unfiltered[j-step.y],unfiltered[j-step.z]);
+            let hi=vec3i(unfiltered[j+step.x],unfiltered[j+step.y],unfiltered[j+step.z]);
+            if all(max(lo,hi)<=vec3i(14)) {
+                knot=min(knot,max(-14,(value64>>8u)-96));
+            }
+        }
+    }
     let start=COUNT+2+bricks[COUNT+1];
     if PACKED {
         knots[j]=knot;

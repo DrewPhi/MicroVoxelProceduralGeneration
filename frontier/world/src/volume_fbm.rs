@@ -343,7 +343,7 @@ impl Recipe {
             interpolate(p, 8, |q| {
                 let shape = sculpt(q, |j| self.knot(j));
                 if k_min <= 8 {
-                    self.quarter_knot(q, shape)
+                    self.quarter_knot(q, shape, |j| self.knot(j))
                 } else {
                     shape.0
                 }
@@ -365,7 +365,7 @@ impl Recipe {
             (v as i32 & (2 * a - 1)) - a
         })
     }
-    fn quarter_knot(self, q: [i32; 3], (base, cap, cliff): (i32, i32, i32)) -> i32 {
+    fn raw_quarter(self, q: [i32; 3], (base, cap, cliff): (i32, i32, i32)) -> i32 {
         let p = q.map(|x| x * 256);
         // Oblique sheets of weakness stretch vertically through the
         // cliff. Erosion stays inside the existing two-octave bounds.
@@ -381,6 +381,37 @@ impl Recipe {
         let spare = 3 * (signed.abs() - 15).max(0) / 4;
         let erosion = ((cliff * cut) >> 6).min(spare);
         cap.min(base + (relief - erosion).max(-96))
+    }
+    // A weak knot can form an island as the last five octaves arrive.
+    // Look for a face-adjacent knot which stays solid throughout their
+    // entire range. Stay on the smallest 64 m face containing q, so
+    // every brick that shares q sees exactly the same candidates.
+    fn quarter_knot(
+        self,
+        q: [i32; 3],
+        shape: (i32, i32, i32),
+        mut control: impl FnMut([i32; 3]) -> i32,
+    ) -> i32 {
+        let result = self.raw_quarter(q, shape);
+        let signed = result - TREND * q[1];
+        if !(-13..=14).contains(&signed) {
+            return result;
+        }
+        for axis in 0..3 {
+            if q[axis] & 3 == 0 {
+                continue;
+            }
+            for delta in [-1, 1] {
+                let mut n = q;
+                n[axis] += delta;
+                let form = sculpt(n, |p| control(p));
+                if self.raw_quarter(n, form) - TREND * n[1] > 14 {
+                    return result;
+                }
+            }
+        }
+        // Spend at most the original 32 m and 16 m negative budget here.
+        (TREND * q[1] - 14).max(shape.0 - 96).min(result)
     }
     fn finish(self, p: [i32; 3], k_min: u32, coarse: i32) -> i64 {
         let end = if self.highlands && k_min <= 8 { 8 } else { 10 };
@@ -426,7 +457,7 @@ impl Sampler {
                 let slot = ((q[0] & 15) + 16 * (q[1] & 15) + 256 * (q[2] & 15)) as usize;
                 if self.quarters[slot].0 != q {
                     let d = sculpt(q, |n| self.control(n));
-                    self.quarters[slot] = (q, self.recipe.quarter_knot(q, d));
+                    self.quarters[slot] = (q, self.recipe.quarter_knot(q, d, |n| self.control(n)));
                 }
                 self.quarters[slot].1
             })
@@ -556,6 +587,32 @@ fn quarter_edges_obey_signed_control_bounds() {
 }
 
 #[test]
+fn unsupported_shelves_are_clear_on_seed_19() {
+    let mut field = Sampler::new(Recipe {
+        seed: 19,
+        oblique: true,
+        wild: true,
+        highlands: true,
+    });
+    // The finest 0.5 m simplex lattice refines every preceding octave.
+    // Its vertices bound the field at every native cell between them.
+    for (lo, hi) in [
+        ([-820, 61, 140], [-793, 68, 151]),
+        ([-791, 62, 148], [-782, 66, 158]),
+        ([-789, 63, 143], [-784, 66, 148]),
+    ] {
+        let knots = |i: usize| (lo[i] * 16..=hi[i] * 16).step_by(1 << LAST);
+        for y in knots(1) {
+            for z in knots(2) {
+                for x in knots(0) {
+                    assert!(field.partial([x, y, z], LAST) <= 0, "rock at {x},{y},{z}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn curve_is_face_local_bounded_and_affine_exact() {
     for x in -8..=8 {
         for y in -4..=4 {
@@ -572,8 +629,13 @@ fn curve_is_face_local_bounded_and_affine_exact() {
                     wild: true,
                     highlands: true,
                 };
-                let old = field.quarter_knot(q, (result, cap, 0)) - TREND * y;
-                let carved = field.quarter_knot(q, (result, cap, cliff)) - TREND * y;
+                let old = field.raw_quarter(q, (result, cap, 0)) - TREND * y;
+                let carved = field.raw_quarter(q, (result, cap, cliff)) - TREND * y;
+                let anchored = field.quarter_knot(q, (result, cap, cliff), value) - TREND * y;
+                assert!(anchored <= carved);
+                if !(-13..=14).contains(&carved) {
+                    assert_eq!(anchored, carved);
+                }
                 assert!(carved <= old);
                 assert_eq!(carved.clamp(-15, 15), old.clamp(-15, 15));
                 assert!((result - quarter(q, value)).abs() <= CURVE);
