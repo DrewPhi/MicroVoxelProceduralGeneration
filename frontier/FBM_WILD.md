@@ -502,3 +502,7 @@ A float32 check against 96-point quadrature on 65,536 paths found a maximum mean
 Three more native crowns grow in whorls from a tapered trunk. A tall pine, a longer spruce skirt and a shorter bent fir share the face-connected brush with the coastal plants. Cold exposed tips collect more snow. Rays outside a plant's bounds that point away from any separating plane skip that instance only until the next site wall.
 
 The four forest audits matched 860 sampled CPU rays including 233 plant hits. Of those hits 85 reached crowns across a 64 m tile boundary. The original five Wild captures still matched. In the preliminary 720p comparison the denser tree forms added about 1.5 ms per frame at the snow line and in the ravine. The direction check recovered roughly 0.7–1.2 ms there, with run-to-run variation.
+
+### Broadleaf crowns
+
+Aspen, alder and shrub sprays follow a short stem out of an existing leaf, then fork into four connected fans at different heights. The atlas grows by 1,066,240 bytes across the whole scene. The original cells win overlapping writes. Changes in median frame time were within 0.22 ms on the snow line, ravine, forest and high flights on this machine.

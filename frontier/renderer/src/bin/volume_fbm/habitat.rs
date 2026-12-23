@@ -114,42 +114,43 @@ fn source(id: usize) -> Vec<PlantVoxel> {
     .voxels
     .clone()
 }
-// A broadleaf cluster ends in small connected fans. Grow from the
-// original cell in one of the outward horizontal directions. Leave
-// headroom for a turn towards the light and a pair of lateral shoots.
-fn leaf_fan(out: &mut Vec<PlantVoxel>, mut bud: PlantVoxel, hash: u32, bound: i64) {
-    let dx = if hash & 32 == 0 {
-        bud.cell.x.signum()
-    } else {
-        0
-    };
-    let dz = if dx == 0 { bud.cell.z.signum() } else { 0 };
-    if dx == 0 && dz == 0 {
-        return;
-    }
-    let reach = 2 + i64::from((hash >> 9) & 3);
-    let bend = if hash & 64 == 0 { 1 } else { -1 };
+// Each fan grows from an existing leaf cell. The stroke brush
+// connects bends and diagonal side shoots through face neighbors.
+fn leaf_fan(out: &mut growth::Plant, bud: PlantVoxel, hash: u32, bound: i64) {
+    use frontier_world::Material;
     let Cell { x, y, z } = bud.cell;
-    if (x + dx * reach).abs() > bound - 1 || (z + dz * reach).abs() > bound - 1 || y + 3 >= 224 {
+    let r = 4 + ((hash >> 9) & 7) as i32;
+    if y + 12 >= 224 {
         return;
     }
-    let tint = 0.81 + ((hash >> 15) & 255) as f32 * 0.0017;
-    bud.color = bud.color.map(|v| v * tint);
-    for j in 0..reach {
-        bud.cell.x += dx;
-        bud.cell.z += dz;
-        out.push(bud);
-        if j % 2 == 0 {
-            bud.cell.y += bend;
-            out.push(bud);
-        }
-        if j + 1 < reach {
-            let mut tip = bud;
-            let side = if hash & (1 << (11 + j)) == 0 { 1 } else { -1 };
-            tip.cell.x += side * dz;
-            tip.cell.z += side * dx;
-            out.push(tip);
-        }
+    let origin = IVec3::new(x as i32, y as i32, z as i32);
+    let tint = 0.74 + ((hash >> 15) & 255) as f32 * 0.002;
+    let up = ((hash >> 6) & 7) as i32 - 4;
+    let angle = (hash >> 23) as f32 * (std::f32::consts::TAU / 512.);
+    let (sin, cos) = angle.sin_cos();
+    let v = IVec3::new(
+        (r as f32 * cos).round() as i32,
+        up,
+        (r as f32 * sin).round() as i32,
+    );
+    let tip = origin + v;
+    if tip.x.abs().max(tip.z.abs()) + 4 > bound as i32 {
+        return;
+    }
+    let color = bud.color.map(|c| c * tint);
+    let knee = origin + v / 2;
+    out.stroke(origin, knee, 0, Material::Leaf, color.map(|c| c * 0.64));
+    out.stroke(knee, tip, 1, Material::Leaf, color);
+    for j in 0..4 {
+        let rise = ((hash >> (6 + 3 * j)) & 7) as i32 - 3;
+        let end = tip + IVec3::new([3, 0, -3, 0][j], rise, [0, 3, 0, -3][j]);
+        out.stroke(
+            tip,
+            end,
+            1,
+            Material::Leaf,
+            color.map(|c| c * (1. + 0.07 * rise as f32)),
+        );
     }
 }
 
@@ -158,10 +159,10 @@ fn leaf_fan(out: &mut Vec<PlantVoxel>, mut bud: PlantVoxel, hash: u32, bound: i6
 // Original cells win collisions, including every trunk and branch cell.
 fn sprays(model: &[PlantVoxel], id: usize) -> Vec<frontier_world::vegetation::PlantVoxel> {
     use frontier_world::Material;
-    let mut out = Vec::new();
+    let mut out = growth::Plant::default();
     let deciduous = matches!(id, 2 | 3 | 5 | 7 | 10 | 11);
     if !deciduous && !matches!(id, 0 | 1 | 4 | 6 | 8 | 9) {
-        return out;
+        return out.0;
     }
     let height = model.iter().map(|v| v.cell.y + 1).max().unwrap();
     let bound = if matches!(id, 9 | 11) { 17 } else { 39 };
@@ -175,7 +176,7 @@ fn sprays(model: &[PlantVoxel], id: usize) -> Vec<frontier_world::vegetation::Pl
             ^ (z as u32).wrapping_mul(0xc2b2ae35);
         hash = (hash ^ (hash >> 16)).wrapping_mul(0x7feb352d);
         if deciduous {
-            if hash & 31 == 0 {
+            if hash & 63 == 0 {
                 leaf_fan(&mut out, *v, hash, bound);
             }
             continue;
@@ -200,7 +201,7 @@ fn sprays(model: &[PlantVoxel], id: usize) -> Vec<frontier_world::vegetation::Pl
                 break;
             }
             needle.cell.y -= 1;
-            out.push(needle);
+            out.0.push(needle);
             if j % 2 != 0 {
                 continue;
             }
@@ -215,11 +216,11 @@ fn sprays(model: &[PlantVoxel], id: usize) -> Vec<frontier_world::vegetation::Pl
             {
                 needle.cell.x += dx;
                 needle.cell.z += dz;
-                out.push(needle);
+                out.0.push(needle);
             }
         }
     }
-    out
+    out.0
 }
 
 // Seven levels of local sky access plus full occlusion, evaluated
