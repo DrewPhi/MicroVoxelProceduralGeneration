@@ -44,6 +44,7 @@ pub mod vegetation;
 pub mod visual_source;
 pub mod volume_summary;
 pub mod volume;
+pub mod volume_fbm;
 pub use terrain::{
     DirtRunway, FbmError, FbmParams, FbmRecipe, FbmTerrain, ALPINE_APPEARANCE_VERSION,
     ALPINE_FBM_SOURCE_VERSION, FBM_SOURCE_VERSION, REGIONAL_APPEARANCE_VERSION,
