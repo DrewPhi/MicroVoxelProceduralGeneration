@@ -568,7 +568,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         )?),
         _ => None,
     };
-    let queue_bytes = if o.split > 0 { 16 + count * 32 } else { 48 };
+    let queue_bytes = if o.split > 0 { 16 + count * 16 } else { 32 };
     let geometry_bytes = if o.temporal { count * 16 } else { 16 };
     if geometry_bytes > u64::from(device.limits().max_storage_buffer_binding_size) {
         return Err("geometry history exceeds binding limit".into());

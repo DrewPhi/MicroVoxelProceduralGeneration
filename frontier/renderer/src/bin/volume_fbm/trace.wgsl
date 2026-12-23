@@ -5,7 +5,7 @@ struct View {
 }
 override SPLIT:u32=0u;
 override RESUME:bool=false;
-struct Work {q:vec3i,pixel:u32,face:vec3f,t:f32}
+struct Work {q:vec3i,pixel:u32}
 struct Queue {count:atomic<u32>,jobs:array<Work>}
 @group(0) @binding(6) var<storage,read_write> geometry:array<vec4i>;
 @group(0) @binding(7) var<storage,read_write> work:Queue;
@@ -285,12 +285,12 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
 // Cross the first face of a proven-empty box. Use floating point only
 // to predict a crossing. Exact integer residuals correct both round-off
 // and ties. Products wrap mod 2^32, but their small differences fit i32.
-struct Step {delta:vec3i,face:vec3f,t:f32}
-fn advance(edge:vec3i,d:vec3u,sign:vec3i)->Step {
+struct Step {delta:vec3i,t:f32}
+fn advance(edge:vec3i,d:vec3u)->Step {
     let num=vec3u(edge*2+1);
     let dt=vec3f(num)/vec3f(max(d,vec3u(1u)));
     let best=min(dt.x,min(dt.y,dt.z));
-    if best>0.047 {return Step(vec3i(0),vec3f(0.),100000.);}
+    if best>0.047 {return Step(vec3i(0),100000.);}
     // Compare x/y, y/z, z/x simultaneously. For close crossings the
     // wrapped cross-product difference fits i32 and resolves the order.
     let near=abs(vec3f(num)-dt.yzx*vec3f(d))<vec3f(.25);
@@ -299,18 +299,30 @@ fn advance(edge:vec3i,d:vec3u,sign:vec3i)->Step {
     let tied=near & (diff==vec3i(0));
     let x=(before.x || tied.x) && !before.z;
     let y=!x && (before.y || tied.y);
-    let axis=vec3u(vec3<bool>(x,y,!x && !y));
-    let n=dot(num,axis);let den=dot(d,axis);
-    let ratio=f32(n)/f32(den);
-    var q=vec3u(.5*(vec3f(d)*ratio+1.));
+    let n=select(select(num.z,num.y,y),num.x,x);
+    let den=select(select(d.z,d.y,y),d.x,x);
+    let ratio=select(select(dt.z,dt.y,y),dt.x,x);
+    // Begin the count from the approximate minimum while selecting
+    // the exact crossing. Its integer residual fixes rounding and ties.
+    var q=vec3u(.5*(vec3f(d)*best+1.));
     let residual=vec3i(d*n-2u*q*den);
     q+=select(vec3u(0u),vec3u(1u),residual>=vec3i(i32(den)));
     q-=select(vec3u(0u),vec3u(1u),residual<vec3i(-i32(den)));
-    // A ray may cross another cell face exactly as it exits the
-    // certified box. Choose X then Y then Z independently of box size.
-    let crossed=d*n==(2u*q-1u)*den;
-    let face=-vec3f(sign)*select(select(vec3f(0,0,1),vec3f(0,1,0),crossed.y),vec3f(1,0,0),crossed.x);
-    return Step(vec3i(q),face,ratio*length(vec3f(d))*.5);
+    return Step(vec3i(q),ratio*length(vec3f(d))*.5);
+}
+// Select the latest crossed plane of the hit voxel. A zero count
+// contributes no face. Break simultaneous crossings in X,Y,Z order.
+fn hitFace(q:vec3i,direction:vec3u,sg:vec3i)->vec3f {
+    let d=max(direction,vec3u(1u));
+    let num=vec3u(max(q*2-1,vec3i(0)));
+    let t=vec3f(num)/vec3f(d);
+    let near=abs(vec3f(num)-t.yzx*vec3f(d))<vec3f(.25);
+    let diff=vec3i(num*d.yzx-num.yzx*d);
+    let later=select(t>t.yzx,diff>vec3i(0),near);
+    let tied=near & (diff==vec3i(0));
+    let x=(later.x || tied.x) && !later.z;
+    let y=!x && (later.y || tied.y);
+    return -vec3f(sg)*select(select(vec3f(0,0,1),vec3f(0,1,0),y),vec3f(1,0,0),x);
 }
 // Fixed world-space material fields. Use both the native face and local
 // rock slope. The lighting probes never participate in visibility.
@@ -457,8 +469,22 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
 fn planeAir(tile:vec3i,low:vec3i,high:vec3i)->bool {
     let j=index3(tile);
     if (grid[j]>>16u)>0u {return true;}
-    // Include every possible anchor of a tree intersecting the beam.
-    let pad=select(vec3i(0),vec3i(52,256,52),TREES && tile.y>= -2 && tile.y<4);
+    // A crown can only reach the beam from the same 16 m cell.
+    // Expand to include possible root anchors only for occupied cells.
+    var pad=vec3i(0);
+    if TREES && tile.y>= -2 && tile.y<4 {
+        let slot=bricks[j];
+        if slot<0 {return false;}
+        let lower=max(low,tile*1024)>>vec3u(8);
+        let upper=min(high,tile*1024+1023)>>vec3u(8);
+        for(var y=lower.y;y<=upper.y;y++){
+            for(var z=lower.z;z<=upper.z;z++){
+                for(var x=lower.x;x<=upper.x;x++){
+                    if treeMask(vec3i(x,y,z),slot)!=0u {pad=vec3i(40,256,40);}
+                }
+            }
+        }
+    }
     let lo=max(low-tile*1024-pad,vec3i(0));
     let hi=min(high-tile*1024+pad*vec3i(1,0,1),vec3i(1023));
     let flip=lo+hi>vec3i(1024);
@@ -472,7 +498,15 @@ fn planeAir(tile:vec3i,low:vec3i,high:vec3i)->bool {
                   max(vec3i(xz-z,xy-x,yz-y),b-vec3i(yz,xz,xy)));
     let v=select(lo,1024-hi,flip);
     let w=select(hi,1024-lo,flip);
-    return a*1024+dot(slope,select(v,w,slope>vec3i(0)))+27336<=0;
+    if a*1024+dot(slope,select(v,w,slope>vec3i(0)))+27336<=0 {return true;}
+    // If the corner plane fails, try a tighter bound around the
+    // clipped slab centre. Each oriented edge also bounds its reverse.
+    let negative=max(max(a-vec3i(x,y,z),vec3i(y-xy,z-yz,x-xz)),
+                     max(vec3i(z-xz,x-xy,y-yz),vec3i(yz,xz,xy)-b));
+    let mid=(v+w)/2;
+    let centre=tile*1024+select(mid,1024-mid,flip);
+    let upper=max((w-mid)*slope,(mid-v)*negative);
+    return sample3(centre,10u,64).w+dot(upper,vec3i(1))+27336<=0;
 }
 
 override WIDTH:u32=0u;
@@ -506,9 +540,10 @@ fn prove(first:vec2u,width:u32,i:u32,initial:i32,child:bool) {
         pad=16;
     }
     var start=initial;
+    var span=select(512,192,child);
     loop {
         if start>=96000 {break;}
-        let end=min(start+select(512,192,child),96000);
+        let end=min(start+span,96000);
         let lo=eye-pad+((min(low*start,low*end)-2048)>>vec3u(12));
         let hi=eye+pad+((max(high*start,high*end)+2048)>>vec3u(12));
         let a=lo>>vec3u(10);let b=hi>>vec3u(10);
@@ -521,7 +556,13 @@ fn prove(first:vec2u,width:u32,i:u32,initial:i32,child:bool) {
                 }
             }
         }
-        if !clear {break;}
+        if !clear {
+            // Retry from the same certified prefix. A shorter slab can
+            // still advance towards a nearby cliff without skipping it.
+            if span<=64 {break;}
+            span/=2;
+            continue;
+        }
         start=end;
     }
     prefix[i]=BeamState(eye,start,low,pad,high,1);
@@ -568,7 +609,9 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
     var q=vec3i(0);var t=0.;var face=vec3f(0.,1.,0.);
     let reuse=TEMPORAL && view.origin.w!=0;
     if RESUME {
-        q=work.jobs[job].q;face=work.jobs[job].face;t=work.jobs[job].t;
+        // Only in-range cursors enter the queue. The final hit cell
+        // determines depth and face even on the first resumed iteration.
+        q=work.jobs[job].q;
     } else if WIDTH>0u && !reuse {
         let width=max(WIDTH,1u);
         var until=prefix[id.x/width+(id.y/width)*tileCount(width).x].until;
@@ -580,8 +623,8 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
             // Cross a face no later than the certified end. Re-enter
             // the normal traversal at the exact native cell and face.
             let edge=max(vec3i(0),(vec3i(d>>vec3u(10))*until-2048)>>vec3u(12));
-            let next=advance(edge,d,sg);
-            q=next.delta;t=next.t;face=next.face;
+            let next=advance(edge,d);
+            q=next.delta;t=next.t;
         }
     }
     var sky=mix(vec3f(.84,.87,.94),vec3f(.045,.199,.52),1.-exp(-4.1*max(0.,dir.y+.025)));
@@ -612,7 +655,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
         if reuse || t>view.eye.w {break;}
         if !RESUME && SPLIT>0u && steps==SPLIT {
             let slot=atomicAdd(&work.count,1u);
-            work.jobs[slot]=Work(q,i,face,t);
+            work.jobs[slot]=Work(q,i);
             return;
         }
         steps++;
@@ -638,7 +681,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
                 wall=q+select(f,mask-f,sg>vec3i(0));
                 var ahead=vec3i(0);
                 if PREDICT && any(forecast>vec3i(0)) {
-                    let proposal=advance(min(wall,q+forecast),d,sg);
+                    let proposal=advance(min(wall,q+forecast),d);
                     if proposal.t<=view.eye.w && all(proposal.delta<=wall) {ahead=proposal.delta-q;}
                     forecast=vec3i(0);
                 }
@@ -659,7 +702,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
                 if PREDICT && all(edge<wall) && any(edge-q>vec3i(8)) {forecast=(edge-q)*2/3;}
             }
         }
-        var next=advance(edge,d,sg);
+        var next=advance(edge,d);
         // Exact crossing-count prefix. After a guaranteed jump, retest
         // the first exterior cell against the SAME local slope budget.
         if EXACT && proof.budget>=0 {
@@ -668,16 +711,17 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
                 let left=proof.budget-dot(next.delta-q,proof.g);
                 if left<0 {break;}
                 let extra=extent(w,left,1+dot(w,proof.g));
-                next=advance(min(wall,next.delta+extra),d,sg);
+                next=advance(min(wall,next.delta+extra),d);
             }
         }
         if next.t<=96000. && all(next.delta==q){depth=-2.;rgb=vec3f(1.,0.,1.);break;}
-        t=next.t;q=next.delta;face=next.face;
+        t=next.t;q=next.delta;
     }
     // At a simultaneous crossing, different empty boxes can exit on
     // different axes. Evaluate the final rational depth on the canonical
     // face once, so equivalent fractions have the same float rounding.
-    if depth>0. && !reuse {
+    if depth>=0. && !reuse && any(p!=eye) {
+        face=hitFace(abs(p-eye),d,sg);
         let axis=vec3u(abs(face));
         let numerator=dot(vec3u(abs(p-eye)),axis)*2u-1u;
         t=f32(numerator)/f32(dot(d,axis))*length(vec3f(d))*.5;

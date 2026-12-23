@@ -85,3 +85,19 @@ For paired runs, save the reference executable before rebuilding the candidate. 
 FBM_BINARY=output/reference-binary tools/bench_fbm_wild.sh output/reference
 tools/bench_fbm_wild.sh output/candidate output/reference
 ```
+
+### Directional clearance and beam refinement
+
+Both the page and voxel levels of the plant atlas now encode clearance for each of eight directions. An independent summed-volume test checks every stored bound against occupied cells. Mixed pages keep their native color words and use the otherwise empty words to store distances.
+
+The ray queue stores the pixel and three integer crossing counts, reducing allocation from 32 to 16 bytes per pixel. At the first occupied cell the shader reconstructs the latest plane crossed, breaking simultaneous crossings in X, Y, Z order. An eye inside solid terrain keeps its initial face. The beam pass checks planting masks before expanding a slab around possible roots. When the first plane bound fails, the shader tries the slab centre and then shorter steps.
+
+| Route | Median ms | p95 ms |
+|---|---:|---:|
+| High | 33.86 | 37.57 |
+| Level | 20.74 | 22.77 |
+| Arch | 37.08 | 39.44 |
+| Ravine | 32.21 | 33.35 |
+| Cavern | 28.36 | 29.42 |
+
+These 40-frame release samples used the same Radeon 760M scene settings. The five final PNGs matched the previous vegetation pass. The moving ravine audit matched 215 rays, including 15 plant intersections. The 900 m flight matched the fresh view in color, geometry and depth.
