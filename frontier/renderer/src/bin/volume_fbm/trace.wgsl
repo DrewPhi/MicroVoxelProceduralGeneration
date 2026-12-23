@@ -184,18 +184,26 @@ fn plantAt(p:vec3i,k:u32,sg:vec3i) {
     }
     let kind=select(i32((h>>14u)&3u),i32((h>>14u)&1u),cell.y>=8);
     let page=plants[22400*kind+dot(u>>vec3u(2),vec3i(1,400,20))];
-    if page<64u {
+    {
         // Include the remainder of the current empty page on each axis.
         // Invert the model reflection and permutation for world traversal.
         let f=u&vec3i(3);
         let mirrored=select(f.xz,3-f.xz,(vec2u(h)&vec2u(131072u,262144u))!=vec2u(0u));
         let world=select(mirrored,mirrored.yx,(h&65536u)!=0u);
         let phase=vec3i(world.x,f.y,world.y);
-        treeStep=4*(i32(page)-1)+select(phase,3-phase,sg>vec3i(0));
-        return;
+        let end=select(phase,3-phase,sg>vec3i(0));
+        let direction=select(sg.xz,sg.zx,(h&65536u)!=0u);
+        let forward=direction*select(vec2i(1),vec2i(-1),(vec2u(h)&vec2u(131072u,262144u))!=vec2u(0u));
+        let octant=dot(vec3u(vec3i(forward,sg.y)>vec3i(0)),vec3u(1,2,4));
+        if page<0x80000000u {
+            let span=i32((page>>(3u*octant))&7u);
+            treeStep=4*span+end;
+            return;
+        }
+        let cellWord=plants[(page&0x7fffffffu)+u32(dot(f,vec3i(1,16,4)))];
+        plant=select(i32(cellWord),0,(cellWord>>31u)!=0u);
+        treeStep=min(end,vec3i(i32((cellWord>>(2u*octant))&3u)));
     }
-    treeStep=vec3i(0);
-    plant=i32(plants[page+u32(dot(u&vec3i(3),vec3i(1,16,4)))]);
 }
 struct Proof {g:vec3i,budget:i32,reverse:vec3i}
 fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {

@@ -49,7 +49,7 @@ pub fn models() -> Vec<u32> {
             rotation: 0,
             root: Cell { x: 0, y: 0, z: 0 },
         });
-        let mut frontier = std::collections::VecDeque::new();
+
         let index = |x, y, z| id * PAGES + x + SIDE * (z + SIDE * y);
         for voxel in &model.voxels {
             let Cell { x, y, z } = voxel.cell;
@@ -59,23 +59,86 @@ pub fn models() -> Vec<u32> {
             if atlas[page] == 0 {
                 atlas[page] = atlas.len() as u32;
                 atlas.resize(atlas.len() + 64, 0);
-                frontier.push_back((x / 4, y / 4, z / 4, 0u32));
             }
             let [r, g, b] = voxel.color.map(|v| (v.clamp(0., 1.) * 255.).round() as u32);
             let cell = atlas[page] as usize + x % 4 + 4 * (z % 4 + 4 * (y % 4));
             atlas[cell] = (r | (g << 8) | (b << 16)).max(1);
         }
-        while let Some((x, y, z, d)) = frontier.pop_front() {
-            for j in y.saturating_sub(1)..=(y + 1).min(HEIGHT - 1) {
-                for k in z.saturating_sub(1)..=(z + 1).min(SIDE - 1) {
-                    for i in x.saturating_sub(1)..=(x + 1).min(SIDE - 1) {
-                        let page = index(i, j, k);
-                        if atlas[page] == 0 {
-                            atlas[page] = d + 1;
-                            frontier.push_back((i, j, k, d + 1));
+        // In each octant, visit pages from front to back in reverse ray
+        // order. A forward cube of radius n is covered by the page and
+        // the seven forward neighbors' cubes of radius n-1.
+        let pages = &mut atlas[id * PAGES..(id + 1) * PAGES];
+        for page in pages.iter_mut() {
+            if *page != 0 {
+                *page |= 1 << 31;
+            }
+        }
+        for octant in 0..8 {
+            let mut distance = vec![0u32; PAGES];
+            for y in 0..HEIGHT {
+                for z in 0..SIDE {
+                    for x in 0..SIDE {
+                        let i = x + SIDE * (z + SIDE * y);
+                        let flip = |v, n, bit| if octant & bit != 0 { n - 1 - v } else { v };
+                        let page = flip(x, SIDE, 1)
+                            + SIDE * (flip(z, SIDE, 2) + SIDE * flip(y, HEIGHT, 4));
+                        if pages[page] >> 31 != 0 {
+                            continue;
                         }
+                        let mut nearest = 7;
+                        for dy in 0..=y.min(1) {
+                            for dz in 0..=z.min(1) {
+                                for dx in 0..=x.min(1) {
+                                    let d = dx + SIDE * (dz + SIDE * dy);
+                                    if d != 0 {
+                                        nearest = nearest.min(distance[i - d]);
+                                    }
+                                }
+                            }
+                        }
+                        pages[page] |= nearest << (3 * octant);
+                        distance[i] = 1 + nearest;
                     }
                 }
+            }
+        }
+    }
+    // Occupied voxels keep their RGB. In the remaining words store an
+    // independent 2-bit clearance for each local traversal octant.
+    let mut masks = [[[0u64; 3]; 8]; 64];
+    for (a, entry) in masks.iter_mut().enumerate() {
+        for (octant, ranges) in entry.iter_mut().enumerate() {
+            for b in 0usize..64 {
+                let mut radius = 0;
+                for axis in 0..3 {
+                    let v = (a >> (2 * axis)) & 3;
+                    let w = (b >> (2 * axis)) & 3;
+                    if v != w && (w > v) != (octant & (1 << axis) != 0) {
+                        radius = 4;
+                        break;
+                    }
+                    radius = radius.max(v.abs_diff(w));
+                }
+                for (r, mask) in ranges.iter_mut().enumerate() {
+                    if radius <= r + 1 {
+                        *mask |= 1 << b;
+                    }
+                }
+            }
+        }
+    }
+    for block in atlas[PAGES * variants.len()..].chunks_exact_mut(64) {
+        let occupied = block
+            .iter()
+            .enumerate()
+            .fold(0u64, |acc, (i, v)| acc | (u64::from(*v != 0) << i));
+        for (v, entry) in block.iter_mut().zip(&masks) {
+            if *v != 0 {
+                continue;
+            }
+            *v = 1 << 31;
+            for (j, r) in entry.iter().enumerate() {
+                *v |= (r.iter().take_while(|m| **m & occupied == 0).count() as u32) << (2 * j);
             }
         }
     }
@@ -162,7 +225,8 @@ impl Site {
         }
         let kind = (h >> 14) as usize & if p.y >= 2048 { 1 } else { 3 };
         let page = atlas[kind * PAGES + x / 4 + SIDE * (z / 4 + SIDE * (y / 4))] as usize;
-        page >= 64 && atlas[page + x % 4 + 4 * (z % 4 + 4 * (y % 4))] != 0
+        page >> 31 != 0
+            && atlas[(page & 0x7fffffff) + x % 4 + 4 * (z % 4 + 4 * (y % 4))] < (1 << 31)
     }
 }
 
@@ -197,5 +261,62 @@ fn atlas_preserves_native_occupancy() {
             ));
         }
         assert!(!site.occupied(IVec3::new(39, 223, 39), &atlas));
+    }
+}
+
+#[test]
+fn empty_cubes_match_independent_summed_volumes() {
+    // A summed-volume table counts occupied sites in an arbitrary box.
+    // Check both the certified radius and the first excluded shell.
+    fn check(data: &[u32], side: usize, height: usize, pages: bool) {
+        let pitch = side + 1;
+        let layer = pitch * pitch;
+        let mut sums = vec![0i32; layer * (height + 1)];
+        let empty = |v: u32| (v >> 31 == 0) == pages;
+        let pos = |i: usize| [i % side, i / side % side, i / (side * side)];
+        for (i, &v) in data.iter().enumerate() {
+            let [x, z, y] = pos(i);
+            let p = x + 1 + (z + 1) * pitch + (y + 1) * layer;
+            sums[p] = i32::from(!empty(v)) + sums[p - 1] + sums[p - pitch] + sums[p - layer]
+                - sums[p - 1 - pitch]
+                - sums[p - 1 - layer]
+                - sums[p - pitch - layer]
+                + sums[p - 1 - pitch - layer];
+        }
+        let bits = if pages { 3 } else { 2 };
+        let cap = (1 << bits) - 1;
+        for (i, &v) in data.iter().enumerate().filter(|(_, v)| empty(**v)) {
+            let [x, z, y] = pos(i);
+            for octant in 0..8 {
+                let count = |r: usize| {
+                    let bound = |a: usize, n: usize, flag: usize, stride: usize| {
+                        if octant & flag == 0 {
+                            [a.saturating_sub(r) * stride, (a + 1) * stride]
+                        } else {
+                            [a * stride, (a + 1 + r).min(n) * stride]
+                        }
+                    };
+                    let [a, b] = bound(x, side, 1, 1);
+                    let [c, d] = bound(z, side, 2, pitch);
+                    let [e, f] = bound(y, height, 4, layer);
+                    let slab = |p: usize| {
+                        sums[b + d + p] - sums[a + d + p] - sums[b + c + p] + sums[a + c + p]
+                    };
+                    slab(f) - slab(e)
+                };
+                let r = ((v as usize) >> (octant * bits)) & cap;
+                assert_eq!(count(r), 0);
+                if r < cap {
+                    assert!(count(r + 1) > 0);
+                }
+            }
+        }
+    }
+    let atlas = models();
+    for pages in atlas[..PAGES * 4].chunks_exact(PAGES) {
+        check(pages, SIDE, HEIGHT, true);
+    }
+    for block in atlas[PAGES * 4..].chunks_exact(64) {
+        check(block, 4, 4, false);
     }
 }
