@@ -16,6 +16,7 @@ use wgpu::util::DeviceExt;
 
 pub(crate) const SHADER: &str = concat!(
     include_str!("native_lattice.wgsl"),
+    include_str!("karst.wgsl"),
     include_str!("native_flow.wgsl"),
     include_str!("native_water.wgsl"),
     include_str!("native_column_cache.wgsl"),
@@ -1096,6 +1097,10 @@ impl Window {
                 let base = column.terrain_column().expect("native lattice heightfield sample");
                 edges.clear();
                 let mut root_carved = false;
+                if let Some(span) = terrain.gallery(x,z).filter(|_|base.visible_top==base.ground_top) {
+                    root_carved = span.contains(&(base.ground_top-1));
+                    edges.extend([span.start,span.end]);
+                }
                 for &(_, lo, hi, carved) in group {
                     root_carved |= carved;
                     edges.extend([lo, hi]);
@@ -1587,6 +1592,7 @@ impl NativeLattice {
         queue: &wgpu::Queue,
         module: &wgpu::ShaderModule,
         seed: u64,
+        karst: bool,
         config: NativeLatticeConfig,
         extent: [u32; 2],
         flora: Option<crate::module_flora::ModuleFlora>,
@@ -1650,7 +1656,9 @@ impl NativeLattice {
             && std::env::var_os("FRONTIER_NATIVE_COLUMN_CACHE").is_none_or(|v| v != "0");
         // Both supported sizes fit a single storage binding on our target adapter.
         let local_side = match std::env::var("FRONTIER_NATIVE_COLUMN_SIDE").as_deref() {
+            Ok("1024") => 1024u32,
             Ok("2048") => 2048u32,
+            _ if karst => 2048u32,
             _ => 1024u32,
         };
         let local_hierarchy = local
@@ -1872,7 +1880,7 @@ impl NativeLattice {
             local_columns: local.then(|| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("local exact columns and block roofs"),
-                    size: 4 * u64::from(local_side.pow(2) + (local_side / 8).pow(2)
+                    size: (if karst {8} else {4}) * u64::from(local_side.pow(2) + (local_side / 8).pow(2)
                         + if local_hierarchy {(local_side / 32).pow(2)+(local_side / 128).pow(2)} else {0}),
                     usage: wgpu::BufferUsages::STORAGE,
                     mapped_at_creation: false,
@@ -3509,7 +3517,7 @@ mod tests {
     }
 
     fn capture_native_fixture(detailed: bool, pose: Option<(DVec3, DVec3, f32, bool)>) {
-        capture_native_fixture_at(1685576058315138427, detailed, pose, false);
+        capture_native_fixture_at(1685576058315138427, detailed, pose, false, false);
     }
 
     #[test]
@@ -3518,10 +3526,20 @@ mod tests {
         let center = Cell { x: -7831704, y: 595, z: 6042044 }.center_m();
         let target = DVec3::from_array(center);
         let eye = target + DVec3::new(-0.15, 1.8, -0.35);
-        capture_native_fixture_at(4772618314329946228, true, Some((eye, target, 64., true)), true);
+        capture_native_fixture_at(4772618314329946228, true, Some((eye, target, 64., true)), true, false);
     }
 
-    fn capture_native_fixture_at(seed: u64, detailed: bool, pose: Option<(DVec3, DVec3, f32, bool)>, gravel: bool) {
+    #[test]
+    #[ignore = "requires Vulkan, compares the procedural gallery with CPU DDA"]
+    fn karst_native_gallery_depth() {
+        let outside = DVec3::new(-483.03,610.125,960.02);
+        let inside = DVec3::new(-442.375,610.125,960.02);
+        for (eye, target) in [(outside, inside), (inside, inside + DVec3::new(0.3,1.,0.1))] {
+            capture_native_fixture_at(19, true, Some((eye, target, 6000., false)), false, true);
+        }
+    }
+
+    fn capture_native_fixture_at(seed: u64, detailed: bool, pose: Option<(DVec3, DVec3, f32, bool)>, gravel: bool, karst: bool) {
         let source = FbmTerrain::new(
             seed,
             FbmParams {
@@ -3535,6 +3553,7 @@ mod tests {
         } else {
             source.with_native_lattice()
         };
+        let source = if karst { source.with_physical_waterfalls().with_karst() } else { source };
         let mut world = World::from_fbm_terrain(source.clone());
         let xz = [-6688.03, 6080.02];
         let z = xz[1] + 34.16;
@@ -3702,7 +3721,18 @@ mod tests {
         };
 
         let original = check(&gpu, &world, "unedited");
-        if water && detailed && !gravel {
+        if karst {
+            let c = Cell::from_meters(eye.to_array());
+            assert_eq!(world.material(c), Material::Air);
+            if target.y>eye.y {
+                assert!(c.y<source.column_cells(c.x,c.z).ground_top);
+                let p=Cell::from_meters((eye+camera.direction().as_dvec3()*1.5).to_array());
+                world.set(p,Material::Stone);
+                gpu.update_rolling(&world,camera).unwrap();
+                assert!(check(&gpu,&world,"gallery-edited") < 1.6);
+            }
+        }
+        if (water || karst) && detailed && !gravel {
             // Cross the 8 m boundary in both directions. Force a cold render
             // at each new pose, bypassing both frame and column reuse.
             let lattice = gpu.rolling.as_ref().unwrap().lattice.as_ref().unwrap();

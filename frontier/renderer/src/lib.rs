@@ -5010,7 +5010,13 @@ pub fn run() -> Result<()> {
     let graded_source = if visual_settings.native_lattice || (rolling_terrain && flight_parked) {
         let terrain = frontier_world::FbmTerrain::new(seed, params)?;
         let terrain = if visual_settings.native_detail {
-            let terrain = terrain.with_native_detail();
+            let mut terrain = terrain.with_native_detail();
+            if std::env::var("FRONTIER_KARST").as_deref()==Ok("1") {
+                if params.recipe != frontier_world::FbmRecipe::Eroded || flight_parked || shared_world::enabled() {
+                    return Err("karst preview requires Eroded terrain without a graded runway".into());
+                }
+                terrain = terrain.with_karst();
+            }
             if live_water_enabled {
                 terrain
             } else {

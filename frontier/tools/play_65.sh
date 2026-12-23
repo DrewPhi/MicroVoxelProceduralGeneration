@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# The two saved scenes share one native renderer configuration. Keep test
+# The saved scenes share one native renderer configuration. Keep test
 # routes, fixture automation and alternate rendering paths in their launchers.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 usage() {
     cat <<'HELP'
-Usage: tools/play_65.sh [river|world] [options]
+Usage: tools/play_65.sh [river|world|karst] [options]
   river    Pickaxe and quarry saw over the seed 19 river (default)
   world    Add a rowboat and parked DA62 to the river
+  karst    Preview seed-generated cliff caves across the landscape
   --width PX --height PX --fov DEGREES --walk on|off
   --eye X,Y,Z --target X,Y,Z --weather MODE --weather-wind X,Z
   --weather-hour H --weather-day DAY --weather-speed N --weather-age SECONDS
@@ -20,7 +21,7 @@ HELP
 
 mode=river
 case "${1:-}" in
-    river|world) mode=$1; shift ;;
+    river|world|karst) mode=$1; shift ;;
 esac
 
 # Accept only value-taking player, weather and reporting options. The engine
@@ -56,7 +57,11 @@ export FRONTIER_QUARRY_SAW="${FRONTIER_QUARRY_SAW:-1}"
 export FRONTIER_IMPACT_JOINTS="${FRONTIER_IMPACT_JOINTS:-1}"
 export FRONTIER_JOINT_RECOIL="${FRONTIER_JOINT_RECOIL:-1}"
 export FRONTIER_WATER_ANCHORS="${FRONTIER_WATER_ANCHORS:-auto}"
-if [[ $mode == world ]]; then
+if [[ $mode == karst ]]; then
+    # Always use a distinct slot. The procedural source differs from river.
+    export FRONTIER_KARST=1 FRONTIER_WORLD_SAVE=output/play65/karst-19.bin
+    scene=(--eye -483,610.125,960 --target -442.375,610.125,960 --weather off)
+elif [[ $mode == world ]]; then
     export FRONTIER_SHARED_WORLD=1 FRONTIER_BOARDING=1 FRONTIER_HULL_TRIAL=1
     export FRONTIER_OAR_HINGES=1 FRONTIER_OCEAN=1 FRONTIER_SURF=1
     export FRONTIER_WORLD_SAVE="${FRONTIER_SHARED_SAVE:-output/play65/shared-19.bin}"

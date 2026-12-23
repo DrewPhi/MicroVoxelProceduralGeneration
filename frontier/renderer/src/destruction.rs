@@ -76,7 +76,7 @@ impl Clearance {
                 .map_or(f64::INFINITY, |bound| bound.height_range[1]);
             natural += plant_height as f64 * edge;
             // Volume formations can extend above the heightfield certificate.
-            if world.formations_intersect_columns(min, max) {
+            if world.raised_formations_intersect_columns(min, max) {
                 natural = f64::INFINITY;
             }
             *slot = Some(Roof { tile, natural, edited: None });

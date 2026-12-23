@@ -11,6 +11,7 @@ use std::{
 
 pub mod affine_bounds;
 mod alpine;
+mod karst;
 pub mod discrete_water;
 pub mod construction;
 pub mod dam;
@@ -406,9 +407,13 @@ impl World {
     }
 
     pub fn formations_intersect_columns(&self, min: [i64; 2], max: [i64; 2]) -> bool {
-        self.rock_formations
-            .iter()
-            .any(|f| f.intersects_columns(min, max))
+        self.terrain.as_ref().is_some_and(|t| t.karst_enabled())
+            || self.raised_formations_intersect_columns(min, max)
+    }
+
+    /// Subtractive galleries cannot raise the conservative collision roof.
+    pub fn raised_formations_intersect_columns(&self, min: [i64; 2], max: [i64; 2]) -> bool {
+        self.rock_formations.iter().any(|f| f.intersects_columns(min, max))
             || self.terrain.as_ref().is_some_and(|t| !t.natural_rocks_in_columns(min, max).is_empty())
     }
 
@@ -1067,6 +1072,10 @@ impl World {
         if let Some(terrain) = &self.terrain {
             if terrain.params().recipe.has_static_water() {
                 let column = column.expect("FBM source column");
+                if c.y < column.ground_top && column.visible_top == column.ground_top
+                    && terrain.gallery(c.x,c.z).is_some_and(|r|r.contains(&c.y)) {
+                    return Material::Air;
+                }
                 if let Some((span, material)) = natural_span() {
                     if span.contains(&c.y) && (material == Material::Air) == (c.y < column.ground_top) {
                         return material;

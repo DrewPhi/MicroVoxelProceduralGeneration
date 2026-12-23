@@ -748,6 +748,7 @@ impl RollingTerrain {
         let cuts = crate::woodland_volume::render_option("FRONTIER_CUT_LIGHT", false);
         let canopy = crate::woodland_volume::render_option("FRONTIER_CANOPY_LIGHT", false);
         let lattice_source = lattice_source
+            .replace("const KARST=false;", &format!("const KARST={};",terrain.karst_enabled()))
             .replace("const CUT_LIGHT=false;", &format!("const CUT_LIGHT={cuts};"))
             .replace("const CANOPY_LIGHT=false;", &format!("const CANOPY_LIGHT={canopy};"))
             .replace(
@@ -1135,7 +1136,7 @@ impl RollingTerrain {
             exact,
             lattice: use_lattice.then(|| {
                 NativeLattice::new(
-                    device, &gpu.queue, &module, world.seed(), lattice_config, extent,
+                    device, &gpu.queue, &module, world.seed(), terrain.karst_enabled(), lattice_config, extent,
                     settings.module_flora.then(|| ModuleFlora::new(
                         device, &module, gpu.scene_format, settings.msaa, lattice_config.compute,
                         settings.capture_terrain_distance, extent, settings.view_distance,

@@ -162,6 +162,9 @@ impl SupportSearch {
                 i128::from(column.height_cells()),
                 i128::from(i64::MAX) + 1,
             ];
+            if let Some(r) = world.fbm_terrain().and_then(|t| t.gallery(x,z)) {
+                edges.extend([i128::from(r.start), i128::from(r.end)]);
+            }
             if let Some((rock, _)) = column.natural_span.get_or_init(|| world.natural_span(x, z)) {
                 edges.extend([i128::from(rock.start), i128::from(rock.end)]);
             }

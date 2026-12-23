@@ -188,6 +188,7 @@ pub struct FbmTerrain {
     runway: Option<DirtRunway>,
     lattice_identity: u64,
     native_detail: bool,
+    karst: bool,
     physical_waterfalls: bool,
 }
 impl FbmTerrain {
@@ -199,6 +200,7 @@ impl FbmTerrain {
             runway: None,
             lattice_identity: 0,
             native_detail: false,
+            karst: false,
             physical_waterfalls: false,
         })
     }
@@ -223,6 +225,17 @@ impl FbmTerrain {
             native_detail: true,
             ..self.with_native_lattice()
         }
+    }
+
+    pub fn with_karst(mut self) -> Self {
+        assert!(self.native_detail && self.params.recipe == FbmRecipe::Eroded);
+        self.karst = true;
+        self.lattice_identity = next_lattice_identity();
+        self
+    }
+
+    pub fn karst_enabled(&self) -> bool {
+        self.karst && self.native_detail && self.runway.is_none()
     }
 
     pub fn native_detail_enabled(&self) -> bool {
@@ -348,6 +361,7 @@ impl FbmTerrain {
     }
 
     pub(crate) fn natural_root_is_carved(&self, x: i64, z: i64, ground_top: i64) -> bool {
+        if self.gallery(x,z).is_some_and(|r| r.contains(&(ground_top-1))) {return true;}
         self.natural_rock_at(x, z).and_then(|rock| rock.run(x, z))
             .is_some_and(|(span, material)| material == Material::Air && span.contains(&(ground_top-1)))
     }
@@ -375,6 +389,9 @@ impl FbmTerrain {
     /// recipe), seed, this version and `appearance_version` in any persistent
     /// source/cache identity. Elevation and material recipes evolve separately.
     pub fn source_version(&self) -> u32 {
+        if self.karst_enabled() {
+            return if self.physical_waterfalls() { 0x1_001d } else { 0x1_001c };
+        }
         if self.native_lattice_enabled() {
             if self.physical_waterfalls() {
                 return 0x1_001b;

@@ -22,6 +22,30 @@ override LOCAL_SIDE:i32=1024;
 override LOCAL_HIERARCHY:bool=false;
 const LOCAL_UNKNOWN=2147483647;
 var<workgroup> local_roof:atomic<i32>;
+var<workgroup> gap_low:atomic<i32>;
+var<workgroup> gap_high:atomic<i32>;
+// In karst mode the second half of the allocation mirrors the column and
+// roof indices. Leaves hold exact cavity intervals. Parents intersect
+// guaranteed air intervals, so even a single obstruction closes a skip.
+fn gap_encode(r:vec2i)->u32 {
+    if r.x>=r.y || r.x< -524288 || r.x>524287 {return 0u;}
+    return (u32(r.x)&0xfffffu)|(u32(min(4095,r.y-r.x))<<20u);
+}
+fn gap_decode(word:u32)->vec2i {
+    let low=(i32(word)<<12u)>>12u;
+    return vec2i(low,low+i32(word>>20u));
+}
+fn gap_init() {
+    atomicStore(&gap_low,-524288);
+    atomicStore(&gap_high,524287);
+}
+fn gap_reduce(r:vec2i) {
+    atomicMax(&gap_low,r.x);
+    atomicMin(&gap_high,r.y);
+}
+fn gap_result()->u32 {
+    return gap_encode(vec2i(atomicLoad(&gap_low),atomicLoad(&gap_high)));
+}
 fn local_origin()->vec2i {return (lattice_view.eye_cell.xy & vec2i(-128))-LOCAL_SIDE/2;}
 fn local_index(cell:vec2i)->i32 {let slot=(local_origin()+cell)&vec2i(LOCAL_SIDE-1);return slot.x+LOCAL_SIDE*slot.y;}
 fn local_roof_index(block:vec2i)->i32 {let slot=((local_origin()>>vec2u(3))+block)&vec2i(LOCAL_SIDE/8-1);return LOCAL_SIDE*LOCAL_SIDE+slot.x+LOCAL_SIDE/8*slot.y;}
@@ -43,7 +67,7 @@ fn local_retained(tile:vec2u)->bool {
 fn local_build(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lane:u32,
                @builtin(workgroup_id) group:vec3u) {
     if local_retained(group.xy>>vec2u(4)) {return;}
-    if lane==0u {atomicStore(&local_roof,-2147483647);}
+    if lane==0u {atomicStore(&local_roof,-2147483647); if KARST {gap_init();}}
     workgroupBarrier();
     let cell=vec2i(id.xy);
     let position=local_origin()+cell;
@@ -139,10 +163,35 @@ fn local_build(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation
             height=LOCAL_UNKNOWN;
         }
     }
-    build_columns[local_index(cell)]=word;
+    let slot=local_index(cell);
+    build_columns[slot]=word;
+    if KARST {
+        let offset=i32(arrayLength(&build_columns)/2u);
+        var r=vec2i(0);
+        var air=vec2i(height,524287);
+        if height!=LOCAL_UNKNOWN && water_word==0xffffffffu {
+            let ground=height-i32((attrs>>8u)&15u);
+            r=gallery(position+lattice_view.origin.xy);
+            if r.y>r.x && ground>r.x {
+                if r.x< -524288 || r.x>524287 || r.y-r.x>4095 {
+                    build_columns[slot]=0xffffffffu;
+                    height=LOCAL_UNKNOWN;
+                    air=vec2i(0);
+                } else {
+                    air=vec2i(r.x,select(r.y,524287,r.y>=ground));
+                }
+            }
+        }
+        build_columns[offset+slot]=gap_encode(r);
+        gap_reduce(air);
+    }
     atomicMax(&local_roof,height);
     workgroupBarrier();
-    if lane==0u {build_columns[local_roof_index(cell>>vec2u(3))]=bitcast<u32>(atomicLoad(&local_roof));}
+    if lane==0u {
+        let index=local_roof_index(cell>>vec2u(3));
+        build_columns[index]=bitcast<u32>(atomicLoad(&local_roof));
+        if KARST {build_columns[i32(arrayLength(&build_columns)/2u)+index]=gap_result();}
+    }
 }
 
 fn local_parent_index(block:vec2i,mip:u32)->i32 {
@@ -161,18 +210,30 @@ fn local_reduce_roofs(@builtin(global_invocation_id) id:vec3u,
     let parent=vec2i(id.xy);
     let first=parent*4;
     var height=-2147483647;
+    var gap=vec2i(-524288,524287);
+    let offset=i32(arrayLength(&build_columns)/2u);
     for (var y=0i;y<4;y++) {
         for (var x=0i;x<4;x++) {
-            height=max(height,bitcast<i32>(build_columns[local_roof_index(first+vec2i(x,y))]));
+            let index=local_roof_index(first+vec2i(x,y));
+            height=max(height,bitcast<i32>(build_columns[index]));
+            if KARST {
+                let child=gap_decode(build_columns[offset+index]);
+                gap=vec2i(max(gap.x,child.x),min(gap.y,child.y));
+            }
         }
     }
-    build_columns[local_parent_index(parent,5u)]=bitcast<u32>(height);
-    if lane==0u {atomicStore(&local_roof,-2147483647);}
+    let index=local_parent_index(parent,5u);
+    build_columns[index]=bitcast<u32>(height);
+    if KARST {build_columns[index+offset]=gap_encode(gap);}
+    if lane==0u {atomicStore(&local_roof,-2147483647); if KARST {gap_init();}}
     workgroupBarrier();
     atomicMax(&local_roof,height);
+    if KARST {gap_reduce(gap);}
     workgroupBarrier();
     if lane==0u {
-        build_columns[local_parent_index(vec2i(group.xy),7u)]=bitcast<u32>(atomicLoad(&local_roof));
+        let root=local_parent_index(vec2i(group.xy),7u);
+        build_columns[root]=bitcast<u32>(atomicLoad(&local_roof));
+        if KARST {build_columns[root+offset]=gap_result();}
     }
 }
 
@@ -199,7 +260,14 @@ fn local_trace(dir:vec3f,start:f32,far:f32)->LatticeHit {
             var index=local_roof_index(q>>vec2u(3));
             if LOCAL_HIERARCHY && mip>3u {index=local_parent_index(q>>vec2u(mip),mip);}
             let max_y=bitcast<i32>(local_columns[index]);
-            if fma(select(t,end,dir.y<0.),dir.y,lattice_view.eye.y)>f32(max_y)*.0625+.003 {
+            let lower=fma(select(t,end,dir.y<0.),dir.y,lattice_view.eye.y);
+            var clear=lower>f32(max_y)*.0625+.003;
+            if KARST && !clear {
+                let gap=vec2f(gap_decode(local_columns[i32(arrayLength(&local_columns)/2u)+index]))*.0625;
+                let upper=fma(select(end,t,dir.y<0.),dir.y,lattice_view.eye.y);
+                clear=lower>gap.x+.003 && upper<gap.y-.003;
+            }
+            if clear {
                 t=end;
                 let next=lattice_advance(ray,block_edge,block_sides,t);
                 if LOCAL_HIERARCHY {
@@ -251,7 +319,11 @@ fn local_trace(dir:vec3f,start:f32,far:f32)->LatticeHit {
                 if y<ground-.75 {mat=3u;}
                 else if y<ground-.0625 {mat=(attrs>>4u)&15u;}
             }
-            return LatticeHit(select(t,top,top_hit),side,mat,bed,0.);
+            let base_hit=LatticeHit(select(t,top,top_hit),side,mat,bed,0.);
+            if !KARST || depth>0 {return base_hit;}
+            let interval=gap_decode(local_columns[i32(arrayLength(&local_columns)/2u)+local_index(q)]);
+            let carved=gallery_interval(interval,ground,t,stop,dir.y,base_hit);
+            if carved.t>=0. {return carved;}
         }
         let next=lattice_increment(cell,sides,stop);
         if LOCAL_HIERARCHY {

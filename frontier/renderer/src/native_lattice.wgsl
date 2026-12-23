@@ -535,6 +535,10 @@ fn lattice_woody_root(root:vec2i) -> vec4i {
         let head=lattice_interpolate(lattice_heads(tags,heights),local);
         if head>carrier || head>ground {return vec4i(0);}
     }
+    if KARST {
+        let span=gallery(root);
+        if ground>span.x && ground<=span.y {return vec4i(0);}
+    }
     let wet_margin=lattice_small(select(vec4i(255),vec4i(0),dry),local);
     return vec4i(ground,i32(materials[corner]),suitability,arid|(cold<<7u)|(wet_margin<<14u));
 }
@@ -883,7 +887,10 @@ fn lattice_dry_patch(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
                                 if y<ground-.75 {material=3u;}
                                 else if y<ground-.0625 {material=u32((tags[lattice_material_corner(q,world,materials)]>>26u)&15);}
                             }
-                            return LatticeHit(select(t,top,top_hit),hit_face,material,pure,0.);
+                            let base_hit=LatticeHit(select(t,top,top_hit),hit_face,material,pure,0.);
+                            if !KARST {return base_hit;}
+                            let carved=gallery_hit(world,ground,t,stop,direction.y,base_hit);
+                            if carved.t>=0. {return carved;}
                         }
                     }
                 }
@@ -1304,12 +1311,11 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
                     }
                     if distance>=0. {
                         let bed=lattice_bed_surface(world,materials[corner],subsurface[corner],water>0.);
+                        var material=bed;
                         if grass_code!=0u && (hit_face==0u || y>=ground) {
                             let bloom=(grass_code&16u)!=0u && (hit_face==0u || y>=height-.0625);
-                            return LatticeHit(distance,hit_face,select(5u,6u,bloom),bed,0.);
-                        }
-                        var material=bed;
-                        if water>0. && (hit_face==0u || y>=height-water) {
+                            material=select(5u,6u,bloom);
+                        } else if water>0. && (hit_face==0u || y>=height-water) {
                             material=7u;
                         } else if hit_face!=0u {
                             var actual=ground;
@@ -1318,7 +1324,10 @@ fn lattice_patch_hit(direction:vec3f,broad:LatticeRay,tile_cell:vec2i,lo:f32,hi:
                             else if y<actual-.0625 {material=subsurface[corner];}
                         }
                         let depth=select(water,max(0.,y-(height-water)),hit_face!=0u);
-                        return LatticeHit(distance,hit_face,material,bed,depth);
+                        let base_hit=LatticeHit(distance,hit_face,material,bed,depth);
+                        if !KARST || water>0. || (wet && !open_fall && rest_head>i32(ground*16.)) {return base_hit;}
+                        let carved=gallery_hit(world,ground,t,end,direction.y,base_hit);
+                        if carved.t>=0. {return carved;}
                     }
                 }
             }
@@ -1984,6 +1993,17 @@ fn lattice_fragment(direction:vec3f,near:f32,far:f32,pixel:vec2u,center_sample:b
                 // World-locked joints continue across exposed cut faces.
                 let cleavage=abs(fract(dot(material_center,vec3f(.086,.73,-.043))+.11*grain)-.5);
                 bed*=1.05-.31*(1.-smoothstep(.01,.065,cleavage));
+            }
+            if KARST && hit.material==3u {
+                // Skylight attenuation uses real column burial in metres.
+                // Keep torch and emissive terms independent of outside light.
+                let thickness=max(0.,surface-material_center.y);
+                let sky=exp2(-thickness*.17);
+                let daylight=lattice_daylight(face,visibility*sky,irradiance.y*sky);
+                let bounce=cached_ground_bounce(relative,face,irradiance.y*sky);
+                let ambient=mix(.22,1.,sky);
+                let light=(daylight+bounce)*ambient+torch_irradiance(relative,face);
+                return vec4f(bed*material*light+torch_emission(center,hit.material),distance);
             }
             if CUT_LIGHT {
                 let contact=cut_exposure(voxel,face);
