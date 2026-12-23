@@ -1,5 +1,7 @@
 # Volumetric fBM experiment
 
+See [moving-camera measurements and alpine terrain](FBM_MOTION.md) for the latest experiment and launch command.
+
 See the [visibility experiments](FBM_EXPERIMENTS.md) for the faster cached path, exact jumps, beam tests and point-query results.
 
 This standalone renderer generates a 6 km landscape from 3D density. The ordinary game still uses its existing world. Run from the frontier directory with the game toolchain.

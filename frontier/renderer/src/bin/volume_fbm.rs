@@ -24,6 +24,13 @@ struct Options {
     beam: u32,
     stats: bool,
     cache: bool,
+    packed: bool,
+    temporal: bool,
+    adaptive: bool,
+    predict: bool,
+    alpine: bool,
+    oblique: bool,
+    split: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -45,7 +52,12 @@ struct Grid {
     // Tile-to-slot lookup, update count, capacity, then tiles needing expansion.
     map: Vec<u32>,
 }
-fn build(origin: IVec3, seed: u32, cached: bool, previous: Option<(IVec3, &Grid)>) -> Grid {
+fn build(
+    origin: IVec3,
+    recipe: field::Recipe,
+    cached: bool,
+    previous: Option<(IVec3, &Grid)>,
+) -> Grid {
     let mut a = vec![0u32; SIDE * SIDE * LAYERS];
     std::thread::scope(|s| {
         for (j, slab) in a.chunks_mut(SIDE * SIDE * 8).enumerate() {
@@ -67,7 +79,7 @@ fn build(origin: IVec3, seed: u32, cached: bool, previous: Option<(IVec3, &Grid)
                             continue;
                         }
                     }
-                    let d = field::knot(q.to_array(), seed) - field::TREND * q.y;
+                    let d = recipe.knot(q.to_array()) - field::TREND * q.y;
                     *v = i16::try_from(d).unwrap() as u16 as u32;
                 }
             });
@@ -129,7 +141,7 @@ impl Stream {
         &mut self,
         base: IVec3,
         origin: IVec3,
-        seed: u32,
+        recipe: field::Recipe,
         cached: bool,
     ) -> Result<Option<IVec3>> {
         let desired = IVec3::new(base.x - 112, -24, base.z - 112);
@@ -150,13 +162,13 @@ impl Stream {
             }
             // A teleport outran the worker. Refill synchronously at the new eye.
             // The abandoned grid has never populated its GPU slots.
-            self.data = Some(build(desired, seed, cached, None));
+            self.data = Some(build(desired, recipe, cached, None));
             return Ok(Some(desired));
         }
         if self.data.is_none() || shift(origin) > 16 {
             self.data = Some(build(
                 desired,
-                seed,
+                recipe,
                 cached,
                 self.data.as_ref().map(|v| (origin, v)),
             ));
@@ -165,7 +177,10 @@ impl Stream {
         if shift(origin) >= 12 {
             let grid = self.data.take().unwrap();
             self.pending = Some(std::thread::spawn(move || {
-                (desired, build(desired, seed, cached, Some((origin, &grid))))
+                (
+                    desired,
+                    build(desired, recipe, cached, Some((origin, &grid))),
+                )
             }));
         }
         Ok(None)
@@ -255,10 +270,41 @@ fn main() -> Result<()> {
         beam: 0,
         stats: false,
         cache: false,
+        packed: false,
+        temporal: false,
+        adaptive: false,
+        predict: false,
+        alpine: false,
+        oblique: false,
+        split: 0,
     };
     let mut args = std::env::args().skip(1);
     let mut play = false;
     while let Some(k) = args.next() {
+        if k == "--packed" {
+            o.packed = true;
+            continue;
+        }
+        if k == "--temporal" {
+            o.temporal = true;
+            continue;
+        }
+        if k == "--adaptive" {
+            o.adaptive = true;
+            continue;
+        }
+        if k == "--predict" {
+            o.predict = true;
+            continue;
+        }
+        if k == "--oblique" {
+            o.oblique = true;
+            continue;
+        }
+        if k == "--alpine" {
+            o.alpine = true;
+            continue;
+        }
         if k == "--cache" {
             o.cache = true;
             continue;
@@ -281,6 +327,7 @@ fn main() -> Result<()> {
         }
         let v = args.next().ok_or("missing value")?;
         match k.as_str() {
+            "--split" => o.split = v.parse()?,
             "--beam" => o.beam = v.parse()?,
             "--size" => {
                 let (w, h) = v.split_once('x').ok_or("use WxH")?;
@@ -296,6 +343,12 @@ fn main() -> Result<()> {
             "--audit" => o.audit = v.parse()?,
             _ => return Err(format!("unknown argument {k}").into()),
         }
+    }
+    if o.packed {
+        o.cache = true;
+    }
+    if (o.adaptive || o.temporal) && o.beam == 0 {
+        o.beam = 8;
     }
     if ![0, 2, 4, 8, 16].contains(&o.beam) {
         return Err("beam must be 0,2,4,8 or 16".into());
@@ -334,7 +387,7 @@ fn image(path: &Path, w: u32, h: u32, words: &[u32]) -> Result<()> {
     out.write_header()?.write_image_data(&rgb)?;
     Ok(())
 }
-fn audit(view: &View, hits: &[u32], stride: usize, survey: bool) {
+fn audit(view: &View, hits: &[u32], stride: usize, survey: bool, recipe: field::Recipe) {
     let mut stats = certificates::Survey::default();
     // Independent, one-cell-at-a-time rational DDA. Ties cross all touched axes.
     let mut checked = 0;
@@ -347,7 +400,7 @@ fn audit(view: &View, hits: &[u32], stride: usize, survey: bool) {
             stats.ray(
                 IVec3::from_array(cell),
                 IVec3::from_array(d),
-                view.size[2],
+                recipe,
                 (h[3] != 0).then(|| IVec3::new(h[0] as i32, h[1] as i32, h[2] as i32)),
             );
             continue;
@@ -357,7 +410,7 @@ fn audit(view: &View, hits: &[u32], stride: usize, survey: bool) {
         let len2 = a.iter().map(|v| v * v).sum::<i64>();
         loop {
             visited += 1;
-            if field::density(cell, view.size[2]) > 0 {
+            if recipe.density(cell) > 0 {
                 assert_eq!(&h[..3], &cell.map(|v| v as u32), "ray {d:?}");
                 assert_ne!(h[3], 0);
                 break;
@@ -436,11 +489,18 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
     let records = storage(diagnostics);
     let nx = o.width.div_ceil(o.beam.max(1));
     let ny = o.height.div_ceil(o.beam.max(1));
-    let prefixes = storage(if o.beam == 0 {
-        4
+    let child = o.beam.max(2) / 2;
+    let cx = o.width.div_ceil(child);
+    let cy = o.height.div_ceil(child);
+    let prefix_bytes = if o.beam == 0 {
+        48
     } else {
-        u64::from(nx * ny) * 4
-    });
+        u64::from(nx * ny + if o.adaptive { cx * cy } else { 0 }) * 48
+    };
+    if prefix_bytes > u64::from(device.limits().max_storage_buffer_binding_size) {
+        return Err("beam history exceeds binding limit".into());
+    }
+    let prefixes = storage(prefix_bytes);
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: count * 8 + diagnostics,
@@ -458,27 +518,52 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         )?),
         _ => None,
     };
+    let queue_bytes = if o.split > 0 { 16 + count * 32 } else { 48 };
+    let geometry_bytes = if o.temporal { count * 16 } else { 16 };
+    if geometry_bytes > u64::from(device.limits().max_storage_buffer_binding_size) {
+        return Err("geometry history exceeds binding limit".into());
+    }
+    if queue_bytes > u64::from(device.limits().max_storage_buffer_binding_size) {
+        return Err("ray queue exceeds binding limit".into());
+    }
+    let work = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: queue_bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let geometry = storage(geometry_bytes);
     let src = include_str!("volume_fbm/trace.wgsl");
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(src.into()),
     });
-    let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: None,
-        layout: None,
-        module: &module,
-        entry_point: Some("trace"),
-        compilation_options: wgpu::PipelineCompilationOptions {
-            constants: &[
-                ("EXACT".into(), f64::from(o.exact)),
-                ("WIDTH".into(), f64::from(o.beam)),
-                ("CACHE".into(), f64::from(o.cache)),
-            ]
-            .into(),
-            ..Default::default()
-        },
-        cache: None,
-    });
+    let make_pipe = |resume: bool, layout: Option<&wgpu::PipelineLayout>| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout,
+            module: &module,
+            entry_point: Some("trace"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[
+                    ("EXACT".into(), f64::from(o.exact)),
+                    ("WIDTH".into(), f64::from(o.beam)),
+                    ("CACHE".into(), f64::from(o.cache)),
+                    ("PACKED".into(), f64::from(o.packed)),
+                    ("ADAPTIVE".into(), f64::from(o.adaptive)),
+                    ("PREDICT".into(), f64::from(o.predict)),
+                    ("SPLIT".into(), f64::from(o.split)),
+                    ("RESUME".into(), f64::from(resume)),
+                    ("TEMPORAL".into(), f64::from(o.temporal)),
+                    ("ALPINE".into(), f64::from(o.alpine)),
+                ]
+                .into(),
+                ..Default::default()
+            },
+            cache: None,
+        })
+    };
+    let pipe = make_pipe(false, None);
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
         bind_group_layouts: &[&pipe.get_bind_group_layout(0)],
@@ -491,19 +576,31 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             module: &module,
             entry_point: Some(name),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &[("WIDTH".into(), f64::from(o.beam))].into(),
+                constants: &[
+                    ("WIDTH".into(), f64::from(o.beam)),
+                    ("PACKED".into(), f64::from(o.packed)),
+                    ("TEMPORAL".into(), f64::from(o.temporal)),
+                ]
+                .into(),
                 ..Default::default()
             },
             cache: None,
         })
     };
+    let resume = (o.split > 0).then(|| make_pipe(true, Some(&layout)));
     let prepass = (o.beam > 0).then(|| auxiliary("beam"));
+    let refine = o.adaptive.then(|| auxiliary("refine"));
     let expand = o.cache.then(|| auxiliary("expand"));
     let mut origin = IVec3::splat(i32::MAX / 4);
     let mut binding = None;
     let mut cache: Option<wgpu::Buffer> = None;
     let mut stream = Stream::default();
+    let recipe = field::Recipe {
+        seed: o.seed,
+        oblique: o.oblique,
+    };
     assert_eq!(field::bound(10), 28352, "shader tail must match the field");
+    let mut previous = None;
     let mut frame = 0;
     let mut times = vec![];
     loop {
@@ -529,7 +626,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         let base = cell >> 10u32;
         let start = Instant::now();
         let mut bricks = 0;
-        if let Some(next) = stream.update(base, origin, o.seed, o.cache)? {
+        if let Some(next) = stream.update(base, origin, recipe, o.cache)? {
             origin = next;
             let prepared = stream.data.as_ref().unwrap();
             let data = &prepared.density;
@@ -542,7 +639,10 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             let mut bytes = 4;
             if o.cache {
                 bricks = map[data.len()];
-                bytes = (data.len() as u64 + 2 + 126 * u64::from(map[data.len() + 1])) * 4;
+                bytes = (data.len() as u64
+                    + 2
+                    + (if o.packed { 64 } else { 126 }) * u64::from(map[data.len() + 1]))
+                    * 4;
             }
             if bytes > u64::from(device.limits().max_storage_buffer_binding_size) {
                 return Err("cache exceeds device limit, use without --cache".into());
@@ -564,15 +664,17 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
                     layout: &pipe.get_bind_group_layout(0),
-                    entries: &[&camera, &grid, &pixels, &records, &prefixes, buffer]
-                        .map(|b| b.as_entire_binding())
-                        .into_iter()
-                        .enumerate()
-                        .map(|(binding, resource)| wgpu::BindGroupEntry {
-                            binding: binding as u32,
-                            resource,
-                        })
-                        .collect::<Vec<_>>(),
+                    entries: &[
+                        &camera, &grid, &pixels, &records, &prefixes, buffer, &geometry, &work,
+                    ]
+                    .map(|b| b.as_entire_binding())
+                    .into_iter()
+                    .enumerate()
+                    .map(|(binding, resource)| wgpu::BindGroupEntry {
+                        binding: binding as u32,
+                        resource,
+                    })
+                    .collect::<Vec<_>>(),
                 }),
             );
             println!(
@@ -582,7 +684,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             );
         }
         let f = 1. / 3f64.sqrt();
-        let view = View {
+        let mut view = View {
             eye: cell.as_vec3().extend(96000.).to_array(),
             forward: dir.as_vec3().extend(0.).to_array(),
             right: (right * f * o.width as f64 / o.height as f64)
@@ -593,12 +695,21 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             size: [o.width, o.height, o.seed, u32::from(o.audit > 0 || o.stats)],
             origin: origin.extend(0).to_array(),
         };
+        // Only the immutable viewer can use pose equality as a complete
+        // geometry key. Terrain edits would require a scene revision.
+        let key = (view.eye, view.forward, view.right, view.up);
+        let reuse = o.temporal && previous == Some(key);
+        previous = Some(key);
+        view.origin[3] = i32::from(reuse);
         let capture = preview
             .as_ref()
             .map_or(frame + 1 == o.frames, Preview::capture);
         let t = if frame == 0 { Instant::now() } else { start };
         queue.write_buffer(&camera, 0, bytemuck::bytes_of(&view));
         let mut enc = device.create_command_encoder(&Default::default());
+        if o.split > 0 {
+            enc.clear_buffer(&work, 0, Some(4));
+        }
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             if let Some(kernel) = &expand {
@@ -608,14 +719,27 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     pass.dispatch_workgroups(256, bricks.div_ceil(256), 1);
                 }
             }
-            if let Some(pre) = &prepass {
-                pass.set_pipeline(pre);
-                pass.set_bind_group(0, binding.as_ref().unwrap(), &[]);
-                pass.dispatch_workgroups(nx.div_ceil(8), ny.div_ceil(8), 1);
+            if !reuse {
+                if let Some(pre) = &prepass {
+                    pass.set_pipeline(pre);
+                    pass.set_bind_group(0, binding.as_ref().unwrap(), &[]);
+                    pass.dispatch_workgroups(nx.div_ceil(8), ny.div_ceil(8), 1);
+                }
+                if let Some(kernel) = &refine {
+                    pass.set_pipeline(kernel);
+                    pass.set_bind_group(0, binding.as_ref().unwrap(), &[]);
+                    pass.dispatch_workgroups(cx.div_ceil(8), cy.div_ceil(8), 1);
+                }
             }
             pass.set_pipeline(&pipe);
             pass.set_bind_group(0, binding.as_ref().unwrap(), &[]);
             pass.dispatch_workgroups(o.width.div_ceil(8), o.height.div_ceil(8), 1);
+            if !reuse {
+                if let Some(tail) = &resume {
+                    pass.set_pipeline(tail);
+                    pass.dispatch_workgroups(o.width.div_ceil(8), o.height.div_ceil(8), 1);
+                }
+            }
         }
         let present = if let Some(d) = display.as_mut() {
             d.draw(&device, &preview.as_ref().unwrap().window, &mut enc)?
@@ -668,7 +792,9 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                 if o.stats {
                     use std::hash::{DefaultHasher, Hasher};
                     let mut digest = DefaultHasher::new();
-                    digest.write(bytemuck::cast_slice(words));
+                    for pixel in words.chunks_exact(2) {
+                        digest.write_u32(pixel[0]);
+                    }
                     for h in hits.chunks_exact(8) {
                         // Ignore miss endpoints and work counters, which can legitimately vary.
                         digest.write_u32(h[3]);
@@ -676,6 +802,8 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                             digest.write(bytemuck::cast_slice(&h[..3]));
                         }
                     }
+                    println!("geometry_depth={:016x}", digest.finish());
+                    digest.write(bytemuck::cast_slice(words));
                     println!("geometry_depth_color={:016x}", digest.finish());
                     let sum = |idx| {
                         hits.chunks_exact(8).map(|h| u64::from(h[idx])).sum::<u64>() as f64
@@ -684,7 +812,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     println!("steps_per_pixel={:.3}", sum(7));
                 }
                 if o.audit > 0 {
-                    audit(&view, hits, o.audit, o.survey);
+                    audit(&view, hits, o.audit, o.survey, recipe);
                 }
                 if depths.iter().any(|&d| d < -1.) {
                     return Err("unresolved rays".into());

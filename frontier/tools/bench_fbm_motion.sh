@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Run serially. Compare the last moving frame, then a short diagnostic run.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=${1:-output/motion-$(date +%Y%m%d-%H%M%S)}
+mkdir -p "$out"
+cargo build --locked --release -p frontier-renderer --bin volume_fbm --bin polynomial_ground
+eye=-780,1200,-840
+aim=0,520,100
+target/release/polynomial_ground --width 1280 --height 720 --frames 48 --speed 10 --turn 0 \
+  --seed 19 --eye "$eye" --target "$aim" --output "$out/heightfield" >"$out/heightfield.log" 2>&1
+cat "$out/heightfield/report.json"
+volume=(target/release/volume_fbm --size 1280x720 --seed 19 --speed 20 --eye "$eye" --aim "$aim" --cache --beam 8)
+run() {
+    local name=$1
+    shift
+    "${volume[@]}" "$@" --frames 42 --out "$out/$name.png" >"$out/$name.log" 2>&1
+    printf '\n%s ' "$name"
+    tail -1 "$out/$name.log"
+    if [[ $name != alpine ]]; then cmp "$out/base.png" "$out/$name.png"; fi
+    "${volume[@]}" "$@" --frames 3 --stats --out "$out/check.png" >"$out/$name.stats" 2>&1
+    grep '^geometry_depth=' "$out/$name.stats" >"$out/$name.geometry"
+    cmp "$out/base.geometry" "$out/$name.geometry"
+    if [[ $name != alpine ]]; then
+        grep '^geometry_depth_color=' "$out/$name.stats" >"$out/$name.digest"
+        cmp "$out/base.digest" "$out/$name.digest"
+    fi
+}
+run base
+run packed --packed
+run adaptive --adaptive
+run temporal --temporal
+run predict --predict
+run four --packed --adaptive --temporal --predict
+run split --split 56
+run alpine --split 56 --alpine
+run repeat
+run fast --split 56 --temporal
+
+# Same horizontal track after 8 and 2 warmup frames respectively. The
+# volumetric viewer rounds its eye down to the native voxel grid.
+target/release/polynomial_ground --width 1280 --height 720 --frames 48 --speed 10 --turn 0 \
+  --seed 19 --eye -780,720,-840 --target -780,720,100 --output "$out/level2d" >"$out/level2d.log" 2>&1
+cat "$out/level2d/report.json"
+level() {
+    local name=$1
+    shift
+    "${volume[@]}" --eye -780,720,-838 --aim -780,720,100 --frames 42 "$@" --out "$out/$name.png" >"$out/$name.log" 2>&1
+    printf '\n%s ' "$name"
+    tail -1 "$out/$name.log"
+}
+level levelBase
+level levelFast --split 56 --temporal
+cmp "$out/levelBase.png" "$out/levelFast.png"
+level levelAlpine --split 56 --temporal --alpine --oblique
+
+# This endpoint contains a simultaneous X/Y crossing. Compare depth
+# bits as well as the image after replacing part of the streamed grid.
+end_frame() {
+    local name=$1
+    shift
+    target/release/volume_fbm --size 640x360 --seed 19 --aim -780,490,100 --stats --oblique --alpine \
+        "$@" --out "$out/$name.png" >"$out/$name.log" 2>&1
+    grep '^geometry_depth_color=' "$out/$name.log" >"$out/$name.digest"
+}
+end_frame cold --eye -780,490,-840 --frames 1
+end_frame flight --eye -780,490,-1740 --speed 600 --frames 91 --packed --adaptive --temporal --split 56
+cmp "$out/cold.digest" "$out/flight.digest"
+cmp "$out/cold.png" "$out/flight.png"

@@ -2,6 +2,12 @@ struct View {
     eye:vec4f,forward:vec4f,right:vec4f,up:vec4f,
     size:vec4u,origin:vec4i,
 }
+override SPLIT:u32=0u;
+override RESUME:bool=false;
+struct Work {q:vec3i,pixel:u32,face:vec3f,t:f32}
+struct Queue {count:atomic<u32>,jobs:array<Work>}
+@group(0) @binding(6) var<storage,read_write> geometry:array<vec4i>;
+@group(0) @binding(7) var<storage,read_write> work:Queue;
 struct Report {cell:vec3i,hit:u32,ray:vec3i,steps:u32}
 @group(0) @binding(0) var<uniform> view:View;
 @group(0) @binding(1) var<storage,read> grid:array<u32>;
@@ -47,9 +53,18 @@ fn extent(w:vec3i,budget:i32,lip:i32)->vec3i {
     let q=vec3i(min(vec3f(1023.),vec3f(limit)/f32(lip)));
     return q-vec3i(q*lip>limit);
 }
+override ALPINE:bool=false;
+override PACKED:bool=false;
+override PREDICT:bool=false;
+override ADAPTIVE:bool=false;
+override TEMPORAL:bool=false;
 override CACHE:bool=false;
 @group(0) @binding(5) var<storage,read_write> bricks:array<i32>;
 const COUNT=225*225*49;
+// A bound on |knot| is 2048+896+384+128+32 = 3488.
+// With vertical bias and two more octaves the packed magnitude
+// is at most 4*(3488+24*192)+96 = 32480. No quantization.
+var<workgroup> knots:array<i32,126>;
 @compute @workgroup_size(125)
 fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) idx:u32) {
     let b=i32(group.x+group.y*256u);
@@ -65,15 +80,27 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
     let anchor=min(p,limit-1);
     let coarse=sample3(anchor,10u,64);
     let value64=coarse.w+dot(p-anchor,coarse.xyz);
-    bricks[COUNT+2+bricks[COUNT+1]+125*bricks[tile]+j]=(value64+sample3(p,9u,32).w+sample3(p,8u,32).w)>>8u;
+    let knot=(value64+sample3(p,9u,32).w+sample3(p,8u,32).w)>>8u;
+    let start=COUNT+2+bricks[COUNT+1];
+    if PACKED {
+        knots[j]=knot;
+        workgroupBarrier();
+        if j<63 {bricks[start+63*bricks[tile]+j]=(knots[2*j]&65535)|(knots[2*j+1]<<16u);}
+    } else {bricks[start+125*bricks[tile]+j]=knot;}
 }
 fn control(i:i32)->i32 {
-    if CACHE {return bricks[i];}
+    if CACHE {
+        if PACKED {
+            let word=bricks[(COUNT+2+bricks[COUNT+1])+(i>>1u)];
+            return (word<<u32(16-16*(i&1)))>>16u;
+        }
+        return bricks[i];
+    }
     return vertex(i);
 }
 
 override EXACT:bool=false;
-struct Proof {g:vec3i,budget:i32}
+struct Proof {g:vec3i,budget:i32,reverse:vec3i}
 fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
 
     // Use integer weights w to stretch the proven box along the ray.
@@ -84,16 +111,17 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
     var i=index3(p>>vec3u(10));
     if CACHE {
         let b=bricks[i];
-        if b<0 {return Proof(vec3i(0),-1);}
+        if b<0 {return Proof(vec3i(0),-1,vec3i(0));}
         let offset=(p>>vec3u(8))&vec3i(3);
-        i=COUNT+2+bricks[COUNT+1]+125*b+dot(offset,vec3i(1,25,5));
+        i=dot(offset,vec3i(1,25,5));
+        if PACKED {i+=126*b;} else {i+=COUNT+2+bricks[COUNT+1]+125*b;}
     }
     let z=225-220*i32(CACHE);
     let y=z*z;
     let a0=control(i);let b0=control(i+1);let c0=control(i+z);let d0=control(i+z+1);
     let a1=control(i+y);let b1=control(i+y+1);let c1=control(i+y+z);let d1=control(i+y+z+1);
     let mx=max(vec4i(a0,b0,c0,d0),vec4i(a1,b1,c1,d1));
-    if max(max(mx.x,mx.y),max(mx.z,mx.w))*side<=shift-tail {return Proof(vec3i(0),1024);}
+    if max(max(mx.x,mx.y),max(mx.z,mx.w))*side<=shift-tail {return Proof(vec3i(0),1024,vec3i(0));}
     let slopes=vec3i(upper(b0-a0,d0-c0,b1-a1,d1-c1,sg.x)
         ,upper(a1-a0,b1-b0,c1-c0,d1-d0,sg.y)
         ,upper(c0-a0,d0-b0,c1-a1,d1-b1,sg.z));
@@ -129,7 +157,13 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
         density+=sample3(p,3u,8).w;
         shift=0;fine+=61;tail-=64; lip+=scale*15;
     }
-    return Proof(slopes+fine,select(shift-density-tail,-1,density>tail));
+    var reverse=vec3i(0);
+    if PREDICT {
+        reverse=vec3i(upper(b0-a0,d0-c0,b1-a1,d1-c1,-sg.x),
+                      upper(a1-a0,b1-b0,c1-c0,d1-d0,-sg.y),
+                      upper(c0-a0,d0-b0,c1-a1,d1-b1,-sg.z))+fine;
+    }
+    return Proof(slopes+fine,select(shift-density-tail,-1,density>tail),reverse);
 }
 // Cross the first face of a proven-empty box. Use floating point only
 // to predict a crossing. Exact integer residuals correct both round-off
@@ -180,7 +214,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         sample3(p+dx,10u,64).w-sample3(p-dx,10u,64).w,
         sample3(p+dx.zxy,10u,64).w-sample3(p-dx.zxy,10u,64).w,
         sample3(p+dx.yzx,10u,64).w-sample3(p-dx.yzx,10u,64).w))/1024.;
-    let rockGrad=vec3f(grad-coarse.xyz)+mix(smoothGrad,vec3f(coarse.xyz),.23);
+    let rockGrad=vec3f(grad-coarse.xyz)+mix(smoothGrad,vec3f(coarse.xyz),select(.23,0.,ALPINE));
     let broad=normalize(-smoothGrad+vec3f(0.,.01,0.));
     let normal=normalize(-rockGrad+vec3f(0.,.01,0.)+face*26.);
     let sun=normalize(vec3f(-.94,.55,.13));
@@ -194,7 +228,21 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     let green=smoothstep(.45,.82,slope+.032*vein+.07*climate)*(1.-smoothstep(125.,305.,y-61.*climate));
     let drift=y+99.*slope-18.*vein+7.*h-42.*climate;
     let snow=smoothstep(340.,380.,drift)*smoothstep(.12,.51,slope);
-    let base=mix(mix(rock,meadow,green),vec3f(.78,.865,.96),snow)*(.87+.23*h);
+    var base=mix(mix(rock,meadow,green),vec3f(.78,.865,.96),snow)*(.87+.23*h);
+    if ALPINE {
+        // Use local shelter and two independent wind-scoured bands. All samples
+        // are tied to the hit cell, including on the underside of an arch.
+        let pocket=f32(sample3(p+vec3i(317,-93,748),9u,64).w)/32768.;
+        let fleck=f32(sample3(p+vec3i(-38,51,9),6u,64).w)/4096.;
+        let exposure=dot(broad,vec3f(.72,0.,-.43));
+        let cover=.65*broad.y+.35*normal.y+.14*pocket+.09*fleck-.13*exposure;
+        let line=y+106.*cover-39.*vein+11.*h-64.*climate;
+        let frost=smoothstep(274.,394.,line)*smoothstep(.03,.47,cover+.001*(y-320.));
+        let grass=smoothstep(.38,.77,cover)*(1.-smoothstep(94.,275.,line-75.*cover));
+        let granite=mix(vec3f(.07,.079,.10),vec3f(.39,.306,.228),soil);
+        let heath=mix(vec3f(.013,.051,.038),vec3f(.30,.25,.055),soil);
+        base=mix(mix(granite,heath,grass),vec3f(.84,.92,1.),frost)*(.87+.22*h+.08*fleck);
+    }
     var shade=1.;
     for(var i=1;i<=6;i++){
         let l=290+i*i*43;
@@ -208,6 +256,14 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     let light=ambient+direct*vec3f(1.52,1.22,.87);
     let haze=1.-exp(-t*.0000062);
     let air=mix(vec3f(.135,.277,.485),sky,smoothstep(8000.,100000.,t));
+    if ALPINE {
+        let diffuse=vec3f(.15,.26,.45)*(.67+.33*slope)*(.82+.18*face.y);
+        let lit=base*(diffuse+direct*vec3f(1.71,1.36,1.02));
+        let peak=max(lit.x,max(lit.y,lit.z));
+        let toned=lit/(1.+.62*max(0.,peak-.5));
+        let mist=mix(vec3f(.115,.256,.526),sky,smoothstep(8000.,83000.,t));
+        return mix(toned,mist,1.-exp(-t*.0000087));
+    }
     return mix(base*light,air,haze);
 }
 // An affine upper envelope anchored at the nearest cube corner. Along
@@ -233,7 +289,8 @@ fn planeAir(tile:vec3i,low:vec3i,high:vec3i)->bool {
 }
 
 override WIDTH:u32=0u;
-@group(0) @binding(4) var<storage,read_write> prefix:array<i32>;
+struct BeamState { eye:vec3i, until:i32, low:vec3i, pad:i32, high:vec3i, valid:i32 }
+@group(0) @binding(4) var<storage,read_write> prefix:array<BeamState>;
 fn pixelDir(id:vec2u)->vec3f {
     let uv=(vec2f(id)+.5)*2./vec2f(view.size.xy)-1.;
     return normalize(view.forward.xyz+uv.x*view.right.xyz-uv.y*view.up.xyz);
@@ -241,11 +298,8 @@ fn pixelDir(id:vec2u)->vec3f {
 // Integer bounds on all quantized rays, including partial screen tiles.
 // Slabs are measured in units of the Q22 ray parameter times 2^22.
 // Expand each axis by half a cell for the native centre displacement.
-@compute @workgroup_size(8,8)
-fn beam(@builtin(global_invocation_id) id:vec3u) {
-    let first=id.xy*WIDTH;
-    if any(first>=view.size.xy){return;}
-    let last=min(first+WIDTH,view.size.xy);
+fn prove(first:vec2u,width:u32,i:u32,initial:i32,child:bool) {
+    let last=min(first+width,view.size.xy);
     var low=vec3i(5000000);var high=-low;
     for(var y=first.y;y<last.y;y++){
         for(var x=first.x;x<last.x;x++){
@@ -255,13 +309,21 @@ fn beam(@builtin(global_invocation_id) id:vec3u) {
     }
     low=low>>vec3u(10);
     high=(high+1023)>>vec3u(10);
-    var start=0;
     let eye=vec3i(view.eye.xyz);
+    var pad=0;
+    if TEMPORAL && !child {
+        let old=prefix[i];
+        let spread=max(max(old.low-low,high-old.high),vec3i(0));
+        let error=min(abs(eye-old.eye),vec3i(1024))*4096+spread*old.until;
+        if old.valid!=0 && all(error<=vec3i(old.pad*4096)) {return;}
+        pad=16;
+    }
+    var start=initial;
     loop {
         if start>=96000 {break;}
-        let end=min(start+512,96000);
-        let lo=eye+((min(low*start,low*end)-2048)>>vec3u(12));
-        let hi=eye+((max(high*start,high*end)+2048)>>vec3u(12));
+        let end=min(start+select(512,192,child),96000);
+        let lo=eye-pad+((min(low*start,low*end)-2048)>>vec3u(12));
+        let hi=eye+pad+((max(high*start,high*end)+2048)>>vec3u(12));
         let a=lo>>vec3u(10);let b=hi>>vec3u(10);
         if a.y< -24 || any(b-a>vec3i(1)) {break;}
         var clear=true;
@@ -275,11 +337,40 @@ fn beam(@builtin(global_invocation_id) id:vec3u) {
         if !clear {break;}
         start=end;
     }
-    prefix[id.x+id.y*((view.size.x+WIDTH-1u)/WIDTH)]=start;
+    prefix[i]=BeamState(eye,start,low,pad,high,1);
+}
+fn tileCount(w:u32)->vec2u {return (view.size.xy+w-1u)/w;}
+fn parentCount()->u32 {let n=tileCount(max(WIDTH,1u));return n.x*n.y;}
+@compute @workgroup_size(8,8)
+fn beam(@builtin(global_invocation_id) id:vec3u) {
+    let first=id.xy*WIDTH;
+    if any(first>=view.size.xy){return;}
+    prove(first,WIDTH,id.x+id.y*tileCount(WIDTH).x,0,false);
+}
+@compute @workgroup_size(8,8)
+fn refine(@builtin(global_invocation_id) id:vec3u) {
+    let width=max(WIDTH/2u,1u);
+    let first=id.xy*width;
+    if any(first>=view.size.xy){return;}
+    let i=parentCount()+id.x+id.y*tileCount(width).x;
+    let parent=prefix[id.x/2u+(id.y/2u)*tileCount(WIDTH).x];
+    // Only split when the parent stopped short and the bundle
+    // has spread by enough cells for a tighter slab to be useful.
+    if parent.until>=96000 || all((parent.high-parent.low)*parent.until<vec3i(48*4096)) {
+        prefix[i].until=parent.until;return;
+    }
+    prove(first,width,i,parent.until,true);
 }
 
 @compute @workgroup_size(8,8)
-fn trace(@builtin(global_invocation_id) id:vec3u){
+fn trace(@builtin(global_invocation_id) gid:vec3u){
+    var id=gid;
+    let job=gid.x+gid.y*view.size.x;
+    if RESUME {
+        if gid.x>=view.size.x || job>=atomicLoad(&work.count){return;}
+        let index=work.jobs[job].pixel;
+        id=vec3u(index%view.size.x,index/view.size.x,0u);
+    }
     if any(id.xy>=view.size.xy){return;}
     let i=id.x+id.y*view.size.x;
     let dir=pixelDir(id.xy);
@@ -288,9 +379,16 @@ fn trace(@builtin(global_invocation_id) id:vec3u){
     let sg=select(vec3i(-1),vec3i(1),ray>=vec3i(0));
     let eye=vec3i(view.eye.xyz);
     var q=vec3i(0);var t=0.;var face=vec3f(0.,1.,0.);
-    if WIDTH>0u {
+    let reuse=TEMPORAL && view.origin.w!=0;
+    if RESUME {
+        q=work.jobs[job].q;face=work.jobs[job].face;t=work.jobs[job].t;
+    } else if WIDTH>0u && !reuse {
         let width=max(WIDTH,1u);
-        let until=prefix[id.x/width+(id.y/width)*((view.size.x+width-1u)/width)];
+        var until=prefix[id.x/width+(id.y/width)*tileCount(width).x].until;
+        if ADAPTIVE {
+            let child=max(width/2u,1u);
+            until=prefix[parentCount()+id.x/child+(id.y/child)*tileCount(child).x].until;
+        }
         if until>0 {
             // Cross a face no later than the certified end. Re-enter
             // the normal traversal at the exact native cell and face.
@@ -299,14 +397,34 @@ fn trace(@builtin(global_invocation_id) id:vec3u){
             q=next.delta;t=next.t;face=next.face;
         }
     }
-    let sky=mix(vec3f(.84,.87,.94),vec3f(.045,.199,.52),1.-exp(-4.1*max(0.,dir.y+.025)));
+    var sky=mix(vec3f(.84,.87,.94),vec3f(.045,.199,.52),1.-exp(-4.1*max(0.,dir.y+.025)));
+    if ALPINE {
+        let v=vec3i(dir*vec3f(3400.,14800.,3400.));
+        let cloud=f32(sample3(v,11u,64).w)/131072.+.43*f32(sample3(v,9u,64).w)/32768.+.17*f32(sample3(v,7u,64).w)/8192.;
+        let blue=mix(vec3f(.80,.842,.91),vec3f(.018,.115,.355),1.-exp(-5.8*max(0.,dir.y+.035)));
+        sky=mix(blue,vec3f(1.,.955,.91),.64*smoothstep(.12,.74,cloud));
+    }
+    var forecast=vec3i(0);
     var rgb=sky;var depth=-1.;var p=eye;var steps=0u;
+    if reuse {
+        let g=geometry[i];p=g.xyz;
+        depth=bitcast<f32>(pixels[i].x);
+        face=vec3f(vec3i(g.w&3,(g.w>>2u)&3,(g.w>>4u)&3)-1);
+        t=depth*16.;
+        if depth>=0. && p.y< -24064 {rgb=vec3f(.11);}
+    }
+    if RESUME {steps=SPLIT;}
     loop {
-        if t>view.eye.w {break;}
+        if reuse || t>view.eye.w {break;}
+        if !RESUME && SPLIT>0u && steps==SPLIT {
+            let slot=atomicAdd(&work.count,1u);
+            work.jobs[slot]=Work(q,i,face,t);
+            return;
+        }
         steps++;
         p=eye+sg*q;
         var edge=q;
-        var proof=Proof(vec3i(0),-1);
+        var proof=Proof(vec3i(0),-1,vec3i(0));
         var wall=q;
         let w=vec3i(abs(dir)*124.)+4;
         if p.y>=24576 {
@@ -321,14 +439,27 @@ fn trace(@builtin(global_invocation_id) id:vec3u){
                 let local=(p-(view.origin.xyz*1024))&vec3i(mask);
                 edge+=select(local,vec3i(mask)-local,sg>vec3i(0));
             } else {
-                proof=classify(p,sg,w);
-                if proof.budget<0 {
-                    depth=t*.0625;break;
-                }
                 let mask=1023-768*i32(CACHE);
                 let f=p&vec3i(mask);
                 wall=q+select(f,mask-f,sg>vec3i(0));
+                var ahead=vec3i(0);
+                if PREDICT && any(forecast>vec3i(0)) {
+                    let proposal=advance(min(wall,q+forecast),d,sg);
+                    if proposal.t<=view.eye.w && all(proposal.delta<=wall) {ahead=proposal.delta-q;}
+                    forecast=vec3i(0);
+                }
+                proof=classify(p+sg*ahead,sg,w);
+                // A proposed witness is valid only if its reverse cone
+                // proves every crossed cell back to the real cursor.
+                if PREDICT && any(ahead!=vec3i(0)) {
+                    if dot(ahead,proof.reverse)>proof.budget {continue;}
+                    q+=ahead;
+                }
+                if proof.budget<0 {
+                    depth=t*.0625;break;
+                }
                 edge=min(wall,q+extent(w,proof.budget,1+dot(w,proof.g)));
+                if PREDICT && all(edge<wall) && any(edge-q>vec3i(8)) {forecast=(edge-q)*2/3;}
             }
         }
         var next=advance(edge,d,sg);
@@ -346,7 +477,19 @@ fn trace(@builtin(global_invocation_id) id:vec3u){
         if next.t<=96000. && all(next.delta==q){depth=-2.;rgb=vec3f(1.,0.,1.);break;}
         t=next.t;q=next.delta;face=next.face;
     }
+    // At a simultaneous crossing, different empty boxes can exit on
+    // different axes. Evaluate the final rational depth on the canonical
+    // face once, so equivalent fractions have the same float rounding.
+    if depth>0. && !reuse {
+        let axis=vec3u(abs(face));
+        let numerator=dot(vec3u(abs(p-eye)),axis)*2u-1u;
+        t=f32(numerator)/f32(dot(d,axis))*length(vec3f(d))*.5;
+        depth=t*.0625;
+    }
     if depth>=0. && p.y>= -24064 {rgb=color(p,face,t,sky);}
+    if TEMPORAL && !reuse {
+        geometry[i]=vec4i(p,dot(vec3i(face)+1,vec3i(1,4,16)));
+    }
     pixels[i]=vec2u(bitcast<u32>(depth),pack4x8unorm(vec4f(pow(max(rgb,vec3f(0.)),vec3f(.454545)),1.)));
     if view.size.w>0u {reports[i]=Report(p,u32(depth>=0.),ray,steps);}
 }
