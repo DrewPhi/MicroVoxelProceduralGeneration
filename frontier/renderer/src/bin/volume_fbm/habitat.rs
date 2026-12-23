@@ -48,6 +48,71 @@ const MODELS: [u8; 12] = [
     living_flora::SHRUB,
 ];
 const HEIGHTS: [i64; 12] = [205, 219, 209, 187, 194, 158, 156, 119, 114, 75, 33, 21];
+// Short downward sprays grow from actual leaf voxels on the engine's
+// spruce branches. Walk one axis at a time to keep six-connected twigs.
+// Original cells win collisions, including every trunk and branch cell.
+fn sprays(
+    model: &frontier_world::vegetation::PlantModel,
+    id: usize,
+) -> Vec<frontier_world::vegetation::PlantVoxel> {
+    use frontier_world::Material;
+    let mut out = Vec::new();
+    if !matches!(id, 0 | 1 | 4 | 6 | 8 | 9) {
+        return out;
+    }
+    let height = HEIGHTS[id];
+    let bound = if id == 9 { 17 } else { 39 };
+    for v in &model.voxels {
+        let Cell { x, y, z } = v.cell;
+        if v.material != Material::Leaf || y < 12 || x * x + z * z < 12 {
+            continue;
+        }
+        let mut hash = (x as u32).wrapping_mul(0x9e3779b9)
+            ^ (y as u32).wrapping_mul(0x85ebca6b)
+            ^ (z as u32).wrapping_mul(0xc2b2ae35);
+        hash = (hash ^ (hash >> 16)).wrapping_mul(0x7feb352d);
+        if hash & 15 > 1 {
+            continue;
+        }
+        let length = 3 + i64::from((hash >> 8) & 7) * height / 180;
+        let mut needle = *v;
+        let mut xstep = x.signum();
+        let mut zstep = z.signum();
+        if hash & 16 != 0 {
+            xstep = 0;
+        }
+        if hash & 32 != 0 {
+            zstep = 0;
+        }
+        let color = 0.68 + ((hash >> 12) & 255) as f32 * 0.0019;
+        needle.color = v.color.map(|c| c * color);
+        for j in 0..length {
+            if needle.cell.y <= 1 {
+                break;
+            }
+            needle.cell.y -= 1;
+            out.push(needle);
+            if j % 2 != 0 {
+                continue;
+            }
+            let (dx, dz) = if hash & (1 << (16 + j)) != 0 {
+                (xstep, 0)
+            } else {
+                (0, zstep)
+            };
+            if dx + dz != 0
+                && (needle.cell.x + dx).abs() <= bound
+                && (needle.cell.z + dz).abs() <= bound
+            {
+                needle.cell.x += dx;
+                needle.cell.z += dz;
+                out.push(needle);
+            }
+        }
+    }
+    out
+}
+
 pub fn models(highlands: bool) -> Vec<u32> {
     let variants = &MODELS[..if highlands { MODELS.len() } else { 4 }];
     let mut atlas = vec![0; PAGES * variants.len()];
@@ -61,18 +126,24 @@ pub fn models(highlands: bool) -> Vec<u32> {
         });
 
         assert_eq!(model.max.y, HEIGHTS[id]);
+        let needles = if highlands {
+            sprays(&model, id)
+        } else {
+            vec![]
+        };
+        let cells = needles.iter().chain(&model.voxels);
         // Keep two material flags with each original pigment. A leaf
         // can collect snow only where the vertical column is exposed.
         let mut top = [-1i64; 80 * 80];
         if highlands {
-            for v in &model.voxels {
+            for v in cells.clone() {
                 let Cell { x, y, z } = v.cell;
                 let column = (x + 40 + 80 * (z + 40)) as usize;
                 top[column] = top[column].max(y);
             }
         }
         let index = |x, y, z| id * PAGES + x + SIDE * (z + SIDE * y);
-        for voxel in &model.voxels {
+        for voxel in cells {
             let Cell { x, y, z } = voxel.cell;
             let [x, y, z] = [x + 40, y, z + 40].map(|v| v as usize);
             assert!(x < 80 && y < 224 && z < 80, "model exceeds atlas");
@@ -204,11 +275,16 @@ impl Audit<'_> {
         let k = (key.x & 1) + 2 * (key.z & 1);
         let h = r.site_hash(c.to_array(), 19 + k as u32);
         let base = c * 256;
+        let (pad, width) = if r.highlands && ((h >> 8) & 15) < 3 {
+            (18, 92)
+        } else {
+            (41, 46)
+        };
         let root = base
             + IVec3::new(
-                41 + (h % 46) as i32 + 128 * (k & 1),
+                pad + (h % width) as i32 + 128 * (k & 1),
                 0,
-                41 + ((h >> 7) % 46) as i32 + 128 * (k >> 1),
+                pad + ((h >> 7) % width) as i32 + 128 * (k >> 1),
             );
         let lower = sampler.partial(root.to_array(), 8);
         let upper = sampler.partial((root + IVec3::Y * 256).to_array(), 8);
@@ -224,10 +300,27 @@ impl Audit<'_> {
         let wet = 0.98 * (self.moisture(root) - 0.5)
             + 0.83 * r.habitat_noise((root + IVec3::new(6713, 821, 3209)).to_array(), 14)
             + 0.23 * r.habitat_noise(root.to_array(), 12);
-        if wet < -0.18 || (h >> 24) as f32 > 168. + 300. * wet {
+        if r.highlands {
+            let area = r.habitat_noise((root + IVec3::new(711, 1179, 5513)).to_array(), 11);
+            let grove = r.habitat_noise((root + IVec3::new(853, 198, 738)).to_array(), 9);
+            let shelter = area + 0.65 * grove;
+            let alpine = (c.y - 9).max(0) as f32 * 36.;
+            let chance = 145. + 206. * wet + 234. * shelter - alpine;
+            if wet < -0.20 || (h >> 24) as f32 > chance {
+                return None;
+            }
+        } else if wet < -0.18 || (h >> 24) as f32 > 168. + 300. * wet {
             return None;
         }
         if (1..=6).any(|i| sampler.probe((root + IVec3::Y * (512 * i)).to_array()) > 0) {
+            return None;
+        }
+        if r.highlands
+            && (4..=14).any(|i| {
+                let v = root + IVec3::Y * (1024 * i);
+                v.y < 24576 && sampler.probe(v.to_array()) > 0
+            })
+        {
             return None;
         }
         let mut lift = 0;

@@ -117,7 +117,12 @@ fn treeMask(c:vec3i,slot:i32)->u32 {
 }
 fn quadrant(p:vec3i)->u32 {return u32(((p.x>>7u)&1)+((p.z>>6u)&2));}
 fn rootXZ(h:u32,k:u32)->vec2i {
-    return 41+vec2i(i32(h%46u),i32((h>>7u)%46u))+128*vec2i(i32(k&1u),i32(k>>1u));
+    // Shrub and short sapling models have a smaller footprint, so
+    // they can use a wider range without crossing a site boundary.
+    let small=HIGHLANDS && ((h>>8u)&15u)<3u;
+    let offsets=select(41+vec2i(i32(h%46u),i32((h>>7u)%46u)),
+                       18+vec2i(i32(h%92u),i32((h>>7u)%92u)),small);
+    return offsets+128*vec2i(i32(k&1u),i32(k>>1u));
 }
 // Sample the full trilinear control volume once at each 16 m knot.
 // 4^3 denominator, then convert from 64 m units to 16 m units.
@@ -201,10 +206,26 @@ fn canGrow(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->bool {
     if 128*slope>dot(lo-hi,weights) {return false;}
     let seed=cell*256+vec3i(root.x,0,root.y);
     let wet=rainfall(seed);
-    if wet< -.18 || f32(h>>24u)>168.+300.*wet {return false;}
+    if HIGHLANDS {
+        // Two scales of shelter produce groves, open meadows, and a
+        // broken treeline. Sample in three dimensions at the root.
+        let area=scalar(seed+vec3i(711,1179,5513),11u,64);
+        let grove=scalar(seed+vec3i(853,198,738),9u,64);
+        let shelter=f32(area)/131072.+.65*f32(grove)/32768.;
+        let alpine=max(0.,f32(cell.y-9))*36.;
+        let chance=145.+206.*wet+234.*shelter-alpine;
+        if wet< -.20 || f32(h>>24u)>chance {return false;}
+    } else if wet< -.18 || f32(h>>24u)>168.+300.*wet {return false;}
     // Reject sites with rock overhead. Evaluate only on brick creation.
     for(var i=1;i<=6;i++){
         if scalar(seed+vec3i(0,512*i,0),10u,64)>0 {return false;}
+    }
+    if HIGHLANDS {
+        for(var i=4;i<=14;i++){
+            let v=seed+vec3i(0,1024*i,0);
+            if v.y>=24576 {break;}
+            if scalar(v,10u,64)>0 {return false;}
+        }
     }
     return true;
 }
@@ -532,6 +553,42 @@ fn rainfall(p:vec3i)->f32 {
     return .98*(weather(p).y-.5)+.83*f32(scalar(p+vec3i(6713,821,3209),14u,64))/1048576.
           +.23*f32(scalar(p,12u,64))/262144.;
 }
+// Farther ridges cast broad penumbrae. Clip the probe at a fixed
+// eye-relative radius inside the resident halo. Window shifts do not
+// move this guard. All directions and sample spacings are world-fixed.
+fn ridgeLight(p:vec3i,sun:vec3f)->f32 {
+    var light=1.;
+    for(var i=0;i<9;i++){
+        let offset=2048+i*(784+92*i);
+        let q=p+vec3i(sun*f32(offset));
+        if q.y>=24576 {break;}
+        let reach=abs(q.xz-vec2i(view.eye.xz));
+        let radius=max(reach.x,reach.y);
+        if radius>=97000 {break;}
+        let density=f32(scalar(q,10u,64));
+        let width=42000.+f32(offset)*14.;
+        let shade=smoothstep(-width,width,density);
+        let visible=1.-smoothstep(84400.,97000.,f32(radius));
+        light=min(light,1.-visible*shade);
+    }
+    return light;
+}
+
+fn rootShade(p:vec3i)->f32 {
+    let c=p>>vec3u(8);
+    let slot=bricks[index3(c>>vec3u(2))];
+    if slot<0 {return 1.;}
+    let k=quadrant(p);
+    let code=plantCode(treeMask(c,slot),k);
+    if code==0u {return 1.;}
+    let h=hash(c,19u+k);
+    let q=(p.xz&vec2i(255))-rootXZ(h,k);
+    let y=(p.y&255)-rootLift(h,code);
+    let span=select(38.,17.,((h>>8u)&15u)<3u);
+    let r=length(vec2f(q));
+    return 1.-.76*(1.-smoothstep(2.,span,r))*(1.-smoothstep(17.,59.,abs(f32(y))));
+}
+
 // Probe the same root masks used by traversal for soft canopy shadows.
 fn canopy(p:vec3i,sun:vec3f)->f32 {
     var occlusion=0.;
@@ -601,7 +658,7 @@ fn daylight(dir:vec3f)->vec3f {
     let zenith=mix(vec3f(.019,.127,.41),vec3f(.019,.039,.134),warm);
     let blue=mix(low,zenith,1.-exp(-4.3*max(0.,dir.y)));
     let tint=mix(vec3f(1.,.89,.70),gold,warm);
-    var sky=blue+tint*(.22*pow(g,7.)+.64*pow(g,65.));
+    var sky=blue+tint*(.16*pow(g,7.)+.27*pow(g,65.));
     var open=1.;
     if dir.y>.026 && view.sunlight.w>0. {
         let v=cloudUV(view.eye.xyz,dir);
@@ -622,7 +679,7 @@ fn daylight(dir:vec3f)->vec3f {
         let distant=mix(vec3f(.036,.145,.241),vec3f(.123,.077,.132),warm);
         sky=mix(sky,distant,1.-exp(9.*dir.y));
     }
-    return sky+open*tint*(1.6*pow(g,690.)+4.*smoothstep(.999952,.999989,g));
+    return sky+open*tint*((.52+.33*warm)*pow(g,720.)+1.32*pow(g,16900.)+4.*smoothstep(.999975,.99999,g));
 }
 // Integrate a density that falls with altitude. The farthest atmospheric
 // path meets the background sky continuously, including over open sea.
@@ -630,7 +687,7 @@ fn atmosphere(rgb:vec3f,sky:vec3f,p:vec3i,t:f32)->vec3f {
     let altitude=max(0.,(view.eye.y+f32(p.y)+2880.)*.5);
     let haze=.0000056*exp(-altitude*.000054);
     let warm=airMass();
-    let scatter=mix(vec3f(.119,.253,.508),vec3f(.245,.139,.223),warm);
+    let scatter=mix(vec3f(.091,.215,.43),vec3f(.245,.139,.223),warm);
     let air=mix(scatter,sky,smoothstep(9000.,92000.,t));
     let u=clamp(t/96000.,0.,1.);
     let through=exp(-t*haze)*(1.-u*u)*(1.-u*u);
@@ -661,6 +718,17 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     let y=f32(p.y)/16.;
     let h=f32(hash(p,0u)&255u)/255.;
     let slope=.35*normal.y+.65*broad.y;
+    var skyView=1.;
+    if HIGHLANDS {
+        for(var i=1;i<=7;i++){
+            let rise=384*i+128*i*i;
+            let q=p+vec3i(0,rise,0);
+            if q.y>=24576 {break;}
+            let above=f32(scalar(q,10u,64));
+            let span=38000.+56.*f32(rise);
+            skyView=min(skyView,smoothstep(-span,span,-above));
+        }
+    }
     let climate=f32(scalar(p+vec3i(-315,120,480),11u,64))/131072.;
     let soil=smoothstep(-1.05,1.12,.57*vein+.08*h+.95*climate);
     let rock=mix(vec3f(.129,.122,.113),vec3f(.34,.29,.258),soil);
@@ -686,16 +754,34 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     if WILD {
         let rain=rainfall(p);
         let heat=(.50-weather(p).x)+.76*f32(scalar(p+vec3i(817,-3001,2000),15u,64))/2097152.;
-        let arid=1.-smoothstep(-.42,.02,rain+.03*vein);
+        var arid=1.-smoothstep(-.42,.02,rain+.03*vein);
+        if HIGHLANDS {arid=1.-smoothstep(-.35,-.025,rain+.018*vein);}
         let cold=smoothstep(-.17,.46,heat);
         let facing=dot(broad,vec3f(.65,0.,-.72));
-        let bank=.73*broad.y+.27*normal.y+.08*climate-.09*facing;
+        var bank=.73*broad.y+.27*normal.y+.08*climate-.09*facing;
+        if HIGHLANDS {
+            // Small exposed ledges break up the green on steep walls.
+            bank=mix(bank,normalize(-rockGrad+vec3f(0.,.01,0.)).y,.28)+.067*vein;
+        }
         let mottle=.9*vein+.6*climate+.35*h;
         // Irregular depositional bands tilt with the long waves.
         let beds=y+.04*f32(p.x)/16.+11.*climate+2.*vein;
         let lens=f32(scalar(vec3i(p.x>>2u,i32(beds*75.),p.z>>2u),9u,64))/32768.;
         let seam=smoothstep(-.67,.72,lens+.19*sin(beds*1.46)+.21*vein);
-        let sandstone=mix(vec3f(.236,.055,.025),vec3f(.83,.418,.148),seam);
+        var sandstone=mix(vec3f(.236,.055,.025),vec3f(.83,.418,.148),seam);
+        if HIGHLANDS {
+            // Beds are stretched 3D fields. The second field makes
+            // mineral seams end inside the cliff instead of repeating
+            // at a fixed spacing across every slope.
+            let fold=f32(scalar(p+vec3i(851,211,-736),13u,64))/524288.;
+            let strataP=vec3i(p.x>>2u,i32(36.*(beds-37.*fold)),p.z>>2u);
+            let clay=f32(scalar(strataP,9u,64))/32768.;
+            let quartz=f32(scalar(strataP*vec3i(1,3,1),8u,64))/16384.;
+            let ferric=smoothstep(-.36,.58,.72*clay+.56*lens+.2*vein);
+            let strata=mix(vec3f(.221,.045,.024),vec3f(.74,.304,.107),.63*ferric+.37*seam);
+            let cream=smoothstep(.38,.73,quartz+.26*clay+.29*fold+.06*vein);
+            sandstone=mix(strata,vec3f(.81,.583,.341),.48*cream);
+        }
         let basalt=mix(vec3f(.060,.066,.089),vec3f(.322,.294,.249),.68*soil+.32*seam);
         let moss=f32(scalar(p+vec3i(-19,47,84),6u,64))/4096.;
         let forest=mix(vec3f(.012,.057,.033),vec3f(.216,.343,.075),smoothstep(.03,1.,soil+.19*moss));
@@ -704,9 +790,32 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         let shrub=smoothstep(.36,.74,bank+.065*mottle)*(1.-smoothstep(166.,290.,y+98.*cold-44.*climate));
         let ground=mix(mix(basalt,sandstone,arid),mix(field,sand,arid),shrub);
         let high=y+102.*bank-33.*mottle-44.*climate+114.*cold-185.*arid;
-        let ice=smoothstep(315.,401.,high)*smoothstep(.08,.49,bank+.001*(y-290.));
+        var ice=smoothstep(315.,401.,high)*smoothstep(.08,.49,bank+.001*(y-290.));
+        if HIGHLANDS {
+            let drift=high-19.*moss+14.*facing;
+            ice=smoothstep(300.,379.,drift)*smoothstep(.10,.53,bank+.0008*(y-310.)+.076*moss);
+        }
         let shore=(1.-smoothstep(-87.,-81.,y+3.*mottle))*smoothstep(.48,.82,bank);
-        base=mix(mix(ground,vec3f(.71,.53,.31),shore),vec3f(.78,.89,.99),ice)*(.9+.19*h);
+        var meadow=ground;
+        if HIGHLANDS {
+            let grain=scalar(p+vec3i(48,119,-75),4u,64);
+            let rough=f32(grain)/1024.;
+            let heather=smoothstep(.18,.65,.42*moss+.46*climate+.13*rough+.16*vein);
+            let grass=field*(.80+.33*h+.23*rough);
+            let brush=mix(grass,vec3f(.37,.127,.109)*(.34+.65*h),heather*.65);
+            let turf=smoothstep(.47,.81,bank+.12*moss+.044*mottle+.07*rough)*(1.-smoothstep(166.,290.,y+98.*cold-44.*climate));
+            let cleavage=f32(scalar(p+vec3i(327,-415,138),8u,64))/16384.;
+            let exposure=smoothstep(.036,.89,.60*soil+.13*seam+.15*moss+.09*rough+.29*cleavage);
+            let schist=smoothstep(.32,.72,seam+.11*rough+.091*moss);
+            let granite=mix(vec3f(.041,.052,.071),vec3f(.42,.401,.36),.93*exposure+.07*schist);
+            let chalk=smoothstep(.22,.8,.52*climate+.31*rain+.34*vein+.29*cleavage);
+            let limestone=mix(granite,vec3f(.461,.434,.354),chalk*.65);
+            let stone=mix(limestone,sandstone,arid);
+            let lichen=mix(stone,vec3f(.028,.097,.042),.36*turf*skyView);
+            meadow=mix(lichen,mix(brush,sand,arid),turf*smoothstep(.08,.76,skyView));
+            ice*=skyView;
+        }
+        base=mix(mix(meadow,vec3f(.71,.53,.31),shore),vec3f(.78,.89,.99),ice)*(.9+.19*h);
     }
     var shade=1.;
     for(var i=1;i<=6;i++){
@@ -717,7 +826,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         shade=min(shade,smoothstep(-.15,.43,-f32(b)/(192.*f32(l))));
     }
     if TREES && p.y>= -1536 && p.y<3840 {shade*=canopy(p,sun);}
-    if HIGHLANDS {shade*=cloudShade(vec3f(p));}
+    if HIGHLANDS {shade*=cloudShade(vec3f(p))*ridgeLight(p,sun);}
     let direct=max(0.,dot(normal,sun))*(.88+.12*dot(face,sun))*shade;
     let ambient=vec3f(.173,.255,.385)*(.53+.47*slope)*(.83+.17*face.y);
     let light=ambient+direct*vec3f(1.52,1.22,.87);
@@ -727,19 +836,31 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         var diffuse=vec3f(.15,.26,.45)*(.67+.33*slope)*(.82+.18*face.y);
         if WILD {
             var openness=0.;
+            if HIGHLANDS {openness=skyView;} else {
             for(var i=1;i<=4;i++){
                 let probe=p+vec3i(0,768*i,0);
                 if probe.y>=24576 {openness+=.25;}
                 else {openness+=.25*smoothstep(-137000.,74000.,-f32(scalar(probe,10u,64)));}
             }
+            }
             diffuse*=.11+.89*openness;
-            diffuse+=vec3f(.43,.26,.13)*exp(-t*.0011);
+            let close=exp(-t*.0011);
+            diffuse+=vec3f(.43,.26,.13)*close;
+            if HIGHLANDS {
+                // Cool skylight in ravines, amber bounced light on rock.
+                let sheltered=1.-openness;
+                diffuse+=vec3f(.098,.063,.038)*sheltered*(.41+.59*soil);
+                diffuse+=vec3f(.014,.055,.058)*sheltered*(1.-smoothstep(-90.,-43.,y));
+                diffuse+=vec3f(.022,.041,.077)*sheltered;
+                diffuse*=1.-.54*sheltered*smoothstep(300.,9200.,t);
+            }
         }
         if HIGHLANDS {
             diffuse*=mix(vec3f(1.),vec3f(.76,.52,.51),airMass());
         }
         let key=select(vec3f(1.71,1.36,1.02),sunlight(),HIGHLANDS);
-        let lit=base*(diffuse+direct*key);
+        var lit=base*(diffuse+direct*key);
+        if HIGHLANDS && TREES && p.y>= -1280 && p.y<3840 {lit*=rootShade(p);}
         let peak=max(lit.x,max(lit.y,lit.z));
         let toned=lit/(1.+.62*max(0.,peak-.5));
         if HIGHLANDS {return atmosphere(toned,sky,p,t);}
@@ -1060,7 +1181,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         let light=.19+.11*face.y+smoothstep(-40000.,280000.,-f32(opening))*(.19+max(0.,dot(face,sun)));
         rgb=mix(c*light*(.64+.83*h),mix(vec3f(.115,.256,.526),sky,smoothstep(8000.,83000.,t)),1.-exp(-t*.0000087));
         if HIGHLANDS {
-            let exposure=smoothstep(-44000.,175000.,-f32(opening));
+            let exposure=smoothstep(-44000.,175000.,-f32(opening))*ridgeLight(p,sun);
             let key=exposure*cloudShade(vec3f(p))*(.17+.73*max(0.,dot(face,sun)));
             let ambient=vec3f(.19,.25,.39)*(.72+.28*face.y)*(1.-.40*airMass());
             let leaf=(plant&0x1000000)!=0;
@@ -1076,7 +1197,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             var material=c;
             var scatter=vec3f(0.);
             if leaf {
-                let copper=smoothstep(.45,.94,seed-.32*climate.y+.16*cold);
+                let copper=smoothstep(.55,.97,seed-.39*climate.y+.06*cold);
                 let pine=mix(vec3f(.61,.88,1.08),vec3f(1.42,1.13,.63),seed);
                 let gold=vec3f(.59,.265,.036)*(.54+.66*h);
                 material=mix(c*pine,gold,copper*select(.81,.18,cell.y>=8));
@@ -1102,7 +1223,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         let normal=normalize(vec3f(.125*ripple,1.,.084*wave));
         let spec=pow(max(0.,dot(reflect(dir,normal),normalize(vec3f(-.94,.55,.13)))),310.);
         let flatSea=mix(teal,vec3f(.21,.44,.69),fresnel)*(.95+.16*ripple+.06*wave)+foam+vec3f(2.3,1.92,1.29)*spec;
-        if !OCEAN {rgb=mix(mix(flatSea,sky,1.-exp(-water*.000006)),rgb,transmission);}
+        if !OCEAN && !HIGHLANDS {rgb=mix(mix(flatSea,sky,1.-exp(-water*.000006)),rgb,transmission);}
         if HIGHLANDS {
             let sun=view.sunlight.xyz;
             let swell=f32(scalar(surface,9u,64))/32768.;
@@ -1127,9 +1248,10 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             let glitter=pow(sunward,390.)*.93+.14*pow(sunward,48.);
             var lit=cloudShade(vec3f(surface));
             if OCEAN {
+                lit*=ridgeLight(surface,sun);
                 // Sample broad occlusion in world space. The distance
                 // guard is relative to the eye so window shifts are invisible.
-                for(var i=0;i<5;i++){
+                for(var i=0;i<2;i++){
                     let delta=512i<<u32(i);
                     let test=surface+vec3i(sun*f32(delta));
                     if any(abs(test-eye)>vec3i(97000)) {break;}
@@ -1149,7 +1271,9 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             let clear=mix(lagoon*(.99+.06*ripple+.07*swell),reflection,.062+.66*pow(angle,4.));
             var waterColor=(clear+.73*foam)*(.27+.73*lit)*(1.-.39*airMass())+glitter*lit*sunlight();
             if OCEAN {
-                let sunlit=.39+.61*lit;
+                let roof=scalar(surface+vec3i(0,4096,0),10u,64);
+                let shelter=smoothstep(-127000.,136000.,f32(roof));
+                let sunlit=(.39+.61*lit)*(1.-.73*shelter);
                 let fresnelColor=clear*(.86+.27*facets.x-.18*facets.z+.085*ripple);
                 let froth=clamp(whitecap+.76*foam,0.,1.);
                 waterColor=mix(fresnelColor,vec3f(.74,.89,.98),froth)
@@ -1160,6 +1284,9 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                     transmission=smoothstep(.59,.79,dot(dir,facets));
                     waterColor=vec3f(.016,.135,.159)*(.78+.32*facets.z);
                 }
+            } else {
+                let roof=scalar(surface+vec3i(0,4096,0),10u,64);
+                waterColor*=1.-.78*smoothstep(-127000.,136000.,f32(roof));
             }
             rgb=mix(atmosphere(waterColor,sky,surface,water),rgb,transmission);
         }
