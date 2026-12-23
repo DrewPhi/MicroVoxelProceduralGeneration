@@ -1302,13 +1302,33 @@ fn prove(first:vec2u,width:u32,i:u32,initial:i32,child:bool) {
     low=low>>vec3u(10);
     high=(high+1023)>>vec3u(10);
     let eye=vec3i(view.eye.xyz);
-    var pad=0;
+    var pad=vec3i(0);
+    var centre=eye;
     if TEMPORAL && !child {
         let old=prefix[i];
         let spread=max(max(old.low-low,high-old.high),vec3i(0));
         let error=min(abs(eye-old.eye),vec3i(1024))*4096+spread*old.until;
-        if old.valid!=0 && all(error<=vec3i(old.pad*4096)) {return;}
-        pad=16;
+        // An old certificate only covers the new ray bundle if its
+        // positional and angular error fit on every axis. The stored
+        // centre can lead the camera, so use an absolute difference.
+        let margin=(vec3i(old.pad)>>vec3u(0,8,16))&vec3i(255);
+        if old.valid!=0 && all(error<=margin*4096) {return;}
+        // Three contiguous groups start with different padding to
+        // spread invalidations across frames. Once moving, spend the
+        // larger margin along travel. Keep the current eye inside
+        // the proven region even after a reversal or a fast turn.
+        let panel=min(2u,(first.x/(width*8u))*3u*width*8u/view.size.x);
+        pad=vec3i(6+12*i32(panel));
+        if old.valid!=0 {
+            let travel=clamp(eye-old.eye,vec3i(-36),vec3i(36));
+            let drift=clamp(4*travel,vec3i(-36),vec3i(36));
+            centre+=drift;
+            pad=max(vec3i(10),abs(drift)+2);
+            if any(spread>vec3i(3)) {
+                centre=eye;
+                pad=vec3i(6);
+            }
+        }
     }
     var start=initial;
     // Leave 128 cells of a control tile for angular spread and
@@ -1343,7 +1363,7 @@ fn prove(first:vec2u,width:u32,i:u32,initial:i32,child:bool) {
         }
         start=end;
     }
-    prefix[i]=BeamState(eye,start,low,pad,high,1);
+    prefix[i]=BeamState(centre,start,low,dot(pad,vec3i(1,256,65536)),high,1);
 }
 fn tileCount(w:u32)->vec2u {return (view.size.xy+w-1u)/w;}
 fn parentCount()->u32 {let n=tileCount(max(WIDTH,1u));return n.x*n.y;}

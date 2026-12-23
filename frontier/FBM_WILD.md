@@ -277,3 +277,9 @@ FBM_TOUR=biomes FBM_SIZE=1920x1080 FBM_FRAMES=150 tools/highlands_reel.sh output
 The seven shots cross a snow ridge, a wooded gorge, a dry wash, a sandstone inlet, a grotto, a palm-lined lagoon and sunset islands. At 30 fps this produces a 35-second movie. For individual flights use `tools/fbm_wild.sh lagoon play`, `arroyo`, `ochre` or `grotto`.
 
 Broadleaf sprays extend from real leaf cells. The plant atlas samples nine upward directions at four fixed distances per occupied native voxel and stores local sky access in three bits alongside its original color. A face is one of six axis normals, so the geometry cache fits the result in its existing 32-bit material and face word. Repeat frames at 641×361 matched uncached first frames in the forest and ravine. CPU rays also matched all 645 sampled hits and misses across the forest, ravine and lagoon.
+
+### Visibility history under motion
+
+The initial beam pass staggers its padding across three vertical regions. Subsequent passes bias the proof volume along measured travel. Each axis stores its own margin. A turn can discard that prediction, and every reuse checks the absolute displacement plus angular spread over the full saved prefix against each margin. Only the amount of empty space proved in advance can change. There is no image interpolation.
+
+In a GPU timestamp diagnostic with 40 measured moving frames, high-flight p95 fell from 24.43 to 22.62 ms and level-flight p95 from 16.29 to 15.03 ms. The average beam pass fell from 0.94 to 0.55 ms and 0.94 to 0.53 ms respectively. Two 123-frame turning tracks at 641×361 matched fresh renders in geometry, depth and color, including the flight across streaming boundaries.
