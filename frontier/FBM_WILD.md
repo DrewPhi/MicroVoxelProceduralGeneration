@@ -29,9 +29,10 @@ Each listed scene selects Highlands and a sun angle automatically. Earlier scene
 FBM_RECIPE=highlands FBM_WIND=12,15 ./tools/fbm_wild.sh high bench
 FBM_WIND=20,26 FBM_CLOUDS=.92 ./tools/fbm_wild.sh outcrop play
 FBM_TOUR=summits FBM_SIZE=1920x1080 FBM_FRAMES=300 tools/highlands_reel.sh output/highlands-summits
+FBM_TOUR=habitats FBM_SIZE=1920x1080 FBM_FRAMES=180 tools/highlands_reel.sh output/highlands-habitats
 ```
 
-The Summits tour starts among the pines, circles a peak on seed 93, passes a sea stack on seed 321 and descends beneath the arch on seed 554. Exports use a fixed clock at 30 fps by default. Choose a fresh output directory to repeat the export. Use `bench` to measure live frame time separately.
+The Summits tour starts among the pines, circles a peak on seed 93, passes a sea stack on seed 321 and descends beneath the arch on seed 554. The Habitats tour follows lupines and yucca down to a sinkhole, an underground lake, a cave mouth and two coastal views. Exports use a fixed clock at 30 fps by default. Choose a fresh output directory to repeat the export. Use `bench` to measure live frame time separately.
 
 ## Earlier Wild views
 
@@ -447,3 +448,9 @@ Headless paths accept `--mid-eye` with `--end-eye` and `--mid-aim` with `--end-a
 Four flowering forms reuse the game's native flower and grass generators. Each small clump has five shoots linked by creeping stems to the tested root. All clump voxels connect to the anchor through face neighbors. The shader reuses the finest two relief bands to distribute green shoots, straw and soil pigments on the terrain. Bright flowers use the same highlight response as sunlit rock.
 
 For close views, run `tools/fbm_wild.sh lupines play`, `tools/fbm_wild.sh poppies play` or `tools/fbm_wild.sh meadow play`. The four sampled views matched 768 CPU rays including 120 plant intersections.
+
+### Underground lighting
+
+Calcite bands follow sheltered bedding and mineral stains in the rock. Hanging deposits use the top of their native voxel model for contact shading. Directional near-field fill and a cool tint near sea level help show the fluting in the stone. The camera adapts to a dark chamber using the existing sky and lateral opening probes at the eye. This is a shading approximation. It does not simulate bounced light transport or adapt over time.
+
+The seven Habitats paths cleared a terrain scan at half-cell steps per axis. The scan checks rock. Watch the rendered paths as well to check vegetation clearance.

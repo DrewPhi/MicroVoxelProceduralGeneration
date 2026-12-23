@@ -1005,8 +1005,12 @@ fn rootShade(p:vec3i)->f32 {
     if code==0u {return 1.;}
     let h=siteSeed(c,k);
     let q=(p.xz&vec2i(255))-rootXZ(h,k);
-    let y=(p.y&255)-rootLift(code);
-    let span=f32(modelBounds(plantKind(h,c,code)).x)+1.;
+    let kind=plantKind(h,c,code);
+    let bounds=modelBounds(kind);
+    // Hanging calcite touches the ceiling at the top of the model.
+    let anchor=rootLift(code)+select(0,bounds.y-1,kind==20 || kind==21);
+    let y=(p.y&255)-anchor;
+    let span=f32(bounds.x)+1.;
     let r=length(vec2f(q));
     return 1.-.76*(1.-smoothstep(2.,span,r))*(1.-smoothstep(17.,59.,abs(f32(y))));
 }
@@ -1452,7 +1456,13 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
                 let calcite=seam*smoothstep(-.04,.53,cleavage+.33*rain);
                 let oxide=mix(vec3f(.19,.063,.019),vec3f(.57,.252,.081),sediment.x);
                 stone=mix(stone,oxide,shade*wet*(.32+.19*rough));
-                stone=mix(stone,vec3f(.72,.641,.51),.32*shade*calcite);
+                // Thin bands of flowstone track fractures in the bedrock.
+                let ribbon=abs(.51*flow+.22*moss+.14*rough+.24*fineSoil);
+                let stream=1.-smoothstep(.014,.12,ribbon);
+                let honey=vec3f(.72,.641,.51);
+                let crust=smoothstep(.15,.44,wet+.28*rain+.37*cleavage);
+                let film=max(.58*calcite,.35*stream*crust);
+                stone=mix(stone,honey,shade*film);
             }
             let lichen=mix(stone,vec3f(.028,.097,.042),.36*turf*skyView);
             meadow=mix(lichen,mix(brush,sand,arid),turf*smoothstep(.08,.76,skyView));
@@ -2004,7 +2014,12 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             var lit=material*light*(.72+.65*h);
             if (plant>>24u)==28 {
                 let diffuse=mix(vec3f(.058,.043,.038),vec3f(.185,.231,.28),glow.y);
-                let openingLight=diffuse*(.8+.25*face.y)+key*sunlight();
+                // Give mineral deposits the same warm near-field fill as
+                // their host rock. Facets facing the eye catch more of it.
+                let facing=max(0.,dot(face,-dir));
+                let fill=vec3f(.35,.26,.18)*exp(-t*.0011)*(.11+.35*facing);
+                let reflected=vec3f(.021,.125,.163)*(1.-smoothstep(-91.,-32.,f32(p.y)/16.));
+                let openingLight=(diffuse+fill+reflected*(1.-glow.x))*(.8+.25*face.y)+key*sunlight();
                 lit=c*openingLight*(.74+.48*h);
                 if OCEAN && p.y< -1280 {
                     let crest=f32(swellFixed(p.xz))/1048576.;
@@ -2147,6 +2162,10 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 sum+=weight*fraction*source;
                 weight*=1.-fraction;
             }
+            // Adapt to dim chambers without blowing out a bright entrance.
+            let dark=shelter*(1.-smoothstep(.06,.67,atEye.y));
+            let luma=dot(rgb,vec3f(.2126,.7152,.0722));
+            rgb*=1.+1.22*dark/(1.+12.*luma);
             rgb=weight*rgb+sum;
         }
         let mist=smoothstep(.48,.78,view.sunlight.w)*(.33+.67*max(airMass(),overcast()));
