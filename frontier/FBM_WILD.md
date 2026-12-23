@@ -337,3 +337,9 @@ Try `FBM_CLOUDS=.68 tools/fbm_wild.sh caldera play` at low sun or `FBM_CLOUDS=.8
 The vertical profile is 6h(1−h) on a finite layer. Horizontal density varies with the wind as (1 + 0.73 cos u)(1 + 0.81 cos v), where u and v are oblique linear phases. Expanding the product yields four harmonics. Clipping the sightline to the layer and the nearest visible rock, plant or sea leaves the first three moments of each harmonic over a symmetric interval. The shader uses a series near zero frequency. A separate float32 formula check against 80-point quadrature over 32,768 intervals found a maximum normalized mass error of 0.0000018. This is an illumination model. It does not alter occupancy, water or visibility certificates.
 
 The cloud shader projects a brighter upper surface over the advected base. Cloud shadows and water reflections use the same base coordinates. The upper shape is an optical approximation. At zero cover the sky, shadows and water all omit cloud contributions. On a 60-frame sky-heavy level track at 54% cover, the two-surface experiment took 11.96 ms median compared with 11.85 ms for the earlier sheet and 12.58 ms for a four-layer trial.
+
+### Desert vegetation
+
+Try `tools/fbm_wild.sh agave play` for flowering rosettes or `tools/fbm_wild.sh yucca play` for branching desert trees. Two forms of each share the existing dry-site selection and root slots. Agaves occupy narrow sites that previously stayed empty. Wide sites split between saguaro and yucca. All four use connected strokes of native cells, including the flower stalks. Only models 20 through 23 use the stone pigment marker and count as minerals in the native ray audit.
+
+The eight sampled desert views matched 768 independent CPU rays including 74 plant hits.

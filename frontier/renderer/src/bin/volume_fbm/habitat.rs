@@ -39,7 +39,7 @@ pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
 const SIDE: usize = 20;
 const HEIGHT: usize = 56;
 const PAGES: usize = SIDE * SIDE * HEIGHT;
-const MODELS: [u8; 24] = [
+const MODELS: [u8; 28] = [
     living_flora::CONIFER,
     living_flora::CONIFER + 1,
     living_flora::ASPEN + 1,
@@ -64,6 +64,10 @@ const MODELS: [u8; 24] = [
     1,
     0,
     1,
+    0,
+    1,
+    0,
+    1,
 ];
 pub const ATLAS_VARIANTS: usize = MODELS.len();
 fn source(id: usize) -> Vec<PlantVoxel> {
@@ -74,6 +78,8 @@ fn source(id: usize) -> Vec<PlantVoxel> {
         16..=17 => return coastal::palm(variant != 0),
         18..=19 => return coastal::cactus(variant != 0),
         20..=23 => return dripstone::mineral(id < 22, variant != 0),
+        24..=25 => return coastal::agave(variant != 0),
+        26..=27 => return coastal::yucca(variant != 0),
         _ => Species::Rowan,
     };
     model_for(&PlantRecord {
@@ -244,7 +250,7 @@ pub fn models(highlands: bool) -> Vec<u32> {
             .map(|v| v.cell.x.abs().max(v.cell.z.abs()))
             .max()
             .unwrap();
-        let limit = if matches!(id, 9 | 11..=15 | 22..=23) {
+        let limit = if matches!(id, 9 | 11..=15 | 22..=25) {
             17
         } else {
             40
@@ -280,7 +286,7 @@ pub fn models(highlands: bool) -> Vec<u32> {
             if highlands && pigment >> 24 == 28 {
                 pigment -= 1 << 26;
             }
-            if id >= 20 {
+            if (20..=23).contains(&id) {
                 pigment = (pigment & 0xffffff) | (28 << 24);
             }
             atlas[cell] = pigment;
@@ -465,10 +471,12 @@ impl Audit<'_> {
             let chance = 145. + 206. * wet + 234. * shelter - alpine;
             let draw = (h >> 24) as f32;
             if wet < -0.20 {
-                if roll < 4 || c.y > 6 || draw > 42. + 47. * shelter {
+                let small = roll < 3;
+                let density = if small { 107. } else { 42. };
+                if roll == 3 || c.y > 6 || draw > density + 47. * shelter {
                     return None;
                 }
-                family = 107;
+                family = if small { 86 } else { 107 };
             } else {
                 if draw > chance && !(roll < 2 && draw < 201. + 84. * wet) {
                     return None;
@@ -535,6 +543,10 @@ impl Audit<'_> {
             species
         } else if family == 107 && roll < 3 {
             22 + ((h >> 22) & 1) as usize
+        } else if family == 86 && roll < 3 {
+            24 + ((h >> 22) & 1) as usize
+        } else if family == 107 && roll < 9 {
+            26 + ((h >> 22) & 1) as usize
         } else if family != 1 {
             (if family == 86 { 16 } else { 18 }) + ((h >> 22) & 1) as usize
         } else {
@@ -585,7 +597,7 @@ pub struct Site {
 }
 impl Site {
     pub fn is_stone(&self) -> bool {
-        self.kind >= 20
+        (20..=23).contains(&self.kind)
     }
     pub fn occupied(&self, p: IVec3, atlas: &[u32]) -> bool {
         let h = self.h;

@@ -306,8 +306,10 @@ fn habitat(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
         let roll=(h>>8u)&15u;
         let draw=f32(h>>24u);
         if wet< -.20 {
-            if roll<4u || cell.y>6 || draw>42.+47.*shelter {return 0u;}
-            family=107u;
+            let small=roll<3u;
+            let density=select(42.,107.,small);
+            if roll==3u || cell.y>6 || draw>density+47.*shelter {return 0u;}
+            family=select(107u,86u,small);
         } else {
             if draw>chance && !(roll<2u && draw<201.+84.*wet) {return 0u;}
             if cell.y<3 && roll>=4u {
@@ -361,7 +363,9 @@ fn plantKind(h:u32,cell:vec3i,code:u32)->i32 {
     let roll=(h>>8u)&15u;
     let conifer=cell.y>=8 || kind<2;
     if code>=86u {
-        let base=select(16,18,code>=107u)+select(0,4,roll<4u);
+        var base=select(16,18,code>=107u)+select(0,4,roll<4u);
+        if code<107u && roll<3u {base=24;}
+        if code>=107u && roll>=4u && roll<9u {base=26;}
         return base+i32((h>>22u)&1u);
     }
     if roll==0u {

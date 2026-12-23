@@ -162,3 +162,104 @@ pub fn cactus(tall: bool) -> Vec<PlantVoxel> {
     }
     plant.0
 }
+
+// Long, tapering leaves grow from one solid bud. Keep the connected
+// centre line when a blade narrows to a single cell.
+fn rosette(plant: &mut Plant, bud: IVec3, radius: f32, blue: bool) {
+    for i in 0..31 {
+        let age = i as f32 / 30.;
+        let a = i as f32 * 2.399963;
+        let dir = glam::Vec3::new(a.cos(), 0., a.sin());
+        let length = radius * (0.44 + 0.56 * age);
+        let green = if blue {
+            [0.081, 0.284, 0.227]
+        } else {
+            [0.176, 0.313, 0.064]
+        };
+        let mut prev = bud;
+        for j in 1..=8 {
+            let t = j as f32 / 8.;
+            let rise = radius * t * (1.45 - age * (0.54 + 0.75 * t));
+            let next = bud
+                + (dir * (length * t) + glam::Vec3::Y * rise)
+                    .round()
+                    .as_ivec3();
+            let tint = (1.16 - 0.5 * age) * (0.65 + 0.55 * t);
+            plant.stroke(
+                prev,
+                next,
+                i32::from(j <= 4),
+                Material::Leaf,
+                green.map(|x| x * tint),
+            );
+            prev = next;
+        }
+    }
+}
+
+pub fn agave(blue: bool) -> Vec<PlantVoxel> {
+    let mut plant = Plant::default();
+    let stem = IVec3::Y * 9;
+    plant.stroke(IVec3::ZERO, stem, 2, Material::Wood, [0.182, 0.14, 0.056]);
+    rosette(&mut plant, stem, 15., blue);
+    let top = if blue { 56 } else { 42 };
+    plant.stroke(
+        stem,
+        IVec3::Y * top,
+        0,
+        Material::Wood,
+        [0.264, 0.305, 0.086],
+    );
+    for i in 0..11 {
+        let a = i as f32 * 2.399963;
+        let reach = (12 - i) as f32 * 0.57;
+        let node = IVec3::Y * (top - 2 * (11 - i));
+        let end = node
+            + IVec3::new(
+                (a.cos() * reach).round() as i32,
+                3,
+                (a.sin() * reach).round() as i32,
+            );
+        plant.stroke(node, end, 0, Material::Wood, [0.392, 0.29, 0.078]);
+        let petal = if blue {
+            [0.984, 0.635, 0.103]
+        } else {
+            [0.868, 0.132, 0.028]
+        };
+        plant.stroke(end, end + 2 * IVec3::Y, 1, Material::Wood, petal);
+    }
+    plant.0
+}
+
+pub fn yucca(forked: bool) -> Vec<PlantVoxel> {
+    let mut plant = Plant::default();
+    let bark = [0.214, 0.126, 0.062];
+    let shoulder = IVec3::new(-4, if forked { 42 } else { 27 }, 2);
+    let bend = IVec3::new(1, 13, 0);
+    plant.stroke(IVec3::ZERO, bend, 4, Material::Wood, bark);
+    plant.stroke(bend, shoulder, 3, Material::Wood, bark);
+    for i in 0..if forked { 5 } else { 3 } {
+        let a = i as f32 * 2.399963;
+        let dir = glam::Vec3::new(a.cos(), 0., a.sin());
+        let root = shoulder - IVec3::Y * (i * 3);
+        let elbow = root
+            + (dir * (11. + i as f32) + 7. * glam::Vec3::Y)
+                .round()
+                .as_ivec3();
+        let bud = elbow + (dir * 4.).round().as_ivec3() + IVec3::Y * (14 + (i * 11) % 21);
+        plant.stroke(root, elbow, 2, Material::Wood, bark);
+        plant.stroke(elbow, bud, 2, Material::Wood, bark);
+        for k in 0..9 {
+            let theta = k as f32 * 2.399963;
+            let tip = bud
+                + IVec3::new(
+                    (5. * theta.cos()) as i32,
+                    -6 - k % 4,
+                    (5. * theta.sin()) as i32,
+                );
+            plant.stroke(bud, tip, 0, Material::Wood, [0.365, 0.213, 0.08]);
+        }
+        rosette(&mut plant, bud, 13., false);
+    }
+    plant.0
+}
