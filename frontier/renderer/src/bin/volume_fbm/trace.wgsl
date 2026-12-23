@@ -2144,9 +2144,14 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 let rippleSlope=.15*pattern+vec2f(.024*ripple+.028*swell,.023*wave+.026*chop);
                 let slopes=gradient-rippleSlope*(.18+wind*(.52+1.19*gust));
                 facets=normalize(vec3f(-slopes.x,1.,-slopes.y)+.015*side);
-                let breaker=smoothstep(.18,.43,length(gradient)+.09*chop+.067*pattern.x);
+                // Break on the forward slope at a raised crest. Absolute
+                // slope traces a lattice where two wave trains cross.
+                let along=view.drift.zw/max(1.,length(view.drift.zw));
+                let front=-dot(gradient,along);
+                let spray=smoothstep(.11,.53,pattern.y+.31*gust+.32*wave);
+                let breaker=smoothstep(.12,.44,front*.47+.19*chop+.19*pattern.x+.24*spray);
+                whitecap=wind*breaker*smoothstep(6.,19.,crest+5.*ripple)*(.14+.69*spray);
                 let froth=smoothstep(.03,.59,pattern.y+.46*gust+.32*wave);
-                whitecap=wind*breaker*smoothstep(.5,8.,crest+2.*ripple)*(.25+.69*froth);
                 let wash=gap+7.*chop+4.*ripple;
                 let swash=1.-smoothstep(2.,39.,wash);
                 let lace=smoothstep(-.14,.2,pattern.x+.39*wave+.17*ripple);

@@ -482,3 +482,7 @@ Two submerged plant forms grow from the same face-connected root system. The sur
 The beam pass only accepts slabs spanning at most two 64 m tiles on each axis. It reads the eight possible air tags together, repeating a valid tile along axes without a split. The high bit denoting potential crowns cannot prove empty space. If any tag needs a closer check, one bit per split dimension enumerates each distinct tile in X, Z, Y order. The original rock and canopy tests still decide the result.
 
 During three 80-frame turns at 720p, mean GPU time in this pass fell from 4.52 to 2.94 ms above seed 19, 3.33 to 2.18 ms at the skybridge and 3.91 to 2.61 ms in the forest. The final images matched. A 641×361 flight with three terrain refreshes also matched the fresh endpoint in geometry, depth and color. All five archived Wild frames matched, plus 860 sampled native rays across four Highlands views.
+
+### Crossing seas
+
+In `FBM_WIND=20,26 FBM_CLOUDS=.77 tools/fbm_wild.sh bridge play`, the old foam mask traced a white lattice across the inlet. Turning off the deep-water breaker contribution alone removed it. The new mask uses the signed forward slope along the wind, crest height and local gust structure. The separate swash and rock contact terms stay intact. Three wind settings matched 645 sampled native rays, including 71 ocean crossings.
