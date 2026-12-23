@@ -1,6 +1,8 @@
 //! Standalone volumetric experiment. Shares the engine window and display path.
 #[path = "volume_fbm/certificates.rs"]
 mod certificates;
+#[path = "polynomial_ground/flight.rs"]
+mod flight;
 #[path = "volume_fbm/habitat.rs"]
 mod habitat;
 #[path = "volume_fbm/movie.rs"]
@@ -23,6 +25,7 @@ struct Options {
     seed: u32,
     frames: u32,
     speed: f64,
+    turn: Option<f64>,
     out: String,
     audit: usize,
     survey: bool,
@@ -463,6 +466,7 @@ fn main() -> Result<()> {
         seed: 19,
         frames: 1,
         speed: 20.,
+        turn: None,
         out: "output/fbm.png".into(),
         audit: 0,
         survey: false,
@@ -599,10 +603,24 @@ fn main() -> Result<()> {
             "--clouds" => o.clouds = Some(v.parse()?),
             "--seed" => o.seed = v.parse()?,
             "--frames" => o.frames = v.parse()?,
+            "--turn" => o.turn = Some(v.parse()?),
             "--speed" => o.speed = v.parse()?,
             "--out" => o.out = v,
             "--audit" => o.audit = v.parse()?,
             _ => return Err(format!("unknown argument {k}").into()),
+        }
+    }
+    if let Some(turn) = o.turn {
+        if play
+            || o.route.is_some()
+            || o.end_eye.is_some()
+            || o.end_aim.is_some()
+            || !(-360.0..=360.).contains(&turn)
+        {
+            return Err(
+                "--turn requires headless flight with a fixed initial pose and -360 to 360 degrees"
+                    .into(),
+            );
         }
     }
     if o.route.is_some() && (play || explicit_motion) {
@@ -1062,6 +1080,8 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
     let mut previous = None;
     let mut frame = 0;
     let mut times = vec![];
+    // Match the polynomial viewer's eight warmup frames on shared tracks.
+    let warmup = if o.turn.is_some() { 8 } else { 2 };
     let mut movie = if let Some(path) = &o.movie {
         if path == &o.out {
             return Err("movie and still output paths must differ".into());
@@ -1081,6 +1101,12 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                 break;
             }
             p.pose(o.speed)
+        } else if let Some(turn) = o.turn {
+            let pose = flight::pose(o.eye, o.aim, o.speed, turn, o.fps, o.frames, frame);
+            if !pose.2.is_finite() {
+                return Err("invalid turn direction".into());
+            }
+            pose
         } else {
             let (eye, dir) = if let Some(route) = &o.route {
                 let u = frame as f64 / o.frames.saturating_sub(1).max(1) as f64;
@@ -1304,7 +1330,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         if frame == 0 || bricks > 0 {
             println!("dispatch_ms={ms:.2}");
         }
-        if frame >= 2 || o.frames < 3 {
+        if frame >= warmup || o.frames <= warmup {
             times.push(ms);
         }
         if preview.is_some() && frame % 60 == 59 {

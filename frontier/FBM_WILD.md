@@ -525,3 +525,16 @@ During brick expansion the GPU collects up to 64 candidate planting cells in wor
 At every 16 m control point, the 16 m octave contributes a single vertex. For the 32 m octave each fractional coordinate is zero or one half. The simplex interpolation therefore has at most two nonzero weights, between the lower vertex and the vertex offset by the three parity bits. When all bits vanish the endpoints coincide. In 16 m density units the combined contribution is the sum of the three integer samples, including the repeated vertex.
 
 In a timestamped 480-frame run of Passage at 960×540 on the Radeon 760M, mean GPU expansion across 11 terrain refreshes fell from 2.456 ms to 1.743 ms with parallel roots and to 1.596 ms with both changes. These numbers cover the expansion kernel alone. The end image matched, as did hashes of the full cache at 12 Highlands and 8 Wild snapshots across four seeds. A separate experiment moving old lighting through the retired slot table cost more than rebuilding it and was discarded.
+
+### Matched banked camera tracks
+
+Run `python3 tools/compare_highlands.py output/turns --turns` after building both release viewers. Both now call the same Rust camera function for 98 poses, advance horizontally at 10 m/s and time frames 8 through 97. The two extra tracks turn 38 degrees with up to 19 degrees of bank. For custom headless comparisons use `--turn DEGREES` with `--fps 30` in the volume viewer. This selects horizontal travel along the initial heading, even with a downward pitch. Regular headless flight keeps the original speed along the view direction. The earlier comparison started the 3D run six poses later to align the measured frames, so its final weather time was 0.2 s earlier.
+
+First four-track run on the Radeon 760M, 720p, 90 measured frames each. Different landscapes and readbacks remain as described above.
+
+| Track | Column median / p95 ms | Volume median / p95 ms |
+| --- | --- | --- |
+| Level | 16.73 / 17.84 | 12.29 / 13.62 |
+| High | 16.48 / 17.44 | 16.94 / 18.96 |
+| Bank | 14.14 / 17.00 | 14.87 / 16.05 |
+| High sweep | 17.89 / 20.94 | 21.57 / 23.05 |

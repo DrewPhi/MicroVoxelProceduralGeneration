@@ -6,7 +6,6 @@ This measures wall time in each viewer. They render different worlds.
 """
 
 import json
-import math
 from pathlib import Path
 import re
 import subprocess
@@ -17,21 +16,14 @@ def xyz(point):
     return ",".join(map(str, point))
 
 
-def compare(folder, name, eye, aim):
-    # The polynomial viewer advances horizontally at 30 Hz even when
-    # looking down. Give both viewers the same measured camera poses,
-    # accounting for eight warmup frames in one and two in the other.
-    dx, dz = aim[0] - eye[0], aim[2] - eye[2]
-    step = 10 / (30 * math.hypot(dx, dz))
-
-    def at(p, index):
-        return xyz((p[0] + index * dx * step, p[1], p[2] + index * dz * step))
-
+def compare(folder, name, eye, aim, turn=0):
+    # Both viewers use polynomial_ground/flight.rs for these tracks,
+    # including the same eight warmup poses and 90 measured frames.
     flat = folder / (name + "-2d")
     with flat.with_suffix(".log").open("w") as log:
         subprocess.run([
             "target/release/polynomial_ground", "--width", "1280", "--height", "720",
-            "--frames", "98", "--speed", "10", "--turn", "0", "--seed", "19",
+            "--frames", "98", "--speed", "10", "--turn", str(turn), "--seed", "19",
             "--eye", xyz(eye), "--target", xyz(aim), "--output", flat,
         ], stdout=log, stderr=subprocess.STDOUT, check=True)
     report = json.loads((flat / "report.json").read_text())
@@ -40,11 +32,10 @@ def compare(folder, name, eye, aim):
     volume = folder / (name + "-3d")
     with volume.with_suffix(".log").open("w") as log:
         subprocess.run([
-            "target/release/volume_fbm", "--size", "1280x720", "--frames", "92",
+            "target/release/volume_fbm", "--size", "1280x720", "--frames", "98",
             "--fps", "30", "--seed", "19", "--highlands", "--trees",
             "--wind", "12,15", "--beam", "4", "--temporal", "--split", "auto",
-            "--eye", at(eye, 6), "--aim", at(aim, 6),
-            "--end-eye", at(eye, 97), "--end-aim", at(aim, 97),
+            "--eye", xyz(eye), "--aim", xyz(aim), "--speed", "10", "--turn", str(turn),
             "--out", volume.with_suffix(".png"),
         ], stdout=log, stderr=subprocess.STDOUT, check=True)
     text = volume.with_suffix(".log").read_text()
@@ -57,10 +48,13 @@ def compare(folder, name, eye, aim):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("Run from frontier with a fresh output path")
+    if len(sys.argv) != 2 and sys.argv[2:] != ["--turns"]:
+        sys.exit("Run from frontier with a fresh output path and optional --turns")
     out = Path(sys.argv[1])
     out.mkdir(parents=True)
     print("90 moving frames each at 720p. Wall ms p50, p95 and change in p50")
     compare(out, "level", (-780, 720, -840), (-780, 720, 100))
     compare(out, "high", (-780, 1200, -840), (0, 520, 100))
+    if sys.argv[2:] == ["--turns"]:
+        compare(out, "bank", (-780, 720, -840), (-780, 720, 100), 38)
+        compare(out, "sweep", (-780, 1200, -840), (0, 520, 100), -38)

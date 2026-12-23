@@ -1,11 +1,12 @@
 //! Meshless native-column visibility for a terrain source with bounded patches.
 mod polynomial_ground {
+    pub mod flight;
     pub mod grid;
     pub mod window;
 }
 use bytemuck::{Pod, Zeroable};
 use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
-use glam::{DQuat, DVec3};
+use glam::DVec3;
 use polynomial_ground::{
     grid::Lattice,
     window::{Display, Preview},
@@ -136,15 +137,15 @@ impl Options {
         Ok(result)
     }
     fn pose(&self, index: u32) -> (DVec3, DVec3, DVec3, DVec3) {
-        let forward = (self.aim - self.eye).normalize();
-        let progress = f64::from(index) / f64::from((self.frames - 1).max(1));
-        let yaw = progress * self.turn.to_radians();
-        let dir = DQuat::from_rotation_y(yaw) * forward;
-        let straight = forward.with_y(0.).normalize();
-        let distance = self.speed * f64::from(index) / 30.;
-        let bank = (self.turn * 0.50).to_radians() * (progress * std::f64::consts::PI).sin();
-        let right = DQuat::from_axis_angle(dir, bank) * dir.cross(DVec3::Y).normalize();
-        (self.eye + straight * distance, dir, right, right.cross(dir))
+        polynomial_ground::flight::pose(
+            self.eye,
+            self.aim,
+            self.speed,
+            self.turn,
+            30,
+            self.frames,
+            index,
+        )
     }
     fn view(
         &self,
