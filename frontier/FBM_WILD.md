@@ -19,7 +19,7 @@ Fly with WASD, rise with Space, descend with left Ctrl, accelerate with Shift, t
 | Arches | `skybridge`, `archway`, `forestbridge`, `snowgate`, `seaarch` |
 | Caves and stone formations | `cenote`, `vault`, `dripstone`, `grotto`, `portal` |
 | Coastlines | `outcrop`, `sandbar`, `marram`, `strand`, `cove`, `lagoon`, `headland` |
-| Underwater and looking up through waves | `swim`, `surface`, `shallows` |
+| Underwater and looking up through waves | `swim`, `surface`, `shallows`, `seaweed`, `seagrass` |
 | Flowering hillsides | `lupines`, `poppies`, `meadow` |
 | Arid landscapes | `dune`, `ochre`, `arroyo`, `agave`, `yucca` |
 | Long views | `caldera`, `bridge`, `daybreak` |
@@ -31,6 +31,7 @@ FBM_RECIPE=highlands FBM_WIND=12,15 ./tools/fbm_wild.sh high bench
 FBM_WIND=20,26 FBM_CLOUDS=.92 ./tools/fbm_wild.sh outcrop play
 FBM_TOUR=summits FBM_SIZE=1920x1080 FBM_FRAMES=300 tools/highlands_reel.sh output/highlands-summits
 FBM_TOUR=habitats FBM_SIZE=1920x1080 FBM_FRAMES=180 tools/highlands_reel.sh output/highlands-habitats
+FBM_TOUR=submerged FBM_SIZE=1920x1080 FBM_FRAMES=180 tools/highlands_reel.sh output/highlands-submerged
 ```
 
 The Summits tour starts among the pines, circles a peak on seed 93, passes a sea stack on seed 321 and descends beneath the arch on seed 554. The Habitats tour follows lupines and yucca down to a sinkhole, an underground lake, a cave mouth and two coastal views. Exports use a fixed clock at 30 fps by default. Choose a fresh output directory to repeat the export. Use `bench` to measure live frame time separately.
@@ -471,3 +472,7 @@ The 720p swim median on the Radeon 760M went from 28.96 to 25.55 ms in the shade
 ### Seabed light
 
 Run `FBM_WIND=10,13 tools/fbm_wild.sh shallows play` to look down through shallow water. The shader back-projects the voxel toward the sun through a level interface with a relative index of 0.75. The determinant of a local footprint estimate controls how much direct light reaches the sand. The curvature estimate uses the four short wave phases and periodic harmonics for smaller ripples. This is an approximation to light focusing. Those harmonics only affect lighting, and the integer wave surface stays unchanged. Beach shell and gravel colors use existing material fields.
+
+### Seagrass
+
+Two submerged plant forms grow from the same face-connected root system. The survey uses a solid native cell in the open coastal layer, from 96 m below datum to just over 92 m below datum. Mean sea level is 90 m below datum. The deepest model placement cannot conflict with an embedded rock because rock origins start at cell 54 in this layer, and these roots stop at cell 51. The geometry stays fixed while underwater light moves over it. An eight-view sample matched all 600 native CPU rays, including 81 plant hits. The Submerged tour dives from above the bay, crosses a pair of plant beds and rises back into sunlight.

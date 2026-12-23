@@ -39,7 +39,7 @@ pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
 const SIDE: usize = 20;
 const HEIGHT: usize = 56;
 const PAGES: usize = SIDE * SIDE * HEIGHT;
-const MODELS: [u8; 37] = [
+const MODELS: [u8; 39] = [
     living_flora::CONIFER,
     living_flora::CONIFER + 1,
     living_flora::ASPEN + 1,
@@ -77,6 +77,8 @@ const MODELS: [u8; 37] = [
     living_flora::FLOWER + 4,
     living_flora::FLOWER + 8,
     living_flora::FLOWER + 12,
+    0,
+    1,
 ];
 pub const ATLAS_VARIANTS: usize = MODELS.len();
 fn source(id: usize) -> Vec<PlantVoxel> {
@@ -91,6 +93,7 @@ fn source(id: usize) -> Vec<PlantVoxel> {
         26..=27 => return coastal::yucca(variant != 0),
         28..=31 => return coastal::outcrop(id >= 30, variant != 0),
         32..=33 => return coastal::beach_grass(variant != 0),
+        37..=38 => return coastal::seagrass(variant != 0),
         _ => Species::Rowan,
     };
     model_for(&PlantRecord {
@@ -645,10 +648,11 @@ impl Audit<'_> {
         let kind = if !r.highlands {
             species
         } else if c.y == -6 {
-            if lift < 63 {
+            let base = if lift < 54 && roll >= 3 {
+                37
+            } else if lift < 63 {
                 return None;
-            }
-            let base = if roll < 3 {
+            } else if roll < 3 {
                 28
             } else if lift >= 126 && roll >= 9 {
                 32
@@ -747,7 +751,7 @@ impl Site {
 #[test]
 fn clusters_attach_and_surf_follows_voxels() {
     use std::collections::{HashSet, VecDeque};
-    for kind in (28..37).chain([15]) {
+    for kind in (28..ATLAS_VARIANTS).chain([15]) {
         let model = source(kind);
         let mut cells: HashSet<_> = model
             .iter()

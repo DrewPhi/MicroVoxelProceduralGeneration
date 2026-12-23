@@ -23,6 +23,20 @@ shot() {
     printf "file '%s.mp4'\n" "$name" >> "$out/shots.ffconcat"
 }
 case "${FBM_TOUR:-highlands}" in
+submerged)
+    shot seaweed --seed 93 --sun -61,58 --clouds .32 --wind 10,13 \
+        --eye -12.94,-85,712 --aim -10.94,-86,722 --mid-eye -10.54,-92.81,720.51 --mid-aim -10.24,-93.94,726.31 \
+        --end-eye -7.4,-92.9,726 --end-aim -8,-93,733
+    shot seagrass --seed 19 --sun -61,58 --clouds .32 --wind 10,13 \
+        --eye 32.88,-91.25,-426.75 --aim 37.88,-92.06,-427.75 --mid-eye 35,-91.2,-430 --mid-aim 39,-92.2,-427 \
+        --end-eye 39,-91.8,-429 --end-aim 42,-92,-423
+    shot shallows --seed 93 --sun -61,58 --clouds .42 --wind 10,13 \
+        --eye -1149,-93,548 --aim -1148,-101,566 --mid-eye -1141,-95,553 --mid-aim -1136,-100,564 \
+        --end-eye -1132,-94,555 --end-aim -1120,-94,557
+    shot surface --seed 93 --sun -61,40 --clouds .4 --wind 12,15 \
+        --eye -1155,-95,551 --aim -1149,-87,550 --mid-eye -1148,-91,549 --mid-aim -1140,-88,548 \
+        --end-eye -1135,-84,546 --end-aim -1121,-84,544
+    ;;
 habitats)
     shot lupines --seed 19 --sun -132,29 --clouds .43 --wind 8,6 \
         --eye -240.81,-58.38,46.94 --aim -234.81,-59.56,50.94 --mid-eye -238,-57,47 --mid-aim -233,-58,51 \
@@ -114,7 +128,7 @@ biomes)
     shot islands --seed 93 --sun 176,11 --clouds .54 --wind 9,7 \
         --eye 526.25,29.19,-573.19 --aim 514.25,30.5,-569.19 --end-eye 490,47,-568 --end-aim 392,14,-570
     ;;
-*) echo "Choose FBM_TOUR=highlands, coast, archway, crossings, summits, habitats or biomes" >&2; exit 2 ;;
+*) echo "Choose FBM_TOUR=highlands, coast, archway, crossings, summits, habitats, submerged or biomes" >&2; exit 2 ;;
 esac
 ffmpeg -loglevel error -nostdin -n -f concat -safe 1 -i "$out/shots.ffconcat" \
     -c copy -movflags +faststart "$out/highlands.mp4"

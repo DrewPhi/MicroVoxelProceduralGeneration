@@ -46,6 +46,61 @@ impl Plant {
     }
 }
 
+// Underwater shoots branch from one creeping rhizome on the native
+// grid. Both forms fit in a wide site and stay below mean sea level.
+pub fn seagrass(tall: bool) -> Vec<PlantVoxel> {
+    let mut bed = Plant::default();
+    let n = if tall { 13 } else { 23 };
+    for i in 0..n {
+        let a = i as f32 * 2.399963;
+        let r = 5. * (i as f32 / n as f32).sqrt();
+        let root = IVec3::new(
+            (r * a.cos()).round() as i32,
+            0,
+            (r * a.sin()).round() as i32,
+        );
+        bed.stroke(IVec3::ZERO, root, 0, Material::Wood, [0.081, 0.067, 0.023]);
+        let blades = if tall { 3 } else { 6 };
+        for j in 0..blades {
+            let b = a + j as f32 * 2.4;
+            let height = if tall {
+                18 + (7 * i + 11 * j) % 20
+            } else {
+                6 + (11 * i + 7 * j) % 13
+            };
+            let mut prev = root;
+            let spread = if tall { 10. } else { 11. };
+            for y in 1..=height {
+                let t = y as f32 / height as f32;
+                let lean = t * t * (8. + 2. * a.sin());
+                let fan = 11. * (i as f32 / n as f32).sqrt() * t * (2. - t);
+                let x = lean + fan * a.cos() + spread * b.cos() * t + 1.6 * t * (7. * t + a).sin();
+                let z = fan * a.sin() + spread * b.sin() * t + 1.6 * t * (6. * t + b).cos();
+                let next = root + IVec3::new(x.round() as i32, y, z.round() as i32);
+                let gold = 0.5 + 0.5 * b.sin();
+                let leaf = if tall {
+                    [0.114 + 0.14 * gold, 0.178 + 0.071 * gold, 0.026]
+                } else {
+                    [0.057 + 0.065 * gold, 0.261, 0.098 - 0.05 * gold]
+                };
+                let color = leaf.map(|v| v * (0.31 + 1.03 * t));
+                bed.stroke(prev, next, 0, Material::Leaf, color);
+                if tall && y > 6 && y + 3 < height {
+                    bed.stroke(
+                        next,
+                        next + IVec3::Z,
+                        0,
+                        Material::Leaf,
+                        color.map(|v| v * 0.76),
+                    );
+                }
+                prev = next;
+            }
+        }
+    }
+    bed.0
+}
+
 pub fn palm(lean: bool) -> Vec<PlantVoxel> {
     let mut tree = Plant::default();
     let height = if lean { 116 } else { 155 };

@@ -403,6 +403,7 @@ fn plantKind(h:u32,cell:vec3i,code:u32)->i32 {
     // The low shore occupies [-96,-80) m. Grass starts above
     // the ordinary swash line, while rocks extend into the surf.
     if cell.y== -6 {
+        if rootLift(code)<54 {return 37+i32((h>>22u)&1u);}
         let base=select(select(30,32,rootLift(code)>=126 && roll>=9u),28,roll<3u);
         return base+i32((h>>22u)&1u);
     }
@@ -458,8 +459,10 @@ fn rootCode(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
         if (d>0)!=hanging {low=code;}else{high=code;}
     }
     if cell.y== -6 {
-        if rootLift(low)<63 {return 0u;}
         let roll=(h>>8u)&15u;
+        // Even the lowest embedded stone begins at lift 54.
+        // Reserve lower lifts for submerged shoots on wide sites.
+        if rootLift(low)<63 {return select(0u,low,rootLift(low)<54 && roll>=3u);}
         // Bury the lower part of an outcrop. Its centre still
         // contains the tested solid cell. Grass keeps its root.
         if roll<9u || rootLift(low)<126 {low-=select(3u,1u,roll<3u);}
@@ -2050,7 +2053,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             let bright=select(.80,1.24,exposed);
             var material=c;
             var scatter=vec3f(0.);
-            if leaf {
+            if leaf && p.y>= -1440 {
                 let copper=smoothstep(.55,.97,seed-.39*climate.y+.06*cold);
                 let pine=mix(vec3f(.61,.88,1.08),vec3f(1.42,1.13,.63),seed);
                 let gold=vec3f(.59,.265,.036)*(.54+.66*h);
@@ -2078,6 +2081,13 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                     let wetness=1.-smoothstep(0.,10.,f32(p.y+1440)-reach+3.*h);
                     let dry=c*(ambient+key*sunlight())*(.84+.53*h);
                     lit=dry*mix(vec3f(1.),vec3f(.55,.68,.77),wetness);
+                }
+            }
+            if OCEAN && p.y+1440<lattice_view.ocean_grid.z {
+                let depth=f32(swellFixed(p.xz))/1048576.-f32(p.y+1440)-.5;
+                if depth>0. {
+                    let flux=seabedFlux(p,depth,sun);
+                    lit*=exp(-depth*vec3f(.006,.0018,.0012))*mix(1.,flux,.42*smoothstep(0.,8.,depth));
                 }
             }
             // Match the terrain highlight shoulder so bright petals
