@@ -2,8 +2,12 @@
 
 ## Aerial survey · 6.8
 
-[Fly the experimental Earth world](frontier/EARTH_68.md) with twelve preset views or a fresh seed.
-Browse the [ecology comparison](https://drewphi.github.io/microvoxel-gallery/biomes.html),
+[Fly the experimental Earth world](frontier/EARTH_68.md) with 24 preset views or a fresh seed.
+Browse the [Wildlands highlights](https://drewphi.github.io/microvoxel-gallery/wild.html),
+[29 matched comparisons](https://drewphi.github.io/microvoxel-gallery/wild-pairs.html)
+and [84 fixed views](https://drewphi.github.io/microvoxel-gallery/wild-survey.html).
+
+Previous galleries include the [ecology comparison](https://drewphi.github.io/microvoxel-gallery/biomes.html),
 [climate samples](https://drewphi.github.io/microvoxel-gallery/climates.html)
 or [84 random worlds](https://drewphi.github.io/microvoxel-gallery/atlas.html).
 

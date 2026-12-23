@@ -454,3 +454,60 @@ pub fn meadow(variant: u8) -> Vec<PlantVoxel> {
     }
     tuft.0
 }
+
+// A creeping root system bears a colony of flowers. All flower parts use
+// native leaf voxels and remain within the 17-cell radius of a small site.
+pub fn colony(form: usize) -> Vec<PlantVoxel> {
+    let mut plant = Plant::default();
+    let green = [0.058, 0.166, 0.031];
+    let petals = match form {
+        15 => [0.79, 0.047, 0.014],
+        34 => [0.95, 0.29, 0.012],
+        35 => [0.30, 0.091, 0.75],
+        _ => [0.57, 0.087, 0.26],
+    };
+    let spike = matches!(form, 35 | 36);
+    for i in 0..29 {
+        let angle = 2.39996 * i as f32 + form as f32;
+        let side = |a: f32, r: f32| {
+            IVec3::new(
+                (a.cos() * r).round() as i32,
+                0,
+                (a.sin() * r).round() as i32,
+            )
+        };
+        let foot = side(angle, (i as f32 * 6.).sqrt());
+        let height = 4 + (i * 17 + form as i32) % 7;
+        let top = foot + IVec3::Y * height + side(angle, 1.);
+        plant.stroke(IVec3::ZERO, foot, 0, Material::Leaf, green);
+        plant.stroke(foot, top, 0, Material::Leaf, green);
+        for k in 0..3 {
+            let a = angle + k as f32 * 2.1;
+            plant.stroke(
+                foot,
+                foot + side(a, 3.) + IVec3::Y * (2 + k),
+                0,
+                Material::Leaf,
+                green,
+            );
+        }
+        if i % 4 == 0 {
+            continue;
+        }
+        for k in 0..6 {
+            let p = top + IVec3::Y * if spike { k } else { 0 };
+            let q = p + side(angle + 1.047 * k as f32, if spike { 1. } else { 2. }) + IVec3::Y;
+            plant.stroke(
+                p,
+                q,
+                0,
+                Material::Leaf,
+                petals.map(|v| v * (0.79 + 0.038 * k as f32)),
+            );
+        }
+        if !spike {
+            plant.stroke(top, top + IVec3::Y, 0, Material::Leaf, [0.94, 0.63, 0.045]);
+        }
+    }
+    plant.0
+}

@@ -211,3 +211,91 @@ Same short stationary protocol and default sun as above. Frame times
 include presentation. The most visible remaining limitations are regularly
 spaced trees, sparse tropical crowns, similar horizons, and wet ground
 without a complete floodplain or watershed simulation.
+
+## Wildlands iteration
+
+The comparison baseline for this pass is commit 5b10ce3. New views remain
+inside the opt-in Earth generator. The original Highlands defaults are unchanged.
+
+### Visual references
+
+These are examples from the separate 52-image review set. They were used
+to judge composition and form. They are excluded from the fixed classifier
+panel. No photograph or plant model is sampled by the game.
+
+- [Denali](https://www.mensjournal.com/travel/how-to-see-denali-alaska)
+  and [Cairngorms heather](https://cairngorms.co.uk/news/its-a-cairngorms-winner)
+  informed the mixture of rusty shrubs, pale sedges and flowering heath.
+- [Lake Elsinore from the air](https://www.photopilot.com/blog/lake-elsinore-super-bloom-from-above/)
+  and [California wildflowers](https://www.grahamowengallery.com/photography/Flowers/california_wild_flowers_6.html)
+  inspired branching bands of bloom with open ground between them.
+- [Patagonian rock towers](https://www.planetmountain.com/en/photos/74903)
+  informed the narrow spines and cross-cutting saddles in resistant belts.
+- [Icelandic channels](https://androloria.com/blogandroloria/2022/12/27/aerial-photography-in-iceland)
+  inspired the lowland bars and uneven channel widths.
+- [Amazonian canopy](https://www.joemichael.co.nz/the-majestic-samauma)
+  informed the tall evergreen form and vegetation under its crown.
+
+### How to interpret the results
+
+The density changes operate on the existing 3D control knots. Fracture
+strength varies by region and joint fields change with depth. A valley
+can split and rejoin around an exposed bar. The sea fills cuts below
+sea level. These branches do not route upstream runoff or transport sediment.
+
+Flower colonies grow from connected roots and stems into leaf voxels.
+Four procedural forms reuse the existing small plant slots. Ground pigment
+also represents patches of low plants between those colonies. It responds
+to moisture, exposure and openings in the local tree cover. Both layers
+are active at every distance. Autumn colours are spatial variation, with
+no seasonal clock. The atmosphere uses more valley mist under humid cloud.
+
+### Fly and compare
+
+[Highlights](https://drewphi.github.io/microvoxel-gallery/wild.html) ·
+[29 camera pairs](https://drewphi.github.io/microvoxel-gallery/wild-pairs.html) ·
+[84 fixed views](https://drewphi.github.io/microvoxel-gallery/wild-survey.html)
+
+Run `./tools/play_earth.sh bloom` or substitute `autumn`, `scarlet`,
+`heather`, `poppy`, `lupine`, `spires`, `needles`, `ravine`, `basin`,
+`channels` or `canopy`. The highlights were selected deliberately.
+The gallery sliders include 17 original comparison views and 12 additional
+locations chosen after looking at the survey.
+
+### Measurements
+
+At each of the same 1,600 positions used in the ecology survey, sample
+ground height 128 m to either side along X and Z. For each axis take the
+absolute value of the two neighbouring heights summed minus twice the
+centre height. Average these two values. This second difference measures
+abrupt height changes in metres. Group sites by their original elevation.
+
+| Elevation in m | Sites | Previous median | New median |
+| --- | ---: | ---: | ---: |
+| 0–90 | 257 | 6.50 | 7.81 |
+| 90–350 | 638 | 12.42 | 12.95 |
+| 350–600 | 228 | 31.69 | 44.87 |
+| Above 600 | 172 | 51.31 | 65.76 |
+
+The separate 84-region test verified gameplay material on both sides of
+4,116 rock surfaces. Twelve legacy captures were byte identical. The 84
+fixed cameras took 43.79 s. The original 84 and second 48 camera panels
+retained the same seeds, positions and directions across this change.
+
+| Panel | Previous RGB | Wildlands RGB | Previous gray | Wildlands gray |
+| --- | ---: | ---: | ---: | ---: |
+| 84 | 70.89% | 70.91% | 67.90% | 67.72% |
+| 48 | 71.45% | 70.34% | 66.85% | 66.01% |
+
+The unchanged classifier and 186 photographs show little movement. Both
+sets of game images have now been inspected during development.
+
+| View | Ecology median ms | Wildlands median ms | Wildlands p95 ms |
+| --- | ---: | ---: | ---: |
+| Fjord | 8.76 | 9.70 | 10.18 |
+| Forest | 7.22 | 7.39 | 8.53 |
+| Divide | 5.05 | 4.86 | 5.86 |
+| Plains | 8.64 | 8.25 | 10.08 |
+
+The same stationary protocol includes presentation and changing scene
+content. These timings do not cover streaming or destruction.

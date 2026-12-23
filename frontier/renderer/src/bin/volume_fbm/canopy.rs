@@ -33,7 +33,7 @@ pub fn grow(form: usize) -> Vec<PlantVoxel> {
     let mut wood = Plant::default();
     let mut leaves = Plant::default();
     let branches = match form {
-        4 => 42,
+        4 => 46,
         2 | 3 => 34,
         8 => 19,
         _ => 28,
@@ -78,6 +78,27 @@ pub fn grow(form: usize) -> Vec<PlantVoxel> {
                     Material::Leaf,
                     color.map(|v| v * tint * (0.78 + 0.36 * draw())),
                 );
+            }
+        }
+    }
+    if form == 4 {
+        // Buttresses support the emergent crown. A second fan of
+        // shade-tolerant shoots occupies the open space below the canopy.
+        for k in 0..9 {
+            let a = k as f32 * 2.39996;
+            let radial = |r: f32, h| IVec3::new((r * a.cos()) as i32, h, (r * a.sin()) as i32);
+            let root = radial(13. + draw() * 6., 0);
+            wood.stroke(stem(23), root, 1, Material::Wood, bark);
+            for j in 0..6 {
+                let b = a + j as f32 * 1.047;
+                let reach = 6. + draw() * 8.;
+                let tip = root
+                    + IVec3::new(
+                        (reach * b.cos()) as i32,
+                        6 + (draw() * 10.) as i32,
+                        (reach * b.sin()) as i32,
+                    );
+                leaves.stroke(root, tip, 1, Material::Leaf, [0.043, 0.142, 0.039]);
             }
         }
     }

@@ -80,12 +80,49 @@ pub(super) fn rock(q: [i32; 3], seed: u32, detail: i32) -> i32 {
     let distance = (axis + 0.024 * side).abs();
     let floor = 1. - ramp(0.012, 0.107, distance);
     let bank = 1. - ramp(0.035, 0.31, distance);
-    let relief = base + spur + detail as f64 * scale / 3.;
+    // Resistant mountain belts retain steep ribs between joint sets.
+    // Keep the fractures coherent through depth, with cross joints that
+    // split a long crest into individual pinnacles. Softer belts stay round.
+    let mut relief = base + spur + detail as f64 * scale / 3.;
+    if hard > 0.44 {
+        let granite = noise(
+            seed ^ 0x8ac91,
+            [x / 62. + 0.43, y / 81. - 0.17, z / 59. + 0.76],
+        );
+        let strength = ramp(0.44, 0.85, hard) * ramp(-0.37, 0.31, granite);
+        if strength > 0. {
+            let joint = noise(
+                seed ^ 0x4b9d3,
+                [(x + 0.43 * z) / 3.7, y / 31. + 0.3, (z - 0.43 * x) / 9.3],
+            );
+            let cross = noise(
+                seed ^ 0x712db,
+                [(x - 0.67 * z) / 8.1, y / 27. - 0.6, (z + 0.67 * x) / 3.2],
+            );
+            let blade = (1. - 2.65 * (joint + 0.23 * side).abs()).max(0.);
+            let saddle = (1. - 2.15 * cross.abs()).max(0.);
+            relief +=
+                strength * (268. * blade * blade + 115. * saddle * blade - 82. * saddle - 49.);
+        }
+    }
     let coast = 1. - ramp(85., 285., relief);
     let widening = 0.23 + 0.18 * shear;
     let scour = widening * bank + (1. - widening) * floor;
     let valley = coast * (relief + 29.).clamp(0., 190.) + (1. - coast) * (112. + 87. * rough);
     let mut meters = relief - 90. - scour * valley;
+    // A pair of unequal channels can rejoin on a low floodplain. Both
+    // branches share the valley axis. Bars emerge where the valley widens.
+    if coast > 0. && distance < 0.32 && relief > -10. {
+        let alluvium = coast * ramp(-10., 34., relief) * (1. - ramp(0.19, 0.32, distance));
+        let split = ramp(-0.19, 0.54, shear + 0.37 * side) * alluvium;
+        let line = axis + 0.024 * side;
+        let left = (line + 0.063 * split).abs();
+        let right = (line - (0.091 + 0.023 * side) * split).abs();
+        let channel = 1. - ramp(0.008, 0.068, left.min(right * 1.48));
+        let bar = 1. - ramp(0.07, 0.23, distance);
+        let bed = (1. - bar) * relief + bar * (4. + 7. * side) - channel * 26.;
+        meters += split * (bed - 90. - meters);
+    }
     // Wind deposits sand only on low-gradient dry plains. Use the same
     // volumetric moisture and heat bands as the climate sampler. Warping
     // bends the crests and the short lee face follows the prevailing wind.

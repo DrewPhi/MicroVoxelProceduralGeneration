@@ -388,7 +388,7 @@ fn habitat(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
         if EARTH {
             let exposure=max(0.,f32(cell.y)-6.-21.*warmth);
             let tundra=max(0.,.19-warmth)*1800.;
-            chance=69.+615.*wet+765.*shelter-53.*exposure-tundra;
+            chance=69.+615.*wet+765.*shelter+138.*max(0.,warmth-.46)-53.*exposure-tundra;
         }
         let roll=(h>>8u)&15u;
         let draw=f32(h>>24u);
@@ -396,6 +396,8 @@ fn habitat(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
             if draw>176.+96.*shelter {return 0u;}
         } else if EARTH && (warmth<.10 || f32(cell.y)>10.+21.*warmth) {
             if roll>=3u || draw>104.+162.*wet+76.*shelter {return 0u;}
+        } else if EARTH && roll<3u && wet> -.285 && shelter<.28 {
+            // Retain an ordinary ground site for the meadow.
         } else if wet< -.20 && (!EARTH || warmth>.54) {
             let small=roll<3u;
             let density=select(42.,107.,small);
@@ -471,6 +473,14 @@ fn plantKind(h:u32,cell:vec3i,code:u32)->i32 {
         if code<107u && roll>=4u && (h&3u)==0u {return 42+((i32(roll)-4)>>2u);}
         if code>=107u && roll>=4u && roll<9u {base=26;}
         return base+i32((h>>22u)&1u);
+    }
+    if EARTH && roll<3u && (h&7u)!=0u {
+        let site=weather(cell*256);
+        let temp=site.x-.020*f32(max(0,cell.y+4));
+        if temp<.17 {return 15;}
+        if temp<.36 {return 36;}
+        if site.y<.49 {return 34;}
+        return select(12,35,site.y<.70);
     }
     if roll==0u {
         if cell.y== -5 {return 13;}
@@ -1900,6 +1910,31 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
                 // Dark humus and litter accumulate under humid woodland.
                 let woodland=smoothstep(.04,.32,rain+.14*vein+.11*climate);
                 meadow=mix(meadow,vec3f(.026,.049,.016)*(.79+.29*soil),woodland*turf*.57);
+                // Short ground cover and flowering understory. The flowering
+                // field follows the same stand breaks as the root sampler.
+                // It is evaluated at every hit, with no distance switch.
+                let local=weather(p);
+                let season=local.x-.00125*max(0.,y+64.);
+                let floretNoise=f32(scalar(p+vec3i(853,198,738),9u,64))/32768.;
+                let stand=f32(scalar(p+vec3i(711,1179,5513),11u,64))/131072.;
+                let clear=1.-smoothstep(-.27,.16,stand+.65*floretNoise+.45*rain);
+                let cover=turf*skyView*smoothstep(-88.,-78.,y)*(1.-.87*arid);
+                let ribbons=vein*.33+floretNoise*.47+stand*.25+.16*moss+.10*fineSoil;
+                let rusty=mix(vec3f(.26,.024,.019),vec3f(.57,.136,.018),smoothstep(-.14,.38,ribbons+.17*facing));
+                let sedge=mix(vec3f(.39,.232,.046),vec3f(.071,.104,.027),smoothstep(-.32,.28,floretNoise+.76*rain));
+                let berry=mix(sedge,rusty,smoothstep(-.39,.10,ribbons+.33*rain));
+                let autumn=(1.-smoothstep(.09,.23,season+.048*vein))*smoothstep(-.42,-.12,rain);
+                meadow=mix(meadow,berry*(.82+.28*soil+.16*rough),.89*autumn*cover);
+                // Heather, lupines and poppies occupy different temperature
+                // and moisture niches. Leave gaps between the dense bands.
+                let heath=1.-smoothstep(.27,.43,season);
+                let lupine=smoothstep(.42,.56,local.y+.11*floretNoise);
+                let poppy=mix(vec3f(.85,.166,.009),vec3f(.88,.493,.026),smoothstep(-.22,.24,vein+.32*stand));
+                let bloom=mix(mix(poppy,vec3f(.209,.084,.436),lupine),vec3f(.346,.054,.165),heath);
+                let moisture=smoothstep(.22,.39,local.y)*(1.-smoothstep(.57,.74,local.y));
+                let flush=smoothstep(.13,.25,season)*(1.-smoothstep(.66,.88,season));
+                let band=smoothstep(.04,.42,-ribbons+.10*mottle+.09*rough);
+                meadow=mix(meadow,bloom,cover*clear*moisture*flush*band*.76);
                 ice*=smoothstep(.26,.68,bank+.12*moss+.10*cleavage);
             }
             if ice>0. {
@@ -2476,6 +2511,10 @@ fn shadeSurface(dir:vec3f,input:vec3f,p:vec3i,face:vec3f,t:f32,depth:f32,sky:vec
                 let toward=max(0.,dot(dir,sun));
                 scatter=vec3f(.42,.36,.115)*exposure*pow(toward,4.);
             }
+            if EARTH && leaf && max(c.r,c.b)>.38 && c.g<.54 {
+                // Petals retain their own pigment under the foliage tint.
+                material=c;
+            }
             if exposed {material=mix(material,vec3f(.68,.80,.97),ice);}
             let open=f32((plant>>26u)&7)/7.;
             let light=ambient*(.59+.56*open)+bright*(key*sunlight()*(.35+.74*open)+scatter);
@@ -2896,7 +2935,11 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             rgb*=1.+1.22*dark/(1.+12.*luma);
             rgb=weight*rgb+sum;
         }
-        let mist=smoothstep(.48,.78,view.sunlight.w)*(.33+.67*max(airMass(),overcast()));
+        var mist=smoothstep(.48,.78,view.sunlight.w)*(.33+.67*max(airMass(),overcast()));
+        if EARTH && view.sunlight.w>0. {
+            let humidity=weather(vec3i(view.eye.xyz)).y;
+            mist=max(mist,.24*smoothstep(.62,.94,humidity)*smoothstep(.1,.49,view.sunlight.w));
+        }
         if mist>0. {
             let stop=min(select(96000.,t,depth>=0.),select(96000.,water,wet));
             rgb=valleyMist(rgb,dir,stop,mist*(1.-shelter));

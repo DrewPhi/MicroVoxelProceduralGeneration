@@ -77,6 +77,9 @@ fn source(id: usize) -> Vec<PlantVoxel> {
     if super::field::earth::enabled() && matches!(id, 2 | 3 | 4 | 5 | 7 | 8) {
         return canopy::grow(id);
     }
+    if super::field::earth::enabled() && matches!(id, 15 | 34..=36) {
+        return coastal::colony(id);
+    }
     let variant = MODELS[id];
     let species = match id {
         12..=14 => Species::Grass,
@@ -625,7 +628,9 @@ impl Audit<'_> {
             let chance = if earth {
                 let exposure = (c.y as f32 - 6. - 21. * warmth).max(0.);
                 let tundra = (0.19 - warmth).max(0.) * 1800.;
-                69. + 615. * wet + 765. * shelter - 53. * exposure - tundra
+                69. + 615. * wet + 765. * shelter + 138. * (warmth - 0.46).max(0.)
+                    - 53. * exposure
+                    - tundra
             } else {
                 145. + 206. * wet + 234. * shelter - alpine
             };
@@ -639,6 +644,8 @@ impl Audit<'_> {
                 if roll >= 3 || draw > 104. + 162. * wet + 76. * shelter {
                     return None;
                 }
+            } else if earth && roll < 3 && wet > -0.285 && shelter < 0.28 {
+                // Flower colonies fill breaks in the tree cover.
             } else if wet < -0.20 && (!earth || warmth > 0.54) {
                 let small = roll < 3;
                 let density = if small { 107. } else { 42. };
@@ -752,6 +759,20 @@ impl Audit<'_> {
             26 + ((h >> 22) & 1) as usize
         } else if family != 1 {
             (if family == 86 { 16 } else { 18 }) + ((h >> 22) & 1) as usize
+        } else if earth && roll < 3 && (h & 7) != 0 {
+            let temp = self.weather(c * 256, 0) - 0.020 * (c.y + 4).max(0) as f32;
+            let damp = self.weather(c * 256, 16);
+            if temp < 0.17 {
+                15
+            } else if temp < 0.36 {
+                36
+            } else if damp < 0.49 {
+                34
+            } else if damp < 0.70 {
+                35
+            } else {
+                12
+            }
         } else if earth && roll >= 4 {
             // Match plantKind at the origin of the site. Cool or high
             // sites favor conifers, wet soils favor tall trees of either family.
