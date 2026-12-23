@@ -1,4 +1,6 @@
 //! Standalone volumetric experiment. Shares the engine window and display path.
+#[path = "volume_fbm/certificates.rs"]
+mod certificates;
 #[path = "polynomial_ground/window.rs"]
 mod window;
 use frontier_world::volume_fbm as field;
@@ -17,6 +19,11 @@ struct Options {
     speed: f64,
     out: String,
     audit: usize,
+    survey: bool,
+    exact: bool,
+    beam: u32,
+    stats: bool,
+    cache: bool,
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -33,7 +40,12 @@ const SIDE: usize = 225;
 const LAYERS: usize = 49;
 // At multiples of 1024 every coarse contribution is exactly divisible by
 // 1024. Dyadic subdivision preserves the affine interpolant on each simplex.
-fn build(origin: IVec3, seed: u32, previous: Option<(IVec3, &[u32])>) -> Vec<u32> {
+struct Grid {
+    density: Vec<u32>,
+    // Tile-to-slot lookup, update count, capacity, then tiles needing expansion.
+    map: Vec<u32>,
+}
+fn build(origin: IVec3, seed: u32, cached: bool, previous: Option<(IVec3, &Grid)>) -> Grid {
     let mut a = vec![0u32; SIDE * SIDE * LAYERS];
     std::thread::scope(|s| {
         for (j, slab) in a.chunks_mut(SIDE * SIDE * 8).enumerate() {
@@ -49,7 +61,8 @@ fn build(origin: IVec3, seed: u32, previous: Option<(IVec3, &[u32])>) -> Vec<u32
                         let r = (q - old).as_uvec3();
                         if r.x < SIDE as u32 && r.z < SIDE as u32 {
                             // Reuse only density. Empty ancestors depend on the new origin.
-                            *v = grid[r.x as usize + SIDE * (r.z as usize + SIDE * r.y as usize)]
+                            *v = grid.density
+                                [r.x as usize + SIDE * (r.z as usize + SIDE * r.y as usize)]
                                 & 65535;
                             continue;
                         }
@@ -97,17 +110,28 @@ fn build(origin: IVec3, seed: u32, previous: Option<(IVec3, &[u32])>) -> Vec<u32
             }
         }
     }
-    a
+    let map = if cached {
+        cache_map(&a, origin, previous)
+    } else {
+        vec![]
+    };
+    Grid { density: a, map }
 }
 // Keep the active grid bound until its replacement covers both primary
 // rays and the sun probes. Only the entering slabs need new noise samples.
 #[derive(Default)]
 struct Stream {
-    data: Option<Vec<u32>>,
-    pending: Option<std::thread::JoinHandle<(IVec3, Vec<u32>)>>,
+    data: Option<Grid>,
+    pending: Option<std::thread::JoinHandle<(IVec3, Grid)>>,
 }
 impl Stream {
-    fn update(&mut self, base: IVec3, origin: IVec3, seed: u32) -> Result<Option<IVec3>> {
+    fn update(
+        &mut self,
+        base: IVec3,
+        origin: IVec3,
+        seed: u32,
+        cached: bool,
+    ) -> Result<Option<IVec3>> {
         let desired = IVec3::new(base.x - 112, -24, base.z - 112);
         let shift = |from: IVec3| (desired - from).abs().max_element();
         if let Some(job) = &self.pending {
@@ -125,29 +149,86 @@ impl Stream {
                 return Ok(Some(ready));
             }
             // A teleport outran the worker. Refill synchronously at the new eye.
-            self.data = Some(build(
-                desired,
-                seed,
-                Some((ready, self.data.as_deref().unwrap())),
-            ));
+            // The abandoned grid has never populated its GPU slots.
+            self.data = Some(build(desired, seed, cached, None));
             return Ok(Some(desired));
         }
         if self.data.is_none() || shift(origin) > 16 {
             self.data = Some(build(
                 desired,
                 seed,
-                self.data.as_deref().map(|v| (origin, v)),
+                cached,
+                self.data.as_ref().map(|v| (origin, v)),
             ));
             return Ok(Some(desired));
         }
         if shift(origin) >= 12 {
             let grid = self.data.take().unwrap();
             self.pending = Some(std::thread::spawn(move || {
-                (desired, build(desired, seed, Some((origin, &grid))))
+                (desired, build(desired, seed, cached, Some((origin, &grid))))
             }));
         }
         Ok(None)
     }
+}
+// One 5^3 brick for each ambiguous 64 m tile. The prefix stores
+// tile -> brick, followed by the inverse map for the expansion kernel.
+fn cache_map(data: &[u32], origin: IVec3, previous: Option<(IVec3, &Grid)>) -> Vec<u32> {
+    let mut map = vec![u32::MAX; data.len()];
+    let mut new = Vec::new();
+    let mut occupied = vec![false; previous.map_or(0, |(_, g)| g.map[data.len() + 1] as usize)];
+    for y in 0..LAYERS - 1 {
+        for z in 0..SIDE - 1 {
+            for x in 0..SIDE - 1 {
+                let i = x + SIDE * (z + SIDE * y);
+                if data[i] >> 16 != 0 {
+                    continue;
+                }
+                let solid = [0, SIDE, SIDE * SIDE, SIDE * SIDE + SIDE]
+                    .into_iter()
+                    .all(|d| {
+                        i32::from((data[i + d] as i16).min(data[i + d + 1] as i16)) * 1024
+                            > field::bound(10)
+                    });
+                if solid {
+                    continue;
+                }
+                if let Some((old, g)) = previous {
+                    let ox = (x as i32 + origin.x - old.x) as usize;
+                    let oz = (z as i32 + origin.z - old.z) as usize;
+                    if ox < SIDE - 1 && oz < SIDE - 1 {
+                        let slot = g.map[ox + SIDE * (oz + SIDE * y)];
+                        occupied[slot as usize] = true;
+                        map[i] = slot;
+                        continue;
+                    }
+                }
+                new.push(i as u32);
+            }
+        }
+    }
+    let count = occupied.iter().filter(|v| **v).count() + new.len();
+    let capacity = if count > occupied.len() {
+        // A larger allocation has no valid contents. Rebuild every slot.
+        new.extend(
+            map.iter()
+                .enumerate()
+                .filter(|(_, b)| **b != u32::MAX)
+                .map(|(i, _)| i as u32),
+        );
+        occupied.clear();
+        count + count / 8
+    } else {
+        occupied.len()
+    };
+    let mut free = (0..capacity).filter(|&i| !occupied.get(i).copied().unwrap_or(false));
+    for &tile in &new {
+        map[tile as usize] = free.next().unwrap() as u32;
+    }
+    map.push(new.len() as u32);
+    map.push(capacity as u32);
+    map.extend(new);
+    map
 }
 fn position(s: &str) -> Result<DVec3> {
     let v = s
@@ -169,16 +250,38 @@ fn main() -> Result<()> {
         speed: 20.,
         out: "output/fbm.png".into(),
         audit: 0,
+        survey: false,
+        exact: false,
+        beam: 0,
+        stats: false,
+        cache: false,
     };
     let mut args = std::env::args().skip(1);
     let mut play = false;
     while let Some(k) = args.next() {
+        if k == "--cache" {
+            o.cache = true;
+            continue;
+        }
+        if k == "--stats" {
+            o.stats = true;
+            continue;
+        }
+        if k == "--exact" {
+            o.exact = true;
+            continue;
+        }
+        if k == "--certificates" {
+            o.survey = true;
+            continue;
+        }
         if k == "--play" {
             play = true;
             continue;
         }
         let v = args.next().ok_or("missing value")?;
         match k.as_str() {
+            "--beam" => o.beam = v.parse()?,
             "--size" => {
                 let (w, h) = v.split_once('x').ok_or("use WxH")?;
                 o.width = w.parse()?;
@@ -193,6 +296,12 @@ fn main() -> Result<()> {
             "--audit" => o.audit = v.parse()?,
             _ => return Err(format!("unknown argument {k}").into()),
         }
+    }
+    if ![0, 2, 4, 8, 16].contains(&o.beam) {
+        return Err("beam must be 0,2,4,8 or 16".into());
+    }
+    if o.survey && o.audit == 0 {
+        return Err("--certificates requires --audit STRIDE".into());
     }
     if !o.speed.is_finite()
         || !o.aim.is_finite()
@@ -225,7 +334,8 @@ fn image(path: &Path, w: u32, h: u32, words: &[u32]) -> Result<()> {
     out.write_header()?.write_image_data(&rgb)?;
     Ok(())
 }
-fn audit(view: &View, hits: &[u32], stride: usize) {
+fn audit(view: &View, hits: &[u32], stride: usize, survey: bool) {
+    let mut stats = certificates::Survey::default();
     // Independent, one-cell-at-a-time rational DDA. Ties cross all touched axes.
     let mut checked = 0;
     let mut visited = 0u64;
@@ -233,6 +343,15 @@ fn audit(view: &View, hits: &[u32], stride: usize) {
     for h in hits.chunks_exact(8).step_by(stride) {
         let d = [h[4] as i32, h[5] as i32, h[6] as i32];
         let mut cell = [view.eye[0] as i32, view.eye[1] as i32, view.eye[2] as i32];
+        if survey {
+            stats.ray(
+                IVec3::from_array(cell),
+                IVec3::from_array(d),
+                view.size[2],
+                (h[3] != 0).then(|| IVec3::new(h[0] as i32, h[1] as i32, h[2] as i32)),
+            );
+            continue;
+        }
         let mut n = [1i64; 3];
         let a = d.map(|v| i64::from(v.abs()));
         let len2 = a.iter().map(|v| v * v).sum::<i64>();
@@ -264,6 +383,10 @@ fn audit(view: &View, hits: &[u32], stride: usize) {
         checked += 1;
         steps += u64::from(h[7]);
     }
+    if survey {
+        stats.report();
+        return;
+    }
     println!("native CPU ray matches {checked}, CPU cells {visited}, GPU iterations {steps}");
 }
 async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
@@ -293,7 +416,11 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         mapped_at_creation: false,
     });
     let count = u64::from(o.width) * u64::from(o.height);
-    let diagnostics = if o.audit > 0 { count * 32 } else { 32 };
+    let diagnostics = if o.stats || o.audit > 0 {
+        count * 32
+    } else {
+        32
+    };
     if diagnostics > u64::from(device.limits().max_storage_buffer_binding_size) {
         return Err("audit buffer too large".into());
     }
@@ -307,6 +434,13 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
     };
     let pixels = storage(count * 8);
     let records = storage(diagnostics);
+    let nx = o.width.div_ceil(o.beam.max(1));
+    let ny = o.height.div_ceil(o.beam.max(1));
+    let prefixes = storage(if o.beam == 0 {
+        4
+    } else {
+        u64::from(nx * ny) * 4
+    });
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: count * 8 + diagnostics,
@@ -334,11 +468,40 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         layout: None,
         module: &module,
         entry_point: Some("trace"),
-        compilation_options: Default::default(),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            constants: &[
+                ("EXACT".into(), f64::from(o.exact)),
+                ("WIDTH".into(), f64::from(o.beam)),
+                ("CACHE".into(), f64::from(o.cache)),
+            ]
+            .into(),
+            ..Default::default()
+        },
         cache: None,
     });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[&pipe.get_bind_group_layout(0)],
+        push_constant_ranges: &[],
+    });
+    let auxiliary = |name| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(name),
+            layout: Some(&layout),
+            module: &module,
+            entry_point: Some(name),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[("WIDTH".into(), f64::from(o.beam))].into(),
+                ..Default::default()
+            },
+            cache: None,
+        })
+    };
+    let prepass = (o.beam > 0).then(|| auxiliary("beam"));
+    let expand = o.cache.then(|| auxiliary("expand"));
     let mut origin = IVec3::splat(i32::MAX / 4);
     let mut binding = None;
+    let mut cache: Option<wgpu::Buffer> = None;
     let mut stream = Stream::default();
     assert_eq!(field::bound(10), 28352, "shader tail must match the field");
     let mut frame = 0;
@@ -365,19 +528,43 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         }
         let base = cell >> 10u32;
         let start = Instant::now();
-        if let Some(next) = stream.update(base, origin, o.seed)? {
+        let mut bricks = 0;
+        if let Some(next) = stream.update(base, origin, o.seed, o.cache)? {
             origin = next;
-            let data = stream.data.as_deref().unwrap();
+            let prepared = stream.data.as_ref().unwrap();
+            let data = &prepared.density;
             let grid = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 usage: wgpu::BufferUsages::STORAGE,
                 contents: bytemuck::cast_slice(data),
             });
+            let map = &prepared.map;
+            let mut bytes = 4;
+            if o.cache {
+                bricks = map[data.len()];
+                bytes = (data.len() as u64 + 2 + 126 * u64::from(map[data.len() + 1])) * 4;
+            }
+            if bytes > u64::from(device.limits().max_storage_buffer_binding_size) {
+                return Err("cache exceeds device limit, use without --cache".into());
+            }
+            if cache.as_ref().is_none_or(|b| b.size() != bytes) {
+                cache = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size: bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+            let buffer = cache.as_ref().unwrap();
+            if o.cache {
+                queue.write_buffer(buffer, 0, bytemuck::cast_slice(map));
+            }
+            println!("updated_bricks={bricks} cache_bytes={bytes}");
             binding = Some(
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
                     layout: &pipe.get_bind_group_layout(0),
-                    entries: &[&camera, &grid, &pixels, &records]
+                    entries: &[&camera, &grid, &pixels, &records, &prefixes, buffer]
                         .map(|b| b.as_entire_binding())
                         .into_iter()
                         .enumerate()
@@ -403,7 +590,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                 .extend(0.)
                 .to_array(),
             up: (up * f).as_vec3().extend(0.).to_array(),
-            size: [o.width, o.height, o.seed, u32::from(o.audit > 0)],
+            size: [o.width, o.height, o.seed, u32::from(o.audit > 0 || o.stats)],
             origin: origin.extend(0).to_array(),
         };
         let capture = preview
@@ -414,6 +601,18 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         let mut enc = device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
+            if let Some(kernel) = &expand {
+                if bricks > 0 {
+                    pass.set_pipeline(kernel);
+                    pass.set_bind_group(0, binding.as_ref().unwrap(), &[]);
+                    pass.dispatch_workgroups(256, bricks.div_ceil(256), 1);
+                }
+            }
+            if let Some(pre) = &prepass {
+                pass.set_pipeline(pre);
+                pass.set_bind_group(0, binding.as_ref().unwrap(), &[]);
+                pass.dispatch_workgroups(nx.div_ceil(8), ny.div_ceil(8), 1);
+            }
             pass.set_pipeline(&pipe);
             pass.set_bind_group(0, binding.as_ref().unwrap(), &[]);
             pass.dispatch_workgroups(o.width.div_ceil(8), o.height.div_ceil(8), 1);
@@ -429,6 +628,9 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         }
         device.poll(wgpu::Maintain::Wait);
         let ms = t.elapsed().as_secs_f64() * 1000.;
+        if frame == 0 || bricks > 0 {
+            println!("dispatch_ms={ms:.2}");
+        }
         if frame >= 2 || o.frames < 3 {
             times.push(ms);
         }
@@ -463,8 +665,26 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     depths.iter().copied().fold(0f32, f32::max),
                     depths.iter().filter(|&&d| d < -1.).count()
                 );
+                if o.stats {
+                    use std::hash::{DefaultHasher, Hasher};
+                    let mut digest = DefaultHasher::new();
+                    digest.write(bytemuck::cast_slice(words));
+                    for h in hits.chunks_exact(8) {
+                        // Ignore miss endpoints and work counters, which can legitimately vary.
+                        digest.write_u32(h[3]);
+                        if h[3] != 0 {
+                            digest.write(bytemuck::cast_slice(&h[..3]));
+                        }
+                    }
+                    println!("geometry_depth_color={:016x}", digest.finish());
+                    let sum = |idx| {
+                        hits.chunks_exact(8).map(|h| u64::from(h[idx])).sum::<u64>() as f64
+                            / count as f64
+                    };
+                    println!("steps_per_pixel={:.3}", sum(7));
+                }
                 if o.audit > 0 {
-                    audit(&view, hits, o.audit);
+                    audit(&view, hits, o.audit, o.survey);
                 }
                 if depths.iter().any(|&d| d < -1.) {
                     return Err("unresolved rays".into());
