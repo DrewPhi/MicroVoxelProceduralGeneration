@@ -3,6 +3,8 @@
 mod certificates;
 #[path = "volume_fbm/habitat.rs"]
 mod habitat;
+#[path = "volume_fbm/movie.rs"]
+mod movie;
 #[path = "polynomial_ground/window.rs"]
 mod window;
 use frontier_world::volume_fbm as field;
@@ -38,6 +40,10 @@ struct Options {
     clouds: Option<f32>,
     wind: Option<glam::Vec2>,
     time: f32,
+    movie: Option<String>,
+    fps: u32,
+    end_eye: Option<DVec3>,
+    end_aim: Option<DVec3>,
     trees: bool,
     split: u32,
 }
@@ -359,6 +365,10 @@ fn main() -> Result<()> {
         clouds: None,
         wind: None,
         time: 0.,
+        movie: None,
+        fps: 60,
+        end_eye: None,
+        end_aim: None,
         trees: false,
         split: 0,
     };
@@ -449,6 +459,10 @@ fn main() -> Result<()> {
                 }
                 o.wind = Some(wind);
             }
+            "--end-eye" => o.end_eye = Some(position(&v)?),
+            "--end-aim" => o.end_aim = Some(position(&v)?),
+            "--movie" => o.movie = Some(v),
+            "--fps" => o.fps = v.parse()?,
             "--time" => o.time = v.parse()?,
             "--clouds" => o.clouds = Some(v.parse()?),
             "--seed" => o.seed = v.parse()?,
@@ -458,6 +472,12 @@ fn main() -> Result<()> {
             "--audit" => o.audit = v.parse()?,
             _ => return Err(format!("unknown argument {k}").into()),
         }
+    }
+    if !(1..=240).contains(&o.fps) {
+        return Err("fps must be in 1..=240".into());
+    }
+    if play && (o.movie.is_some() || o.end_eye.is_some() || o.end_aim.is_some()) {
+        return Err("scripted motion and movie export use headless mode".into());
     }
     if !(0.0..=86400.0).contains(&o.time) || (o.time != 0. && o.wind.is_none()) {
         return Err("--time requires --wind and 0 to 86400 seconds".into());
@@ -517,6 +537,62 @@ fn image(path: &Path, w: u32, h: u32, words: &[u32]) -> Result<()> {
         rgb.extend_from_slice(&p[1].to_le_bytes()[..3]);
     }
     out.write_header()?.write_image_data(&rgb)?;
+    Ok(())
+}
+fn save_frame(o: &Options, words: &[u32], hits: &[u32]) -> Result<()> {
+    let count = words.len() / 2;
+    image(Path::new(&o.out), o.width, o.height, words)?;
+    let depths = words
+        .chunks_exact(2)
+        .map(|v| f32::from_bits(v[0]))
+        .collect::<Vec<_>>();
+    println!(
+        "{} hits={} farthest_m={:.3} unresolved={}",
+        o.out,
+        depths.iter().filter(|&&d| d >= 0.).count(),
+        depths.iter().copied().fold(0f32, f32::max),
+        depths.iter().filter(|&&d| d < -1.).count()
+    );
+    if o.stats {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut digest = DefaultHasher::new();
+        for pixel in words.chunks_exact(2) {
+            digest.write_u32(pixel[0]);
+        }
+        for h in hits.chunks_exact(8) {
+            // Ignore miss endpoints and work counters, which can legitimately vary.
+            digest.write_u32(h[3] & 1);
+            if h[3] & 1 != 0 {
+                digest.write(bytemuck::cast_slice(&h[..3]));
+            }
+        }
+        println!("geometry_depth={:016x}", digest.finish());
+        digest.write(bytemuck::cast_slice(words));
+        println!("geometry_depth_color={:016x}", digest.finish());
+        let sum = |idx| {
+            hits.chunks_exact(8).map(|h| u64::from(h[idx])).sum::<u64>() as f64 / count as f64
+        };
+        println!("steps_per_pixel={:.3}", sum(7));
+        let mut steps: Vec<_> = hits.chunks_exact(8).map(|h| h[7]).collect();
+        steps.sort_unstable();
+        let percentile = |p: usize| steps[(steps.len() - 1) * p / 100];
+        let resumed = if o.split == 0 {
+            0
+        } else {
+            steps.len() - steps.partition_point(|n| *n <= o.split)
+        };
+        println!(
+            "steps_p50={} p95={} p99={} max={} resumed_pixels={}",
+            percentile(50),
+            percentile(95),
+            percentile(99),
+            steps.last().unwrap(),
+            resumed
+        );
+    }
+    if depths.iter().any(|&d| d < -1.) {
+        return Err("unresolved rays".into());
+    }
     Ok(())
 }
 fn audit(
@@ -815,6 +891,19 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
     let mut previous = None;
     let mut frame = 0;
     let mut times = vec![];
+    let mut movie = if let Some(path) = &o.movie {
+        if path == &o.out {
+            return Err("movie and still output paths must differ".into());
+        }
+        Some(movie::Movie::open(
+            Path::new(path),
+            o.width,
+            o.height,
+            o.fps,
+        )?)
+    } else {
+        None
+    };
     loop {
         let (eye, dir, right, up) = if let Some(p) = preview.as_mut() {
             if p.closing() {
@@ -822,14 +911,23 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             }
             p.pose(o.speed)
         } else {
-            let dir = (o.aim - o.eye).normalize();
+            let (eye, dir) = if o.end_eye.is_some() || o.end_aim.is_some() {
+                let u = frame as f64 / o.frames.saturating_sub(1).max(1) as f64;
+                let eye = o.eye.lerp(o.end_eye.unwrap_or(o.eye), u);
+                let target = o.aim.lerp(o.end_aim.unwrap_or(o.aim), u);
+                (eye, (target - eye).normalize())
+            } else {
+                let dir = (o.aim - o.eye).normalize();
+                (
+                    o.eye + dir * (frame as f64 * o.speed / f64::from(o.fps)),
+                    dir,
+                )
+            };
             let right = dir.cross(DVec3::Y).normalize();
-            (
-                o.eye + dir * (frame as f64 * o.speed / 60.),
-                dir,
-                right,
-                right.cross(dir),
-            )
+            if !right.is_finite() {
+                return Err(format!("invalid camera direction at frame {frame}").into());
+            }
+            (eye, dir, right, right.cross(dir))
         };
         let cell = (eye * 16.).floor().as_ivec3();
         if !eye.is_finite() || eye.abs().max_element() > 500_000. {
@@ -944,7 +1042,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             } else if preview.is_some() {
                 (now - water_clock).as_secs_f32()
             } else {
-                1. / 60.
+                1. / o.fps as f32
             };
             water_clock = now;
             ocean.advance(eye, u64::from(o.seed), dt, |_| wind);
@@ -1007,7 +1105,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             println!("frame_ms={ms:.2} eye={eye}");
             times.clear();
         }
-        if capture {
+        if capture || movie.is_some() {
             let mut enc = device.create_command_encoder(&Default::default());
             enc.copy_buffer_to_buffer(&pixels, 0, &readback, 0, count * 8);
             enc.copy_buffer_to_buffer(&records, 0, &readback, count * 8, diagnostics);
@@ -1022,74 +1120,27 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                 let buffer = readback.slice(..).get_mapped_range();
                 let (words, hits) =
                     bytemuck::cast_slice::<_, u32>(&buffer).split_at(count as usize * 2);
-                image(Path::new(&o.out), o.width, o.height, words)?;
-                let depths = words
-                    .chunks_exact(2)
-                    .map(|v| f32::from_bits(v[0]))
-                    .collect::<Vec<_>>();
-                println!(
-                    "{} hits={} farthest_m={:.3} unresolved={}",
-                    o.out,
-                    depths.iter().filter(|&&d| d >= 0.).count(),
-                    depths.iter().copied().fold(0f32, f32::max),
-                    depths.iter().filter(|&&d| d < -1.).count()
-                );
-                if o.stats {
-                    use std::hash::{DefaultHasher, Hasher};
-                    let mut digest = DefaultHasher::new();
-                    for pixel in words.chunks_exact(2) {
-                        digest.write_u32(pixel[0]);
-                    }
-                    for h in hits.chunks_exact(8) {
-                        // Ignore miss endpoints and work counters, which can legitimately vary.
-                        digest.write_u32(h[3] & 1);
-                        if h[3] & 1 != 0 {
-                            digest.write(bytemuck::cast_slice(&h[..3]));
-                        }
-                    }
-                    println!("geometry_depth={:016x}", digest.finish());
-                    digest.write(bytemuck::cast_slice(words));
-                    println!("geometry_depth_color={:016x}", digest.finish());
-                    let sum = |idx| {
-                        hits.chunks_exact(8).map(|h| u64::from(h[idx])).sum::<u64>() as f64
-                            / count as f64
-                    };
-                    println!("steps_per_pixel={:.3}", sum(7));
-                    let mut steps: Vec<_> = hits.chunks_exact(8).map(|h| h[7]).collect();
-                    steps.sort_unstable();
-                    let percentile = |p: usize| steps[(steps.len() - 1) * p / 100];
-                    let resumed = if o.split == 0 {
-                        0
-                    } else {
-                        steps.len() - steps.partition_point(|n| *n <= o.split)
-                    };
-                    println!(
-                        "steps_p50={} p95={} p99={} max={} resumed_pixels={}",
-                        percentile(50),
-                        percentile(95),
-                        percentile(99),
-                        steps.last().unwrap(),
-                        resumed
-                    );
+                if let Some(writer) = &mut movie {
+                    writer.frame(words)?;
                 }
-                if o.audit > 0 {
-                    audit(
-                        &view,
-                        hits,
-                        o.audit,
-                        o.survey,
-                        recipe,
-                        o.trees.then(|| habitat::Audit {
-                            atlas: &atlas,
-                            climate: &audit_climate,
-                            origin,
+                if capture {
+                    save_frame(&o, words, hits)?;
+                    if o.audit > 0 {
+                        audit(
+                            &view,
+                            hits,
+                            o.audit,
+                            o.survey,
                             recipe,
-                        }),
-                        o.wind.map(|_| &ocean.field),
-                    );
-                }
-                if depths.iter().any(|&d| d < -1.) {
-                    return Err("unresolved rays".into());
+                            o.trees.then(|| habitat::Audit {
+                                atlas: &atlas,
+                                climate: &audit_climate,
+                                origin,
+                                recipe,
+                            }),
+                            o.wind.map(|_| &ocean.field),
+                        );
+                    }
                 }
             }
             readback.unmap();
@@ -1099,7 +1150,10 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             break;
         }
     }
-    if !times.is_empty() {
+    if let Some(writer) = movie {
+        writer.finish()?;
+        println!("captured {} frames at {} fps", o.frames, o.fps);
+    } else if !times.is_empty() {
         times.sort_by(f64::total_cmp);
         println!(
             "n={} mean_ms={:.3} p50_ms={:.3} p95_ms={:.3} max_ms={:.3}",

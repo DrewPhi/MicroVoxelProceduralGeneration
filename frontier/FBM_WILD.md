@@ -164,3 +164,21 @@ The viewer finds the first water boundary with the same quantized direction and 
 The 3D viewer uses the deep-water field clipped by terrain. It has no near-shore flow solver, run-up, boat wakes or fluid interactions yet. Air and water meet at a common world sea level of −90 m, so galleries below that level can appear flooded even without a path to the ocean. Water shading uses surface slopes and approximate terrain shadows.
 
 Wind (12,15) m/s on the five 720p flight tracks measured 23.61, 15.03, 25.84, 25.93 and 20.74 ms median respectively. At the fjord waterline, the short run measured 18.56 ms flat, 20.48 ms in light wind and 21.93 ms with (12,15) m/s wind. The five 321×181 audit tracks matched all 470 sampled CPU rays including 239 water transitions. The tracks cover upward, downward, level, storm and aerial rays. The original five Wild outputs still match their reference PNGs.
+
+### Capture a route
+
+```sh
+./tools/highlands_reel.sh output/my-reel
+```
+
+Requires FFmpeg with libx264. This command exports a series of headless shots plus the last native PNG of each shot. It concatenates the shots without frame interpolation. Use a fresh output directory for each take. Capture skips the benchmark summary because reading and encoding every frame changes the workload.
+
+For a single custom track, `--end-eye` and `--end-aim` interpolate camera and target positions from start to finish. An omitted endpoint stays fixed when the other endpoint is supplied. Without endpoints, `--speed` moves along the original sightline. The headless simulation step is 1/`--fps` seconds (default 60). The viewer renders each cell hit before it sends RGB pixels to the encoder.
+
+```sh
+target/release/volume_fbm --highlands --trees --beam 4 --temporal --split 100 \
+  --seed 19 --eye -640,-87.5,576 --aim -740,-90,576 \
+  --end-eye -650,-88,577 --end-aim -740,-82,568 \
+  --sun 172,9 --wind 12,15 --time 9 --frames 150 --fps 30 \
+  --size 1280x720 --movie output/inlet.mp4 --out output/inlet.png
+```
