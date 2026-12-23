@@ -21,12 +21,13 @@ esac
 case "$mode" in
     play) options=(--play --size 1280x720) ;;
     render) options=(--frames 1 --size 1920x1080 --speed 0) ;;
-    bench) options=(--frames 42 --size 1280x720 --speed 20) ;;
+    bench) options=(--frames "${FBM_FRAMES:-42}" --size 1280x720 --speed 20) ;;
     audit) options=(--frames 3 --size 400x225 --speed 20 --audit 419 --stats) ;;
     *) echo "Modes: play render bench audit" >&2; exit 2 ;;
 esac
-if [[ ! -x target/release/volume_fbm ]]; then
+binary=${FBM_BINARY:-target/release/volume_fbm}
+if [[ ! -x "$binary" && -z ${FBM_BINARY:-} ]]; then
     cargo build --release --locked -p frontier-renderer --bin volume_fbm
 fi
-exec target/release/volume_fbm --wild --trees --beam 4 --temporal --split 100 \
+exec "$binary" --wild --trees --beam "${FBM_BEAM:-4}" --temporal --split "${FBM_SPLIT:-100}" \
     --seed "$seed" --eye "$eye" --aim "$aim" "${options[@]}" --out "$out/$scene-$mode.png"

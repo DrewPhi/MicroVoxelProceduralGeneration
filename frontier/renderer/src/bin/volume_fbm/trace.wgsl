@@ -135,7 +135,7 @@ fn control(i:i32)->i32 {
 
 override EXACT:bool=false;
 override TREES:bool=false;
-var<private> treeStep:i32;
+var<private> treeStep:vec3i;
 var<private> treeWall:vec3i;
 var<private> plant:i32;
 
@@ -165,7 +165,7 @@ fn canGrow(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->bool {
 @group(0) @binding(8) var<storage,read> plants:array<u32>;
 // Model orientation follows the seed. Empty atlas pages report how
 // far the native ray may travel before it could touch a populated page.
-fn plantAt(p:vec3i,k:u32) {
+fn plantAt(p:vec3i,k:u32,sg:vec3i) {
     let cell=p>>vec3u(8);
     let h=hash(cell,19u+k);
     let root=rootXZ(h,k);
@@ -176,11 +176,25 @@ fn plantAt(p:vec3i,k:u32) {
     let u=vec3i(xz.x,local.y,xz.y);
     let excess=max(-u,u-vec3i(79,223,79));
     let outside=max(excess.x,max(excess.y,excess.z));
-    if outside>0 {treeStep=outside-1;return;}
+    if outside>0 {
+        // Only the most separated axis must stay outside the model.
+        let gap=select(excess,excess.zyx,(h&65536u)!=0u);
+        treeStep=select(vec3i(256),gap-1,gap==vec3i(outside));
+        return;
+    }
     let kind=select(i32((h>>14u)&3u),i32((h>>14u)&1u),cell.y>=8);
     let page=plants[22400*kind+dot(u>>vec3u(2),vec3i(1,400,20))];
-    if page<64u {treeStep=4*(i32(page)-1);return;}
-    treeStep=0;
+    if page<64u {
+        // Include the remainder of the current empty page on each axis.
+        // Invert the model reflection and permutation for world traversal.
+        let f=u&vec3i(3);
+        let mirrored=select(f.xz,3-f.xz,(vec2u(h)&vec2u(131072u,262144u))!=vec2u(0u));
+        let world=select(mirrored,mirrored.yx,(h&65536u)!=0u);
+        let phase=vec3i(world.x,f.y,world.y);
+        treeStep=4*(i32(page)-1)+select(phase,3-phase,sg>vec3i(0));
+        return;
+    }
+    treeStep=vec3i(0);
     plant=i32(plants[page+u32(dot(u&vec3i(3),vec3i(1,16,4)))]);
 }
 struct Proof {g:vec3i,budget:i32,reverse:vec3i}
@@ -201,7 +215,7 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
             let mask=treeMask(p>>vec3u(8),b);
             if mask!=0u {
                 let k=quadrant(p);
-                if (mask&(1u<<k))!=0u {plantAt(p,k);}
+                if (mask&(1u<<k))!=0u {plantAt(p,k,sg);}
                 let f=p.xz&vec2i(127);
                 let end=select(f,127-f,sg.xz>vec2i(0));
                 treeWall=vec3i(end.x,256,end.y);
@@ -620,7 +634,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
                     if proposal.t<=view.eye.w && all(proposal.delta<=wall) {ahead=proposal.delta-q;}
                     forecast=vec3i(0);
                 }
-                treeStep=256;treeWall=vec3i(256);
+                treeStep=vec3i(256);treeWall=vec3i(256);
                 proof=classify(p+sg*ahead,sg,w);
                 // A proposed witness is valid only if its reverse cone
                 // proves every crossed cell back to the real cursor.
@@ -632,7 +646,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
                     plant=0;depth=t*.0625;break;
                 }
                 if TREES && plant>0 {depth=t*.0625;break;}
-                if TREES {wall=min(wall,q+min(treeWall,vec3i(treeStep)));}
+                if TREES {wall=min(wall,q+min(treeWall,treeStep));}
                 edge=min(wall,q+extent(w,proof.budget,1+dot(w,proof.g)));
                 if PREDICT && all(edge<wall) && any(edge-q>vec3i(8)) {forecast=(edge-q)*2/3;}
             }

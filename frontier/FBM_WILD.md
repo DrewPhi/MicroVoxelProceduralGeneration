@@ -66,3 +66,22 @@ Release Vulkan runs on the integrated GPU, 1280 × 720 with all landscape option
 | cavern | 34.18 | 34.65 |
 | ravine | 40.38 | 41.56 |
 | arch | 48.65 | 50.55 |
+
+### Vegetation traversal
+
+The renderer uses the remaining width along each axis of a known empty 4 × 4 × 4 plant page. For rays outside the plant bounds it only restricts the axis that proves separation. Both optimizations stop at the planting site boundary. The release comparison below used the same settings as above and compared each final PNG byte for byte with commit `4d478ba`.
+
+| Route | Previous median ms | New median ms | Previous p95 ms | New p95 ms |
+|---|---:|---:|---:|---:|
+| High | 40.44 | 37.00 | 42.58 | 38.65 |
+| Level | 24.26 | 22.79 | 25.05 | 24.32 |
+| Arch | 48.19 | 45.01 | 49.06 | 46.12 |
+| Ravine | 40.32 | 34.66 | 41.60 | 35.46 |
+| Cavern | 33.62 | 32.14 | 34.49 | 33.12 |
+
+For paired runs, save the reference executable before rebuilding the candidate. Run these sequentially from the frontier directory.
+
+```sh
+FBM_BINARY=output/reference-binary tools/bench_fbm_wild.sh output/reference
+tools/bench_fbm_wild.sh output/candidate output/reference
+```
