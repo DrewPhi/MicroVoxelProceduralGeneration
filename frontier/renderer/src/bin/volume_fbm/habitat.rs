@@ -10,6 +10,10 @@ use glam::IVec3;
 mod coastal;
 #[path = "dripstone.rs"]
 mod dripstone;
+#[path = "evergreen.rs"]
+mod evergreen;
+#[path = "growth.rs"]
+mod growth;
 
 pub const CLIMATE_SIDE: usize = 30;
 pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
@@ -39,7 +43,7 @@ pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
 const SIDE: usize = 20;
 const HEIGHT: usize = 56;
 const PAGES: usize = SIDE * SIDE * HEIGHT;
-const MODELS: [u8; 39] = [
+const MODELS: [u8; 42] = [
     living_flora::CONIFER,
     living_flora::CONIFER + 1,
     living_flora::ASPEN + 1,
@@ -79,6 +83,9 @@ const MODELS: [u8; 39] = [
     living_flora::FLOWER + 12,
     0,
     1,
+    0,
+    1,
+    2,
 ];
 pub const ATLAS_VARIANTS: usize = MODELS.len();
 fn source(id: usize) -> Vec<PlantVoxel> {
@@ -94,6 +101,7 @@ fn source(id: usize) -> Vec<PlantVoxel> {
         28..=31 => return coastal::outcrop(id >= 30, variant != 0),
         32..=33 => return coastal::beach_grass(variant != 0),
         37..=38 => return coastal::seagrass(variant != 0),
+        39..=41 => return evergreen::conifer(variant),
         _ => Species::Rowan,
     };
     model_for(&PlantRecord {
@@ -339,6 +347,10 @@ pub fn models(highlands: bool) -> Vec<u32> {
             occupied.fill(false);
             for v in cells.clone() {
                 let Cell { x, y, z } = v.cell;
+                assert!(
+                    (-39..=39).contains(&x) && (-39..=39).contains(&z) && (0..224).contains(&y),
+                    "model {id} exceeds the rotatable atlas at ({x}, {y}, {z})"
+                );
                 let column = (x + 40 + 80 * (z + 40)) as usize;
                 top[column] = top[column].max(y);
                 occupied[column + 80 * 80 * y as usize] = true;
@@ -705,6 +717,7 @@ impl Audit<'_> {
                         3
                     }
                 }
+                10..=12 if conifer => 39 + (roll - 10) as usize,
                 _ => species,
             }
         };

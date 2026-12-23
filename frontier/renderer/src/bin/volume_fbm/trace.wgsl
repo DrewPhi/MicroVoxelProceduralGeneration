@@ -428,6 +428,7 @@ fn plantKind(h:u32,cell:vec3i,code:u32)->i32 {
     if roll<6u {return select(7,8,conifer);}
     if roll<8u {return select(5,6,conifer);}
     if roll<10u {return select(3,4,conifer);}
+    if conifer && roll<=12u {return 39+i32(roll)-10;}
     return kind;
 }
 // Search a bracket with one solid endpoint. A nonmonotone column
@@ -496,6 +497,12 @@ fn plantAt(p:vec3i,k:u32,sg:vec3i,code:u32,cell:vec3i) {
     if outside>0 {
         // Only the most separated axis must stay outside the model.
         let gap=select(excess,excess.zyx,(h&65536u)!=0u);
+        if HIGHLANDS {
+            // If movement takes us farther from any separating plane,
+            // the entire remaining site is clear of this instance.
+            let side=vec3i(offset.x,u.y,offset.y);
+            if any((gap>vec3i(0))&(side*sg>vec3i(0))) {return;}
+        }
         treeStep=select(vec3i(256),gap-1,gap==vec3i(outside));
         return;
     }
@@ -2101,7 +2108,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             let climate=weather(p);
             let cold=smoothstep(-.17,.46,(.5-climate.x)
                 +.76*f32(scalar(p+vec3i(817,-3001,2000),15u,64))/2097152.);
-            let ice=smoothstep(263.,371.,f32(p.y)/16.+117.*cold+38.*h+35.*seed)*smoothstep(.14,.68,glow.x);
+            let ice=smoothstep(246.,342.,f32(p.y)/16.+124.*cold+43.*h+25.*seed)*smoothstep(.14,.68,glow.x);
             let bright=select(.80,1.24,exposed);
             var material=c;
             var scatter=vec3f(0.);

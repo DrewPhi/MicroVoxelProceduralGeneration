@@ -496,3 +496,9 @@ FBM_TIME=7 FBM_WIND=20,26 FBM_CLOUDS=.83 tools/fbm_wild.sh flutes play
 Above 57% cover, the shader progressively adds dark banks to clouds, sunlight occlusion and reflections. Two moving phases u and v define a density (1 + cos u)(1 + cos v)/4. A vertical shear inclines the rain bands with the wind. Each phase is affine along a camera ray. The four oscillatory terms integrate to cos(midpoint phase) times sinc(half the phase change), with the small-angle limit near zero. The path ends at the first visible surface, the cloud plane or the view limit. This models atmospheric light attenuation and scattering only.
 
 A float32 check against 96-point quadrature on 65,536 paths found a maximum mean-density error below 0.00000155. At 720p, the change in median frame time on the bridge, skybridge and outcrop at 83% cover was +0.45, +0.32 and −0.08 ms. The high and level tracks at 45% cover reproduced their reference frames.
+
+### Conifer silhouettes
+
+Three more native crowns grow in whorls from a tapered trunk. A tall pine, a longer spruce skirt and a shorter bent fir share the face-connected brush with the coastal plants. Cold exposed tips collect more snow. Rays outside a plant's bounds that point away from any separating plane skip that instance only until the next site wall.
+
+The four forest audits matched 860 sampled CPU rays including 233 plant hits. Of those hits 85 reached crowns across a 64 m tile boundary. The original five Wild captures still matched. In the preliminary 720p comparison the denser tree forms added about 1.5 ms per frame at the snow line and in the ravine. The direction check recovered roughly 0.7–1.2 ms there, with run-to-run variation.
