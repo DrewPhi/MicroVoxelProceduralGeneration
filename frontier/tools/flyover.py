@@ -103,6 +103,8 @@ def render(args):
         if len(plan) != manifest["requested"] or len({r[0] for r in plan}) != len(plan):
             raise SystemExit("Replay needs a complete survey with unique accepted slots")
         args.spawn = manifest["spawn"]
+        if args.earth is None:
+            args.earth = manifest.get("earth", False)
         args.width = manifest["width"]
         args.format = manifest["format"]
         args.seed = manifest["master_seed"]
@@ -135,9 +137,12 @@ def render(args):
     seen = collections.deque(maxlen=64)
     env = {k: v for k, v in os.environ.items() if not k.startswith("FRONTIER_")}
     env.update(FRONTIER_FLYOVER_PIPE="1", FRONTIER_HIGHLANDS_SAVE="off")
+    if args.earth:
+        env["FRONTIER_EARTH"] = "1"
     if args.spawn:
         env["FRONTIER_SURVEY_SPAWN"] = "1"
     meta = dict(
+        earth=bool(args.earth),
         spawn=args.spawn,
         master_seed=args.seed,
         requested=count,
@@ -247,6 +252,8 @@ if __name__ == "__main__":
         help="Include the random-play watershed near the spawn region",
     )
     parser.add_argument("--seed", type=int, default=68)
+    parser.add_argument("--earth", action=argparse.BooleanOptionalAction, default=None,
+                        help="Select the 6.8 Earth experiment, overriding replay source")
     parser.add_argument("--per-seed", type=int, default=12)
     parser.add_argument("--count", type=int, default=96)
     parser.add_argument(

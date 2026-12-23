@@ -196,7 +196,7 @@ fn build(
                     // may still contain its crown. Keep these out of
                     // empty ancestors without allocating a rock brick.
                     let canopy = recipe.highlands
-                        && (23..=27).contains(&y)
+                        && (23..=if field::earth::enabled(){32}else{27}).contains(&y)
                         && a[i - SIDE * SIDE] >> 16 == 0
                         // At the bottom of the highest 16 m layer, the
                         // quarter-knot is a convex combination of these

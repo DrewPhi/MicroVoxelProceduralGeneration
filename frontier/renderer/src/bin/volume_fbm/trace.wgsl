@@ -1,3 +1,4 @@
+override EARTH:bool=false;
 override HIGHLANDS:bool=false;
 override CURVE:i32=0;
 override WILD:bool=false;
@@ -290,7 +291,7 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
                 }
                 let floorSite=any(lo>vec4i(14)) && any(hi<vec4i(-14));
                 let ceilingSite=HIGHLANDS && any(hi>vec4i(14)) && any(lo<vec4i(-14));
-                if c.y>=select(-5,-6,HIGHLANDS) && c.y<15 && (floorSite || ceilingSite) {
+                if c.y>=select(-5,-6,HIGHLANDS) && c.y<select(15,35,EARTH) && (floorSite || ceilingSite) {
                     if HIGHLANDS {
                         sites[atomicAdd(&siteCount,1u)]=j;
                     } else {
@@ -374,7 +375,11 @@ fn habitat(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
         let grove=scalar(seed+vec3i(853,198,738),9u,64);
         let shelter=f32(area)/131072.+.65*f32(grove)/32768.;
         let alpine=max(0.,f32(cell.y-9))*36.;
-        let chance=145.+206.*wet+234.*shelter-alpine;
+        var chance=145.+206.*wet+234.*shelter-alpine;
+        if EARTH {
+            let exposure=max(0.,f32(cell.y)-6.-21.*weather(seed).x);
+            chance=78.+524.*wet+394.*shelter-53.*exposure;
+        }
         let roll=(h>>8u)&15u;
         let draw=f32(h>>24u);
         if cell.y== -6 {
@@ -394,7 +399,7 @@ fn habitat(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
             if cell.y<3 && roll>=4u {
                 let heat=(.5-weather(seed).x)+.76*f32(scalar(seed+vec3i(817,-3001,2000),15u,64))/2097152.;
                 let coast=f32(cell.y+5)*.039;
-                if heat+coast<.035+.24*wet+.12*shelter && (h&3u)!=0u {family=86u;}
+                if heat+coast<.035+.24*wet+.12*shelter && (h&3u)!=0u && (!EARTH || weather(seed).x>.72) {family=86u;}
             }
         }
     } else if wet< -.18 || f32(h>>24u)>168.+300.*wet {return 0u;}
@@ -466,6 +471,18 @@ fn plantKind(h:u32,cell:vec3i,code:u32)->i32 {
     if roll==1u {return 11;}
     if roll==2u {return 9;}
     if roll==3u {return 10;}
+    if EARTH {
+        let local=weather(cell*256);
+        let vigor=local.y+f32((h>>20u)&255u)/510.-.25;
+        if local.x<.26+.017*f32(cell.y)+.24*f32((h>>14u)&3u)/3. {
+            if vigor<.31 {return 41;}
+            if vigor<.55 {return select(40,1,(h&8u)!=0u);}
+            return select(0,39,(h&8u)!=0u);
+        }
+        if vigor<.32 {return 7;}
+        if vigor<.51 {return 5;}
+        return select(2,3,vigor<.72);
+    }
     if roll<6u {return select(7,8,conifer);}
     if roll<8u {return select(5,6,conifer);}
     if roll<10u {return select(3,4,conifer);}
@@ -609,7 +626,7 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
     if CACHE {
         let b=bricks[i];
         let offset=(p>>vec3u(8))&vec3i(3);
-        if TREES && p.y>=select(-1280,-1536,HIGHLANDS) && p.y<select(3840,4096,HIGHLANDS) {
+        if TREES && p.y>=select(-1280,-1536,HIGHLANDS) && p.y<select(select(3840,4096,HIGHLANDS),9216,EARTH) {
             let c=p>>vec3u(8);
             var mask=0u;
             var lower=0u;
@@ -1181,7 +1198,7 @@ fn weather(p:vec3i)->vec2f {
                mix(unpack2x16unorm(grid[i+30]),unpack2x16unorm(grid[i+31]),f.x),f.y);
 }
 fn rainfall(p:vec3i)->f32 {
-    return .98*(weather(p).y-.5)+.83*f32(scalar(p+vec3i(6713,821,3209),14u,64))/1048576.
+    return .98*(weather(p).y-.5)+select(.83,.26,EARTH)*f32(scalar(p+vec3i(6713,821,3209),14u,64))/1048576.
           +.23*f32(scalar(p,12u,64))/262144.;
 }
 // The final slab of the cache holds illumination only. No traversal,
@@ -1743,11 +1760,31 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         let basalt=mix(vec3f(.060,.066,.089),vec3f(.322,.294,.249),.68*soil+.32*seam);
         let moss=f32(scalar(p+vec3i(-19,47,84),6u,64))/4096.;
         let forest=mix(vec3f(.012,.057,.033),vec3f(.216,.343,.075),smoothstep(.03,1.,soil+.19*moss));
-        let field=mix(forest,vec3f(.504,.30,.072),smoothstep(-.06,.73,climate+.24*mottle-.66*rain+.12*moss));
-        let sand=mix(vec3f(.86,.54,.246),vec3f(.42,.128,.048),soil);
+        var field=mix(forest,vec3f(.504,.30,.072),smoothstep(-.06,.73,climate+.24*mottle-.66*rain+.12*moss));
+        var sand=mix(vec3f(.86,.54,.246),vec3f(.42,.128,.048),soil);
+        // Regional lithology is independent of soil moisture. Cold, dry
+        // steppes can share the same bedrock as the wooded slopes below.
+        var redBeds=arid;
+        var treeline=y+98.*cold-44.*climate;
+        if EARTH {
+            let rock=f32(scalar((p>>vec3u(2))+vec3i(9371,8027,4113),14u,64))/1048576.;
+            redBeds=smoothstep(.19,.62,rock+.065*vein+.05*climate);
+            let heatIndex=weather(p).x;
+            let water=smoothstep(-.31,.28,rain+.095*moss+.04*vein-.08*facing);
+            let canopy=smoothstep(.02,.38,rain+.15*moss+.09*vein+.12*climate);
+            let sod=mix(vec3f(.34,.244,.108),vec3f(.103,.188,.049),water);
+            let bog=mix(vec3f(.029,.077,.046),vec3f(.048,.125,.027),heatIndex);
+            field=mix(sod,bog,canopy)*(.83+.33*soil+.12*vein+.07*h);
+            sand=mix(vec3f(.40,.309,.189),vec3f(.61,.399,.208),redBeds)*(.70+.41*soil+.11*moss);
+            arid=1.-smoothstep(-.38,-.145,rain+.055*vein+.08*moss);
+            treeline=y+55.*facing-51.*vein-303.*heatIndex-70.*rain;
+        }
         let shrub=smoothstep(.36,.74,bank+.065*mottle)*(1.-smoothstep(166.,290.,y+98.*cold-44.*climate));
         let ground=mix(mix(basalt,sandstone,arid),mix(field,sand,arid),shrub);
-        let high=y+102.*bank-33.*mottle-44.*climate+114.*cold-185.*arid;
+        var high=y+102.*bank-33.*mottle-44.*climate+114.*cold-185.*arid;
+        if EARTH {
+            high=y+69.*bank-55.*mottle+57.*rain+59.*cold-519.*weather(p).x-69.*arid;
+        }
         var ice=smoothstep(315.,401.,high)*smoothstep(.08,.49,bank+.001*(y-290.));
         if HIGHLANDS {
             let drift=high-19.*moss+14.*facing;
@@ -1760,13 +1797,14 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             let grain=scalar(p+vec3i(48,119,-75),4u,64);
             let rough=f32(grain)/1024.;
             let heather=smoothstep(.18,.65,.42*moss+.46*climate+.13*rough+.16*vein);
-            let turf=smoothstep(.47,.81,bank+.12*moss+.044*mottle+.07*rough)*(1.-smoothstep(166.,290.,y+98.*cold-44.*climate));
+            var turf=smoothstep(.47,.81,bank+.12*moss+.044*mottle+.07*rough)*(1.-smoothstep(166.,290.,y+98.*cold-44.*climate));
+            if EARTH {turf=smoothstep(.46,.78,bank+.12*moss+.044*mottle+.07*rough)*(1.-smoothstep(194.,355.,treeline));}
             var grass=field*(.80+.33*h+.23*rough);
             if turf>0. && arid<1. && skyView>.08 {
                 // Reuse the finest relief bands at this actual hit.
                 // Vertical faces expose roots among the upper blades.
                 let blade=fineSoil+.45*rough+.14*vein;
-                let ripe=smoothstep(.14,.54,blade+.22*climate-.28*rain+.12*moss);
+                let ripe=smoothstep(.14,.54,blade+.22*climate-.28*rain+.12*moss)*select(1.,.28,EARTH);
                 let lush=smoothstep(-.28,.27,blade+.18*moss+.06*h);
                 let shoot=mix(field*vec3f(.46,.61,.70),field*vec3f(1.52,1.37,.99),lush);
                 let straw=mix(shoot,vec3f(.53,.378,.105),.67*ripe);
@@ -1774,20 +1812,20 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
                 let roots=(1.-smoothstep(-.38,-.05,blade+.13*moss))*(1.-.46*face.y);
                 grass=mix(grass,mix(straw,dirt,.62*roots)*(.91+.18*h),.64);
             }
-            let brush=mix(grass,vec3f(.37,.127,.109)*(.34+.65*h),heather*.65);
+            let brush=mix(grass,vec3f(.37,.127,.109)*(.34+.65*h),heather*select(.65,.18,EARTH));
             let cleavage=f32(scalar(p+vec3i(327,-415,138),8u,64))/16384.;
             let exposure=smoothstep(.036,.89,.60*soil+.13*seam+.15*moss+.09*rough+.29*cleavage);
             let schist=smoothstep(.32,.72,seam+.11*rough+.091*moss);
             let granite=mix(vec3f(.041,.052,.071),vec3f(.42,.401,.36),.93*exposure+.07*schist);
             let chalk=smoothstep(.22,.8,.52*climate+.31*rain+.34*vein+.29*cleavage);
             let limestone=mix(granite,vec3f(.461,.434,.354),chalk*.65);
-            var stone=mix(limestone,sandstone,arid);
+            var stone=mix(limestone,sandstone,redBeds);
             // Dissolved iron follows tilted sediment beds. In sheltered
             // rock a second, vertical field stains the exposed layers.
             let shade=1.-skyView;
             let gneiss=mix(vec3f(.044,.056,.079),vec3f(.355,.305,.261),.71*sediment.x+.29*schist);
             let bedding=mix(gneiss,vec3f(.62,.507,.324),.7*sediment.y);
-            stone=mix(stone,bedding,(.16+.52*shade)*(1.-arid));
+            stone=mix(stone,bedding,(.16+.52*shade)*(1.-redBeds));
             if shade>0. {
                 let seep=vec3i(p.x+3*i32(9.*climate),p.y>>4u,p.z-2*i32(13.*climate));
                 let flow=f32(scalar(seep,6u,64))/4096.;
@@ -1807,6 +1845,12 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             let lichen=mix(stone,vec3f(.028,.097,.042),.36*turf*skyView);
             meadow=mix(lichen,mix(brush,sand,arid),turf*smoothstep(.08,.76,skyView));
             ice*=skyView;
+            if EARTH {
+                // Dark humus and litter accumulate under humid woodland.
+                let woodland=smoothstep(.04,.32,rain+.14*vein+.11*climate);
+                meadow=mix(meadow,vec3f(.058,.097,.037)*(.91+.21*soil),woodland*turf*.51);
+                ice*=smoothstep(.26,.68,bank+.12*moss+.10*cleavage);
+            }
             if ice>0. {
                 // Wind-driven snow gathers in flutes between buttresses.
                 // Keep the ridge field fixed to the exposed world cell.
@@ -1846,7 +1890,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             let b=scalar(q,10u,64)-coarse.w;
             shade=min(shade,smoothstep(-.15,.43,-f32(b)/(192.*f32(l))));
         }
-        if TREES && p.y>= -1536 && p.y<select(3840,4096,HIGHLANDS) {shade*=canopy(p,sun);}
+        if TREES && p.y>= -1536 && p.y<select(select(3840,4096,HIGHLANDS),9216,EARTH) {shade*=canopy(p,sun);}
         if HIGHLANDS {shade*=cloudShade(vec3f(p))*min(illumination.z,ridgeLight(p,sun));}
     }
     let direct=max(0.,dot(normal,sun))*(.88+.12*dot(face,sun))*shade;
@@ -1900,7 +1944,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             damp=1.-smoothstep(0.,14.,level-reach+3.*vein);
         }
         var lit=base*(diffuse+sunbeam*key);
-        if HIGHLANDS && TREES && p.y>= -1536 && p.y<3840 {lit*=rootShade(p);}
+        if HIGHLANDS && TREES && p.y>= -1536 && p.y<select(3840,8960,EARTH) {lit*=rootShade(p);}
         if OCEAN {lit*=mix(vec3f(1.),vec3f(.51,.59,.68),damp);}
         let peak=max(lit.x,max(lit.y,lit.z));
         let toned=lit/(1.+.62*max(0.,peak-.5));
@@ -2348,12 +2392,15 @@ fn shadeSurface(dir:vec3f,input:vec3f,p:vec3i,face:vec3f,t:f32,depth:f32,sky:vec
             let climate=weather(p);
             let cold=smoothstep(-.17,.46,(.5-climate.x)
                 +.76*f32(scalar(p+vec3i(817,-3001,2000),15u,64))/2097152.);
-            let ice=smoothstep(246.,342.,f32(p.y)/16.+124.*cold+43.*h+25.*seed)*smoothstep(.14,.68,glow.x);
+            var ice=smoothstep(246.,342.,f32(p.y)/16.+124.*cold+43.*h+25.*seed)*smoothstep(.14,.68,glow.x);
+            if EARTH {
+                ice=smoothstep(300.,392.,f32(p.y)/16.+85.*cold+45.*h+39.*seed-390.*climate.x)*smoothstep(.14,.68,glow.x);
+            }
             let bright=select(.80,1.24,exposed);
             var material=c;
             var scatter=vec3f(0.);
             if leaf && p.y>= -1440 {
-                let copper=smoothstep(.55,.97,seed-.39*climate.y+.06*cold);
+                let copper=smoothstep(.55,.97,seed-.39*climate.y+.06*cold)*select(1.,.18,EARTH);
                 let pine=mix(vec3f(.61,.88,1.08),vec3f(1.42,1.13,.63),seed);
                 let gold=vec3f(.59,.265,.036)*(.54+.66*h);
                 material=mix(c*pine,gold,copper*mix(.81,.18,smoothstep(96.,162.,f32(p.y)/16.)));

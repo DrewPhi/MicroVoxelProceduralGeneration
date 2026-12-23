@@ -2,6 +2,8 @@
 //! Broad noise is sampled on fixed 3D knots. The sum and each detail
 //! octave interpolate their values over the six tetrahedra
 //! selected by the ordering of the three local coordinates.
+#[path = "earth.rs"]
+pub mod earth;
 pub const FIRST: u32 = 14; // 1024 metres
 pub const LAST: u32 = 3; // 0.5 metres
 pub const TREND: i32 = 192;
@@ -105,6 +107,7 @@ impl Recipe {
     }
     pub fn raw(self, q: [i32; 3]) -> i32 {
         let seed = self.seed;
+        let earth = self.highlands && earth::enabled();
         // Octave 10 lands exactly on a lattice vertex. Its amplitude
         // scales by 1/4, with nearest ties rounded away from zero.
         let h = (hash(q, seed ^ 10u32.wrapping_mul(0x27d4eb2d)) as i32 & 255) - 128;
@@ -115,8 +118,20 @@ impl Recipe {
             // Orthogonal rows preserve wavelength. The half-knot offsets break
             // coincidence of the eased lattice planes between octaves.
             let ridge = (11..=13).contains(&k);
-            let [x, y, z] = q.map(f64::from);
-            let (base, frac) = if self.oblique && ridge {
+            let [x, mut y, z] = q.map(f64::from);
+            // Keep large structures vertically coherent. The oblique
+            // middle octaves retain fractures, shelves and overhangs.
+            if earth {
+                y *= if k >= 13 { 0.32 } else { 0.73 };
+            }
+            let (base, frac) = if earth && k == 14 {
+                let p = [
+                    (0.8 * x + 0.6 * z) / 16.,
+                    y / 16. + 0.37,
+                    (0.8 * z - 0.6 * x) / 16.,
+                ];
+                (p.map(|v| v.floor() as i32), p.map(|v| v - v.floor()))
+            } else if self.oblique && ridge {
                 let r = match k {
                     11 => [
                         2. * x + 2. * y - z,
@@ -153,6 +168,9 @@ impl Recipe {
                 v
             };
             sum += (r * amplitude(k) as f64 * n as f64 / 128.).round() as i32;
+        }
+        if earth {
+            return earth::rock(q, seed, sum);
         }
         if self.wild {
             karst(q, seed, sum)

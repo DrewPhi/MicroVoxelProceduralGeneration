@@ -2,6 +2,8 @@
 
 ## Aerial survey · 6.8
 
+[Fly the experimental Earth world](frontier/EARTH_68.md) with six preset views or a fresh seed.
+
 [Capture random landscapes and replay the same cameras](frontier/SURVEY_68.md) for visual comparisons.
 
 ## Frontier Studio 6.7 preview

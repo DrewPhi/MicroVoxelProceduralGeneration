@@ -260,6 +260,7 @@ impl Highlands {
         });
         let make = |name: &str, resume: bool, layout: Option<&wgpu::PipelineLayout>| {
             let constants = [
+                ("EARTH", f64::from(field::earth::enabled())),
                 ("GAME_EDITS", 1.),
                 ("TREES", 1.),
                 ("WIDTH", 4.),
@@ -744,11 +745,13 @@ pub(super) fn airfield(seed: u64, strip: frontier_world::DirtRunway) -> World {
     World::from_fbm_terrain(terrain).with_highlands_flora(std::sync::Arc::new(Flora(seed)))
 }
 impl Flora {
-    const ALTITUDE: std::ops::Range<i64> = -1536..4096;
+    fn altitude() -> std::ops::Range<i64> {
+        -1536..if field::earth::enabled() { 9216 } else { 4096 }
+    }
 
     fn lookup(&self, cell: frontier_world::Cell) -> Option<(habitat::Site, IVec3)> {
         let y = cell.y.checked_sub(i64::from(highlands::DATUM))?;
-        if !Self::ALTITUDE.contains(&y) {
+        if !Self::altitude().contains(&y) {
             return None;
         }
         let p = IVec3::new(cell.x.try_into().ok()?, y as i32, cell.z.try_into().ok()?);
@@ -806,7 +809,7 @@ impl Flora {
 impl highlands::HighlandsFlora for Flora {
     fn may_intersect(&self, region: frontier_world::volume_summary::CellBounds) -> bool {
         let datum = i64::from(highlands::DATUM);
-        region.max.y > datum + Self::ALTITUDE.start && region.min.y < datum + Self::ALTITUDE.end
+        region.max.y > datum + Self::altitude().start && region.min.y < datum + Self::altitude().end
     }
     fn voxel(&self, cell: frontier_world::Cell) -> Option<frontier_world::vegetation::PlantVoxel> {
         let (site, p) = self.lookup(cell)?;

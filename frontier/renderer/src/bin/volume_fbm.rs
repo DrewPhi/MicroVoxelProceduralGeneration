@@ -690,6 +690,7 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
                     ("TEMPORAL".into(), f64::from(o.temporal)),
                     ("WILD".into(), f64::from(o.wild)),
                     ("HIGHLANDS".into(), f64::from(o.highlands)),
+                    ("EARTH".into(), f64::from(field::earth::enabled() && o.highlands)),
                     ("CURVE".into(), f64::from(field::CURVE)),
                     ("ALPINE".into(), f64::from(o.alpine)),
                 ]
@@ -717,6 +718,7 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
                     ("TREES".into(), f64::from(o.trees)),
                     ("WILD".into(), f64::from(o.wild)),
                     ("HIGHLANDS".into(), f64::from(o.highlands)),
+                    ("EARTH".into(), f64::from(field::earth::enabled() && o.highlands)),
                     ("CURVE".into(), f64::from(field::CURVE)),
                     ("PACKED".into(), f64::from(o.packed)),
                     ("TEMPORAL".into(), f64::from(o.temporal)),

@@ -6,6 +6,8 @@ use frontier_world::{
     Cell,
 };
 use glam::IVec3;
+#[path = "canopy.rs"]
+mod canopy;
 #[path = "coastal.rs"]
 mod coastal;
 #[path = "dripstone.rs"]
@@ -72,6 +74,9 @@ const MODELS: [u8; 45] = [
 ];
 pub const ATLAS_VARIANTS: usize = MODELS.len();
 fn source(id: usize) -> Vec<PlantVoxel> {
+    if super::field::earth::enabled() && matches!(id, 2 | 3 | 5 | 7) {
+        return canopy::grow(id);
+    }
     let variant = MODELS[id];
     let species = match id {
         12..=14 => Species::Grass,
@@ -318,11 +323,12 @@ pub fn models(highlands: bool) -> Vec<u32> {
                     .map(|v| u32::from_le_bytes(v.try_into().unwrap())),
             );
         }
-        let shoots = if highlands {
-            sprays(&model, id)
-        } else {
-            vec![]
-        };
+        let shoots =
+            if highlands && !(super::field::earth::enabled() && matches!(id, 2 | 3 | 5 | 7)) {
+                sprays(&model, id)
+            } else {
+                vec![]
+            };
         let cells = shoots.iter().chain(&model);
         // Keep two material flags with each original pigment. A leaf
         // can collect snow only where the vertical column is exposed.
@@ -524,16 +530,21 @@ impl Audit<'_> {
     }
     pub(super) fn rainfall(&self, root: IVec3) -> f32 {
         0.98 * (self.weather(root, 16) - 0.5)
-            + 0.83
-                * self
-                    .recipe
-                    .habitat_noise((root + IVec3::new(6713, 821, 3209)).to_array(), 14)
+            + (if super::field::earth::enabled() {
+                0.26
+            } else {
+                0.83
+            }) * self
+                .recipe
+                .habitat_noise((root + IVec3::new(6713, 821, 3209)).to_array(), 14)
             + 0.23 * self.recipe.habitat_noise(root.to_array(), 12)
     }
     pub fn site(&self, key: IVec3, sampler: &mut super::field::Sampler) -> Option<Site> {
         let r = self.recipe;
         let c = IVec3::new(key.x >> 1, key.y, key.z >> 1);
-        if !(-6..15).contains(&c.y) || (!r.highlands && c.y == -6) {
+        let earth = super::field::earth::enabled() && r.highlands;
+        let ceiling = if earth { 35 } else { 15 };
+        if !(-6..ceiling).contains(&c.y) || (!r.highlands && c.y == -6) {
             return None;
         }
         let k = (key.x & 1) + 2 * (key.z & 1);
@@ -598,7 +609,13 @@ impl Audit<'_> {
             let grove = r.habitat_noise((root + IVec3::new(853, 198, 738)).to_array(), 9);
             let shelter = area + 0.65 * grove;
             let alpine = (c.y - 9).max(0) as f32 * 36.;
-            let chance = 145. + 206. * wet + 234. * shelter - alpine;
+            let chance = if super::field::earth::enabled() {
+                let warmth = self.weather(root, 0);
+                let exposure = (c.y as f32 - 6. - 21. * warmth).max(0.);
+                78. + 524. * wet + 394. * shelter - 53. * exposure
+            } else {
+                145. + 206. * wet + 234. * shelter - alpine
+            };
             let draw = (h >> 24) as f32;
             if c.y == -6 {
                 if draw > 176. + 96. * shelter {
@@ -630,7 +647,10 @@ impl Audit<'_> {
                         + 0.76
                             * r.habitat_noise((root + IVec3::new(817, -3001, 2000)).to_array(), 15);
                     let coast = (c.y + 5) as f32 * 0.039;
-                    if heat + coast < 0.035 + 0.24 * wet + 0.12 * shelter && h & 3 != 0 {
+                    if heat + coast < 0.035 + 0.24 * wet + 0.12 * shelter
+                        && h & 3 != 0
+                        && (!super::field::earth::enabled() || self.weather(root, 0) > 0.72)
+                    {
                         family = 86;
                     }
                 }
@@ -714,6 +734,35 @@ impl Audit<'_> {
             26 + ((h >> 22) & 1) as usize
         } else if family != 1 {
             (if family == 86 { 16 } else { 18 }) + ((h >> 22) & 1) as usize
+        } else if earth && roll >= 4 {
+            // Match plantKind at the origin of the site. Cool or high
+            // sites favor conifers, wet soils favor tall trees of either family.
+            let warmth = self.weather(c * 256, 0);
+            let moisture = self.weather(c * 256, 16);
+            let vigor = moisture + ((h >> 20) & 255) as f32 / 510. - 0.25;
+            if warmth < 0.26 + 0.017 * c.y as f32 + 0.24 * ((h >> 14) & 3) as f32 / 3. {
+                if vigor < 0.31 {
+                    41
+                } else if vigor < 0.55 {
+                    if h & 8 != 0 {
+                        1
+                    } else {
+                        40
+                    }
+                } else if h & 8 != 0 {
+                    39
+                } else {
+                    0
+                }
+            } else if vigor < 0.32 {
+                7
+            } else if vigor < 0.51 {
+                5
+            } else if vigor < 0.72 {
+                3
+            } else {
+                2
+            }
         } else {
             match roll {
                 0 if c.y == -5 => 13,

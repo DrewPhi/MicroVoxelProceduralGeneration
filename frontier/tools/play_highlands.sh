@@ -56,7 +56,11 @@ case "$mode" in
             exit 2
         fi
         seed=$((10#$seed))
-        echo "Highlands seed $seed. Reopen with ./tools/play_highlands.sh $mode --seed $seed" >&2
+        if [[ ${FRONTIER_EARTH:-0} == 1 ]]; then
+            echo "Earth seed $seed. Explore with ./tools/play_earth.sh --seed $seed" >&2
+        else
+            echo "Highlands seed $seed. Reopen with ./tools/play_highlands.sh $mode --seed $seed" >&2
+        fi
         export FRONTIER_HIGHLANDS_EXPLORE=$mode
         ;;
     rowboat|jetski|ship)
