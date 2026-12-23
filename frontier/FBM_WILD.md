@@ -2,6 +2,28 @@
 
 Highlands is the current experimental landscape. It traces native 6.25 cm cells out to 6 km. The rock comes from a three-dimensional density function, including caves, overhangs and the first surface. Weather, illumination and vegetation have their own fields. The viewer supports free flight, screenshots, deterministic movies and native ray checks. The main game still uses its own terrain and physics.
 
+## Search a new seed
+
+```sh
+FBM_SEED=8423 ./tools/fbm_wild.sh find-arch play
+FBM_SEED=3129 ./tools/fbm_wild.sh find-summit play
+FBM_SEED=8423 FBM_REFLECTIONS=1 ./tools/fbm_wild.sh find-cavern play
+FBM_SEED=19 ./tools/fbm_wild.sh find-gorge play
+FBM_TOUR=discovery FBM_FRAMES=300 FBM_SIZE=1920x1080 tools/highlands_reel.sh output/discovery
+```
+
+Pass `--find arch`, `--find summit`, `--find cavern` or `--find gorge` with `--highlands --seed N` instead of eye and aim coordinates. The viewer prints the selected camera. The search ranks features within 96 control intervals of the world origin on each horizontal axis. It uses the actual supported 3D controls. The highest occupied control in each column is a search aid only. The camera is then checked against the full density field. A seed can lack a suitable opening. The search never carves or places geometry.
+
+The Discovery tour searches on launch. For a single automatic flight use
+
+```sh
+target/release/volume_fbm --highlands --trees --wind 4,5 --seed 3129 --find arch --fly-through \
+    --frames 300 --fps 30 --size 1280x720 --beam 4 --temporal --split auto \
+    --movie output/my-arch.mp4 --out output/my-arch.png
+```
+
+An arch needs two approaches, open sky beyond the roof, and a connected span across a vertical section. The camera follows a straight horizontal line and continues 160 metres past the opening. The search checks native rock cells along that line, including side neighbors at diagonal ties. Other views use sample points every four metres over the first 192 metres. These searches do not certify collision clearance for a player or vehicle.
+
 ## Explore Highlands
 
 Build and run from the frontier directory.

@@ -25,6 +25,13 @@ shot() {
     printf "file '%s.mp4'\n" "$name" >> "$out/shots.ffconcat"
 }
 case "${FBM_TOUR:-highlands}" in
+discovery)
+    # Search the generated field each time. No eye or target coordinates.
+    shot arch-8423 --seed 8423 --sun 61,38 --clouds .45 --wind 4,5 --find arch --fly-through
+    shot arch-3129 --seed 3129 --sun 145,18 --clouds .45 --wind 4,5 --find arch --fly-through
+    shot arch-44 --seed 44 --sun -51,25 --clouds .45 --wind 4,5 --find arch --fly-through
+    shot arch-554 --seed 554 --sun 145,18 --clouds .45 --wind 4,5 --find arch --fly-through
+    ;;
 channels)
     shot sandstone --seed 1213 --sun -51,38 --clouds .41 --wind 2,1 \
         --eye -1984,-68,-2448 --aim -1984,-61,-2318 --mid-eye -1999,-75,-2404 --mid-aim -2015,-65,-2274 \
@@ -155,7 +162,7 @@ biomes)
     shot islands --seed 93 --sun 176,11 --clouds .54 --wind 9,7 \
         --eye 526.25,29.19,-573.19 --aim 514.25,30.5,-569.19 --end-eye 490,47,-568 --end-aim 392,14,-570
     ;;
-*) echo "Choose FBM_TOUR=highlands, passage, channels, coast, archway, crossings, summits, habitats, submerged or biomes" >&2; exit 2 ;;
+*) echo "Choose FBM_TOUR=highlands, passage, channels, discovery, coast, archway, crossings, summits, habitats, submerged or biomes" >&2; exit 2 ;;
 esac
 ffmpeg -loglevel error -nostdin -n -f concat -safe 1 -i "$out/shots.ffconcat" \
     -c copy -movflags +faststart "$out/highlands.mp4"

@@ -9,6 +9,8 @@ mod habitat;
 mod movie;
 #[path = "volume_fbm/route.rs"]
 mod route;
+#[path = "volume_fbm/scout.rs"]
+mod scout;
 #[path = "polynomial_ground/window.rs"]
 mod window;
 use frontier_world::volume_fbm as field;
@@ -501,8 +503,15 @@ fn main() -> Result<()> {
     };
     let mut args = std::env::args().skip(1);
     let mut play = false;
-    let mut explicit_motion = false;
+    let mut fly_through = false;
+    let mut explicit_speed = false;
+    let mut find = None;
+    let mut explicit_pose = false;
     while let Some(k) = args.next() {
+        if k == "--fly-through" {
+            fly_through = true;
+            continue;
+        }
         if k == "--packed" {
             o.packed = true;
             continue;
@@ -565,11 +574,13 @@ fn main() -> Result<()> {
             continue;
         }
         let v = args.next().ok_or("missing value")?;
-        explicit_motion |= matches!(
+        explicit_pose |= matches!(
             k.as_str(),
-            "--eye" | "--aim" | "--mid-eye" | "--mid-aim" | "--end-eye" | "--end-aim" | "--speed"
+            "--eye" | "--aim" | "--mid-eye" | "--mid-aim" | "--end-eye" | "--end-aim"
         );
+        explicit_speed |= k == "--speed";
         match k.as_str() {
+            "--find" => find = Some(v),
             "--route" => o.route = Some(route::Route::parse(&fs::read_to_string(v)?)?),
             "--split" => {
                 o.auto_split = v == "auto";
@@ -616,6 +627,34 @@ fn main() -> Result<()> {
             _ => return Err(format!("unknown argument {k}").into()),
         }
     }
+    if fly_through
+        && (find.as_deref() != Some("arch")
+            || play
+            || o.turn.is_some()
+            || explicit_speed
+            || o.frames < 2)
+    {
+        return Err("--fly-through requires --find arch and at least two headless frames without --speed or --turn".into());
+    }
+    if let Some(name) = find {
+        if !o.highlands || o.route.is_some() || explicit_pose {
+            return Err("--find uses a Highlands camera without other pose flags".into());
+        }
+        (o.eye, o.aim) = scout::find(&name, o.seed)?;
+        if fly_through {
+            // Keep the horizontal plane fixed throughout the native-cell
+            // clearance check and the flight, even on diagonal paths.
+            o.speed = ((o.aim - o.eye).length() + scout::BEYOND) * f64::from(o.fps)
+                / f64::from(o.frames - 1);
+        }
+        let point = |v: DVec3| format!("{},{},{}", v.x, v.y, v.z);
+        println!(
+            "found {name} --seed {} --eye {} --aim {}",
+            o.seed,
+            point(o.eye),
+            point(o.aim)
+        );
+    }
     if let Some(turn) = o.turn {
         if play
             || o.route.is_some()
@@ -629,7 +668,7 @@ fn main() -> Result<()> {
             );
         }
     }
-    if o.route.is_some() && (play || explicit_motion) {
+    if o.route.is_some() && (play || explicit_pose || explicit_speed) {
         return Err("--route provides the full headless camera path".into());
     }
     if !(1..=240).contains(&o.fps) {

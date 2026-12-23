@@ -7,7 +7,13 @@ mode=${2:-play}
 out=${3:-output/wild}
 mkdir -p "$out"
 light=
+find=
 case "$scene" in
+    find-arch|find-cavern|find-summit|find-gorge)
+        seed=${FBM_SEED:-19}
+        find=${scene#find-}
+        light=-51,25
+        ;;
     narrows) seed=1122; eye=1536,-65,256; aim=1536,-47,384; light=-51,38 ;;
     spillway) seed=1036; eye=2112,-65,-128; aim=2112,-47,0; light=-57,23 ;;
     sandstone) seed=1213; eye=-1984,-65,-2432; aim=-1984,-47,-2304; light=-51,38 ;;
@@ -59,7 +65,7 @@ case "$scene" in
     fjord) seed=19; eye=-640,-64,576; aim=-740,-56,576 ;;
     high) seed=19; eye=-780,1200,-840; aim=0,520,100 ;;
     level) seed=19; eye=-780,720,-838; aim=-780,720,100 ;;
-    *) echo "Scenes: arch cavern ravine forest mesa spire fjord high level timberline glacier daybreak caldera bridge portal headland lagoon arroyo ochre grotto strand cove cenote vault dripstone archway dune agave yucca forestbridge snowgate seaarch outcrop marram sandbar flutes pinnacle monolith skybridge lupines poppies meadow swim surface shallows seaweed seagrass narrows spillway sandstone keyhole" >&2; exit 2 ;;
+    *) echo "Scenes: find-arch find-cavern find-summit find-gorge arch cavern ravine forest mesa spire fjord high level timberline glacier daybreak caldera bridge portal headland lagoon arroyo ochre grotto strand cove cenote vault dripstone archway dune agave yucca forestbridge snowgate seaarch outcrop marram sandbar flutes pinnacle monolith skybridge lupines poppies meadow swim surface shallows seaweed seagrass narrows spillway sandstone keyhole" >&2; exit 2 ;;
 esac
 # The gallery locations were scouted in Highlands. Explicit recipe and
 # lighting settings always take precedence.
@@ -92,6 +98,11 @@ case "$mode" in
     audit) options=(--frames 3 --size 400x225 --speed 20 --audit 419 --stats) ;;
     *) echo "Modes: play render bench audit" >&2; exit 2 ;;
 esac
+if [[ -n $find ]]; then
+    options+=(--find "$find")
+else
+    options+=(--eye "$eye" --aim "$aim")
+fi
 if [[ -n ${FBM_SUN:-} ]]; then options+=(--sun "$FBM_SUN"); fi
 if [[ -n ${FBM_CLOUDS:-} ]]; then options+=(--clouds "$FBM_CLOUDS"); fi
 if [[ -n ${FBM_WIND:-} ]]; then options+=(--wind "$FBM_WIND" --time "${FBM_TIME:-0}"); fi
@@ -101,4 +112,4 @@ if [[ ! -x "$binary" && -z ${FBM_BINARY:-} ]]; then
     cargo build --release --locked -p frontier-renderer --bin volume_fbm
 fi
 exec "$binary" "--${FBM_RECIPE:-wild}" --trees --beam "${FBM_BEAM:-4}" --temporal --split "${FBM_SPLIT:-auto}" \
-    --seed "$seed" --eye "$eye" --aim "$aim" "${options[@]}" --out "$out/$scene-$mode.png"
+    --seed "$seed" "${options[@]}" --out "$out/$scene-$mode.png"
