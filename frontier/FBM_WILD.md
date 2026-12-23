@@ -196,3 +196,9 @@ After rounding a safe box down to native cells, the traversal subtracts its exac
 | Cavern | 20.74 | 18.98 | 20.55 |
 
 Each row uses 40 measured release frames. Both sets of five final images (Wild and Highlands with wind) matched the respective previous output. The moving ravine CPU check used 6,333 GPU iterations across 215 rays, down from 7,095. The original game's independent ocean regression checked 24,197 comparisons on the Radeon 760M with a maximum reported ray error of 0.022 mm.
+
+### Highlands shelter and light from openings
+
+A grid update now dispatches two GPU passes. The first records the highest solid crossing of each control column for sky access only. The second estimates indirect illumination through eight directions at three distances and direct sun visibility at four distances. Each control stores four lighting channels in one word. The additional buffers total 10,125,000 bytes. Terrain, vegetation and water still intersect the original native cells. The light field is approximate and small occluders can leak light.
+
+Highlands starts preparing the next window six tiles from center. The hard limit of twelve leaves space for the light probes beyond the 6 km horizon. A 1,960 m flight at 1,200 m/s crossed three handoffs and matched a fresh render at the endpoint. Direct light on terrain and water also checks distant ridges. The canopy uses taller sky probes to reject trees under cavern roofs.

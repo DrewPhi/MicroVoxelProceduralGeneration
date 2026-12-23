@@ -225,8 +225,11 @@ impl Stream {
     ) -> Result<Option<IVec3>> {
         let desired = IVec3::new(base.x - 112, -24, base.z - 112);
         let shift = |from: IVec3| (desired - from).abs().max_element();
+        // Sun and portal lighting need five knots beyond the farthest
+        // visible sample, even during a reversal while the worker runs.
+        let margin = if recipe.highlands { 12 } else { 16 };
         if let Some(job) = &self.pending {
-            if !job.is_finished() && shift(origin) <= 16 {
+            if !job.is_finished() && shift(origin) <= margin {
                 return Ok(None);
             }
             let (ready, grid) = self
@@ -236,7 +239,7 @@ impl Stream {
                 .join()
                 .map_err(|_| "terrain worker failed")?;
             self.data = Some(grid);
-            if shift(ready) <= 16 {
+            if shift(ready) <= margin {
                 return Ok(Some(ready));
             }
             // A teleport outran the worker. Refill synchronously at the new eye.
@@ -244,7 +247,7 @@ impl Stream {
             self.data = Some(build(desired, recipe, cached, None));
             return Ok(Some(desired));
         }
-        if self.data.is_none() || shift(origin) > 16 {
+        if self.data.is_none() || shift(origin) > margin {
             self.data = Some(build(
                 desired,
                 recipe,
@@ -253,11 +256,9 @@ impl Stream {
             ));
             return Ok(Some(desired));
         }
-        // Start while eight tiles of safety margin remain. Prepare twelve
-        // tiles ahead on the leading axis so we don't increase the normal
-        // update cadence. Reversals remain covered by the same shift check.
-        if shift(origin) >= 8 {
-            let desired = desired + (desired - origin).clamp(IVec3::splat(-4), IVec3::splat(4));
+        let lead = IVec3::splat(margin / 4);
+        if shift(origin) >= margin / 2 {
+            let desired = desired + (desired - origin).clamp(-lead, lead);
             let grid = self.data.take().unwrap();
             self.pending = Some(std::thread::spawn(move || {
                 (
@@ -873,6 +874,9 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
     let resume = (o.split > 0).then(|| make_pipe(true, Some(&layout)));
     let prepass = (o.beam > 0).then(|| auxiliary("beam"));
     let refine = o.adaptive.then(|| auxiliary("refine"));
+    let lighting = o
+        .highlands
+        .then(|| (auxiliary("roofMap"), auxiliary("illuminate")));
     let expand = o.cache.then(|| auxiliary("expand"));
     let mut origin = IVec3::splat(i32::MAX / 4);
     let mut binding = None;
@@ -935,8 +939,10 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         }
         let base = cell >> 10u32;
         let start = Instant::now();
+        let mut refresh = false;
         let mut bricks = 0;
         if let Some(next) = stream.update(base, origin, recipe, o.cache)? {
+            refresh = true;
             origin = next;
             let prepared = stream.data.as_ref().unwrap();
             let data = &prepared.density;
@@ -967,6 +973,9 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                         126
                     }) * u64::from(map[(SIDE * SIDE * LAYERS) + 1]))
                     * 4;
+            }
+            if o.highlands {
+                bytes += (SIDE * SIDE * (LAYERS + 1) * 4) as u64;
             }
             if bytes > u64::from(device.limits().max_storage_buffer_binding_size) {
                 return Err("cache exceeds device limit, use without --cache".into());
@@ -1055,6 +1064,15 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         }
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
+            if let Some((roof, light)) = &lighting {
+                if refresh {
+                    pass.set_pipeline(roof);
+                    pass.set_bind_group(0, binding.as_ref().unwrap(), &[]);
+                    pass.dispatch_workgroups(29, 29, 1);
+                    pass.set_pipeline(light);
+                    pass.dispatch_workgroups(29, 57, 13);
+                }
+            }
             if let Some(kernel) = &expand {
                 if bricks > 0 {
                     pass.set_pipeline(kernel);

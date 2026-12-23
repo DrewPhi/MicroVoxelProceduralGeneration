@@ -553,12 +553,88 @@ fn rainfall(p:vec3i)->f32 {
     return .98*(weather(p).y-.5)+.83*f32(scalar(p+vec3i(6713,821,3209),14u,64))/1048576.
           +.23*f32(scalar(p,12u,64))/262144.;
 }
+// The final slab of the cache holds illumination only. No traversal,
+// occupancy or material classification depends on the light volume.
+fn lightsStart()->i32 {return i32(arrayLength(&bricks))-COUNT;}
+@compute @workgroup_size(8,8)
+fn roofMap(@builtin(global_invocation_id) id:vec3u){
+    if any(id.xy>=vec2u(225)){return;}
+    let col=i32(id.x+225u*id.y);
+    var roof=-25.;
+    var prev=-65535.;
+    for(var i=48;i>=0;i--){
+        let d=f32(vertex(col+i*50625));
+        if d>=0. {
+            roof=f32(i-24)+d/max(1.,d-prev);
+            break;
+        }
+        prev=d;
+    }
+    bricks[lightsStart()-50625+col]=bitcast<i32>(roof);
+}
+fn skylight(col:i32,h:f32)->f32 {
+    let roof=bitcast<f32>(bricks[lightsStart()-50625+col]);
+    return smoothstep(-.42,.64,h-roof);
+}
+@compute @workgroup_size(8,4,4)
+fn illuminate(@builtin(global_invocation_id) id:vec3u){
+    if any(id>=vec3u(225,225,49)){return;}
+    let col=i32(id.x+225u*id.y);
+    let index=col+50625*i32(id.z);
+    let address=lightsStart()+index;
+    let q=vec3i(id.xzy)+view.origin.xyz;
+    if any(id.xy<vec2u(4)) || any(id.xy>vec2u(220)) || q.y>=22 {
+        bricks[address]=bitcast<i32>(pack4x8unorm(vec4f(1.,0.,1.,1.)));
+        return;
+    }
+    let height=f32(q.y);
+    let up=skylight(col,height);
+    var side=0.;
+    var access=0.;
+    if up<1. {
+        var dirs=array<i32,8>(1,-1,225,-225,226,-226,224,-224);
+        for(var i=0;i<8;i++){
+            let d=dirs[i];
+            let a=smoothstep(-240.,185.,-f32(vertex(index+d)));
+            let b=a*smoothstep(-168.,123.,-f32(vertex(index+2*d+50625)));
+            let c=b*smoothstep(-120.,92.,-f32(vertex(index+4*d+101250)));
+            let near=a*skylight(col+d,height);
+            let mid=b*skylight(col+2*d,height+1.);
+            let far=c*skylight(col+4*d,height+2.);
+            side+=max(near,max(.79*mid,.51*far));
+            access+=a;
+        }
+    }
+    var sun=1.;
+    for(var k=1;k<=4;k++){
+        let p=q*1024+vec3i(view.sunlight.xyz*f32(k*1024));
+        if p.y>=24576 {break;}
+        let width=50000.+24000.*f32(k);
+        sun=min(sun,smoothstep(-width,width,-f32(scalar(p,10u,64))));
+    }
+    let port=mix(1.-exp(-side*.66),1.,up);
+    bricks[address]=bitcast<i32>(pack4x8unorm(vec4f(up,port,sun,max(up,access*.125))));
+}
+fn lightPair(i:i32,f:f32)->vec4f {
+    return mix(unpack4x8unorm(u32(bricks[i])),unpack4x8unorm(u32(bricks[i+1])),f);
+}
+fn lightPlane(i:i32,f:vec2f)->vec4f {
+    return mix(lightPair(i,f.x),lightPair(i+225,f.x),f.y);
+}
+fn lightAt(p:vec3i)->vec4f {
+    let q=clamp(p.y,-24576,24575);
+    let pos=vec3i(p.x,q,p.z);
+    let i=lightsStart()+index3(pos>>vec3u(10));
+    let f=vec3f(pos&vec3i(1023))/1024.;
+    return mix(lightPlane(i,f.xz),lightPlane(i+50625,f.xz),f.y);
+}
+
 // Farther ridges cast broad penumbrae. Clip the probe at a fixed
 // eye-relative radius inside the resident halo. Window shifts do not
 // move this guard. All directions and sample spacings are world-fixed.
 fn ridgeLight(p:vec3i,sun:vec3f)->f32 {
     var light=1.;
-    for(var i=0;i<9;i++){
+    for(var i=2;i<9;i++){
         let offset=2048+i*(784+92*i);
         let q=p+vec3i(sun*f32(offset));
         if q.y>=24576 {break;}
@@ -719,15 +795,10 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     let h=f32(hash(p,0u)&255u)/255.;
     let slope=.35*normal.y+.65*broad.y;
     var skyView=1.;
+    var illumination=vec4f(1.);
     if HIGHLANDS {
-        for(var i=1;i<=7;i++){
-            let rise=384*i+128*i*i;
-            let q=p+vec3i(0,rise,0);
-            if q.y>=24576 {break;}
-            let above=f32(scalar(q,10u,64));
-            let span=38000.+56.*f32(rise);
-            skyView=min(skyView,smoothstep(-span,span,-above));
-        }
+        illumination=lightAt(p+vec3i(220.*broad));
+        skyView=smoothstep(.14,.68,illumination.x);
     }
     let climate=f32(scalar(p+vec3i(-315,120,480),11u,64))/131072.;
     let soil=smoothstep(-1.05,1.12,.57*vein+.08*h+.95*climate);
@@ -826,7 +897,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         shade=min(shade,smoothstep(-.15,.43,-f32(b)/(192.*f32(l))));
     }
     if TREES && p.y>= -1536 && p.y<3840 {shade*=canopy(p,sun);}
-    if HIGHLANDS {shade*=cloudShade(vec3f(p))*ridgeLight(p,sun);}
+    if HIGHLANDS {shade*=cloudShade(vec3f(p))*min(illumination.z,ridgeLight(p,sun));}
     let direct=max(0.,dot(normal,sun))*(.88+.12*dot(face,sun))*shade;
     let ambient=vec3f(.173,.255,.385)*(.53+.47*slope)*(.83+.17*face.y);
     let light=ambient+direct*vec3f(1.52,1.22,.87);
@@ -851,7 +922,8 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
                 let sheltered=1.-openness;
                 diffuse+=vec3f(.098,.063,.038)*sheltered*(.41+.59*soil);
                 diffuse+=vec3f(.014,.055,.058)*sheltered*(1.-smoothstep(-90.,-43.,y));
-                diffuse+=vec3f(.022,.041,.077)*sheltered;
+                diffuse+=sheltered*(vec3f(.022,.041,.077)*illumination.w
+                    +vec3f(.21,.32,.49)*illumination.y*(.78+.22*slope));
                 diffuse*=1.-.54*sheltered*smoothstep(300.,9200.,t);
             }
         }
@@ -1181,7 +1253,8 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         let light=.19+.11*face.y+smoothstep(-40000.,280000.,-f32(opening))*(.19+max(0.,dot(face,sun)));
         rgb=mix(c*light*(.64+.83*h),mix(vec3f(.115,.256,.526),sky,smoothstep(8000.,83000.,t)),1.-exp(-t*.0000087));
         if HIGHLANDS {
-            let exposure=smoothstep(-44000.,175000.,-f32(opening))*ridgeLight(p,sun);
+            let glow=lightAt(p);
+            let exposure=smoothstep(-44000.,175000.,-f32(opening))*min(glow.z,ridgeLight(p,sun));
             let key=exposure*cloudShade(vec3f(p))*(.17+.73*max(0.,dot(face,sun)));
             let ambient=vec3f(.19,.25,.39)*(.72+.28*face.y)*(1.-.40*airMass());
             let leaf=(plant&0x1000000)!=0;
@@ -1247,8 +1320,9 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             let sunward=clamp(dot(reflect(dir,facets),sun),0.,1.);
             let glitter=pow(sunward,390.)*.93+.14*pow(sunward,48.);
             var lit=cloudShade(vec3f(surface));
+            let access=lightAt(surface);
             if OCEAN {
-                lit*=ridgeLight(surface,sun);
+                lit*=min(access.z,ridgeLight(surface,sun));
                 // Sample broad occlusion in world space. The distance
                 // guard is relative to the eye so window shifts are invisible.
                 for(var i=0;i<2;i++){
@@ -1271,9 +1345,8 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             let clear=mix(lagoon*(.99+.06*ripple+.07*swell),reflection,.062+.66*pow(angle,4.));
             var waterColor=(clear+.73*foam)*(.27+.73*lit)*(1.-.39*airMass())+glitter*lit*sunlight();
             if OCEAN {
-                let roof=scalar(surface+vec3i(0,4096,0),10u,64);
-                let shelter=smoothstep(-127000.,136000.,f32(roof));
-                let sunlit=(.39+.61*lit)*(1.-.73*shelter);
+                let indirect=smoothstep(.08,.67,access.x+.46*access.y);
+                let sunlit=.11+.28*indirect+.61*lit;
                 let fresnelColor=clear*(.86+.27*facets.x-.18*facets.z+.085*ripple);
                 let froth=clamp(whitecap+.76*foam,0.,1.);
                 waterColor=mix(fresnelColor,vec3f(.74,.89,.98),froth)
