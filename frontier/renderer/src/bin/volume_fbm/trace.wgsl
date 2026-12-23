@@ -157,7 +157,7 @@ fn quarter(base:vec3i,f:vec3i)->i32 {
 // 125 native control samples of one block. Use the same rounding and
 // face restrictions as the CPU reference in volume_fbm::sculpt.
 var<workgroup> stencil:array<vec4i,8>;
-fn sculpt(tile:vec3i,f:vec3i,lane:i32)->i32 {
+fn sculpt(tile:vec3i,f:vec3i,lane:i32)->vec2i {
     if lane<8 {
         let ip=tile+((vec3i(lane)>>vec3u(0,1,2))&vec3i(1));
         let i=index3(ip);
@@ -186,7 +186,8 @@ fn sculpt(tile:vec3i,f:vec3i,lane:i32)->i32 {
     }
     let start=(base+8)>>4u;
     let corrected=clamp(((base<<5u)-total+256)>>9u,4*lo,4*hi);
-    return clamp(corrected,start-CURVE,start+CURVE);
+    // Match the face-local support ceiling in volume_fbm::sculpt.
+    return vec2i(clamp(corrected,start-CURVE,start+CURVE),8*max(0,hi)-14);
 }
 
 var<workgroup> knots:array<i32,126>;
@@ -205,8 +206,13 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
     let anchor=min(p,limit-1);
     let coarse=sample3(anchor,10u,64);
     var value64=coarse.w+dot(p-anchor,coarse.xyz);
-    if HIGHLANDS {value64=sculpt(base,(p-base*1024)>>vec3u(8),j)*256;}
-    let knot=(value64+scalar(p,9u,32)+scalar(p,8u,32))>>8u;
+    var ceiling=32767;
+    if HIGHLANDS {
+        let shape=sculpt(base,(p-base*1024)>>vec3u(8),j);
+        value64=shape.x*256;
+        ceiling=shape.y;
+    }
+    let knot=min(ceiling,(value64+scalar(p,9u,32)+scalar(p,8u,32))>>8u);
     let start=COUNT+2+bricks[COUNT+1];
     if PACKED {
         knots[j]=knot;
@@ -1059,7 +1065,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     for(var k=9i;k>=3;k--){
         let a=32i>>u32((10-k)/3);
         var v=vec4f(0.);
-        if HIGHLANDS && k>=6 {v=pigment(p,u32(k),a);}
+        if HIGHLANDS && k>=5 {v=pigment(p,u32(k),a);}
         else {v=vec4f(sample3(p,u32(k),a));}
         grad+=select(v.xyz,vec3f(0.),k<5);
         vein+=f32(k-2)*.115*v.w/f32(a<<u32(k));

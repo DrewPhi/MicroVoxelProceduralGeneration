@@ -262,7 +262,7 @@ pub const CURVE: i32 = 80;
 /// Add the pure axial second-difference terms of cardinal cubic
 /// interpolation to trilinear interpolation. The mixed terms are
 /// omitted. Zero-weight vertices must not affect the face extrema.
-fn sculpt(q: [i32; 3], mut value: impl FnMut([i32; 3]) -> i32) -> i32 {
+fn sculpt(q: [i32; 3], mut value: impl FnMut([i32; 3]) -> i32) -> (i32, i32) {
     let f = q.map(|v| v & 3);
     let mut sample = |p: [i32; 3]| value(p) - TREND * p[1];
     let mut base = 0;
@@ -298,10 +298,14 @@ fn sculpt(q: [i32; 3], mut value: impl FnMut([i32; 3]) -> i32) -> i32 {
     }
     let linear = (base + 8) >> 4;
     let curved = (32 * base - correction + 256) >> 9;
-    curved
+    let shaped = curved
         .clamp(4 * low, 4 * high)
         .clamp(linear - CURVE, linear + CURVE)
-        + TREND * q[1]
+        + TREND * q[1];
+    // Unsupported faces stay air even after all five remaining octaves
+    // (positive tail 3528 < 14 * 256). Above 26 the ceiling is inactive since
+    // shaped density <= 4*high and the next two octaves add at most 93.
+    (shaped, 8 * high.max(0) - 14 + TREND * q[1])
 }
 
 fn interpolate(p: [i32; 3], k: u32, mut value: impl FnMut([i32; 3]) -> i32) -> i32 {
@@ -328,29 +332,41 @@ impl Recipe {
     }
     pub fn partial(self, p: [i32; 3], k_min: u32) -> i64 {
         let coarse = if self.highlands {
-            interpolate(p, 8, |q| sculpt(q, |j| self.knot(j)))
+            interpolate(p, 8, |q| {
+                let shape = sculpt(q, |j| self.knot(j));
+                if k_min <= 8 {
+                    self.quarter_knot(q, shape)
+                } else {
+                    shape.0
+                }
+            })
         } else {
             interpolate(p, 10, |q| self.knot(q))
         };
         self.finish(p, k_min, coarse)
     }
+    fn detail(self, p: [i32; 3], k: u32) -> i32 {
+        let a = amplitude(k);
+        let salt = self.seed ^ k.wrapping_mul(0x27d4eb2d);
+        interpolate(p, k, |q| {
+            let v = if self.highlands {
+                detail_hash(q, salt)
+            } else {
+                hash(q, salt)
+            };
+            (v as i32 & (2 * a - 1)) - a
+        })
+    }
+    fn quarter_knot(self, q: [i32; 3], (base, cap): (i32, i32)) -> i32 {
+        let p = q.map(|x| x * 256);
+        cap.min(base + ((self.detail(p, 9) + self.detail(p, 8)) >> 8))
+    }
     fn finish(self, p: [i32; 3], k_min: u32, coarse: i32) -> i64 {
-        let seed = self.seed;
+        let end = if self.highlands && k_min <= 8 { 8 } else { 10 };
         -i64::from(p[1]) * i64::from(TREND)
             + i64::from(coarse)
-            + (k_min..10)
-                .map(|k| {
-                    let a = amplitude(k);
-                    i64::from(interpolate(p, k, |q| {
-                        let salt = seed ^ k.wrapping_mul(0x27d4eb2d);
-                        let v = if self.highlands {
-                            detail_hash(q, salt)
-                        } else {
-                            hash(q, salt)
-                        };
-                        (v as i32 & (2 * a - 1)) - a
-                    }))
-                })
+            + (k_min..end)
+                .map(|k| i64::from(self.detail(p, k)))
                 .sum::<i64>()
     }
     pub fn density(self, p: [i32; 3]) -> i64 {
@@ -382,12 +398,14 @@ impl Sampler {
         i64::from(interpolate(p, 10, |q| self.control(q))) - i64::from(p[1]) * i64::from(TREND)
     }
     pub fn partial(&mut self, p: [i32; 3], k: u32) -> i64 {
-        let coarse = if self.recipe.highlands {
+        let coarse = if self.recipe.highlands && k > 8 {
+            interpolate(p, 8, |q| sculpt(q, |n| self.control(n)).0)
+        } else if self.recipe.highlands {
             interpolate(p, 8, |q| {
                 let slot = ((q[0] & 15) + 16 * (q[1] & 15) + 256 * (q[2] & 15)) as usize;
                 if self.quarters[slot].0 != q {
                     let d = sculpt(q, |n| self.control(n));
-                    self.quarters[slot] = (q, d);
+                    self.quarters[slot] = (q, self.recipe.quarter_knot(q, d));
                 }
                 self.quarters[slot].1
             })
@@ -523,9 +541,9 @@ fn curve_is_face_local_bounded_and_affine_exact() {
             for z in -4..=4 {
                 let q = [x, y, z];
                 let flat = |[x, y, z]: [i32; 3]| 117 * x + 33 * y - 197 * z;
-                assert_eq!(sculpt(q, flat), flat(q));
+                assert_eq!(sculpt(q, flat).0, flat(q));
                 let value = |p| (hash(p, 29) & 8191) as i32 - 4096;
-                let result = sculpt(q, value);
+                let (result, cap) = sculpt(q, value);
                 assert!((result - quarter(q, value)).abs() <= CURVE);
                 let mut lo = i32::MAX;
                 let mut hi = i32::MIN;
@@ -536,6 +554,13 @@ fn curve_is_face_local_bounded_and_affine_exact() {
                     hi = hi.max(v);
                 }
                 assert!((lo..=hi).contains(&(result - TREND * y)));
+                if hi <= 0 {
+                    let positive_tail = bound(8) - ((1 << 8) - (1 << LAST));
+                    assert!((cap - TREND * y) * 256 + positive_tail < 0);
+                }
+                if hi >= 108 {
+                    assert!(cap >= result + 93);
+                }
             }
         }
     }
