@@ -30,6 +30,7 @@ impl Inertia {
         let n = count.min(96);
         let mut samples = Vec::with_capacity(n);
         let mut start = 0;
+        let mut mass = 0.;
         for &s in spans {
             let len = s.len();
             let height = len as f64;
@@ -38,7 +39,11 @@ impl Inertia {
             let bottom = DVec3::new(s.x as f64, s.low as f64, s.z as f64) * edge
                 - center.as_dvec3();
             let arm = bottom + DVec3::Y * (0.5 * (height - 1.) * edge);
-            tensor += (intrinsic + parallel_axis(arm)) * height;
+            // Ratios retain the legacy unit weight for all-stone checkpoints.
+            // Buoyancy below stays stratified by volume, independent of mass.
+            let weight = height * (density(s.material) / density(Material::Stone));
+            tensor += (intrinsic + parallel_axis(arm)) * weight;
+            mass += weight;
             while samples.len() < n {
                 let index = (2 * samples.len() + 1) * count / (2 * n);
                 if index >= start + len {
@@ -49,7 +54,7 @@ impl Inertia {
             start += len;
         }
         debug_assert_eq!(start, count);
-        tensor *= 1. / count as f64;
+        tensor *= 1. / mass;
         (Self { tensor, inverse: tensor.inverse() }, Immersion {
             pockets: None,
             hydro: Default::default(),

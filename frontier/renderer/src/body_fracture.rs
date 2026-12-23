@@ -354,7 +354,9 @@ impl Source {
     }
     fn prepare(&self, joint: Option<rock_runs::Joint>) -> Prepared {
         let priced = joint.and_then(|j|j.price(self.stone.as_deref()?,&self.cracks));
-        Prepared { pieces:self.split(priced), joint:priced }
+        let mut pieces = self.split(priced);
+        FallingBody::share_payloads(&mut pieces);
+        Prepared { pieces, joint:priced }
     }
 
     fn split(&self, joint: Option<rock_runs::Joint>) -> Vec<FallingBody> {
@@ -611,7 +613,7 @@ impl Fractures {
                 continue;
             };
             let source = Source::read(&bodies[i]);
-            if source.grids.cells.len() <= 2048 || wait {
+            if (source.stone.is_none() && source.grids.cells.len() <= 2048) || wait {
                 changed |= self.install(bodies, i, source.prepare(joint));
             } else {
                 let cracks = source.cracks.clone();

@@ -681,6 +681,15 @@ impl CollisionCells {
         }
     }
 
+    // A cut can encode a deep cavity with only its endpoints.
+    pub(crate) fn invalidate_columns(&mut self, changed: &std::collections::HashSet<[i64; 2]>) {
+        for entry in &mut self.entries {
+            if entry.is_some_and(|(p, _, _)| changed.contains(&[p.x, p.z])) {
+                *entry = None;
+            }
+        }
+    }
+
     pub(crate) fn invalidate(&mut self) {
         if self.generation == u64::MAX {
             self.entries.fill(None);

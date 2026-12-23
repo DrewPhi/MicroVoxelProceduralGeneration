@@ -38,7 +38,7 @@ impl FallingBody {
                 report.add(
                     IVec3::new(s.x, s.low, s.z),
                     IVec3::new(s.x, s.high, s.z),
-                    Material::Stone,
+                    s.material,
                 );
             }
         } else {
@@ -111,6 +111,7 @@ mod tests {
         let spans: Vec<_> = (-24..24)
             .flat_map(|x| {
                 (-16..16).map(move |z| rock_runs::Span {
+                    material: Material::Stone,
                     x,
                     z,
                     low: -8,

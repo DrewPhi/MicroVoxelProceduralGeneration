@@ -106,7 +106,9 @@ pub(crate) struct SettledBodies {
     trace: moving::Trace,
     pub(crate) impacts: Vec<impact::CollisionWork>,
     epoch: u64,
+    lost_supports: Vec<(DVec3, f32)>,
     collision_cells: destruction::CollisionCells,
+    cursor: Option<frontier_world::EditCursor>,
     revision: Option<u64>,
     pub(crate) motion_revision: u64,
 }
@@ -120,7 +122,9 @@ impl SettledBodies {
             buckets: self.buckets.clone(),
             ids: self.ids.clone(),
             epoch: self.epoch,
+            lost_supports: self.lost_supports.clone(),
             revision: self.revision,
+            cursor: self.cursor.clone(),
             motion_revision: self.motion_revision,
             collision_cells: std::mem::take(&mut self.collision_cells),
             batch: std::mem::take(&mut self.batch),
@@ -189,6 +193,7 @@ impl SettledBodies {
             }
         }
         if removed {
+            self.lost_supports.push((center, radius));
             self.epoch = self.epoch.wrapping_add(1);
         }
     }
@@ -251,6 +256,7 @@ impl SettledBodies {
         self.ids.clear();
         self.buckets.clear();
         self.awake.clear();
+        self.lost_supports.clear();
         self.epoch = self.epoch.wrapping_add(1);
         self.motion_revision = self.motion_revision.wrapping_add(1);
     }
@@ -376,8 +382,23 @@ impl SettledBodies {
         if bodies.is_empty() && self.ids.is_empty() {
             return;
         }
-        if self.revision != Some(world.revision()) {
-            self.collision_cells.invalidate();
+        if self.revision != Some(world.revision())
+            || self.cursor.as_ref().is_none_or(|c| !world.matches_edit_source(c))
+        {
+            let changed = self.cursor.as_ref().and_then(|c| world.edit_candidates(c));
+            if let Some(edits) = changed {
+                let columns = edits.iter().map(|c| [c.x, c.z]).collect();
+                self.collision_cells.invalidate_columns(&columns);
+                self.retain_remote_sleepers(bodies, &edits, Some(world.revision()));
+            } else {
+                self.collision_cells.invalidate();
+                // Different worlds may have the same numeric revision.
+                if self.revision == Some(world.revision()) {
+                    self.lost_supports.clear();
+                    self.epoch = self.epoch.wrapping_add(1);
+                }
+            }
+            self.cursor = Some(world.edit_cursor());
             self.revision = Some(world.revision());
         }
         self.collision_cells.reserve_contacts(bodies.len());
@@ -390,6 +411,47 @@ impl SettledBodies {
                 self.shields.next(step, substeps);
             }
             self.advance_one(bodies, world, dt / substeps as f32, eye, step, surface, air);
+        }
+    }
+
+    // Expand changed columns through the persistent index of sleeping
+    // bodies. Include each whole stack before the bottom-up ordered sweep.
+    // Never promote a stale slot, an unindexed body or a new body.
+    fn retain_remote_sleepers(&self, bodies: &mut [FallingBody], edits: &[Cell], next: Option<u64>) {
+        if self.terrain_only || self.ids.len() != bodies.len() || bodies.len() < 2
+            || self.ids.iter().zip(bodies.iter()).any(|(id, b)| *id != b.id) { return; }
+        let Some(prev) = self.revision else { return; };
+        let mut regions = HashSet::new();
+        let mut pending = Vec::new();
+        for p in edits {
+            let point = DVec3::from_array(p.center_m());
+            // Include a halo for contact skin and a supporting cell's face.
+            for k in Self::buckets(point, 2.0 * voxel_size() as f32) {
+                if regions.insert(k) { pending.push(k); }
+            }
+        }
+        let old_epoch = self.epoch.wrapping_sub(self.lost_supports.len() as u64);
+        for &(center, radius) in &self.lost_supports {
+            for k in Self::buckets(center, radius + 2.0 * voxel_size() as f32) {
+                if regions.insert(k) { pending.push(k); }
+            }
+        }
+        let mut touched = HashSet::new();
+        while let Some(k) = pending.pop() {
+            let Some(slots) = self.buckets.get(&k) else { continue; };
+            for &i in slots {
+                if !touched.insert(i) { continue; }
+                let b = &bodies[i];
+                for key in Self::buckets(b.center, b.radius + 2.0 * voxel_size() as f32) {
+                    if regions.insert(key) { pending.push(key); }
+                }
+            }
+        }
+        for (i, b) in bodies.iter_mut().enumerate() {
+            if b.resting && !touched.contains(&i) {
+                if next.is_some() && b.revision == Some(prev) { b.revision = next; }
+                if b.contacts_revision == old_epoch { b.contacts_revision = self.epoch; }
+            }
         }
     }
 
@@ -412,7 +474,12 @@ impl SettledBodies {
         {
             self.buckets.clear();
             self.ids.clear();
+            self.lost_supports.clear();
             self.epoch = self.epoch.wrapping_add(1);
+        }
+        if !self.lost_supports.is_empty() {
+            self.retain_remote_sleepers(bodies, &[], None);
+            self.lost_supports.clear();
         }
         for (i, b) in bodies.iter_mut().enumerate().skip(self.ids.len()) {
             self.ids.push(b.id);
@@ -593,6 +660,31 @@ impl SettledBodies {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_cut_retains_two_thousand_remote_sleepers() {
+        let mut world = World::new(7);
+        let floor = |i:i64| Cell { x: 64*(i%64)+16, y: 520, z: 64*(i/64)+16 };
+        let mut bodies:Vec<_> = (0..2049).map(|i| {
+            world.set(floor(i), Material::Stone);
+            let pivot = Cell {y:522,..floor(i)};
+            FallingBody::new(DetachedVoxelBody {
+                pivot, module:None,
+                voxels:vec![PlantVoxel { cell:pivot, material:Material::Stone, color:Material::Stone.color() }],
+            }, Vec3::ZERO, 7)
+        }).collect();
+        let mut scene = SettledBodies::default();
+        for _ in 0..120 { scene.advance(&mut bodies, &world, STEP); }
+        assert!(bodies.iter().all(|b| b.resting));
+        let start = bodies[0].center;
+        world.set(floor(0), Material::Air);
+        for _ in 0..2 {
+            scene.advance(&mut bodies, &world, STEP);
+            if crate::physics::enabled() { assert_eq!(scene.work.len(), 1); }
+            assert!(bodies[1..].iter().all(|b| b.resting));
+        }
+        assert!(bodies[0].center.y < start.y);
+    }
+
     #[test]
     fn removing_the_ground_or_a_detached_support_releases_a_stack() {
         let mut world = World::new(7);

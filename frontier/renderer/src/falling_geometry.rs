@@ -129,7 +129,7 @@ impl PackedBuilder {
         (grids, addresses)
     }
 
-    pub(super) fn address(&self, grids: &Grids, cell: IVec3) -> usize {
+    pub(super) fn address(&self, grids: &[crate::pickaxe_demo::Grid], cell: IVec3) -> usize {
         let key = cell >> 4;
         let i = match &self.locations {
             Locations::Dense {
@@ -143,7 +143,7 @@ impl PackedBuilder {
             }
             Locations::Sparse(map) => map[&key],
         };
-        grids.grid[self.bounds[i].grid]
+        grids[self.bounds[i].grid]
             .address(cell)
             .expect("reserved native voxel")
     }
@@ -163,8 +163,8 @@ mod tests {
         let (mut grids, index) = builder.allocate(voxel_size() as f32);
         assert_eq!(grids.cells.len(), 2);
         assert_eq!(index.len(), 2);
-        let i = builder.address(&grids, a);
-        let j = builder.address(&grids, b);
+        let i = builder.address(&grids.grid, a);
+        let j = builder.address(&grids.grid, b);
         assert_ne!(i, j);
         grids.cells[i] = 1;
         grids.cells[j] = 2;

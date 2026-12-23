@@ -94,16 +94,18 @@ impl WaterVoxels {
         Ok(Self {
             pinned: sources.len(),
             sources,
-            anchors,
             world: Some(world.clone()),
             fixed: true,
             ..Self::default()
         })
     }
 
-    pub(crate) fn checkpoint(&self, world: &World) -> crate::Result<Vec<u8>> {
+    pub(crate) fn checkpoint<'a>(&self, bed: impl Into<Bed<'a>>) -> crate::Result<Vec<u8>> {
+        let bed = bed.into();
+        let world = bed.world;
         check(
             self.fixed
+                && bed.matches(&self.solids.rubble)
                 && self.pending.is_none()
                 && self.world.as_ref().is_some_and(|w| {
                     w.shares_terrain_source_lineage(world) && w.shares_terrain_edits(world)

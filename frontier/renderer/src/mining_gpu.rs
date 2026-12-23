@@ -221,13 +221,20 @@ impl Display {
                 .is_some_and(|gpu| gpu.ids.iter().copied().eq(group.iter().map(|b| b.id)))
             {
                 let mut upload = Grids::default();
+                let mut offsets = std::collections::HashMap::new();
                 for (slot, body) in group.iter().enumerate() {
                     let src = body.upload.as_deref().unwrap_or(&body.grids);
-                    let offset = upload.cells.len() as u32;
+                    // All source bodies stay alive for this upload. Identical
+                    // shared allocations need one copy even with distinct poses.
+                    let key = (src.cells.as_ptr(), src.cells.len());
+                    let offset = *offsets.entry(key).or_insert_with(|| {
+                        let offset = upload.cells.len() as u32;
+                        upload.cells.extend_from_slice(&src.cells);
+                        offset
+                    });
                     upload
                         .grid
                         .extend(src.grid.iter().map(|g| g.batched(slot, offset)));
-                    upload.cells.extend_from_slice(&src.cells);
                 }
                 let cells = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("Detached body native voxel blocks"),

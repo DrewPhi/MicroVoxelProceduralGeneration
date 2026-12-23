@@ -1,0 +1,6 @@
+[
+  {"op":"cell","at":[0,12,0]},
+  {"op":"cell","at":[0,50,0]},
+  {"op":"mass","min":[-4,44,-4],"max":[4,52,4]},
+  {"op":"ray","origin_m":[0,1,0],"direction":[0,1,0],"max_distance_m":6}
+]

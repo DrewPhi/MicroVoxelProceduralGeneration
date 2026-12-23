@@ -26,16 +26,23 @@ fn local_origin()->vec2i {return (lattice_view.eye_cell.xy & vec2i(-128))-LOCAL_
 fn local_index(cell:vec2i)->i32 {let slot=(local_origin()+cell)&vec2i(LOCAL_SIDE-1);return slot.x+LOCAL_SIDE*slot.y;}
 fn local_roof_index(block:vec2i)->i32 {let slot=((local_origin()>>vec2u(3))+block)&vec2i(LOCAL_SIDE/8-1);return LOCAL_SIDE*LOCAL_SIDE+slot.x+LOCAL_SIDE/8*slot.y;}
 
+// Toroidal indices match for retained tiles at every hierarchy level.
+// The window moves in whole tiles. Never reuse a ray or a previous pixel.
+fn local_retained(tile:vec2u)->bool {
+    let block=local_origin()+vec2i(tile)*128;
+    let previous=lattice_view.eye_cell.zw;
+    let changed=lattice_view.dirty_local;
+    let t=block>>vec2u(7);
+    let k=tile.x+16u*tile.y;
+    let wet=(lattice_view.wet_tiles[k>>7u][(k>>5u)&3u] & (1u<<(k&31u)))!=0u;
+    let dirty=wet || (all(t>=changed.xy) && all(t<changed.zw));
+    return !dirty && all(block>=previous) && all(block<previous+LOCAL_SIDE);
+}
+
 @compute @workgroup_size(8,8)
 fn local_build(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lane:u32,
                @builtin(workgroup_id) group:vec3u) {
-    // Aligned toroidal slots retain every block inside the previous window.
-    let block=local_origin()+vec2i(group.xy)*8;
-    let previous=lattice_view.eye_cell.zw;
-    let dirty_tile=block>>vec2u(7);
-    let changed=lattice_view.dirty_local;
-    let dirty=all(dirty_tile>=changed.xy) && all(dirty_tile<changed.zw);
-    if !dirty && all(block>=previous) && all(block<previous+LOCAL_SIDE) {return;}
+    if local_retained(group.xy>>vec2u(4)) {return;}
     if lane==0u {atomicStore(&local_roof,-2147483647);}
     workgroupBarrier();
     let cell=vec2i(id.xy);
@@ -149,6 +156,7 @@ fn local_parent_index(block:vec2i,mip:u32)->i32 {
 @compute @workgroup_size(4,4)
 fn local_reduce_roofs(@builtin(global_invocation_id) id:vec3u,
     @builtin(local_invocation_index) lane:u32,@builtin(workgroup_id) group:vec3u) {
+    if local_retained(group.xy) {return;}
     // One invocation reduces the exact 8×8 roofs within a 32×32 parent.
     let parent=vec2i(id.xy);
     let first=parent*4;

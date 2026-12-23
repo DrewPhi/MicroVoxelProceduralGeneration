@@ -1,4 +1,8 @@
-# Phase 1 mechanics on 6.4-changes
+# MicroVoxel mechanics
+
+See the [6.5 checklist and measurements](PLAN_6_5.md) and [play commands](PLAY_65.md) for the current branch.
+
+## Phase 1 on 6.4-changes
 
 See [continuous play](#continuous-play-and-destruction) for the no-reset route and [mass destruction](#mass-destruction-and-river-rendering) for the latest stress tests.
 

@@ -34,6 +34,8 @@ pub struct Project {
     target: [f64; 3],
     parts: Vec<Part>,
     #[serde(default)]
+    terrain: Vec<Formation>,
+    #[serde(default)]
     actions: VecDeque<Action>,
     #[serde(default)]
     channel: Option<[i64; 3]>,
@@ -53,44 +55,17 @@ struct Part {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Field {
-    union: Vec<Ellipsoid>,
-    #[serde(default)]
-    subtract: Vec<Ellipsoid>,
+struct Formation {
+    at: [i64; 3],
+    size: [u32; 3],
+    material: String,
+    field: Field,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Ellipsoid {
-    center: [f64; 3],
-    radii: [f64; 3],
-}
-
-impl Field {
-    fn valid(&self) -> bool {
-        !self.union.is_empty()
-            && self.union.len() + self.subtract.len() <= 64
-            && self.union.iter().chain(&self.subtract).all(|e| {
-                e.center.iter().all(|c| c.is_finite())
-                    && e.radii.iter().all(|r| r.is_finite() && *r > 0.)
-            })
-    }
-
-    // Sample native voxel centres in metres relative to the bounding box centre.
-    fn contains(&self, local: [i64; 3], size: [u32; 3]) -> bool {
-        let scale = frontier_world::voxel_size();
-        let p: [f64; 3] = std::array::from_fn(|i| {
-            (local[i] as f64 + 0.5 - size[i] as f64 * 0.5) * scale
-        });
-        let inside = |e: &Ellipsoid| {
-            (0..3)
-                .map(|i| ((p[i] - e.center[i]) / e.radii[i]).powi(2))
-                .sum::<f64>()
-                <= 1.
-        };
-        self.union.iter().any(inside) && !self.subtract.iter().any(inside)
-    }
-}
+#[path = "project_field.rs"]
+mod field;
+use field::{Field, Solid};
+use frontier_world::{volume::Volume, volume_summary::CellBounds};
 
 #[derive(Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -156,7 +131,7 @@ impl Project {
         let mut ids = std::collections::BTreeSet::new();
         for part in &scene.parts {
             if part.field.as_ref().is_some_and(|f| !f.valid()) {
-                return Err(format!("invalid ellipsoid field for {}", part.id));
+                return Err(format!("invalid solid field for {}", part.id));
             }
             if part.id.is_empty()
                 || part.id.len() > 64
@@ -212,6 +187,57 @@ impl Project {
         let mut next = world.clone();
         let mut parts = BTreeMap::new();
         let mut budget = MAX_CELLS;
+        // Terrain layers compose in manifest order, before authored parts.
+        // Air carves. The ordinary world edit journal owns the final samples.
+        for layer in self.terrain {
+            let base = offset(origin, layer.at)?;
+            if !layer.field.valid() || layer.size.iter().any(|&n| n == 0 || n > 2048) {
+                return Err("invalid terrain field".into());
+            }
+            let [x, y, z] = layer.size.map(i64::from);
+            budget = budget
+                .checked_sub((x * y * z) as usize)
+                .ok_or("terrain exceeds project budget")?;
+            let material = Material::ALL
+                .into_iter()
+                .find(|m| {
+                    format!("{m:?}").eq_ignore_ascii_case(&layer.material)
+                        && (*m == Material::Air || m.is_blocking())
+                })
+                .ok_or("invalid terrain material")?;
+            let solid = Solid {
+                field: Some(&layer.field),
+                size: layer.size,
+                material: Material::Stone,
+            };
+            let mut updates = Vec::new();
+            solid.boxes(
+                CellBounds {
+                    min: Cell::default(),
+                    max: Cell { x, y, z },
+                },
+                &mut |b, m| {
+                    if m == Material::Air {
+                        return;
+                    }
+                    for x in b.min.x..b.max.x {
+                        for z in b.min.z..b.max.z {
+                            for y in b.min.y..b.max.y {
+                                updates.push((
+                                    Cell {
+                                        x: base.x + x,
+                                        y: base.y + y,
+                                        z: base.z + z,
+                                    },
+                                    material,
+                                ));
+                            }
+                        }
+                    }
+                },
+            );
+            next.set_batch(updates);
+        }
         let mut placed = 0;
         let mut all = Vec::new();
         let mut grass = Vec::new();
@@ -228,13 +254,24 @@ impl Project {
                 .find(|m| format!("{m:?}").eq_ignore_ascii_case(&part.material) && m.is_blocking())
                 .ok_or("expected a solid material")?;
             let mut cells = Vec::new();
+            let shape = Solid {
+                field: part.field.as_ref(),
+                size: part.size,
+                material: mat,
+            };
+            let mut runs = Vec::new();
             for x in base.x..base.x + sx {
                 for z in base.z..base.z + sz {
-                    let solid = |y: i64| {
-                        y < base.y || part.field.as_ref().is_none_or(|field| {
-                            field.contains([x - base.x, y - base.y, z - base.z], part.size)
-                        })
-                    };
+                    runs.clear();
+                    shape.intervals(x - base.x, z - base.z, 0..sy, &mut |r, m| {
+                        if m != Material::Air {
+                            runs.push(base.y + r.start..base.y + r.end);
+                        }
+                    });
+                    if runs.is_empty() {
+                        continue;
+                    }
+                    let solid = |y: i64| y < base.y || runs.iter().any(|r| r.contains(&y));
                     let mut low = base.y;
                     if part.foundation && solid(base.y) {
                         while !next.material(Cell { x, y: low - 1, z }).is_blocking() {
@@ -271,10 +308,8 @@ impl Project {
                             }
                         }
                     }
-                    for y in low..base.y + sy {
-                        if solid(y) {
-                            cells.push((Cell { x, y, z }, mat));
-                        }
+                    for y in (low..base.y).chain(runs.iter().cloned().flatten()) {
+                        cells.push((Cell { x, y, z }, mat));
                     }
                 }
             }
@@ -531,7 +566,11 @@ mod tests {
         for y in [31, 32] {
             for x in [-1, 0, 1] {
                 let c = offset(session.origin, [x, y, 0]).unwrap();
-                let expected = if x == 0 { Material::Air } else { Material::Stone };
+                let expected = if x == 0 {
+                    Material::Air
+                } else {
+                    Material::Stone
+                };
                 assert_eq!(world.material(c), expected);
             }
         }

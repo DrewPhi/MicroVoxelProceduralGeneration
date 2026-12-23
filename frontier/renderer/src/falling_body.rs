@@ -55,6 +55,9 @@ struct Support {
     cell: Cell,
 }
 
+#[path = "rubble_contact.rs"]
+pub(crate) mod rubble_contact;
+
 #[path = "displacement.rs"]
 mod displacement;
 
@@ -261,7 +264,7 @@ pub(crate) fn next_body_id() -> u64 {
 // Cached from immutable geometry, including when restoring old saves.
 fn timber_chip(grids: &Grids) -> bool {
     let mut wood = 0;
-    for &word in &grids.cells {
+    for &word in grids.cells.iter() {
         if word == 0 {
             continue;
         }
@@ -275,6 +278,37 @@ fn timber_chip(grids: &Grids) -> bool {
 }
 
 impl FallingBody {
+    /// Share complete byte-identical payloads only within one publication.
+    /// The temporary table owns no global references after the worker exits.
+    pub(crate) fn share_payloads(bodies: &mut [Self]) {
+        if bodies.len() < 2 {
+            return;
+        }
+        let mut lengths = HashMap::new();
+        for body in bodies.iter() {
+            for grid in std::iter::once(&body.grids).chain(&body.upload) {
+                if grid.cells.len() >= 1024 {
+                    *lengths.entry(grid.cells.len()).or_insert(0usize) += 1;
+                }
+            }
+        }
+        let mut payloads = HashSet::new();
+        for body in bodies {
+            for grid in std::iter::once(&mut body.grids).chain(&mut body.upload) {
+                if !lengths.get(&grid.cells.len()).is_some_and(|&n| n > 1) {
+                    continue;
+                }
+                if let Some(grid) = Arc::get_mut(grid) {
+                    if let Some(words) = payloads.get(&grid.cells) {
+                        grid.cells = Clone::clone(words);
+                    } else {
+                        payloads.insert(grid.cells.clone());
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn new(tree: DetachedVoxelBody, impulse: Vec3, world_seed: u64) -> Self {
         Self::build(tree, impulse, world_seed, None)
     }
@@ -374,8 +408,8 @@ impl FallingBody {
         let direction = inherited_direction.unwrap_or(direction);
         let axis = Vec3::Y.cross(direction);
         // The terrain worker emits disjoint intervals. Equal material and
-        // exact volume prove a filled box. A hole or mixed pigment always
-        // takes the general per-cell packing path.
+        // exact volume prove a filled box. Other blocking terrain can still
+        // share repeated bricks after comparing their full material payload.
         let filled = runs.and_then(|runs| {
             let material = runs.first()?.2;
             let volume = (max.as_i64vec3() - min.as_i64vec3() + glam::I64Vec3::ONE)
@@ -390,14 +424,15 @@ impl FallingBody {
                 (rock_runs::MIN_CELLS..=rock_runs::MAX_CELLS).contains(&count)
                     && min.abs().max(max.abs()).max_element() as u32 <= rock_runs::MAX_COORD
                     && r.len() <= (count / 4).min(rock_runs::MAX_SPANS)
-                    && r.iter().all(|r| r.2 == Material::Stone)
+                    && r.iter().all(|r| r.2.is_blocking())
             })
             .map(|r| {
                 let mut spans: Vec<_> = r
                     .iter()
-                    .map(|&(base, top, _)| {
+                    .map(|&(base, top, material)| {
                         let p = local(base);
                         rock_runs::Span {
+                            material,
                             x: p.x,
                             z: p.z,
                             low: p.y,
@@ -405,13 +440,13 @@ impl FallingBody {
                         }
                     })
                     .collect();
-                spans.sort_unstable();
+                spans.sort_unstable_by_key(rock_runs::Span::key);
                 spans.into()
             });
         static COLORS: std::sync::OnceLock<[u32; Material::ALL.len()]> = std::sync::OnceLock::new();
         let native_colors =
             COLORS.get_or_init(|| Material::ALL.map(|m| linear_rgb(m.color()).packed() & 0xffffff));
-        let stone_word = native_colors[Material::Stone as usize] | ((Material::Stone as u32) << 24);
+        let words = Material::ALL.map(|m| native_colors[m as usize] | ((m as u32) << 24));
         let mut layout = geometry::PackedBuilder::new(min, max, count);
         if filled.is_some() {
             for x in (min.x >> 4)..=(max.x >> 4) {
@@ -445,9 +480,9 @@ impl FallingBody {
             }
         }
         let (mut grids, addresses) = if let Some(spans) = stone.as_ref().filter(|_| filled.is_none()) {
-            stone_bricks::pack(spans, stone_word, edge)
+            stone_bricks::pack(spans, &words, edge)
         } else if stone.is_some() {
-            layout.allocate_blocks(edge, Some((stone_word, filled.is_some())))
+            layout.allocate_blocks(edge, Some((words[filled.unwrap() as usize], true)))
         } else {
             layout.allocate(edge)
         };
@@ -504,7 +539,7 @@ impl FallingBody {
                 }
             }
         } else if let Some(spans) = &stone {
-            // Non-rectangular stone has already been packed by vertical section.
+            // Terrain geometry has already been packed by vertical section.
             // For probes the extreme on a vertical run in a sampling bin
             // is always one of its two endpoints.
             let mut ends = vec![0; (max.y - min.y + 1) as usize];
@@ -546,6 +581,7 @@ impl FallingBody {
                 }
             }
         } else {
+            let cells = &mut grids.cells[..];
             for v in voxels.clone() {
                 let cell = local(v.cell);
                 let p = cell.as_vec3() * edge;
@@ -568,8 +604,8 @@ impl FallingBody {
                 } else {
                     linear_rgb(v.color).packed()
                 };
-                let index = layout.address(&grids, cell);
-                grids.cells[index] = (color & 0xffffff) | ((v.material as u32) << 24);
+                let index = layout.address(&grids.grid, cell);
+                cells[index] = (color & 0xffffff) | ((v.material as u32) << 24);
             }
         }
         let mut corners = Vec::new();
@@ -1222,75 +1258,6 @@ impl FallingBody {
             bound,
             axes,
         });
-    }
-
-    /// Visit the same occupied native cells that block walking, including
-    /// partial overlaps after a rotation. A brick bound is only a broad phase.
-    pub(crate) fn settled_cells(
-        &self,
-        ordered: bool,
-        mut column: impl FnMut(i64, i64) -> bool,
-        mut emit: impl FnMut(Cell, Material),
-    ) {
-        if !self.resting {
-            return;
-        }
-        let collider = self.collider();
-        let (origin, rotation) = self.model_pose();
-        let edge = voxel_size();
-        let mut spans = Vec::new();
-        let mut visit = |x, z, lo, hi| {
-            for y in lo..=hi {
-                let c = Cell { x, y, z };
-                if let Some(m) = collider.material(c) {
-                    emit(c, m);
-                }
-            }
-        };
-        for grid in &self.grids.grid {
-            let (lo, [sx, sy, sz, _]) = grid.block();
-            let mut min = DVec3::splat(f64::INFINITY);
-            let mut max = DVec3::splat(f64::NEG_INFINITY);
-            for corner in 0..8 {
-                let p = lo.as_vec3() - Vec3::splat(0.5)
-                    + Vec3::new(
-                        if corner & 1 != 0 { sx as f32 } else { 0. },
-                        if corner & 2 != 0 { sy as f32 } else { 0. },
-                        if corner & 4 != 0 { sz as f32 } else { 0. },
-                    );
-                let point = origin + (rotation * p).as_dvec3() * edge;
-                min = min.min(point);
-                max = max.max(point);
-            }
-            let a = Cell::from_meters((min - edge * 0.001).to_array());
-            let b = Cell::from_meters((max + edge * 0.001).to_array());
-            for x in a.x..=b.x {
-                for z in a.z..=b.z {
-                    if ordered {
-                        spans.push((x, z, a.y, b.y));
-                    } else if column(x, z) {
-                        visit(x, z, a.y, b.y);
-                    }
-                }
-            }
-        }
-        // Adjacent brick bounds overlap. Union the candidate intervals
-        // before sampling, in the same column order World::set_batch uses.
-        spans.sort_unstable();
-        for group in spans.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            let (x, z, mut lo, mut hi) = group[0];
-            if !column(x, z) {
-                continue;
-            }
-            for &(_, _, a, b) in &group[1..] {
-                if a > hi.saturating_add(1) {
-                    visit(x, z, lo, hi);
-                    lo = a;
-                }
-                hi = hi.max(b);
-            }
-            visit(x, z, lo, hi);
-        }
     }
 
     pub(crate) fn collider(&self) -> BodyCollider<'_> {

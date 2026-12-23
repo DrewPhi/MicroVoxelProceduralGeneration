@@ -29,7 +29,7 @@ pub mod module_flora;
 pub mod tree_felling;
 mod structural_support;
 pub mod mechanics;
-pub use structural_support::{BeamAxis, BeamLoad, BeamStress, FailureMode, TerrainPiece};
+pub use structural_support::{BeamAxis, BeamLoad, BeamStress, FailureMode, SupportCache, TerrainPiece};
 mod terrain_edits;
 mod stone_cuts;
 pub mod physical_fluid;
@@ -42,6 +42,7 @@ pub mod terrain;
 pub mod vegetation;
 pub mod visual_source;
 pub mod volume_summary;
+pub mod volume;
 pub use terrain::{
     DirtRunway, FbmError, FbmParams, FbmRecipe, FbmTerrain, ALPINE_APPEARANCE_VERSION,
     ALPINE_FBM_SOURCE_VERSION, FBM_SOURCE_VERSION, REGIONAL_APPEARANCE_VERSION,
@@ -181,6 +182,10 @@ impl ChangeJournal {
 /// journal miss. Keeping this cursor does not force copy-on-write on edits.
 #[derive(Clone, Debug)]
 pub struct EditCursor {
+    vegetation: Option<std::sync::Weak<vegetation::TileCache>>,
+    formation: std::sync::Weak<[rock_formation::RockFormation]>,
+    module_flora: bool,
+    topology: Option<i64>,
     journal: std::sync::Weak<Mutex<ChangeJournal>>,
     masks: std::sync::Weak<tree_felling::TreeMasks>,
     token: u64,
@@ -535,17 +540,32 @@ impl World {
 
     pub fn edit_cursor(&self) -> EditCursor {
         EditCursor {
+            vegetation: self.vegetation.as_ref().map(Arc::downgrade),
+            formation: Arc::downgrade(&self.rock_formations),
+            module_flora: self.module_flora,
+            topology: self.topology_base,
             journal: Arc::downgrade(&self.changes),
             masks: Arc::downgrade(&self.tree_masks),
             token: self.change_token,
         }
     }
 
+    pub fn matches_edit_source(&self, cursor: &EditCursor) -> bool {
+        cursor.journal.ptr_eq(&Arc::downgrade(&self.changes))
+            && cursor.masks.ptr_eq(&Arc::downgrade(&self.tree_masks))
+            && cursor.formation.ptr_eq(&Arc::downgrade(&self.rock_formations))
+            && cursor.module_flora == self.module_flora
+            && cursor.topology == self.topology_base
+            && match (&cursor.vegetation, &self.vegetation) {
+                (Some(a), Some(b)) => a.ptr_eq(&Arc::downgrade(b)),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     /// May include reverted and fluid changes. None requires a full refresh.
     pub fn edit_candidates(&self, cursor: &EditCursor) -> Option<Vec<Cell>> {
-        if !cursor.journal.ptr_eq(&Arc::downgrade(&self.changes))
-            || !cursor.masks.ptr_eq(&Arc::downgrade(&self.tree_masks))
-        {
+        if !self.matches_edit_source(cursor) {
             return None;
         }
         self.changes.lock().unwrap().candidates(self.change_token, cursor.token)

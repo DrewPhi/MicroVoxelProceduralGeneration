@@ -463,6 +463,10 @@ impl SettingsUi {
                 }
                 return;
             }
+            // The 6.5 play launcher pins the native view. Keep the standalone
+            // experiment controls available to older launchers and labs.
+            let native_play = self.settings.native_lattice
+                && std::env::var_os("FRONTIER_PLAY_65").is_some_and(|v| v == "1");
             let available = ctx.screen_rect().height() - 50.;
             egui::Window::new("Frontier · visual settings")
                 .collapsible(false)
@@ -473,7 +477,7 @@ impl SettingsUi {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Atmosphere changes are live.");
-                        if ui.button("Vegetation LOD curve").clicked() {
+                        if !native_play && ui.button("Vegetation LOD curve").clicked() {
                             self.loading_draft.vegetation_lod_curve =
                                 self.settings.vegetation_lod_curve.clone();
                             self.lod_editor = Some(LodEditor::Vegetation);
@@ -524,54 +528,59 @@ impl SettingsUi {
                                 self.radar.open = true;
                                 self.open = false;
                             }
-                            ui.heading("Image quality");
-                            if !self.rolling {
-                                ui.add(
-                                egui::Slider::new(&mut self.loading_draft.pixel_error, 0.5..=12.)
-                                    .logarithmic(true)
-                                    .text("Terrain error (px)"),
-                            )
-                            .on_hover_text(
-                                "Lower values request more terrain detail and may reduce FPS.",
-                            );
+                            if native_play {
+                                ui.label("Native voxels · 6.25 cm · 6 km · 100% resolution");
                             }
-                            let max_distance = if self.settings.native_lattice {
-                                crate::native_lattice::MAX_FAR
-                            } else if self.rolling {
-                                crate::rolling_terrain::MAX_FAR
-                            } else {
-                                40_000.
-                            };
-                            ui.add(
-                                egui::Slider::new(
-                                    &mut self.loading_draft.view_distance,
-                                    100.0..=max_distance,
+                            if !native_play {
+                                ui.heading("Image quality");
+                                if !self.rolling {
+                                    ui.add(
+                                    egui::Slider::new(&mut self.loading_draft.pixel_error, 0.5..=12.)
+                                        .logarithmic(true)
+                                        .text("Terrain error (px)"),
                                 )
-                                .logarithmic(true)
-                                .text("View distance (m)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut self.loading_draft.render_scale, 0.5..=1.)
-                                    .text("Render scale"),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label("MSAA");
-                                for samples in [1, 4] {
-                                    ui.selectable_value(
-                                        &mut self.loading_draft.msaa,
-                                        samples,
-                                        if samples == 1 {
-                                            "Off".to_owned()
-                                        } else {
-                                            format!("{samples}×")
-                                        },
-                                    );
+                                .on_hover_text(
+                                    "Lower values request more terrain detail and may reduce FPS.",
+                                );
                                 }
-                            });
-                            ui.add_enabled(!self.rolling, egui::Checkbox::new(
-                                &mut self.loading_draft.voxel_filter,
-                                "Filter distant voxel detail",
-                            ));
+                                let max_distance = if self.settings.native_lattice {
+                                    crate::native_lattice::MAX_FAR
+                                } else if self.rolling {
+                                    crate::rolling_terrain::MAX_FAR
+                                } else {
+                                    40_000.
+                                };
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.loading_draft.view_distance,
+                                        100.0..=max_distance,
+                                    )
+                                    .logarithmic(true)
+                                    .text("View distance (m)"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut self.loading_draft.render_scale, 0.5..=1.)
+                                        .text("Render scale"),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label("MSAA");
+                                    for samples in [1, 4] {
+                                        ui.selectable_value(
+                                            &mut self.loading_draft.msaa,
+                                            samples,
+                                            if samples == 1 {
+                                                "Off".to_owned()
+                                            } else {
+                                                format!("{samples}×")
+                                            },
+                                        );
+                                    }
+                                });
+                                ui.add_enabled(!self.rolling, egui::Checkbox::new(
+                                    &mut self.loading_draft.voxel_filter,
+                                    "Filter distant voxel detail",
+                                ));
+                            }
                             ui.separator();
                             ui.heading("Meadow & movement");
                             ui.checkbox(&mut self.settings.vegetation, "Procedural vegetation");
@@ -652,48 +661,50 @@ impl SettingsUi {
                                 );
                             });
                             ui.separator();
-                            ui.heading("NAADF experiment");
-                            ui.checkbox(&mut self.loading_draft.naadf_enabled, "Use exact voxel rays in test region");
-                            ui.checkbox(&mut self.loading_draft.naadf_follow, "Follow player");
-                            let max_voxels = if self.rolling {
-                                crate::rolling_terrain::MAX_NAADF_RADIUS
-                            } else {
-                                crate::naadf::stream::MAX_RADIUS_VOXELS
-                            };
-                            ui.add(egui::Slider::new(
-                                &mut self.loading_draft.naadf_radius_voxels, 1..=max_voxels,
-                            ).text("NAADF radius (voxels)"));
-                            ui.checkbox(&mut self.loading_draft.naadf_auto_memory,"Use available RAM for NAADF (leave system headroom)");
-                            if !self.rolling {
-                                ui.checkbox(&mut self.settings.visibility_benchmark,"Diagnostic matched white lighting");
+                            if !native_play {
+                                ui.heading("NAADF experiment");
+                                ui.checkbox(&mut self.loading_draft.naadf_enabled, "Use exact voxel rays in test region");
+                                ui.checkbox(&mut self.loading_draft.naadf_follow, "Follow player");
+                                let max_voxels = if self.rolling {
+                                    crate::rolling_terrain::MAX_NAADF_RADIUS
+                                } else {
+                                    crate::naadf::stream::MAX_RADIUS_VOXELS
+                                };
+                                ui.add(egui::Slider::new(
+                                    &mut self.loading_draft.naadf_radius_voxels, 1..=max_voxels,
+                                ).text("NAADF radius (voxels)"));
+                                ui.checkbox(&mut self.loading_draft.naadf_auto_memory,"Use available RAM for NAADF (leave system headroom)");
+                                if !self.rolling {
+                                    ui.checkbox(&mut self.settings.visibility_benchmark,"Diagnostic matched white lighting");
+                                }
+                                ui.add(egui::Slider::new(&mut self.loading_draft.naadf_budget_mib, 16..=16384).logarithmic(true).text("NAADF build estimate ceiling (MiB)"));
+                                if let Ok(roots) = crate::naadf::stream::radius_roots(self.loading_draft.naadf_radius_voxels) {
+                                    let radius_m = f64::from(roots) * crate::naadf::stream::root_size_m();
+                                    ui.small(format!("{radius_m:.2} m after rounding up to whole roots."));
+                                    let top = (roots as f64 * 2.).powi(3) * 4. / 1048576.;
+                                    ui.small(format!("Top grid {top:.1} MiB GPU, with at least {:.1} MiB for CPU and build copies plus voxel payloads.", top * 3.));
+                                }
+                                ui.small("Radius is the cube half-extent. Follow mode builds incoming strips as you move. Distant terrain keeps its renderer.");
+                                ui.label(format!("{} · {:.1} MiB NAADF GPU",stats.naadf_status,stats.naadf_gpu_mib));
+                                if ui.button("Rebuild NAADF here").clicked() {
+                                    changes.naadf_rebuild=true;
+                                    self.settings.naadf_auto_memory=self.loading_draft.naadf_auto_memory;
+                                    self.settings.naadf_enabled=self.loading_draft.naadf_enabled;
+                                    self.settings.naadf_follow=self.loading_draft.naadf_follow;
+                                    self.settings.naadf_radius_voxels=self.loading_draft.naadf_radius_voxels;
+                                    self.settings.naadf_budget_mib=self.loading_draft.naadf_budget_mib;
+                                    changes.loading_applied=true;
+                                }
+                                ui.separator();
+                                ui.heading("Vegetation");
+                                if ui.add(egui::Slider::new(
+                                    &mut self.loading_draft.vegetation_near_m, 0.0..=128.0,
+                                ).text("Native vegetation radius (m)")).changed() {
+                                    self.loading_draft.resource_profile = ResourceProfile::Custom;
+                                }
+                                ui.small("Inside this radius, use full-detail plant geometry when the budget allows. 0 uses projected detail alone.");
+                                ui.separator();
                             }
-                            ui.add(egui::Slider::new(&mut self.loading_draft.naadf_budget_mib, 16..=16384).logarithmic(true).text("NAADF build estimate ceiling (MiB)"));
-                            if let Ok(roots) = crate::naadf::stream::radius_roots(self.loading_draft.naadf_radius_voxels) {
-                                let radius_m = f64::from(roots) * crate::naadf::stream::root_size_m();
-                                ui.small(format!("{radius_m:.2} m after rounding up to whole roots."));
-                                let top = (roots as f64 * 2.).powi(3) * 4. / 1048576.;
-                                ui.small(format!("Top grid {top:.1} MiB GPU, with at least {:.1} MiB for CPU and build copies plus voxel payloads.", top * 3.));
-                            }
-                            ui.small("Radius is the cube half-extent. Follow mode builds incoming strips as you move. Distant terrain keeps its renderer.");
-                            ui.label(format!("{} · {:.1} MiB NAADF GPU",stats.naadf_status,stats.naadf_gpu_mib));
-                            if ui.button("Rebuild NAADF here").clicked() {
-                                changes.naadf_rebuild=true;
-                                self.settings.naadf_auto_memory=self.loading_draft.naadf_auto_memory;
-                                self.settings.naadf_enabled=self.loading_draft.naadf_enabled;
-                                self.settings.naadf_follow=self.loading_draft.naadf_follow;
-                                self.settings.naadf_radius_voxels=self.loading_draft.naadf_radius_voxels;
-                                self.settings.naadf_budget_mib=self.loading_draft.naadf_budget_mib;
-                                changes.loading_applied=true;
-                            }
-                            ui.separator();
-                            ui.heading("Vegetation");
-                            if ui.add(egui::Slider::new(
-                                &mut self.loading_draft.vegetation_near_m, 0.0..=128.0,
-                            ).text("Native vegetation radius (m)")).changed() {
-                                self.loading_draft.resource_profile = ResourceProfile::Custom;
-                            }
-                            ui.small("Inside this radius, use full-detail plant geometry when the budget allows. 0 uses projected detail alone.");
-                            ui.separator();
                             ui.heading("Performance & memory");
                             ui.label("Development targets smooth 30–60 FPS. Budgets grow lazily as content is needed.");
                             let profile_before = self.loading_draft.resource_profile;
@@ -718,8 +729,10 @@ impl SettingsUi {
                             let max_workers = std::thread::available_parallelism().map(usize::from).unwrap_or(4).min(16);
                             ui.add(egui::Slider::new(&mut self.loading_draft.workers, 1..=max_workers).text("Workers"));
                             ui.add(egui::Slider::new(&mut self.loading_draft.refinements, 1..=32).text("Refinements / batch"));
-                            ui.add(egui::Slider::new(&mut self.loading_draft.native_radius_m, 0.0..=64.0).text("Minimum native radius (m)"));
-                            ui.small(format!("Native voxel edge: {} cm. Larger radii need more memory.", frontier_world::voxel_size() * 100.));
+                            if !native_play {
+                                ui.add(egui::Slider::new(&mut self.loading_draft.native_radius_m, 0.0..=64.0).text("Minimum native radius (m)"));
+                                ui.small(format!("Native voxel edge: {} cm. Larger radii need more memory.", frontier_world::voxel_size() * 100.));
+                            }
                             let max_mib = memory.working_mib().max(2048);
                             for (field, label) in [
                                 (&mut self.loading_draft.cache_mib, "Terrain CPU cache (MiB)"),
@@ -728,7 +741,9 @@ impl SettingsUi {
                                 (&mut self.loading_draft.plant_cpu_mib, "Plant CPU cache (MiB)"),
                                 (&mut self.loading_draft.plant_gpu_mib, "Plant GPU cache (MiB)"),
                             ] { ui.add(egui::Slider::new(field, 0..=max_mib).logarithmic(true).text(label)); }
-                            ui.add(egui::Slider::new(&mut self.loading_draft.triangle_budget, 100_000..=32_000_000).logarithmic(true).text("Plant triangles"));
+                            if !native_play {
+                                ui.add(egui::Slider::new(&mut self.loading_draft.triangle_budget, 100_000..=32_000_000).logarithmic(true).text("Plant triangles"));
+                            }
                             ui.add(egui::Slider::new(&mut self.loading_draft.upload_mib, 1..=64).text("Upload / frame (MiB)"));
                             if manual_before != self.loading_draft { self.loading_draft.resource_profile = ResourceProfile::Custom; }
                             let combined = self.loading_draft.working_budgets().total_mib().saturating_add(if self.loading_draft.naadf_enabled {self.loading_draft.naadf_budget_mib}else{0});

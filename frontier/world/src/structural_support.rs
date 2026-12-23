@@ -103,10 +103,36 @@ fn neighbors(c: Cell) -> impl Iterator<Item = Cell> {
 #[derive(Default)]
 pub(crate) struct SupportSearch {
     columns: HashMap<Column, (Vec<Span>, i64)>,
-    // Query the existing edit index once per metre-wide tile during this search.
+    // Query the existing edit index once per metre-wide tile.
     edit_tiles: HashMap<Column, HashMap<Column, Vec<i64>>>,
+    // Conservative since invalidations do not refund the retention budget.
+    allocated_heights: usize,
+    allocated_spans: usize,
     supported: HashSet<Span>,
     released: HashSet<Span>,
+}
+
+/// Worker-local vertical connectivity. Changing one column can unground a
+/// structure kilometres away, so horizontal paths and grounding decisions
+/// are always recomputed. A cursor avoids pinning a writable edit snapshot.
+#[derive(Default)]
+pub struct SupportCache {
+    source: Option<crate::EditCursor>,
+    search: SupportSearch,
+}
+
+impl SupportCache {
+    fn checkout(&mut self, world: &World) -> SupportSearch {
+        let mut search = std::mem::take(&mut self.search);
+        let changes = self.source.take().and_then(|cursor| world.edit_candidates(&cursor));
+        let Some(changes) = changes else {
+            // Source replacement, different vegetation masks or expired
+            // branch history. No guesses about which columns survived.
+            return SupportSearch::default();
+        };
+        search.invalidate_columns(&changes);
+        search
+    }
 }
 
 impl SupportSearch {
@@ -126,6 +152,7 @@ impl SupportSearch {
                 {
                     map.entry((cell.x, cell.z)).or_default().push(cell.y);
                 }
+                self.allocated_heights += map.values().map(Vec::capacity).sum::<usize>();
                 map
             });
             let column = world.column(x, z);
@@ -179,14 +206,14 @@ impl SupportSearch {
                     }
                 }
             }
+            self.allocated_spans += spans.capacity();
             (spans, column.ground_height_cells())
         }).0.as_slice()
     }
 
-    /// Between load analysis and the connectivity pass only failed
-    /// footings were edited. Their column profiles and index tiles are
-    /// stale. Other columns retain exactly the same vertical spans.
-    fn invalidate_footings(&mut self, broken: &[Cell]) {
+    /// A column only depends on its own edits. Index tiles list all edited
+    /// heights, so a write at any height invalidates the tile as well.
+    fn invalidate_columns(&mut self, broken: &[Cell]) {
         debug_assert!(self.supported.is_empty() && self.released.is_empty());
         for c in broken {
             self.columns.remove(&(c.x, c.z));
@@ -436,30 +463,40 @@ impl World {
     /// world. Ground reaches the continuous deep substrate. A span crossing a
     /// search tile or render window continues at its exact neighboring column.
     pub fn detach_unsupported_voxels(&mut self, changed: &[Cell]) -> Vec<DetachedVoxelBody> {
-        self.resolve_support(changed, true, None, SupportSearch::default())
+        self.resolve_support(changed, true, None, SupportSearch::default(), None)
     }
 
     /// An old checkpoint may already contain several layers of a severed stem.
     /// A local path between today's neighboring cells cannot certify yesterday's
     /// support. Walk each adjacent component to an actual footing.
     pub fn recheck_unsupported_voxels(&mut self, changed: &[Cell]) -> Vec<DetachedVoxelBody> {
-        self.resolve_support(changed, false, None, SupportSearch::default())
+        self.resolve_support(changed, false, None, SupportSearch::default(), None)
     }
 
     pub fn detach_packed(
         &mut self,
         changed: &[Cell],
     ) -> (Vec<TerrainPiece>, Vec<DetachedVoxelBody>) {
-        self.detach_scanned(changed, SupportSearch::default())
+        self.detach_scanned(changed, SupportSearch::default(), None)
+    }
+
+    pub fn detach_packed_cached(
+        &mut self,
+        changed: &[Cell],
+        cache: &mut SupportCache,
+    ) -> (Vec<TerrainPiece>, Vec<DetachedVoxelBody>) {
+        let search = cache.checkout(self);
+        self.detach_scanned(changed, search, Some(cache))
     }
 
     fn detach_scanned(
         &mut self,
         changed: &[Cell],
         search: SupportSearch,
+        cache: Option<&mut SupportCache>,
     ) -> (Vec<TerrainPiece>, Vec<DetachedVoxelBody>) {
         let mut pieces = Vec::new();
-        let plants = self.resolve_support(changed, true, Some(&mut pieces), search);
+        let plants = self.resolve_support(changed, true, Some(&mut pieces), search, cache);
         (pieces, plants)
     }
 
@@ -469,6 +506,7 @@ impl World {
         known_previous_support: bool,
         mut packed: Option<&mut Vec<TerrainPiece>>,
         mut initial: SupportSearch,
+        mut cache: Option<&mut SupportCache>,
     ) -> Vec<DetachedVoxelBody> {
         if changed.is_empty() {
             return Vec::new();
@@ -480,10 +518,16 @@ impl World {
             // A subsequent cascade sees different terrain and must rescan.
             let mut search = std::mem::take(&mut initial);
             let groups = search.components(self, &dirty);
-            // Release the edit tiles and connectivity sets before allocating
-            // output buffers. Never retain mountain-scale flood maps here.
+            // Keep only bounded profiles from the initial pass. Stamp the
+            // cache before any release or cascade mutates terrain, so even
+            // rejected worker results are safe to reuse on sibling branches.
+            let retain = cache.take().filter(|_| {
+                search.columns.len() <= 8192 && search.edit_tiles.len() <= 256
+                    && search.allocated_heights <= 131_072
+                    && search.allocated_spans <= 65_536
+            });
             let profiles = (search.columns.len() <= 65_536).then_some(search.columns);
-            drop(search.edit_tiles);
+            let tiles = retain.is_some().then_some(search.edit_tiles);
             drop(search.supported);
             drop(search.released);
             let total: usize = groups.iter().flatten().map(|s| (s.top - s.bottom + 1) as usize).sum();
@@ -601,7 +645,16 @@ impl World {
                     });
                 }
             }
-            drop(profiles);
+            if let (Some(cache), Some(columns), Some(edit_tiles)) = (retain, profiles, tiles) {
+                cache.source = Some(self.edit_cursor());
+                cache.search = SupportSearch {
+                    columns,
+                    edit_tiles,
+                    allocated_heights: search.allocated_heights,
+                    allocated_spans: search.allocated_spans,
+                    ..SupportSearch::default()
+                };
+            }
             if !removed.is_empty() {
                 // These source cells have just been verified solid and each
                 // finite component is disjoint. Avoid a second material query.
@@ -808,6 +861,42 @@ mod tests {
             .iter()
             .all(|v| v.material == Material::Stone));
         assert!(world.detach_unsupported_voxels(&[last]).is_empty());
+    }
+
+    #[test]
+    fn cached_columns_recheck_distant_footings_and_divergent_edits() {
+        let (mut world, y) = ground();
+        for x in [-3, 20] {
+            let bottom = world.column(x, 0).ground_height_cells();
+            world.set_batch((bottom..y).map(|h| (c(x, h, 0), Material::Stone)));
+        }
+        world.set_batch((-3..=20).map(|x| (c(x, y, 0), Material::Stone)));
+        let left = c(-3, y - 1, 0);
+        let right = c(20, y - 1, 0);
+        let mut sibling = world.clone();
+        let mut cache = SupportCache::default();
+        world.set(left, Material::Air);
+        assert!(world.detach_packed_cached(&[left], &mut cache).0.is_empty());
+        let middle = cache.search.columns[&(8, 0)].0.as_ptr();
+
+        // The other branch has the opposite footing. Both edits matter.
+        sibling.set(right, Material::Air);
+        let mut cold = sibling.clone();
+        assert!(sibling.detach_packed_cached(&[right], &mut cache).0.is_empty());
+        assert!(cold.detach_packed(&[right]).0.is_empty());
+        assert_eq!(cache.search.columns[&(8, 0)].0.as_ptr(), middle);
+
+        // The last cut releases the whole span across two tile boundaries.
+        sibling.set(left, Material::Air);
+        cold.set(left, Material::Air);
+        let (actual, _) = sibling.excavate_loaded_cached(&[left], &mut cache);
+        let (expected, _) = cold.excavate_loaded(&[left]);
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].len(), 24);
+        assert_eq!(actual[0].runs(), expected[0].runs());
+        assert!(sibling.changed_override_cells(&cold).is_empty());
+        assert!(sibling.detach_packed_cached(&[left], &mut cache).0.is_empty());
+        assert!(cache.checkout(&World::new(41)).columns.is_empty());
     }
 
     #[test]

@@ -34,9 +34,27 @@ The scene query reports units and coordinate frames. The [example query batch](e
 
 Start from [bridge.json](examples/bridge.json). Set version 1, the world seed, horizontal site in native X and Z cells, and eye and target in meters relative to the center of the datum cell. The datum Y is the generated visible top. Parts use local cells. By default each part fills an axis-aligned box starting at `at`, with three positive dimensions in `size`. IDs are unique ASCII letters, digits, underscores or hyphens. A foundation extends downward to a blocking surface within 512 cells. It can clear generated grass. Placement rejects overlapping solid cells, occupied terrain and water. All parts are staged before publication.
 
-The [stone arch](examples/arch.json) ([in-game capture](reference/physics64/arch.png)) uses a bounded 3D function. An optional `field` keeps cells inside any ellipsoid in `union` and outside every ellipsoid in `subtract`. The sample point is the native voxel center. Each primitive contributes the test Σ((pᵢ − centerᵢ) / radiiᵢ)² ≤ 1. The center is relative to the center of the part box. Both vectors use meters in X, Y, Z order. Radii must be positive. A field can use up to 64 ellipsoids in total, with at least one in the union.
+The [stone arch](examples/arch.json) ([in-game capture](reference/physics64/arch.png)) uses a bounded 3D function. The [grotto](examples/grotto.json) ([in-game capture](reference/physics65/grotto.png)) uses the same sampler to change the generated terrain. Run these from `frontier/`.
 
-Mounting evaluates the field once. The resulting stone cells go into the ordinary editable world so that light, queries, impacts and movement share the same openings. The box clips the result and counts against the sampling budget even where empty. A foundation grows down only from occupied bottom cells. Subtraction leaves existing world material alone. This first version works within a project and leaves the generated landscape outside it unchanged.
+```sh
+./tools/project.sh examples/grotto.json
+./tools/project.sh examples/grotto.json --headless 0 --query examples/grotto-queries.json
+```
+
+Optional `terrain` entries apply in list order before `parts`. Each entry has a project-local `at`, a `size` in cells, a blocking material or `air`, and a `field`. Use an air layer to excavate existing terrain. Within a field, `subtract` only masks writes from `union`. Cells in the opening keep whatever was there before. Terrain layers have no removable part ID. Use `parts` for named objects or foundations.
+
+A field accepts up to 64 primitives, including at least one in `union`. Each primitive uses metre offsets from the box centre, in X, Y, Z order. Subtract `center`, subtract the horizontal displacement `lean` times the relative height, then divide each component by its corresponding `radii`. Lean defaults to [0, 0]. Centres and lean components have magnitude at most 1,000,000. Radii range from 1e-9 to 1e6. For absolute normalized coordinates x, y, z, the supported shapes include their boundaries.
+
+| shape | inside when |
+| --- | --- |
+| ellipsoid (default) | x² + y² + z² ≤ 1 |
+| box | max(x, y, z) ≤ 1 |
+| diamond | x + y + z ≤ 1 |
+| torus | (√(x² + z²) − 2)² + y² ≤ 1 |
+
+Mounting writes native cells once. The sampler skips a box only when bounds prove the entire result. Uncertain regions subdivide down to voxel centres. All bounding boxes, including empty space, count against the shared project budget. A foundation grows down only from occupied bottom cells. Outside the boxes the landscape is unchanged.
+
+The `mass` query uses the same half-open `min` and `max` as `bounds` and the same 4,096-cell limit. It returns the blocking cells’ kilograms, centre in metres relative to the datum cell centre, and a column-major inertia tensor about that centre in kg·m². Empty regions return null. Moving actors are separate from the world query.
 
 | Action | When it runs |
 | --- | --- |

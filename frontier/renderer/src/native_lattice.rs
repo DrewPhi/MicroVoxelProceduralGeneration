@@ -150,6 +150,7 @@ struct View {
     water_bounds: [i32; 4],
     water_origin: [i32; 4],
     dirty_local: [i32; 4],
+    wet_tiles: [[u32;4];2],
     visibility_rect: [u32; 4],
     visibility_edits: [u32; 4],
     visibility_water_min: [f32; 4],
@@ -1546,6 +1547,7 @@ pub(crate) struct NativeLattice {
     local_trace_bind: Option<wgpu::BindGroup>,
     local_key: std::cell::Cell<Option<([i32; 2], bool)>>,
     prepared_local: std::cell::Cell<Option<([i32; 2], bool)>>,
+    wet_local: std::cell::Cell<bool>,
     dirty_local: std::cell::Cell<Option<[i32;4]>>,
     visibility_bind: Option<wgpu::BindGroup>,
     resolve_bind: Option<wgpu::BindGroup>,
@@ -1892,6 +1894,7 @@ impl NativeLattice {
             local_trace_bind: None,
             local_key: std::cell::Cell::new(None),
             prepared_local: std::cell::Cell::new(None),
+            wet_local: std::cell::Cell::new(false),
             dirty_local: std::cell::Cell::new(None),
             resolve_bind: None,
             buffers: None,
@@ -2532,10 +2535,10 @@ impl NativeLattice {
         });
         // Retain dry toroidal slots. Include all local wet tiles even on
         // the last still frame after a ripple or distant crest disappears.
+        let mut wet_tiles = [[0u32;4];2];
         if let Some(([cx, cz], _)) = key.filter(|_| self.wet_cache) {
             let window = self.window.as_ref().unwrap();
             let half = self.local_side as i32 / 256;
-            let mut dirty = self.dirty_local.get();
             // Read the source tags, since packed roof classification can be
             // disabled independently. The key above guarantees all corners
             // of this cache window are inside the terrain controls.
@@ -2545,13 +2548,14 @@ impl NativeLattice {
                     let i = z as usize * stride + x as usize;
                     let tags = &window.controls[i..=i + stride + 1];
                     if (tags[0][1] | tags[1][1] | tags[stride][1] | tags[stride + 1][1]) & WET != 0 {
-                        let [l, t, r, b] = dirty.unwrap_or([x, z, x + 1, z + 1]);
-                        dirty = Some([l.min(x), t.min(z), r.max(x + 1), b.max(z + 1)]);
+                        // Fixed row stride covers both the 8² and 16² windows.
+                        let k = ((x - cx + half) + 16 * (z - cz + half)) as usize;
+                        wet_tiles[k / 128][k / 32 % 4] |= 1 << (k % 32);
                     }
                 }
             }
-            self.dirty_local.set(dirty);
         }
+        self.wet_local.set(wet_tiles != [[0;4];2]);
         self.prepared_local.set(key);
         let previous_origin = self
             .local_key
@@ -2592,6 +2596,7 @@ impl NativeLattice {
             waves: self.wave_frame.get().map_or([0.; 4], |(_, [x, z], stage, _)| [
                 (x - camera.position.x) as f32, (z - camera.position.z) as f32, stage as f32, 1.,
             ]),
+            wet_tiles,
             dirty_local: self.dirty_local.get().unwrap_or([0;4]),
             other_wakes:std::array::from_fn(|i| self.wake_keys.get()[i+1].map_or([0;4],|(_,b)|
                 [(b.origin[0]-x)as i32,(b.origin[1]-z)as i32,1,0])),
@@ -2760,7 +2765,7 @@ impl NativeLattice {
     }
 
     fn refresh_local(&self, encoder: &mut wgpu::CommandEncoder, key: ([i32; 2], bool)) {
-        if self.local_key.get() != Some(key) || self.dirty_local.get().is_some() {
+        if self.local_key.get() != Some(key) || self.dirty_local.get().is_some() || self.wet_local.get() {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("cache exact near terrain"),
                 ..Default::default()
@@ -3697,6 +3702,27 @@ mod tests {
         };
 
         let original = check(&gpu, &world, "unedited");
+        if water && detailed && !gravel {
+            // Cross the 8 m boundary in both directions. Force a cold render
+            // at each new pose, bypassing both frame and column reuse.
+            let lattice = gpu.rolling.as_ref().unwrap().lattice.as_ref().unwrap();
+            assert!(lattice.local_key.get().is_some());
+            for (dx,dz) in [(8.3,-8.1), (-0.2,0.3)] {
+                let mut moved = camera;
+                moved.position += DVec3::new(dx,0.,dz);
+                let capture = |label:&str| {
+                    let path = directory.join(format!("{label}.png"));
+                    gpu.capture(&world, &moved, &path, width, height).unwrap();
+                    std::fs::read(path.with_extension("linear_rgb.f32")).unwrap()
+                };
+                let warm = capture("shift");
+                assert!(lattice.local_key.get().is_some());
+                lattice.encoded.set(None);
+                lattice.local_key.set(None);
+                let cold = capture("cold");
+                assert!(warm == cold, "native hits differ at ({dx},{dz})");
+            }
+        }
         if pose.is_some() {
             std::fs::remove_dir_all(directory).unwrap();
             return;

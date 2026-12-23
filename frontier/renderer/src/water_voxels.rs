@@ -4,6 +4,7 @@ use crate::{
     spillway::{Drop, FlowMap, Spillway, WaterRun},
     voxel_waves::Surface,
 };
+use crate::falling_body::rubble_contact::Rubble;
 use frontier_world::{raycast_cells, terrain::WaterfallReach, voxel_size, Cell, Material, World};
 use glam::DVec3;
 use std::{
@@ -47,8 +48,27 @@ impl std::hash::Hasher for ParcelHash {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Bed<'a> {
+    pub world: &'a World,
+    pub rubble: Option<&'a Rubble>,
+}
+
+impl<'a> From<&'a World> for Bed<'a> {
+    fn from(world: &'a World) -> Self {
+        Self { world, rubble: None }
+    }
+}
+
+impl Bed<'_> {
+    fn matches(self, prior: &Rubble) -> bool {
+        self.rubble.map_or_else(|| prior.is_empty(), |r| r.same(prior))
+    }
+}
+
 #[derive(Default)]
 struct BedCells {
+    rubble: Rubble,
     pages:crate::collision_cache::BedPages,
     entries: Vec<Option<(Cell, Material)>>,
 }
@@ -60,7 +80,8 @@ impl BedCells {
     }
 
     fn material(&mut self, world: &World, cell: Cell) -> Material {
-        if crate::physics::enabled() {return self.pages.sample(world,cell);}
+        let load = || self.rubble.material(cell).unwrap_or_else(|| world.material(cell));
+        if crate::physics::enabled() {return self.pages.sample_with(cell, load);}
         if self.entries.is_empty() {
             self.entries.resize(MAX_CACHE_CELLS, None);
         }
@@ -77,7 +98,7 @@ impl BedCells {
                 return material;
             }
         }
-        let material = world.material(cell);
+        let material = load();
         *entry = Some((cell, material));
         material
     }
@@ -109,6 +130,7 @@ struct Parcel {
 struct FallJob {
     state: WaterVoxels,
     bed: World,
+    rubble: Rubble,
     eye: DVec3,
     dt: f32,
     native: bool,
@@ -158,7 +180,7 @@ impl FallWorker {
             .spawn(move || {
                 for mut job in jobs {
                     job.state
-                        .advance_inner(&job.bed, job.eye, job.dt, None, job.native, job.publish);
+                        .advance_inner(Bed { world: &job.bed, rubble: Some(&job.rubble) }, job.eye, job.dt, None, job.native, job.publish);
                     if done.send(job.state).is_err() {
                         break;
                     }
@@ -179,7 +201,6 @@ pub(crate) struct WaterVoxels {
     survey: Option<DVec3>,
     pinned: usize,
     fixed: bool,
-    anchors: Vec<DVec3>,
     ticks: u64,
     pending: Option<Receiver<(DVec3, u64, Vec<Source>)>>,
     world: Option<World>,
@@ -363,12 +384,12 @@ impl WaterVoxels {
         self.advance_with_columns(world, eye, dt, surface, false);
     }
 
-    pub(crate) fn advance_with_columns(&mut self, world: &World, eye: DVec3, dt: f32, surface: &Surface, native: bool) {
+    pub(crate) fn advance_with_columns<'a>(&mut self, world: impl Into<Bed<'a>>, eye: DVec3, dt: f32, surface: &Surface, native: bool) {
         self.advance_scene(world,eye,dt,surface,native,true);
     }
 
-    pub(crate) fn advance_scene(&mut self, world:&World, eye:DVec3, dt:f32, surface:&Surface, native:bool, publish:bool) {
-        self.advance_inner(world, eye, dt, Some(surface), native, publish);
+    pub(crate) fn advance_scene<'a>(&mut self, world: impl Into<Bed<'a>>, eye:DVec3, dt:f32, surface:&Surface, native:bool, publish:bool) {
+        self.advance_inner(world.into(), eye, dt, Some(surface), native, publish);
     }
 
     // A distant pinned reach can overlap presentation. Always join before
@@ -386,10 +407,10 @@ impl WaterVoxels {
     // Only the immutable, pinned bed is independent of local wake samples.
     // Keep the active arrays on the same worker between ticks. There is
     // exactly one solver owner, with a separate published image for rendering.
-    pub(crate) fn with_surface_step(
+    pub(crate) fn with_surface_step<'a>(
         &mut self,
         worker: &mut Option<FallWorker>,
-        bed: &World,
+        bed: impl Into<Bed<'a>>,
         eye: DVec3,
         dt: f32,
         native: bool,
@@ -397,7 +418,10 @@ impl WaterVoxels {
         pipeline: bool,
         step: impl FnOnce(FallStep),
     ) -> bool {
+        let contact = bed.into();
+        let bed = contact.world;
         let independent = crate::physics::enabled()
+            && contact.matches(&self.solids.rubble)
             && self.fixed
             && self.pinned == 1
             && (self.time + Self::elapsed(dt) >= STEP
@@ -431,6 +455,7 @@ impl WaterVoxels {
                     self.flow_generation = state.flow_generation;
                 }
                 let job = FallJob {
+                    rubble: state.solids.rubble.clone(),
                     state,
                     bed: bed.clone(),
                     eye,
@@ -478,8 +503,9 @@ impl WaterVoxels {
         }
     }
 
-    fn advance_inner(&mut self, world: &World, eye: DVec3, dt: f32,
+    fn advance_inner(&mut self, bed: Bed<'_>, eye: DVec3, dt: f32,
                      surface: Option<&Surface>, native: bool, publish: bool) {
+        let world = bed.world;
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| {
             std::env::var_os("FRONTIER_WATER_VOXELS").is_none_or(|value| value != "0")
@@ -501,7 +527,8 @@ impl WaterVoxels {
             .world
             .as_ref()
             .is_some_and(|old| old.revision() != world.revision());
-        if changed {
+        let geometry_changed = !bed.matches(&self.solids.rubble);
+        if changed || geometry_changed {
             let old = self.world.as_ref().unwrap();
             if !world.shares_terrain_edits(old) {
                 self.survey = None;
@@ -521,27 +548,22 @@ impl WaterVoxels {
                         &full
                     }
                 };
-                for (source, anchor) in self.sources.iter_mut().zip(self.anchors.iter().copied()) {
-                    if source.spillway.as_mut().unwrap().repair_bed(world, old, changed) {
-                        continue;
-                    }
-                    let Some(mut next) = anchored_sources(world, &[anchor])
-                        .pop()
-                        .filter(|s| s.key == source.key)
-                    else {
-                        // Keep the last valid state, retry and refuse a stale save.
+                let rubble = bed.rubble.cloned().unwrap_or_default();
+                for source in &mut self.sources {
+                    let reach = source.spillway.as_mut().unwrap();
+                    if !reach.reconcile(world, old, changed, &rubble) {
+                        // Leave the prior state intact and retry on the next slice.
                         return;
-                    };
-                    next.spillway
-                        .as_mut()
-                        .unwrap()
-                        .preserve_water(source.spillway.take().unwrap());
-                    *source = next;
+                    }
                 }
             }
-            // A cut outside this reach must not evict the entire bed.
-            // Journal overflow or a different tree mask requires a full refresh.
-            if let Some(cells) = recent.filter(|_| crate::physics::enabled()) {
+            if geometry_changed {
+                self.solids.rubble = bed.rubble.cloned().unwrap_or_default();
+                self.published = None;
+            }
+            // Cached parcel samples include the overlay. A changed dam,
+            // journal overflow or new tree mask invalidates the page cache.
+            if let Some(cells) = recent.filter(|_| !geometry_changed && crate::physics::enabled()) {
                 for cell in cells {
                     self.solids.pages.invalidate(cell);
                 }
@@ -619,7 +641,8 @@ impl WaterVoxels {
 
     // A fixed-input replay must accept a completed survey at a fixed
     // simulation boundary. Live frames continue to poll without blocking.
-    pub(crate) fn finish_survey(&mut self, world: &World, eye: DVec3, wait: bool) {
+    pub(crate) fn finish_survey<'a>(&mut self, bed: impl Into<Bed<'a>>, eye: DVec3, wait: bool) {
+        let world = bed.into().world;
         if let Some(pending) = &self.pending {
             let result = if wait {
                 pending.recv().map_err(|_| TryRecvError::Disconnected)

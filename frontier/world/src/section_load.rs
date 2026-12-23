@@ -107,7 +107,15 @@ impl World {
         &mut self,
         changed: &[Cell],
     ) -> (Vec<TerrainPiece>, Vec<DetachedVoxelBody>) {
-        let (mut pieces, mut plants) = self.excavate_bearings(changed);
+        self.excavate_loaded_cached(changed, &mut SupportCache::default())
+    }
+
+    pub fn excavate_loaded_cached(
+        &mut self,
+        changed: &[Cell],
+        cache: &mut SupportCache,
+    ) -> (Vec<TerrainPiece>, Vec<DetachedVoxelBody>) {
+        let (mut pieces, mut plants) = self.excavate_bearings(changed, cache);
         self.resolve_beam_cuts(changed, &mut pieces, &mut plants);
         (pieces, plants)
     }
@@ -115,6 +123,7 @@ impl World {
     fn excavate_bearings(
         &mut self,
         changed: &[Cell],
+        cache: &mut SupportCache,
     ) -> (Vec<TerrainPiece>, Vec<DetachedVoxelBody>) {
         let mut candidates = changed.to_vec();
         candidates.sort_unstable_by_key(|c| (c.y, c.x, c.z));
@@ -122,7 +131,7 @@ impl World {
         let mut rocks = Vec::new();
         let mut plants = Vec::new();
         let mut dirty = candidates.clone();
-        let mut search = SupportSearch::default();
+        let mut search = cache.checkout(self);
         let mut searches = 0;
         // Disjoint caps at the same level share no loaded columns. Settle
         // each failing horizon before considering the next one. A lower
@@ -163,9 +172,10 @@ impl World {
                 })
                 .collect::<Vec<_>>();
             self.set_batch(broken.iter().map(|&p| (p, Material::Air)));
-            search.invalidate_footings(&broken);
+            search.invalidate_columns(&broken);
             dirty.extend(broken);
-            let (parts, foliage) = self.detach_scanned(&dirty, std::mem::take(&mut search));
+            let (parts, foliage) =
+                self.detach_scanned(&dirty, std::mem::take(&mut search), Some(cache));
             rocks.extend(parts);
             rocks.extend(chips);
             plants.extend(foliage);
@@ -173,7 +183,7 @@ impl World {
             searches = 0;
         }
         if !dirty.is_empty() {
-            return self.detach_scanned(&dirty, search);
+            return self.detach_scanned(&dirty, search, Some(cache));
         }
         (rocks, plants)
     }

@@ -27,6 +27,7 @@ struct LatticeView {
     water_bounds:vec4i,
     water_origin:vec4i,
     dirty_local:vec4i,
+    wet_tiles:array<vec4u,2>,
     visibility_rect:vec4u,
     visibility_edits:vec4u,
     visibility_water_min:vec4f,

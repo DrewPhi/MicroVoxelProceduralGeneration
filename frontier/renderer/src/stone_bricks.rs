@@ -1,10 +1,19 @@
-//! Exact storage for repeated vertical sections of fractured stone.
+//! Exact storage for repeated vertical sections of fractured terrain.
 //! A column tile can reuse its footprint along Y only when every occupied
 //! column in that tile has the same endpoints. Otherwise pack each slab.
 use super::*;
 use rock_runs::Span;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
-pub(super) fn pack(spans: &[Span], word: u32, edge: f32) -> (Grids, HashMap<IVec3, usize>) {
+type Words = [u32; Material::ALL.len()];
+
+#[derive(Default)]
+struct Payloads {
+    uniform: [Option<u32>; Material::ALL.len()],
+    mixed: HashMap<u64, (usize, usize)>,
+}
+
+pub(super) fn pack(spans: &[Span], words: &Words, edge: f32) -> (Grids, HashMap<IVec3, usize>) {
     let mut tiles: HashMap<(i32, i32), Vec<Span>> = HashMap::new();
     for &s in spans {
         tiles.entry((s.x >> 4, s.z >> 4)).or_default().push(s);
@@ -13,7 +22,7 @@ pub(super) fn pack(spans: &[Span], word: u32, edge: f32) -> (Grids, HashMap<IVec
     let mut tiles: Vec<_> = tiles.into_iter().collect();
     tiles.sort_unstable_by_key(|t| t.0);
     let mut grids = Grids::default();
-    grids.cells.resize(4096, word);
+    let mut payloads = Payloads::default();
     for (_, tile) in tiles {
         let first = tile[0];
         if tile
@@ -33,7 +42,7 @@ pub(super) fn pack(spans: &[Span], word: u32, edge: f32) -> (Grids, HashMap<IVec
                     }
                     template = Some(grids.grid.len());
                 }
-                write(&mut grids, &tile, lo, hi, word, edge);
+                payloads.write(&mut grids, &tile, lo, hi, words, edge);
             }
         } else {
             let mut layers = std::collections::BTreeMap::<i32, Vec<Span>>::new();
@@ -43,7 +52,7 @@ pub(super) fn pack(spans: &[Span], word: u32, edge: f32) -> (Grids, HashMap<IVec
                 }
             }
             for (by, columns) in layers {
-                write(&mut grids, &columns, by * 16, by * 16 + 15, word, edge);
+                payloads.write(&mut grids, &columns, by * 16, by * 16 + 15, words, edge);
             }
         }
     }
@@ -57,36 +66,70 @@ pub(super) fn pack(spans: &[Span], word: u32, edge: f32) -> (Grids, HashMap<IVec
     (grids, addresses)
 }
 
-fn write(grids: &mut Grids, spans: &[Span], low: i32, high: i32, word: u32, edge: f32) {
-    let mut a = IVec3::splat(i32::MAX);
-    let mut b = IVec3::splat(i32::MIN);
-    let mut count = 0;
-    for s in spans {
-        let start = low.max(s.low);
-        let stop = high.min(s.high);
-        a = a.min(IVec3::new(s.x, start, s.z));
-        b = b.max(IVec3::new(s.x, stop, s.z));
-        count += stop - start + 1;
-    }
-    let size = b - a + IVec3::ONE;
-    if count == size.element_product() {
-        grids.share_first_block(edge, a, b);
-        return;
-    }
-    let offset = grids.cells.len();
-    grids.reserve_block(
-        pickaxe::Pose {
-            position: Vec3::ZERO,
-            rotation: Quat::IDENTITY,
-        },
-        edge,
-        a,
-        b,
-    );
-    for s in spans {
-        let base = s.x - a.x + (s.z - a.z) * size.x * size.y;
-        for y in low.max(s.low)..=high.min(s.high) {
-            grids.cells[offset + (base + (y - a.y) * size.x) as usize] = word;
+impl Payloads {
+    fn write(
+        &mut self,
+        grids: &mut Grids,
+        spans: &[Span],
+        low: i32,
+        high: i32,
+        words: &Words,
+        edge: f32,
+    ) {
+        let mut a = IVec3::splat(i32::MAX);
+        let mut b = IVec3::splat(i32::MIN);
+        let mut count = 0;
+        for s in spans {
+            let start = low.max(s.low);
+            let stop = high.min(s.high);
+            a = a.min(IVec3::new(s.x, start, s.z));
+            b = b.max(IVec3::new(s.x, stop, s.z));
+            count += stop - start + 1;
+        }
+        let size = b - a + IVec3::ONE;
+        let material = spans[0].material;
+        if count == size.element_product() && spans.iter().all(|s| s.material == material) {
+            let start = *self.uniform[material as usize].get_or_insert_with(|| {
+                let start = grids.cells.len();
+                grids.cells.resize(start + 4096, words[material as usize]);
+                start as u32
+            });
+            grids.share_first_block(edge, a, b);
+            let grid = grids.grid.last_mut().unwrap();
+            *grid = grid.with_offset(start);
+            return;
+        }
+        let offset = grids.cells.len();
+        grids.reserve_block(
+            pickaxe::Pose {
+                position: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+            },
+            edge,
+            a,
+            b,
+        );
+        let cells = &mut grids.cells[..];
+        for s in spans {
+            let word = words[s.material as usize];
+            let base = s.x - a.x + (s.z - a.z) * size.x * size.y;
+            for y in low.max(s.low)..=high.min(s.high) {
+                cells[offset + (base + (y - a.y) * size.x) as usize] = word;
+            }
+        }
+        // Words include pigment, material and holes. A hash hit only proposes
+        // a candidate; byte equality is required before sharing its storage.
+        let payload = &grids.cells[offset..];
+        let mut hash = DefaultHasher::new();
+        payload.hash(&mut hash);
+        let (start, len) = *self
+            .mixed
+            .entry(hash.finish())
+            .or_insert((offset, payload.len()));
+        if start != offset && &grids.cells[start..start + len] == payload {
+            grids.cells.truncate(offset);
+            let grid = grids.grid.last_mut().unwrap();
+            *grid = grid.with_offset(start as u32);
         }
     }
 }
@@ -102,12 +145,14 @@ mod tests {
             for z in -16..=x {
                 if x == 3 && z == 0 {
                     spans.push(Span {
+                        material: Material::Stone,
                         x,
                         z,
                         low: -37,
                         high: -1,
                     });
                     spans.push(Span {
+                        material: Material::Stone,
                         x,
                         z,
                         low: 1,
@@ -115,6 +160,7 @@ mod tests {
                     });
                 } else {
                     spans.push(Span {
+                        material: Material::Stone,
                         x,
                         z,
                         low: -37,
@@ -123,7 +169,7 @@ mod tests {
                 }
             }
         }
-        let (grid, index) = pack(&spans, 123, voxel_size() as f32);
+        let (grid, index) = pack(&spans, &[123; Material::ALL.len()], voxel_size() as f32);
         assert_eq!(grid.grid.len(), index.len());
         assert!(grid
             .grid

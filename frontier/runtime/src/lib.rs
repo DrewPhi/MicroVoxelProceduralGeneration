@@ -1,18 +1,18 @@
-//! Small, deterministic policy contracts for the Frontier streaming runtime.
-//!
-//! This crate is a tested policy core, not a background streaming runtime: it
-//! does not create threads, generate terrain, upload GPU resources, or publish
-//! renderer state. Callers drive its explicit state transitions.
+//! Streaming policies, project simulation and headless orchestration.
+//! The live scheduler can prepare a structural tick on a worker. Hosts own
+//! rigid dynamics and graphics resources.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 
 pub mod benchmark;
+pub mod moments;
 pub mod occlusion;
 pub mod project;
 pub mod rotor;
 pub mod representation;
 pub mod routes;
+pub mod simulation;
 pub mod structure;
 pub mod travel;
 pub mod weather;

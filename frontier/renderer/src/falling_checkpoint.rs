@@ -7,6 +7,7 @@ use glam::{DVec3, IVec3, Quat, Vec3};
 use std::collections::HashMap;
 
 const MAGIC: &[u8; 8] = b"FVFALL01";
+const MATERIAL_RUNS: &[u8; 8] = b"FVFALL07";
 const TIMED: &[u8; 8] = b"FVFALL06";
 const ORDERED: &[u8; 8] = b"FVFALL05";
 const RUNS: &[u8; 8] = b"FVFALL04";
@@ -47,9 +48,14 @@ pub(crate) fn write(
     // array out of birth order. Relative IDs break simultaneous sweep ties.
     // Record the permutation only. Absolute counters belong to the process.
     let timed = bodies.iter().any(|b| b.timeline.tick != 0 || b.timeline.pending_seconds() > 0.);
-    let reordered = timed || bodies.windows(2).any(|w| w[0].id > w[1].id);
+    let materials = bodies.iter().any(|b| b.stone.as_ref().is_some_and(|spans| {
+        spans.iter().any(|s| s.material != Material::Stone)
+    }));
+    let reordered = materials || timed || bodies.windows(2).any(|w| w[0].id > w[1].id);
     let with_runs = reordered || bodies.iter().any(|b| b.stone.is_some());
-    out.extend(if timed {
+    out.extend(if materials {
+        MATERIAL_RUNS
+    } else if timed {
         TIMED
     } else if reordered {
         ORDERED
@@ -58,6 +64,9 @@ pub(crate) fn write(
     } else {
         RIGID
     });
+    if materials {
+        out.push(timed as u8);
+    }
     out.extend((cuts.len() as u64).to_le_bytes());
     for c in cuts {
         cell(out, c);
@@ -106,6 +115,9 @@ pub(crate) fn write(
             for s in spans.iter() {
                 for v in [s.x, s.z, s.low, s.high] {
                     out.extend(v.to_le_bytes());
+                }
+                if materials {
+                    out.push(s.material as u8);
                 }
             }
         } else {
@@ -201,7 +213,7 @@ impl<'a> Reader<'a> {
             .ok_or("invalid falling-body count")
     }
 
-    fn body(&mut self, version: u8) -> Result<FallingBody> {
+    fn body(&mut self, version: u8, timed: bool) -> Result<FallingBody> {
         let center = self.double()?;
         let center_local = self.vec()?;
         let direction = self.vec()?;
@@ -210,7 +222,7 @@ impl<'a> Reader<'a> {
         let mut timeline = crate::physics::Clock::default();
         let (rotation, angular, clock, resting, mut anchors, old_second) = if version >= 3 {
             let clock = self.float()?;
-            if version >= 6 {
+            if timed {
                 if !crate::physics::enabled() {
                     return Err("timed body requires FRONTIER_PHYSICS_64=1");
                 }
@@ -292,7 +304,7 @@ impl<'a> Reader<'a> {
         let mut stone = None;
         if version >= 4 && self.boolean()? {
             use super::rock_runs as runs;
-            let n = self.count(16)?;
+            let n = self.count(if version >= 7 { 17 } else { 16 })?;
             if n == 0 || n > runs::MAX_SPANS {
                 return Err("invalid stone run count");
             }
@@ -303,18 +315,26 @@ impl<'a> Reader<'a> {
                     *v = i32::from_le_bytes(self.bytes()?);
                 }
                 let [x, z, low, high] = values;
-                let s = runs::Span { x, z, low, high };
+                let material = if version >= 7 {
+                    *Material::ALL.get(self.bytes::<1>()?[0] as usize)
+                        .filter(|m| m.is_blocking())
+                        .ok_or("invalid terrain run material")?
+                } else {
+                    Material::Stone
+                };
+                let s = runs::Span { x, z, low, high, material };
                 if low > high
                     || [x, z, low, high]
                         .iter()
                         .any(|c| c.unsigned_abs() > runs::MAX_COORD)
                     || spans.last().is_some_and(|prev| {
-                        *prev >= s || (prev.x == x && prev.z == z && prev.high >= low)
+                        prev.key() >= s.key() || (prev.x == x && prev.z == z && prev.high >= low)
                     })
                 {
                     return Err("invalid stone span");
                 }
                 native_count += s.len();
+                mass += super::density(material) * s.len() as f64;
                 if native_count > runs::MAX_CELLS {
                     return Err("stone body too large");
                 }
@@ -327,7 +347,6 @@ impl<'a> Reader<'a> {
             stone = rebuilt.stone;
             grids = std::sync::Arc::into_inner(rebuilt.grids).unwrap();
             bricks = std::sync::Arc::into_inner(rebuilt.bricks).unwrap();
-            mass = super::density(Material::Stone) * native_count as f64;
         } else {
             for _ in 0..self.count(19)? {
                 let lo = IVec3::new(
@@ -425,7 +444,7 @@ impl<'a> Reader<'a> {
             anchors.push(Support { world, local, cell });
         }
         let local_box = super::local_box(&grids, center_local);
-        let clock = if crate::physics::enabled() && version < 6 {
+        let clock = if crate::physics::enabled() && !timed {
             // A legacy residual is strictly below the next deadline.
             let ticks = clock as f64 * crate::physics::HZ as f64;
             timeline.debt = ticks as u64;
@@ -482,10 +501,13 @@ pub(crate) fn read(bytes: &[u8]) -> Result<(Saved, &[u8])> {
         (payload, 6)
     } else if let Some(payload) = bytes.strip_prefix(ORDERED) {
         (payload, 5)
+    } else if let Some(payload) = bytes.strip_prefix(MATERIAL_RUNS) {
+        (payload, 7)
     } else {
         return Ok((Saved::default(), bytes));
     };
     let mut r = Reader(payload);
+    let timed = if version >= 7 { r.boolean()? } else { version == 6 };
     let mut saved = Saved::default();
     for _ in 0..r.count(24)? {
         saved.water_cuts.push(r.cell()?);
@@ -504,8 +526,9 @@ pub(crate) fn read(bytes: &[u8]) -> Result<(Saved, &[u8])> {
         }
     }
     for _ in 0..count {
-        saved.bodies.push(r.body(version)?);
+        saved.bodies.push(r.body(version, timed)?);
     }
+    FallingBody::share_payloads(&mut saved.bodies);
     if !order.is_empty() {
         let ids: Vec<_> = saved.bodies.iter().map(|b| b.id).collect();
         for (index, id) in order.into_iter().zip(ids) {

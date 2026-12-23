@@ -2,7 +2,7 @@
 //! The standing geometry remains visible until its replacement is ready.
 use crate::falling_body::FallingBody;
 use crate::native_lattice::{EditBuilder, PreparedInitialWindow};
-use frontier_world::{BeamLoad, Cell, World};
+use frontier_world::{BeamLoad, Cell, SupportCache, World};
 use glam::{DVec3, Vec3};
 use std::{
     sync::Arc,
@@ -22,6 +22,7 @@ struct Job {
 
 struct Prepared {
     world: World,
+    cache: SupportCache,
     bodies: Vec<FallingBody>,
     edit: Option<PreparedInitialWindow>,
     #[cfg(test)]
@@ -31,6 +32,7 @@ struct Prepared {
 #[derive(Default)]
 pub(crate) struct ImpactSupport {
     pending: Vec<Cut>,
+    cache: SupportCache,
     load_delay: f32,
     sampled_load: Option<(u64, Cell, f64)>,
     worker: Option<Job>,
@@ -96,6 +98,7 @@ impl ImpactSupport {
         let cuts = Arc::new(std::mem::take(&mut self.pending));
         let task_cuts = cuts.clone();
         let mut next = world.clone();
+        let mut cache = std::mem::take(&mut self.cache);
         let builder = self.edit_builder.clone();
         let spawn = thread::Builder::new()
             .name("frontier-structural-support".into())
@@ -113,9 +116,9 @@ impl ImpactSupport {
                         .map(|(_, rocks, plants)| (rocks, plants))
                         .unwrap_or_default()
                 } else if crate::woodland_volume::render_option("FRONTIER_SECTION_LOAD", true) {
-                    next.excavate_loaded(&changed)
+                    next.excavate_loaded_cached(&changed, &mut cache)
                 } else {
-                    next.detach_packed(&changed)
+                    next.detach_packed_cached(&changed, &mut cache)
                 };
                 #[cfg(test)]
                 let split = std::time::Instant::now();
@@ -137,7 +140,7 @@ impl ImpactSupport {
                         .min_by(|a, b| a.0.total_cmp(&b.0))
                         .map_or(Vec3::ZERO, |p| p.1)
                 };
-                let bodies: Vec<_> = rocks
+                let mut bodies: Vec<_> = rocks
                     .into_iter()
                     .map(|rock| {
                         let impact = impulse(rock.pivot());
@@ -148,6 +151,7 @@ impl ImpactSupport {
                         FallingBody::new(part, impact, next.seed())
                     }))
                     .collect();
+                FallingBody::share_payloads(&mut bodies);
                 // The initiating cut can be tiny even when it releases an
                 // entire ledge. Size this work from the detached geometry.
                 let edit = builder
@@ -155,6 +159,7 @@ impl ImpactSupport {
                     .map(|builder| builder.build(&next));
                 Prepared {
                     world: next,
+                    cache,
                     bodies,
                     edit,
                     #[cfg(test)]
@@ -210,6 +215,8 @@ impl ImpactSupport {
             };
         }
         if let Ok(mut ready) = result {
+            // Validated against the next worker's own snapshot on checkout.
+            self.cache = ready.cache;
             #[cfg(test)]
             for (total, ms) in self.times_ms.iter_mut().zip(ready.times_ms) {
                 *total += ms;

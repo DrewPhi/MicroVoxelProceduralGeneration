@@ -1,4 +1,4 @@
-//! A uniform stone body keeps native vertical intervals. Payload addresses
+//! Dense terrain bodies keep native material intervals. Payload addresses
 //! may repeat, so connectivity uses coordinates, never shared word offsets.
 use super::*;
 
@@ -10,15 +10,20 @@ pub(super) const MAX_COORD: u32 = 32768;
 pub(super) const MIN_CELLS: usize = 16_384;
 pub(super) const JOINT_CELLS: usize = 1_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Span {
     pub x: i32,
     pub z: i32,
     pub low: i32,
     pub high: i32,
+    pub material: Material,
 }
 
 impl Span {
+    pub fn key(&self) -> (i32, i32, i32) {
+        (self.x, self.z, self.low)
+    }
+
     pub fn len(self) -> usize {
         (i64::from(self.high) - i64::from(self.low) + 1) as usize
     }
@@ -35,7 +40,7 @@ pub(super) fn rebuild(spans: &[Span], direction: Vec3) -> FallingBody {
                     z: s.z.into(),
                 },
                 s.high as i64,
-                Material::Stone,
+                s.material,
             )
         })
         .collect();
@@ -132,7 +137,11 @@ impl Joint {
         remaining: f32,
     ) -> Option<Self> {
         let spans = body.stone.as_ref()?;
-        if spans.iter().map(|s| s.len()).sum::<usize>() < JOINT_CELLS {
+        // The optional bulk joint model is calibrated for uniform stone.
+        // Mixed terrain still fractures via material-specific native bonds.
+        if spans.iter().any(|s| s.material != Material::Stone)
+            || spans.iter().map(|s| s.len()).sum::<usize>() < JOINT_CELLS
+        {
             return None;
         }
         if !force.is_finite() || !remaining.is_finite() || remaining <= 0. {
@@ -218,7 +227,7 @@ pub(super) fn split(
     let mut parent: Vec<_> = (0..nodes.len()).collect();
     // Both sequences of neighbor keys are monotone in (x,z) span order.
     // A pair of cursors replaces a hash table of every occupied column.
-    debug_assert!(nodes.is_sorted());
+    debug_assert!(nodes.is_sorted_by_key(Span::key));
     let mut cursors = [0usize; 2];
     let mut start = 0;
     for col in nodes.chunk_by(|a, b| (a.x, a.z) == (b.x, b.z)) {
@@ -303,11 +312,112 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_runs_preserve_native_words_mass_fracture_and_checkpoint() {
+        // Four identical bricks per layer. The material changes inside a
+        // brick, then changes again on crossing a brick boundary.
+        let mut spans = Vec::new();
+        for x in -16..16 {
+            for z in -16..16 {
+                for (low, high, material) in [
+                    (-16, -1, Material::Soil),
+                    (0, 6, Material::Stone),
+                    (7, 15, Material::Ice),
+                ] {
+                    spans.push(Span {
+                        x,
+                        z,
+                        low,
+                        high,
+                        material,
+                    });
+                }
+            }
+        }
+        let body = rebuild(&spans, Vec3::X);
+        assert_eq!(body.native_cells(), 32768);
+        assert_eq!(body.grids.cells.len(), 8192);
+        let mut voxels = Vec::new();
+        for s in &spans {
+            for y in s.low..=s.high {
+                voxels.push(PlantVoxel {
+                    cell: Cell {
+                        x: s.x.into(),
+                        y: y.into(),
+                        z: s.z.into(),
+                    },
+                    material: s.material,
+                    color: s.material.color(),
+                });
+            }
+        }
+        let dense = FallingBody::pack(
+            Cell::default(),
+            None,
+            voxels.len(),
+            voxels.iter().copied(),
+            None,
+            Vec3::ZERO,
+            0,
+            Some(Vec3::X),
+        );
+        assert_eq!(dense.mass, body.mass);
+        assert!(dense.center_local.abs_diff_eq(body.center_local, 1e-6));
+        assert!(dense
+            .inertia
+            .world(Quat::IDENTITY)
+            .abs_diff_eq(body.inertia.world(Quat::IDENTITY), 1e-9));
+        let mut bytes = Vec::new();
+        checkpoint::write(&mut bytes, std::slice::from_ref(&body), std::iter::empty());
+        let (saved, tail) = checkpoint::read(&bytes).unwrap();
+        assert!(tail.is_empty());
+        let restored = &saved.bodies[0];
+        assert_eq!(restored.stone, body.stone);
+        assert_eq!(restored.mass, body.mass);
+        assert_eq!(restored.immersion.samples, body.immersion.samples);
+        let cracks = (-16..16)
+            .flat_map(|x| (-16..16).map(move |z| [IVec3::new(x, 3, z), IVec3::new(x, 4, z)]))
+            .collect();
+        let children = split(&spans, &cracks, Vec3::X, None);
+        assert_eq!(children.len(), 2);
+        for v in voxels {
+            let p = IVec3::new(v.cell.x as i32, v.cell.y as i32, v.cell.z as i32);
+            let word =
+                |b: &FallingBody| b.grids.grid[b.bricks[&(p >> 4)]].sample(p, &b.grids.cells);
+            let expected = word(&dense);
+            assert_eq!(word(&body), expected);
+            assert_eq!(word(restored), expected);
+            assert_eq!(word(&children[usize::from(p.y >= 4)]), expected);
+        }
+
+        // A perpendicular cut leaves two identical material payloads at
+        // different local coordinates. Restore must recover that sharing.
+        let cracks = (-16..16)
+            .flat_map(|y| (-16..16).map(move |z| [IVec3::new(-1, y, z), IVec3::new(0, y, z)]))
+            .collect();
+        let mut twins = split(&spans, &cracks, Vec3::X, None);
+        assert_eq!(twins.len(), 2);
+        FallingBody::share_payloads(&mut twins);
+        assert_eq!(twins[0].grids.cells.as_ptr(), twins[1].grids.cells.as_ptr());
+        assert_ne!(
+            twins[0].grids.grid[0].block().0,
+            twins[1].grids.grid[0].block().0
+        );
+        bytes.clear();
+        checkpoint::write(&mut bytes, &twins, std::iter::empty());
+        let (saved, _) = checkpoint::read(&bytes).unwrap();
+        assert_eq!(
+            saved.bodies[0].grids.cells.as_ptr(),
+            saved.bodies[1].grids.cells.as_ptr()
+        );
+    }
+
+    #[test]
     fn irregular_children_keep_runs_and_match_dense_moments() {
         let mut spans = Vec::new();
         for x in -12..12 {
             for z in -8..8 {
                 spans.push(Span {
+                    material: Material::Stone,
                     x,
                     z,
                     low: -30,
@@ -354,18 +464,21 @@ mod tests {
     fn surviving_one_face_preserves_connectivity_and_an_internal_crack() {
         let spans = [
             Span {
+                material: Material::Stone,
                 x: -1,
                 z: 0,
                 low: -1,
                 high: 2,
             },
             Span {
+                material: Material::Stone,
                 x: 0,
                 z: 0,
                 low: -1,
                 high: 2,
             },
             Span {
+                material: Material::Stone,
                 x: 1,
                 z: 0,
                 low: -1,
@@ -388,18 +501,21 @@ mod tests {
     fn sparse_joint_only_charges_intact_crossings() {
         let spans = [
             Span {
+                material: Material::Stone,
                 x: 0,
                 z: 0,
                 low: 0,
                 high: 8,
             },
             Span {
+                material: Material::Stone,
                 x: 1,
                 z: 0,
                 low: 0,
                 high: 1,
             },
             Span {
+                material: Material::Stone,
                 x: 1,
                 z: 0,
                 low: 6,
@@ -427,12 +543,14 @@ mod tests {
             for z in -64..64 {
                 if (x, z) == (1, 2) {
                     spans.push(Span {
+                        material: Material::Stone,
                         x,
                         z,
                         low: -64,
                         high: 2,
                     });
                     spans.push(Span {
+                        material: Material::Stone,
                         x,
                         z,
                         low: 4,
@@ -440,6 +558,7 @@ mod tests {
                     });
                 } else {
                     spans.push(Span {
+                        material: Material::Stone,
                         x,
                         z,
                         low: -64,
@@ -512,6 +631,7 @@ mod tests {
         let spans: Vec<_> = (0..1600)
             .flat_map(|x| {
                 (0..320).map(move |z| Span {
+                    material: Material::Stone,
                     x,
                     z,
                     low: 0,
@@ -574,6 +694,7 @@ fn hundred_metre_slab_impacts_native_mountain() {
     let spans: Vec<_> = (-800..800)
         .flat_map(|x| {
             (-160..160).map(move |z| Span {
+                material: Material::Stone,
                 x,
                 z,
                 low: 0,
@@ -661,4 +782,135 @@ fn hundred_metre_slab_impacts_native_mountain() {
         "impact geometry and fracture checkpoint {} bytes",
         bytes.len()
     );
+}
+
+#[test]
+#[ignore = "generated quarry extraction through rigid impact, one size at a time"]
+fn generated_quarry_scale() {
+    use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+    use std::time::{Duration, Instant};
+
+    let only = std::env::var("FRONTIER_QUARRY_CELLS")
+        .ok()
+        .map(|s| s.parse::<usize>().expect("expected an integer cell count"));
+    let mut cases = 0;
+    for (nx, nz, height) in [
+        (200, 50, 100),
+        (500, 100, 200),
+        (1000, 200, 500),
+        (1600, 320, 800),
+    ] {
+        let count = (nx * nz * height) as usize;
+        if only.is_some_and(|n| n != count) {
+            continue;
+        }
+        cases += 1;
+        let start = Instant::now();
+        let terrain = FbmTerrain::new(
+            19,
+            FbmParams {
+                recipe: FbmRecipe::Eroded,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_native_detail()
+        .with_physical_waterfalls();
+        let mut world = World::from_fbm_terrain(terrain);
+        // Same generated mountain as world::stone_cuts. Leave an intact
+        // central pillar over a metre of clearance until the measured cut.
+        let base = 8000;
+        let gap = 16;
+        let point = |x: i64, dy: i64, z: i64| Cell {
+            x: 30000 + x - nx / 2,
+            y: base + dy,
+            z: -4000 + z - nz / 2,
+        };
+        let mut cuts = Vec::new();
+        for x in -1..=nx {
+            for z in -1..=nz {
+                if x < 0 || x == nx || z < 0 || z == nz {
+                    cuts.push((point(x, -gap, z), base + height));
+                } else if (x, z) != (nx / 2, nz / 2) {
+                    cuts.push((point(x, -gap, z), base - 1));
+                }
+            }
+        }
+        world.cut_stone_columns(&cuts).unwrap();
+        drop(cuts);
+        world.replay_terrain_edits(
+            (0..nx).flat_map(|x| (0..nz).map(move |z| (point(x, height, z), Material::Air))),
+        );
+        let pillar = point(nx / 2, -gap, nz / 2);
+        assert_eq!(world.material(pillar), Material::Stone);
+        let setup = start.elapsed();
+        let t = Instant::now();
+        let seeds = world.cut_stone_columns(&[(pillar, base - 1)]).unwrap();
+        let cut = t.elapsed();
+        let t = Instant::now();
+        let (mut terrain, plants) = world.detach_packed(&seeds);
+        let support = t.elapsed();
+        assert!(plants.is_empty());
+        assert_eq!(terrain.len(), 1);
+        let piece = terrain.pop().unwrap();
+        assert_eq!(piece.len(), count);
+        let runs = piece.runs().len();
+        let t = Instant::now();
+        let body = FallingBody::from_runs(piece, Vec3::ZERO);
+        let pack = t.elapsed();
+        let mass = f64::from(body.mass);
+        let start_y = body.center.y;
+        eprintln!("quarry cells={count} setup={setup:?} cut={cut:?} support={support:?} pack={pack:?} runs={runs} bricks={} words={} overrides={}", body.grids.grid.len(), body.grids.cells.len(), world.terrain_edits().len());
+        let mut bodies = vec![body];
+        let mut contacts = contacts::SettledBodies::default();
+        let mut fractures = fracture::Fractures::default();
+        let mut steps = Vec::new();
+        let mut solve = Duration::ZERO;
+        let mut fracture = Duration::ZERO;
+        let mut first_impact = None;
+        let mut removed = 0;
+        for frame in 1..=300 {
+            let t = Instant::now();
+            contacts.advance(&mut bodies, &world, 1. / 60.);
+            let step = t.elapsed();
+            steps.push(step);
+            let t = Instant::now();
+            removed += impact::apply(
+                &mut contacts.impacts,
+                &mut world,
+                &mut bodies,
+                &mut fractures,
+            )
+            .len();
+            solve += t.elapsed();
+            if fractures.ledger.input_j > 0. && first_impact.is_none() {
+                first_impact = Some(frame);
+                eprintln!("quarry cells={count} impact_frame={frame} first_impact_j={} drop_m={:.4} contact_step={step:?}", fractures.ledger.input_j, start_y - bodies[0].center.y);
+            }
+            let t = Instant::now();
+            fractures.finish(&mut bodies);
+            fracture += t.elapsed();
+            if bodies.iter().all(FallingBody::sleeping) {
+                break;
+            }
+        }
+        steps.sort_unstable();
+        let asleep = bodies.iter().filter(|b| b.sleeping()).count();
+        eprintln!("quarry cells={count} frames={} bodies={} asleep={asleep} removed={removed} contacts_p50={:?} contacts_p95={:?} contacts_max={:?} impact_solve={solve:?} fracture_wait={fracture:?}", steps.len(), bodies.len(), steps[steps.len()/2], steps[steps.len()*95/100], steps.last().unwrap());
+        assert_eq!(asleep, bodies.len(), "unsettled quarry at {count} cells");
+        assert!(
+            first_impact.is_some(),
+            "no measured impact at {count} cells"
+        );
+        assert_eq!(
+            count,
+            bodies.iter().map(FallingBody::native_cells).sum::<usize>()
+        );
+        assert!(bodies
+            .iter()
+            .all(|b| b.center.is_finite() && b.velocity.is_finite()));
+        let after: f64 = bodies.iter().map(|b| f64::from(b.mass)).sum();
+        assert!((after / mass - 1.).abs() < 1e-6);
+    }
+    assert_ne!(cases, 0, "unknown FRONTIER_QUARRY_CELLS size");
 }

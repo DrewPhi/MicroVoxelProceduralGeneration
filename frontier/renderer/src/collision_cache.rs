@@ -74,8 +74,13 @@ impl BedPages {
         (origin, (key >> 52) as usize)
     }
 
-    #[inline]
+    #[cfg(test)]
     pub fn sample(&mut self, world: &World, cell: Cell) -> Material {
+        self.sample_with(cell, || world.material(cell))
+    }
+
+    #[inline]
+    pub fn sample_with(&mut self, cell: Cell, load: impl FnOnce() -> Material) -> Material {
         const N: usize = 4096;
         if self.sets.is_empty() {
             self.sets.resize(N, [Page::EMPTY; 2]);
@@ -91,7 +96,7 @@ impl BedPages {
             usize::from(self.evict[index])
         };
         self.evict[index] = 1 - way as u8;
-        ways[way].sample(cell, origin, || world.material(cell))
+        ways[way].sample(cell, origin, load)
     }
 }
 

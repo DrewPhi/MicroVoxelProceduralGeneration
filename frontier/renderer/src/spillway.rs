@@ -2,6 +2,7 @@
 //! reach is an open boundary. Whole-cell transfers have one owning domain.
 use frontier_world::{terrain::WaterfallReach, voxel_size, Cell, Material, World};
 use glam::DVec3;
+use crate::falling_body::rubble_contact::Rubble;
 use std::collections::{BTreeMap, VecDeque};
 #[path = "spillway_checkpoint.rs"]
 pub(super) mod checkpoint;
@@ -115,6 +116,7 @@ struct Inventory {
 pub(super) struct Spillway {
     reach: WaterfallReach,
     bed_world: World,
+    rubble: Rubble,
     origin: [i64; 2],
     size: [usize; 2],
     cols: Vec<Column>,
@@ -141,6 +143,10 @@ pub(super) struct Spillway {
 
 impl Spillway {
     pub fn new(world: &World, reach: WaterfallReach) -> Option<Self> {
+        Self::new_on_bed(world, reach, &Rubble::default())
+    }
+
+    fn new_on_bed(world: &World, reach: WaterfallReach, rubble: &Rubble) -> Option<Self> {
         let a = DVec3::from_array(reach.upstream);
         let b = DVec3::from_array(reach.downstream);
         let v = DVec3::new(b.x - a.x, 0., b.z - a.z);
@@ -167,7 +173,7 @@ impl Spillway {
         for z in 0..size[1] {
             for x in 0..size[0] {
                 let coord = [origin[0] + x as i64, origin[1] + z as i64];
-                cols[x + z * size[0]] = Self::survey_column(world, reach, coord)?;
+                cols[x + z * size[0]] = Self::survey_column(world, reach, coord, rubble)?;
             }
         }
         let mut neighbors = vec![0u8; count];
@@ -186,6 +192,7 @@ impl Spillway {
         let mut flow = Self {
             reach,
             bed_world: world.clone(),
+            rubble: rubble.clone(),
             origin,
             size,
             cols,
@@ -219,7 +226,7 @@ impl Spillway {
     }
 
     #[inline]
-    fn survey_column(world: &World, reach: WaterfallReach, coord: [i64; 2]) -> Option<Column> {
+    fn survey_column(world: &World, reach: WaterfallReach, coord: [i64; 2], rubble: &Rubble) -> Option<Column> {
         let a = DVec3::from_array(reach.upstream);
         let b = DVec3::from_array(reach.downstream);
         let v = DVec3::new(b.x - a.x, 0., b.z - a.z);
@@ -239,16 +246,21 @@ impl Spillway {
         }
         let column = world.column(coord[0], coord[1]);
         let surface = column.terrain_column()?;
+        let runs = rubble.column(coord);
+        let material = |y| {
+            let i = runs.partition_point(|r| r.high < y);
+            runs.get(i).filter(|r| r.low <= y).map_or_else(|| column.material(y), |r| r.material)
+        };
         let mut bottom = surface.ground_top;
         // Preserve actual air-backed rock and changes made by the player.
         // A cavity makes a tall step, so the face can detach into 3D.
         for _ in 0..128 {
-            if column.material(bottom - 1) != Material::Air {
+            if material(bottom - 1) != Material::Air {
                 break;
             }
             bottom -= 1;
         }
-        let fluid = |y| column.material(y) == Material::Water;
+        let fluid = |y| material(y) == Material::Water;
         let wet = surface.visible_top > surface.ground_top && fluid(surface.visible_top - 1);
         if wet {
             return Some(Column {
@@ -260,7 +272,7 @@ impl Spillway {
                     && along < length * 0.5,
             });
         }
-        let solid = |y| column.material(y) != Material::Air;
+        let solid = |y| material(y) != Material::Air;
         for _ in 0..MAX_DEPTH {
             if !solid(bottom) {
                 break;
@@ -334,10 +346,20 @@ impl Spillway {
         mask
     }
 
+    pub(super) fn reconcile(&mut self, world: &World, previous: &World, edits: &[Cell], rubble: &Rubble) -> bool {
+        if self.repair_bed(world, previous, edits, rubble) {
+            return true;
+        }
+        let Some(next) = Self::new_on_bed(world, self.reach, rubble) else { return false };
+        let old = std::mem::replace(self, next);
+        self.preserve_water(old);
+        true
+    }
+
     // A fixed reach has immutable layout and source geometry. A column's
     // transport mask and inlets depend only on its four immediate neighbors.
     // Stage all fallible queries before publishing any changes.
-    pub(super) fn repair_bed(&mut self, world: &World, previous: &World, edits: &[Cell]) -> bool {
+    fn repair_bed(&mut self, world: &World, previous: &World, edits: &[Cell], rubble: &Rubble) -> bool {
         // A previous multi-reach repair may have stopped partway through.
         // Only share the diff if it starts at this reach's actual snapshot.
         let own_edits;
@@ -370,7 +392,19 @@ impl Spillway {
                 }
             }
         }
+        if !self.rubble.same(rubble) {
+            // Reopening a removed dam matters as much as closing a new one.
+            // Compare columns, never enumerate interior solid voxels.
+            self.rubble.changed_columns(rubble, |[x, z]| {
+                if let Some(i) = self.index(Cell { x, y: 0, z }) {
+                    indices.push(i);
+                }
+            });
+            indices.sort_unstable();
+            indices.dedup();
+        }
         if indices.is_empty() {
+            self.rubble = rubble.clone();
             if world.shares_terrain_source_lineage(&self.bed_world) {
                 self.bed_world = world.clone();
             }
@@ -386,7 +420,7 @@ impl Spillway {
         let mut changes = Vec::new();
         for i in indices {
             let p = self.cell(i, 0);
-            let Some(c) = Self::survey_column(world, self.reach, [p.x, p.z]) else {
+            let Some(c) = Self::survey_column(world, self.reach, [p.x, p.z], rubble) else {
                 return false;
             };
             if self.cols[i] != c {
@@ -394,6 +428,7 @@ impl Spillway {
             }
         }
         self.bed_world = world.clone();
+        self.rubble = rubble.clone();
         if changes.is_empty() {
             return true;
         }
@@ -1435,7 +1470,7 @@ mod tests {
         // but must leave the hydraulic state byte-for-byte intact.
         let previous = world.clone();
         world.set_batch([(Cell { y: stone.y + 256, ..stone }, Material::Stone)]);
-        assert!(local.repair_bed(&world, &previous, &world.changed_override_cells(&previous)));
+        assert!(local.repair_bed(&world, &previous, &world.changed_override_cells(&previous), &Rubble::default()));
         let (mut before, mut after) = (Vec::new(), Vec::new());
         reference.encode_state(&mut before);
         local.encode_state(&mut after);
@@ -1460,7 +1495,7 @@ mod tests {
         ]));
         let edits = world.changed_override_cells(&previous);
         assert!(edits.len() > 4096);
-        assert!(local.repair_bed(&world, &previous, &edits));
+        assert!(local.repair_bed(&world, &previous, &edits, &Rubble::default()));
         assert!(local.cols[i] != reference.cols[i]);
         let mut full = Spillway::new(&world, reach).unwrap();
         full.preserve_water(reference);
@@ -1476,6 +1511,31 @@ mod tests {
             a == b,
             "transport, pressure and checkpoint order must match"
         );
+
+        // A geometric dam must give the same bed and displacement as
+        // explicitly placing all its native cells. Remove it without a
+        // terrain revision and compare again after a fluid edit.
+        use crate::falling_body::rubble_contact::Interval;
+        let base = local.cell(local.active[0], local.cols[local.active[0]].bottom);
+        let dam = Rubble::union(vec![Interval {
+            column: [base.x, base.z], low: base.y, high: base.y + 8, material: Material::Stone,
+        }]);
+        let mut dense = world.clone();
+        dense.set_batch((base.y..=base.y + 8).map(|y| (Cell { y, ..base }, Material::Stone)));
+        assert!(local.reconcile(&world, &world, &[], &dam));
+        assert!(full.reconcile(&dense, &world, &dense.changed_override_cells(&world), &Rubble::default()));
+        assert!(local.cols == full.cols && local.cells == full.cells);
+        let old = world.clone();
+        world.set_fluid_occupancy([(base, true)]);
+        assert!(!world.changed_override_cells(&old).is_empty());
+        assert!(local.reconcile(&world, &old, &world.changed_override_cells(&old), &dam));
+        assert!(local.reconcile(&world, &world, &[], &Rubble::default()));
+        assert!(full.reconcile(&world, &dense, &world.changed_override_cells(&dense), &Rubble::default()));
+        a.clear();
+        b.clear();
+        local.encode_state(&mut a);
+        full.encode_state(&mut b);
+        assert!(a == b, "removing a dam must expose the current fluid state");
     }
 
     #[test]

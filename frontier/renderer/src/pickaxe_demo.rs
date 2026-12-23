@@ -55,6 +55,11 @@ impl Grid {
         self
     }
 
+    pub(crate) fn with_offset(mut self, offset: u32) -> Self {
+        self.size_offset[3] = offset;
+        self
+    }
+
     pub(crate) fn block(&self) -> (IVec3, [u32; 4]) {
         (IVec3::new(self.min[0],self.min[1],self.min[2]),self.size_offset)
     }
@@ -73,10 +78,28 @@ impl Grid {
 
 }
 
+// A fracture can leave siblings with different brick coordinates and the
+// same immutable native words. Keep geometry and placement independent.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) struct GridWords(Arc<Vec<u32>>);
+
+impl std::ops::Deref for GridWords {
+    type Target = Vec<u32>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for GridWords {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Grids {
     pub(crate) grid: Vec<Grid>,
-    pub(crate) cells: Vec<u32>,
+    pub(crate) cells: GridWords,
 }
 
 impl Grids {
@@ -111,7 +134,7 @@ impl Grids {
                     first.size_offset = [dims[0] as u32, dims[1] as u32, dims[2] as u32, 0];
                     return Some(Self {
                         grid: vec![first],
-                        cells: vec![word],
+                        cells: GridWords(Arc::new(vec![word])),
                     });
                 }
             }
@@ -190,9 +213,10 @@ impl Grids {
         });
         self.reserve_block(pose, edge, lo, hi);
         let [sx, sy, _, offset] = self.grid.last().unwrap().size_offset;
+        let cells = &mut self.cells[..];
         for (cell, value) in voxels {
             let p = (cell - lo).as_uvec3();
-            self.cells[(offset + p.x + sx * (p.y + sy * p.z)) as usize] = value;
+            cells[(offset + p.x + sx * (p.y + sy * p.z)) as usize] = value;
         }
     }
 

@@ -179,6 +179,7 @@ impl FallingBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use frontier_world::Material;
     use std::collections::HashSet;
 
     #[test]
@@ -191,7 +192,7 @@ mod tests {
                     continue;
                 }
                 for (low, high) in [(-29, -5), (-4, 0), (2, 21 + (x * z) % 4)] {
-                    spans.push(Span { x, z, low, high });
+                    spans.push(Span { x, z, low, high, material: Material::Stone });
                     cells.extend((low..=high).map(|y| IVec3::new(x, y, z)));
                 }
             }
@@ -227,6 +228,7 @@ mod tests {
         let spans: Vec<_> = (0..1600)
             .flat_map(|x| {
                 (0..320).map(move |z| Span {
+                    material: Material::Stone,
                     x,
                     z,
                     low: 0,

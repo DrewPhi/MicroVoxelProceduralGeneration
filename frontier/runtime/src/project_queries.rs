@@ -19,6 +19,10 @@ pub enum Query {
         at: [i64; 3],
     },
     /// Half-open bounds in project-local cell coordinates.
+    Mass {
+        min: [i64; 3],
+        max: [i64; 3],
+    },
     Bounds {
         min: [i64; 3],
         max: [i64; 3],
@@ -112,7 +116,7 @@ impl Session {
                     "part_id": self.part_at(world, cell)
                 })
             }
-            Query::Bounds { min, max } => {
+            Query::Mass { min, max } | Query::Bounds { min, max } => {
                 let first = offset(datum, min)?;
                 let end = offset(datum, max)?;
                 let size: [i64; 3] = std::array::from_fn(|axis| max[axis] - min[axis]);
@@ -123,18 +127,24 @@ impl Session {
                 if count > MAX_REGION_CELLS {
                     return Err("bounds exceed the maximum query volume".into());
                 }
-                let mut counts = [0_u64; Material::ALL.len()];
-                for x in first.x..end.x {
-                    for z in first.z..end.z {
-                        for y in first.y..end.y {
-                            counts[world.material(Cell { x, y, z }) as usize] += 1;
+                if matches!(query, Query::Mass { .. }) {
+                    let bounds = frontier_world::volume_summary::CellBounds { min:first, max:end };
+                    crate::moments::solid_mass(world,bounds,datum).map_or(Value::Null, |m|
+                        json!({"kg":m.kg,"center_m":m.center.to_array(),"inertia_kg_m2":m.inertia.to_cols_array()}))
+                } else {
+                    let mut counts = [0_u64; Material::ALL.len()];
+                    for x in first.x..end.x {
+                        for z in first.z..end.z {
+                            for y in first.y..end.y {
+                                counts[world.material(Cell { x, y, z }) as usize] += 1;
+                            }
                         }
                     }
+                    let histogram: BTreeMap<_, _> = Material::ALL.into_iter().zip(counts)
+                        .filter(|&(_, count)| count != 0)
+                        .map(|(m, count)| (name(m), count)).collect();
+                    json!({ "min": min, "max": max, "cells": count, "materials": histogram })
                 }
-                let histogram: BTreeMap<_, _> = Material::ALL.into_iter().zip(counts)
-                    .filter(|&(_, count)| count != 0)
-                    .map(|(m, count)| (name(m), count)).collect();
-                json!({ "min": min, "max": max, "cells": count, "materials": histogram })
             }
             Query::Ray { origin_m, direction, max_distance_m } => {
                 if origin_m.iter().any(|n| !n.is_finite() || n.abs() > 6000.)

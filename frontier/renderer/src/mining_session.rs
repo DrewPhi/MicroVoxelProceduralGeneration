@@ -4,17 +4,18 @@ use super::*;
 #[path = "mining_tool_save.rs"]
 mod tool_save;
 use crate::{
+    falling_body::{
+        rubble_contact::{Bounds, Rubble},
+        FallingBody,
+    },
     grid_checkpoint,
     play_water::Interactions,
     spillway::checkpoint::{fingerprint, word},
-    water_voxels::WaterVoxels,
     walking::save::{Player, PlayerView},
+    water_voxels::{Bed, WaterVoxels},
     Result,
 };
-use std::{
-    io::Read,
-    path::Path,
-};
+use std::{io::Read, path::Path};
 
 const MAGIC: &[u8; 8] = b"FVPLAY01";
 const BAG: &[u8; 8] = b"FVBAG001";
@@ -22,75 +23,46 @@ const SURVEY: &[u8; 8] = b"FVREACH1";
 const MAX_BYTES: u64 = 2 << 30;
 
 type Resting = (u64, (DVec3, Quat), Arc<crate::pickaxe_demo::Grids>);
-type Bounds = Vec<[[i64; 2]; 2]>;
 
 struct Projection {
-    source: World,
-    projected: World,
+    contacts: Rubble,
     snapshots: Vec<Resting>,
-    bounds: Bounds,
+    bounds: Vec<Bounds>,
+    pieces: Vec<Rubble>,
 }
 
 impl Projection {
-    fn build(source: World, resting: &[&crate::falling_body::FallingBody], bounds: Bounds) -> Self {
-        let mut projected = source.clone();
-        let mut occupied = Vec::new();
-        let mut snapshots = Vec::with_capacity(resting.len());
-        // A single collider resolves overlapping brick bounds consistently.
-        // For several bodies retain the existing material tie-break order.
-        let ordered = resting.len() == 1;
-        for body in resting {
-            snapshots.push((body.id, body.world_pose(), body.grids.clone()));
-            body.settled_cells(
-                ordered,
-                |x, z| {
-                    bounds
-                        .iter()
-                        .any(|&[[l, t], [r, b]]| x >= l && x < r && z >= t && z < b)
-                },
-                |c, m| occupied.push((c, m)),
-            );
+    fn build<B: std::borrow::Borrow<FallingBody>>(
+        snapshots: Vec<Resting>,
+        bounds: Vec<Bounds>,
+        mut reuse: Vec<Option<Rubble>>,
+        changed: impl IntoIterator<Item = (usize, B)>,
+    ) -> Self {
+        for (i, body) in changed {
+            reuse[i] = Some(body.borrow().project_rubble(&bounds));
         }
-        if !ordered {
-            occupied.sort_unstable_by_key(|(c, _)| *c);
-            occupied.dedup_by_key(|(c, _)| *c);
-        }
-        projected.set_batch(occupied);
+        let pieces: Vec<_> = reuse.into_iter().map(Option::unwrap).collect();
         Self {
-            source,
-            projected,
+            contacts: Rubble::combine(&pieces),
+            pieces,
             snapshots,
             bounds,
         }
     }
 
-    fn refresh(
-        &mut self,
-        world: &World,
-        bodies: &[crate::falling_body::FallingBody],
-        water: &WaterVoxels,
-    ) -> bool {
-        // An already settled dam stays active while more pieces settle.
-        // Reject any projection whose own bodies moved, split or disappeared.
+    fn matches((id, pose, g): &Resting, b: &FallingBody) -> bool {
+        *id == b.id && *pose == b.world_pose() && Arc::ptr_eq(g, &b.grids)
+    }
+
+    // Only poses and geometry determine occupancy. Terrain and fluid edits
+    // are composed at query time, including while a new body is in flight.
+    fn valid(&self, bodies: &[FallingBody], bounds: &[Bounds]) -> bool {
         let mut resting = bodies.iter().filter(|b| b.sleeping());
-        if !self.snapshots.iter().all(|(id, pose, g)| {
-            resting.any(|b| *id == b.id && *pose == b.world_pose() && Arc::ptr_eq(g, &b.grids))
-        }) || self.bounds != water.bed_bounds()
-            || !world.shares_source_lineage(&self.source)
-            || !world.shares_terrain_edits(&self.source)
-        {
-            return false;
-        }
-        if world.revision() != self.source.revision() {
-            // Keep current fluid overrides on a still-valid solid projection.
-            let mut next = world.clone();
-            if !next.publish_support_result(&self.source, self.projected.clone()) {
-                return false;
-            }
-            self.projected = next;
-            self.source = world.clone();
-        }
-        true
+        self.bounds == bounds
+            && self
+                .snapshots
+                .iter()
+                .all(|snapshot| resting.any(|b| Self::matches(snapshot, b)))
     }
 }
 
@@ -108,7 +80,7 @@ impl RubbleBed {
         world: &'a World,
         mining: Option<&Mining>,
         water: &WaterVoxels,
-    ) -> &'a World {
+    ) -> Bed<'a> {
         self.update_frame(world, mining, water, false)
     }
 
@@ -118,32 +90,33 @@ impl RubbleBed {
         mining: Option<&Mining>,
         water: &WaterVoxels,
         interactive: bool,
-    ) -> &'a World {
+    ) -> Bed<'a> {
         if !self.enabled {
-            return world;
+            return world.into();
         }
         let bodies = mining.map_or(&[][..], |m| m.detached.as_slice());
+        let bounds = water.bed_bounds();
         // A committed dam may never vanish for a frame during a recut.
-        // If its support or terrain changed, reconcile synchronously before
-        // advancing water. Only additions can wait on the worker.
-        let invalidated = self.current.as_mut().is_some_and(|p| !p.refresh(world, bodies, water));
-        if invalidated {
-            self.current = None;
-        }
+        // Only additions may wait on a worker. Keep unchanged projections
+        // when another body splits or moves away.
+        let invalidated = self
+            .current
+            .as_ref()
+            .is_some_and(|p| !p.valid(bodies, &bounds));
         let mut allow_worker = interactive && !invalidated;
         if let Some(job) = &self.pending {
             if !allow_worker || job.is_finished() {
                 match self.pending.take().unwrap().join() {
-                    Ok(mut result) => {
-                        let valid = result.refresh(world, bodies, water);
+                    Ok(result) => {
+                        let valid = result.valid(bodies, &bounds);
                         if Mining::profile_physics().is_some() {
-                            eprintln!("rubble_projection bodies={} accepted={valid}", result.snapshots.len());
+                            eprintln!(
+                                "rubble_projection bodies={} accepted={valid}",
+                                result.snapshots.len()
+                            );
                         }
                         if valid {
                             self.current = Some(result);
-                        } else if !world.shares_terrain_edits(&result.source) {
-                            // Continuous mining must not starve publication.
-                            allow_worker = false;
                         }
                     }
                     Err(_) => allow_worker = false,
@@ -151,30 +124,77 @@ impl RubbleBed {
             }
         }
         let count = bodies.iter().filter(|b| b.sleeping()).count();
-        if self.pending.is_none() && count > self.current.as_ref().map_or(0, |p| p.snapshots.len())
+        if count == 0 || bounds.is_empty() {
+            self.current = None;
+            return world.into();
+        }
+        if self.pending.is_none()
+            && (invalidated || count > self.current.as_ref().map_or(0, |p| p.snapshots.len()))
         {
             let resting: Vec<_> = bodies.iter().filter(|b| b.sleeping()).collect();
-            let bounds = water.bed_bounds();
-            if bounds.is_empty() {
-                return world;
-            }
-            if allow_worker && resting.iter().map(|b| b.grids.cells.len()).sum::<usize>() >= 65536 {
-                let snapshot = world.clone();
-                let area = bounds.clone();
-                let pieces: Vec<_> = resting.iter().copied().cloned().collect();
-                if let Ok(job) = std::thread::Builder::new()
-                    .name("frontier-rubble".into())
-                    .spawn(move || {
-                        Projection::build(snapshot, &pieces.iter().collect::<Vec<_>>(), area)
-                    })
-                {
-                    self.pending = Some(job);
-                    return self.current.as_ref().map_or(world, |p| &p.projected);
+            let mut reuse = vec![None; count];
+            if let Some(old) = self.current.as_ref().filter(|p| p.bounds == bounds) {
+                let by_id: HashMap<_, _> = old
+                    .snapshots
+                    .iter()
+                    .zip(&old.pieces)
+                    .map(|(s, piece)| (s.0, (s, piece)))
+                    .collect();
+                for (slot, body) in reuse.iter_mut().zip(&resting) {
+                    if let Some(&(s, piece)) = by_id.get(&body.id) {
+                        if Projection::matches(s, body) {
+                            *slot = Some(piece.clone());
+                        }
+                    }
                 }
             }
-            self.current = Some(Projection::build(world.clone(), &resting, bounds));
+            let mut budget = 65536usize;
+            for (b, prior) in resting.iter().zip(&mut reuse) {
+                if prior.is_some() {
+                    continue;
+                }
+                let work = b.projection_work(&bounds, budget);
+                if work == 0 {
+                    *prior = Some(Rubble::default());
+                }
+                budget = budget.saturating_sub(work);
+                if budget == 0 {
+                    break;
+                }
+            }
+            // A packed dam may have a large footprint but only one cached
+            // payload. Reusing its intervals also avoids cloning its physics
+            // state when sending a newly settled neighbour to the worker.
+            let snapshots: Vec<_> = resting
+                .iter()
+                .map(|b| (b.id, b.world_pose(), b.grids.clone()))
+                .collect();
+            let changed: Vec<_> = resting
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(i, _)| reuse[*i].is_none())
+                .collect();
+            if allow_worker && budget == 0 {
+                let area = bounds.clone();
+                let prior = reuse.clone();
+                let ids = snapshots.clone();
+                let pieces: Vec<_> = changed.iter().map(|&(i, b)| (i, b.clone())).collect();
+                if let Ok(job) = std::thread::Builder::new()
+                    .name("frontier-rubble".into())
+                    .spawn(move || Projection::build(ids, area, prior, pieces))
+                {
+                    self.pending = Some(job);
+                }
+            }
+            if self.pending.is_none() {
+                self.current = Some(Projection::build(snapshots, bounds, reuse, changed));
+            }
         }
-        self.current.as_ref().map_or(world, |p| &p.projected)
+        Bed {
+            world,
+            rubble: self.current.as_ref().map(|p| &p.contacts),
+        }
     }
 }
 
