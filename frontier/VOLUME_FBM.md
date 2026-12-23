@@ -1,5 +1,7 @@
 # Volumetric fBM experiment
 
+Try the [wild landscapes and native vegetation](FBM_WILD.md) in the standalone viewer.
+
 See [moving-camera measurements and alpine terrain](FBM_MOTION.md) for the latest experiment and launch command.
 
 See the [visibility experiments](FBM_EXPERIMENTS.md) for the faster cached path, exact jumps, beam tests and point-query results.

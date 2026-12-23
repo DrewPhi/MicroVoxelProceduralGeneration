@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Fly a real seed or reproduce the native captures and moving benchmarks.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+scene=${1:-arch}
+mode=${2:-play}
+out=${3:-output/wild}
+mkdir -p "$out"
+case "$scene" in
+    arch) seed=337; eye=-832,0,960; aim=-832,8,1060 ;;
+    cavern) seed=93; eye=-768,-32,960; aim=-768,-24,1060 ;;
+    ravine) seed=93; eye=64,-64,128; aim=-36,-45,128 ;;
+    forest) seed=93; eye=-448,128,512; aim=-348,119,512 ;;
+    mesa) seed=51; eye=-700,300,200; aim=100,140,200 ;;
+    spire) seed=325; eye=-780,390,-840; aim=0,140,100 ;;
+    fjord) seed=19; eye=-640,-64,576; aim=-740,-56,576 ;;
+    high) seed=19; eye=-780,1200,-840; aim=0,520,100 ;;
+    level) seed=19; eye=-780,720,-838; aim=-780,720,100 ;;
+    *) echo "Scenes: arch cavern ravine forest mesa spire fjord high level" >&2; exit 2 ;;
+esac
+case "$mode" in
+    play) options=(--play --size 1280x720) ;;
+    render) options=(--frames 1 --size 1920x1080 --speed 0) ;;
+    bench) options=(--frames 42 --size 1280x720 --speed 20) ;;
+    audit) options=(--frames 3 --size 400x225 --speed 20 --audit 419 --stats) ;;
+    *) echo "Modes: play render bench audit" >&2; exit 2 ;;
+esac
+if [[ ! -x target/release/volume_fbm ]]; then
+    cargo build --release --locked -p frontier-renderer --bin volume_fbm
+fi
+exec target/release/volume_fbm --wild --trees --beam 4 --temporal --split 100 \
+    --seed "$seed" --eye "$eye" --aim "$aim" "${options[@]}" --out "$out/$scene-$mode.png"

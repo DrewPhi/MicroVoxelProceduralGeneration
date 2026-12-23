@@ -25,15 +25,59 @@ fn hash([x, y, z]: [i32; 3], seed: u32) -> u32 {
     h = (h ^ (h >> 15)).wrapping_mul(0x846ca68b);
     h ^ (h >> 16)
 }
+fn lattice(base: [i32; 3], frac: [f64; 3], seed: u32) -> f64 {
+    let f = frac.map(|t| t * t * (3. - 2. * t));
+    let h = |i: i32, j: i32, l: i32| {
+        let v = hash([base[0] + i, base[1] + j, base[2] + l], seed);
+        (v as i32 & 255) as f64 - 128.
+    };
+    let mix = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    let row = |j, l| mix(h(0, j, l), h(1, j, l), f[0]);
+    let plane = |l| mix(row(0, l), row(1, l), f[1]);
+    mix(plane(0), plane(1), f[2])
+}
+// Long connected fractures follow near-zero contours of a vertically
+// stretched 3D field. A second pair of fields carves galleries where
+// two level sets approach each other, opening windows at cliff faces.
+fn karst([x, y, z]: [i32; 3], seed: u32, rock: i32) -> i32 {
+    let [x, y, z] = [x, y, z].map(f64::from);
+    let noise = |p: [f64; 3], salt| {
+        lattice(
+            p.map(|v| v.floor() as i32),
+            p.map(|v| v - v.floor()),
+            seed ^ salt,
+        )
+    };
+    let warp = noise([x / 5.3, y / 7., z / 6.3], 0xc80537af);
+    let fault = noise(
+        [x / 10. + warp / 520., y / 36. + 0.31, z / 10. - warp / 650.],
+        0xff703682,
+    );
+    let cut = (1. - (fault / 23.).abs()).max(0.);
+    let mut d = rock - (cut * cut * (3. - 2. * cut) * 690.) as i32;
+    // Avoid sampling passages outside the geologically active band.
+    if (-6. ..=5.).contains(&y) && d > 192 * y as i32 - 96 {
+        let a = noise([x / 4.6 + 0.3, y / 3.6, z / 5.4], 0xd413f021);
+        let b = noise([z / 6., y / 3.2 + 0.74, x / 7.], 0x840152fe);
+        let radius = (a * a + b * b).sqrt();
+        let roof = (radius - 29. - warp * 0.24) * 9.
+            + (fault.abs() - 52.).max(0.) * 6.
+            + (y.abs() - 4.).max(0.) * 110.;
+        d = d.min((y * 192. + roof.max(-310.)) as i32);
+    }
+    d.clamp(-3488, 3488)
+}
 #[derive(Clone, Copy)]
 pub struct Recipe {
     pub seed: u32,
     pub oblique: bool,
+    pub wild: bool,
 }
 pub fn knot(q: [i32; 3], seed: u32) -> i32 {
     Recipe {
         seed,
         oblique: false,
+        wild: false,
     }
     .knot(q)
 }
@@ -76,18 +120,7 @@ impl Recipe {
                     q.map(|x| f64::from(x & (n - 1)) / n as f64),
                 )
             };
-            let f = frac.map(|t| t * t * (3. - 2. * t));
-            let h = |i: i32, j: i32, l: i32| {
-                let v = hash(
-                    [base[0] + i, base[1] + j, base[2] + l],
-                    seed ^ k.wrapping_mul(0x27d4eb2d),
-                );
-                (v as i32 & 255) as f64 - 128.
-            };
-            let mix = |a: f64, b: f64, t: f64| a + (b - a) * t;
-            let row = |j, l| mix(h(0, j, l), h(1, j, l), f[0]);
-            let plane = |l| mix(row(0, l), row(1, l), f[1]);
-            let v = mix(plane(0), plane(1), f[2]);
+            let v = lattice(base, frac, seed ^ k.wrapping_mul(0x27d4eb2d));
             // Fold the middle wavelengths into interconnected ridges.
             let r = if self.oblique && ridge {
                 // A rounded fold keeps the ridge continuous through zero.
@@ -99,7 +132,11 @@ impl Recipe {
             };
             sum += (r * amplitude(k) as f64 * n as f64 / 128.).round() as i32;
         }
-        sum
+        if self.wild {
+            karst(q, seed, sum)
+        } else {
+            sum
+        }
     }
 }
 fn interpolate(p: [i32; 3], k: u32, value: impl Fn([i32; 3]) -> i32) -> i32 {
@@ -118,7 +155,13 @@ fn interpolate(p: [i32; 3], k: u32, value: impl Fn([i32; 3]) -> i32) -> i32 {
     total + left * value(q)
 }
 impl Recipe {
-    fn partial(self, p: [i32; 3], k_min: u32) -> i64 {
+    pub fn site_hash(self, cell: [i32; 3], salt: u32) -> u32 {
+        hash(cell, self.seed ^ salt.wrapping_mul(0x27d4eb2d))
+    }
+    pub fn habitat_noise(self, p: [i32; 3], k: u32) -> f32 {
+        interpolate(p, k, |q| (self.site_hash(q, k) as i32 & 127) - 64) as f32 / (64 << k) as f32
+    }
+    pub fn partial(self, p: [i32; 3], k_min: u32) -> i64 {
         let seed = self.seed;
         let coarse = interpolate(p, 10, |q| self.knot(q));
         -i64::from(p[1]) * i64::from(TREND)
@@ -140,6 +183,7 @@ pub fn density(p: [i32; 3], seed: u32) -> i64 {
     Recipe {
         seed,
         oblique: false,
+        wild: false,
     }
     .density(p)
 }
@@ -159,6 +203,7 @@ pub fn bounds(origin: [i32; 3], k: u32, seed: u32) -> [i64; 2] {
         let v = Recipe {
             seed,
             oblique: false,
+            wild: false,
         }
         .partial(p, k);
         lo = lo.min(v);
@@ -168,9 +213,13 @@ pub fn bounds(origin: [i32; 3], k: u32, seed: u32) -> [i64; 2] {
 }
 
 #[test]
-fn packed_knots_are_lossless_for_both_recipes() {
-    for oblique in [false, true] {
-        let recipe = Recipe { seed: 325, oblique };
+fn packed_knots_are_lossless_for_all_recipes() {
+    for (oblique, wild) in [(false, false), (true, false), (true, true)] {
+        let recipe = Recipe {
+            seed: 325,
+            oblique,
+            wild,
+        };
         for y in [-24, -1, 0, 1, 24] {
             for x in -16..16 {
                 let p = [x * 256, y * 1024, (x + 3) * 256];

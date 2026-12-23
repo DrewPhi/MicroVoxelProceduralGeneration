@@ -1,3 +1,4 @@
+override WILD:bool=false;
 struct View {
     eye:vec4f,forward:vec4f,right:vec4f,up:vec4f,
     size:vec4u,origin:vec4i,
@@ -44,7 +45,7 @@ fn sample3(p:vec3i,k:u32,a:i32)->vec4i {
 }
 fn upper(a:i32,b:i32,c:i32,d:i32,sg:i32)->i32 {
     let v=vec4i(a,b,c,d)*sg;
-    return max(0,max(max(v.x,v.y),max(v.z,v.w)));
+    return max(max(v.x,v.y),max(v.z,v.w));
 }
 fn vertex(i:i32)->i32 {return (i32(grid[i])<<16u)>>16u;}
 // Caps keep products within i32. Check the rounded quotient before use.
@@ -64,6 +65,20 @@ const COUNT=225*225*49;
 // A bound on |knot| is 2048+896+384+128+32 = 3488.
 // With vertical bias and two more octaves the packed magnitude
 // is at most 4*(3488+24*192)+96 = 32480. No quantization.
+// Four jittered planting sites per 16 m cube. One 4-bit mask
+// records all plants in a cube, in the same cache slot as its rock.
+var<workgroup> grove:array<atomic<u32>,8>;
+fn strideWords()->i32 {return select(63,71,TREES);}
+fn treeIndex(c:vec3i)->i32 {return dot(c&vec3i(3),vec3i(1,16,4));}
+fn treeMask(c:vec3i,slot:i32)->u32 {
+    let i=treeIndex(c);
+    let word=bricks[COUNT+2+bricks[COUNT+1]+71*slot+63+i/8];
+    return (u32(word)>>u32(4*(i%8)))&15u;
+}
+fn quadrant(p:vec3i)->u32 {return u32(((p.x>>7u)&1)+((p.z>>6u)&2));}
+fn rootXZ(h:u32,k:u32)->vec2i {
+    return 41+vec2i(i32(h%46u),i32((h>>7u)%46u))+128*vec2i(i32(k&1u),i32(k>>1u));
+}
 var<workgroup> knots:array<i32,126>;
 @compute @workgroup_size(125)
 fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) idx:u32) {
@@ -85,7 +100,26 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
     if PACKED {
         knots[j]=knot;
         workgroupBarrier();
-        if j<63 {bricks[start+63*bricks[tile]+j]=(knots[2*j]&65535)|(knots[2*j+1]<<16u);}
+        let addr=start+strideWords()*bricks[tile];
+        if TREES {
+            if j<64 {
+                let local=vec3i(j%4,j/16,j/4%4);
+                let c=base*4+local;
+                let i=dot(local,vec3i(1,25,5));
+                let lo=vec4i(knots[i],knots[i+1],knots[i+5],knots[i+6]);
+                let hi=vec4i(knots[i+25],knots[i+26],knots[i+30],knots[i+31]);
+                if c.y>= -5 && c.y<15 && any(lo>vec4i(14)) && any(hi<vec4i(-14)) {
+                    var mask=0u;
+                    for(var k=0u;k<4u;k++){
+                        if canGrow(c,lo,hi,k) {mask|=1u<<k;}
+                    }
+                    atomicOr(&grove[j/8],mask<<u32(4*(j%8)));
+                }
+            }
+            workgroupBarrier();
+            if j<8 {bricks[addr+63+j]=i32(atomicLoad(&grove[j]));}
+        }
+        if j<63 {bricks[addr+j]=(knots[2*j]&65535)|(knots[2*j+1]<<16u);}
     } else {bricks[start+125*bricks[tile]+j]=knot;}
 }
 fn control(i:i32)->i32 {
@@ -100,6 +134,55 @@ fn control(i:i32)->i32 {
 }
 
 override EXACT:bool=false;
+override TREES:bool=false;
+var<private> treeStep:i32;
+var<private> treeWall:vec3i;
+var<private> plant:i32;
+
+// One jittered root per 8 x 16 x 8 m cell. The bottom simplex must prove
+// solid rock even with the maximum negative fine tail. The crown
+// fits completely inside the same cell, including all twig voxels.
+fn canGrow(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->bool {
+    let h=hash(cell,19u+k);
+    let root=rootXZ(h,k);
+    let a=min(root.x,root.y);
+    let b=max(root.x,root.y);
+    let weights=vec4i(256-b,select(0,b-a,root.x>=root.y),select(0,b-a,root.y>root.x),a);
+    if dot(lo,weights)<=3776 || dot(hi,weights)> -3776 {return false;}
+    // Test the horizontal derivative against the vertical change.
+    // This rejects sheer faces even when a column straddles solid rock.
+    let slope=abs(lo.y+lo.w-lo.x-lo.z)+abs(lo.z+lo.w-lo.x-lo.y);
+    if 128*slope>dot(lo-hi,weights) {return false;}
+    let seed=cell*256+vec3i(root.x,0,root.y);
+    let wet=rainfall(seed);
+    if wet< -.18 || f32(h>>24u)>168.+300.*wet {return false;}
+    // Reject sites with rock overhead. Evaluate only on brick creation.
+    for(var i=1;i<=6;i++){
+        if sample3(seed+vec3i(0,512*i,0),10u,64).w>0 {return false;}
+    }
+    return true;
+}
+@group(0) @binding(8) var<storage,read> plants:array<u32>;
+// Model orientation follows the seed. Empty atlas pages report how
+// far the native ray may travel before it could touch a populated page.
+fn plantAt(p:vec3i,k:u32) {
+    let cell=p>>vec3u(8);
+    let h=hash(cell,19u+k);
+    let root=rootXZ(h,k);
+    let local=p&vec3i(255);
+    let offset=local.xz-root;
+    let rot=select(offset,offset.yx,(h&65536u)!=0u);
+    let xz=rot*select(vec2i(1),vec2i(-1),(vec2u(h)&vec2u(131072u,262144u))!=vec2u(0u))+40;
+    let u=vec3i(xz.x,local.y,xz.y);
+    let excess=max(-u,u-vec3i(79,223,79));
+    let outside=max(excess.x,max(excess.y,excess.z));
+    if outside>0 {treeStep=outside-1;return;}
+    let kind=select(i32((h>>14u)&3u),i32((h>>14u)&1u),cell.y>=8);
+    let page=plants[22400*kind+dot(u>>vec3u(2),vec3i(1,400,20))];
+    if page<64u {treeStep=4*(i32(page)-1);return;}
+    treeStep=0;
+    plant=i32(plants[page+u32(dot(u&vec3i(3),vec3i(1,16,4)))]);
+}
 struct Proof {g:vec3i,budget:i32,reverse:vec3i}
 fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
 
@@ -114,7 +197,17 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
         if b<0 {return Proof(vec3i(0),-1,vec3i(0));}
         let offset=(p>>vec3u(8))&vec3i(3);
         i=dot(offset,vec3i(1,25,5));
-        if PACKED {i+=126*b;} else {i+=COUNT+2+bricks[COUNT+1]+125*b;}
+        if TREES && p.y>= -1280 && p.y<3840 {
+            let mask=treeMask(p>>vec3u(8),b);
+            if mask!=0u {
+                let k=quadrant(p);
+                if (mask&(1u<<k))!=0u {plantAt(p,k);}
+                let f=p.xz&vec2i(127);
+                let end=select(f,127-f,sg.xz>vec2i(0));
+                treeWall=vec3i(end.x,256,end.y);
+            }
+        }
+        if PACKED {i+=2*strideWords()*b;} else {i+=COUNT+2+bricks[COUNT+1]+125*b;}
     }
     let z=225-220*i32(CACHE);
     let y=z*z;
@@ -125,7 +218,7 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
     let slopes=vec3i(upper(b0-a0,d0-c0,b1-a1,d1-c1,sg.x)
         ,upper(a1-a0,b1-b0,c1-c0,d1-d0,sg.y)
         ,upper(c0-a0,d0-b0,c1-a1,d1-b1,sg.z));
-    var lip=1+dot(w,slopes);
+    var lip=1+dot(w,max(vec3i(0),slopes));
     var fine=0;
     let scale=w.x+w.y+w.z;
     let f=p&vec3i(side-1);
@@ -163,7 +256,9 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
                       upper(a1-a0,b1-b0,c1-c0,d1-d0,-sg.y),
                       upper(c0-a0,d0-b0,c1-a1,d1-b1,-sg.z))+fine;
     }
-    return Proof(slopes+fine,select(shift-density-tail,-1,density>tail),reverse);
+    // A negative coarse slope can offset the unresolved fine slope.
+    // Clamp only after adding them, when constructing a monotone box.
+    return Proof(max(vec3i(0),slopes+fine),select(shift-density-tail,-1,density>tail),max(vec3i(0),reverse));
 }
 // Cross the first face of a proven-empty box. Use floating point only
 // to predict a crossing. Exact integer residuals correct both round-off
@@ -197,6 +292,38 @@ fn advance(edge:vec3i,d:vec3u,sign:vec3i)->Step {
 }
 // Fixed world-space material fields. Use both the native face and local
 // rock slope. The lighting probes never participate in visibility.
+// Regional moisture and temperature fields are continuous in all three
+// dimensions. Local slope and shelter determine the final material.
+fn weather(p:vec3i)->vec2f {
+    if !WILD {return vec2f(.5);}
+    let cell=(p.xz>>vec2u(13))-(view.origin.xz>>vec2u(3));
+    let i=COUNT+cell.x+30*cell.y;
+    let f=vec2f(p.xz&vec2i(8191))/8192.;
+    return mix(mix(unpack2x16unorm(grid[i]),unpack2x16unorm(grid[i+1]),f.x),
+               mix(unpack2x16unorm(grid[i+30]),unpack2x16unorm(grid[i+31]),f.x),f.y);
+}
+fn rainfall(p:vec3i)->f32 {
+    return .98*(weather(p).y-.5)+.83*f32(sample3(p+vec3i(6713,821,3209),14u,64).w)/1048576.
+          +.23*f32(sample3(p,12u,64).w)/262144.;
+}
+// Probe the same root masks used by traversal for soft canopy shadows.
+fn canopy(p:vec3i,sun:vec3f)->f32 {
+    var occlusion=0.;
+    for(var i=1;i<=6;i++){
+        let v=p+vec3i(sun*f32(i*54));
+        let c=v>>vec3u(8);
+        let b=bricks[index3(c>>vec3u(2))];
+        let k=quadrant(v);
+        if b<0 || (treeMask(c,b)&(1u<<k))==0u {continue;}
+        let h=hash(c,19u+k);
+        let root=rootXZ(h,k);
+        let down=182+i32((h>>14u)&63u)-(v.y&255);
+        let r=length(vec2f((v.xz&vec2i(255))-root));
+        let size=clamp(.25*f32(down),0.,43.);
+        occlusion=max(occlusion,1.-smoothstep(size-16.,size+16.,r));
+    }
+    return 1.-.82*occlusion;
+}
 fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     let coarse=sample3(p,10u,64);
     var grad=coarse.xyz;
@@ -229,7 +356,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     let drift=y+99.*slope-18.*vein+7.*h-42.*climate;
     let snow=smoothstep(340.,380.,drift)*smoothstep(.12,.51,slope);
     var base=mix(mix(rock,meadow,green),vec3f(.78,.865,.96),snow)*(.87+.23*h);
-    if ALPINE {
+    if ALPINE && !WILD {
         // Use local shelter and two independent wind-scoured bands. All samples
         // are tied to the hit cell, including on the underside of an arch.
         let pocket=f32(sample3(p+vec3i(317,-93,748),9u,64).w)/32768.;
@@ -243,6 +370,31 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         let heath=mix(vec3f(.013,.051,.038),vec3f(.30,.25,.055),soil);
         base=mix(mix(granite,heath,grass),vec3f(.84,.92,1.),frost)*(.87+.22*h+.08*fleck);
     }
+    if WILD {
+        let rain=rainfall(p);
+        let heat=(.50-weather(p).x)+.76*f32(sample3(p+vec3i(817,-3001,2000),15u,64).w)/2097152.;
+        let arid=1.-smoothstep(-.42,.02,rain+.03*vein);
+        let cold=smoothstep(-.17,.46,heat);
+        let facing=dot(broad,vec3f(.65,0.,-.72));
+        let bank=.73*broad.y+.27*normal.y+.08*climate-.09*facing;
+        let mottle=.9*vein+.6*climate+.35*h;
+        // Irregular depositional bands tilt with the long waves.
+        let beds=y+.04*f32(p.x)/16.+11.*climate+2.*vein;
+        let lens=f32(sample3(vec3i(p.x>>2u,i32(beds*75.),p.z>>2u),9u,64).w)/32768.;
+        let seam=smoothstep(-.67,.72,lens+.19*sin(beds*1.46)+.21*vein);
+        let sandstone=mix(vec3f(.236,.055,.025),vec3f(.83,.418,.148),seam);
+        let basalt=mix(vec3f(.060,.066,.089),vec3f(.322,.294,.249),.68*soil+.32*seam);
+        let moss=f32(sample3(p+vec3i(-19,47,84),6u,64).w)/4096.;
+        let forest=mix(vec3f(.012,.057,.033),vec3f(.216,.343,.075),smoothstep(.03,1.,soil+.19*moss));
+        let field=mix(forest,vec3f(.504,.30,.072),smoothstep(-.06,.73,climate+.24*mottle-.66*rain+.12*moss));
+        let sand=mix(vec3f(.86,.54,.246),vec3f(.42,.128,.048),soil);
+        let shrub=smoothstep(.36,.74,bank+.065*mottle)*(1.-smoothstep(166.,290.,y+98.*cold-44.*climate));
+        let ground=mix(mix(basalt,sandstone,arid),mix(field,sand,arid),shrub);
+        let high=y+102.*bank-33.*mottle-44.*climate+114.*cold-185.*arid;
+        let ice=smoothstep(315.,401.,high)*smoothstep(.08,.49,bank+.001*(y-290.));
+        let shore=(1.-smoothstep(-87.,-81.,y+3.*mottle))*smoothstep(.48,.82,bank);
+        base=mix(mix(ground,vec3f(.71,.53,.31),shore),vec3f(.78,.89,.99),ice)*(.9+.19*h);
+    }
     var shade=1.;
     for(var i=1;i<=6;i++){
         let l=290+i*i*43;
@@ -251,13 +403,24 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         let b=sample3(q,10u,64).w-coarse.w;
         shade=min(shade,smoothstep(-.15,.43,-f32(b)/(192.*f32(l))));
     }
+    if TREES && p.y>= -1536 && p.y<3840 {shade*=canopy(p,sun);}
     let direct=max(0.,dot(normal,sun))*(.88+.12*dot(face,sun))*shade;
     let ambient=vec3f(.173,.255,.385)*(.53+.47*slope)*(.83+.17*face.y);
     let light=ambient+direct*vec3f(1.52,1.22,.87);
     let haze=1.-exp(-t*.0000062);
     let air=mix(vec3f(.135,.277,.485),sky,smoothstep(8000.,100000.,t));
     if ALPINE {
-        let diffuse=vec3f(.15,.26,.45)*(.67+.33*slope)*(.82+.18*face.y);
+        var diffuse=vec3f(.15,.26,.45)*(.67+.33*slope)*(.82+.18*face.y);
+        if WILD {
+            var openness=0.;
+            for(var i=1;i<=4;i++){
+                let probe=p+vec3i(0,768*i,0);
+                if probe.y>=24576 {openness+=.25;}
+                else {openness+=.25*smoothstep(-137000.,74000.,-f32(sample3(probe,10u,64).w));}
+            }
+            diffuse*=.11+.89*openness;
+            diffuse+=vec3f(.43,.26,.13)*exp(-t*.0011);
+        }
         let lit=base*(diffuse+direct*vec3f(1.71,1.36,1.02));
         let peak=max(lit.x,max(lit.y,lit.z));
         let toned=lit/(1.+.62*max(0.,peak-.5));
@@ -272,8 +435,10 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
 fn planeAir(tile:vec3i,low:vec3i,high:vec3i)->bool {
     let j=index3(tile);
     if (grid[j]>>16u)>0u {return true;}
-    let lo=max(low-tile*1024,vec3i(0));
-    let hi=min(high-tile*1024,vec3i(1023));
+    // Include every possible anchor of a tree intersecting the beam.
+    let pad=select(vec3i(0),vec3i(52,256,52),TREES && tile.y>= -2 && tile.y<4);
+    let lo=max(low-tile*1024-pad,vec3i(0));
+    let hi=min(high-tile*1024+pad*vec3i(1,0,1),vec3i(1023));
     let flip=lo+hi>vec3i(1024);
     let stride=vec3i(1,50625,225);
     let i=j+dot(vec3i(flip),stride);
@@ -404,10 +569,17 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
         let blue=mix(vec3f(.80,.842,.91),vec3f(.018,.115,.355),1.-exp(-5.8*max(0.,dir.y+.035)));
         sky=mix(blue,vec3f(1.,.955,.91),.64*smoothstep(.12,.74,cloud));
     }
+    if WILD {
+        let v=vec3i(dir*vec3f(6800.,21000.,6800.));
+        let vapor=f32(sample3(v,11u,64).w)/131072.+.5*f32(sample3(v,9u,64).w)/32768.;
+        sky=mix(sky,vec3f(.94,.811,.73),.42*smoothstep(.18,.75,vapor));
+        let glow=max(0.,dot(dir,normalize(vec3f(-.94,.55,.13))));
+        sky+=vec3f(1.,.7,.36)*(.30*pow(glow,12.)+.55*pow(glow,90.)+3.*pow(glow,12000.));
+    }
     var forecast=vec3i(0);
     var rgb=sky;var depth=-1.;var p=eye;var steps=0u;
     if reuse {
-        let g=geometry[i];p=g.xyz;
+        let g=geometry[i];p=g.xyz;plant=i32(u32(g.w)>>8u);
         depth=bitcast<f32>(pixels[i].x);
         face=vec3f(vec3i(g.w&3,(g.w>>2u)&3,(g.w>>4u)&3)-1);
         t=depth*16.;
@@ -426,7 +598,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
         var edge=q;
         var proof=Proof(vec3i(0),-1,vec3i(0));
         var wall=q;
-        let w=vec3i(abs(dir)*124.)+4;
+        let w=vec3i(abs(dir)*127.)+1;
         if p.y>=24576 {
             if sg.y>0 || d.y==0u {break;}
             edge=vec3i(200000,q.y+p.y-24576,200000);
@@ -448,6 +620,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
                     if proposal.t<=view.eye.w && all(proposal.delta<=wall) {ahead=proposal.delta-q;}
                     forecast=vec3i(0);
                 }
+                treeStep=256;treeWall=vec3i(256);
                 proof=classify(p+sg*ahead,sg,w);
                 // A proposed witness is valid only if its reverse cone
                 // proves every crossed cell back to the real cursor.
@@ -456,8 +629,10 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
                     q+=ahead;
                 }
                 if proof.budget<0 {
-                    depth=t*.0625;break;
+                    plant=0;depth=t*.0625;break;
                 }
+                if TREES && plant>0 {depth=t*.0625;break;}
+                if TREES {wall=min(wall,q+min(treeWall,vec3i(treeStep)));}
                 edge=min(wall,q+extent(w,proof.budget,1+dot(w,proof.g)));
                 if PREDICT && all(edge<wall) && any(edge-q>vec3i(8)) {forecast=(edge-q)*2/3;}
             }
@@ -486,9 +661,36 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
         t=f32(numerator)/f32(dot(d,axis))*length(vec3f(d))*.5;
         depth=t*.0625;
     }
-    if depth>=0. && p.y>= -24064 {rgb=color(p,face,t,sky);}
+    if depth>=0. && p.y>= -24064 && plant==0 {rgb=color(p,face,t,sky);}
+    if TREES && plant!=0 {
+        let h=f32(hash(p>>vec3u(2),17u)&255u)/255.;
+        let c=unpack4x8unorm(u32(plant)).rgb;
+        let sun=vec3f(-.94,.55,.13);
+        let opening=sample3(p+vec3i(1024.*sun),10u,64).w;
+        let light=.19+.11*face.y+smoothstep(-40000.,280000.,-f32(opening))*(.19+max(0.,dot(face,sun)));
+        rgb=mix(c*light*(.64+.83*h),mix(vec3f(.115,.256,.526),sky,smoothstep(8000.,83000.,t)),1.-exp(-t*.0000087));
+    }
+    // Translucent sea over the terrain hit. Keep the rock depth available
+    // to the native-cell audit, including through shallow turquoise water.
+    if WILD && eye.y> -1440 && dir.y<0. {
+        let water=(-1440.-f32(eye.y))/dir.y;
+        if water<=96000. && (depth== -1. || water<t) {
+            let surface=eye+vec3i(dir*water);
+            let ripple=f32(sample3(surface,6u,64).w)/4096.;
+            let basin=select(96000.,t-water,depth>=0.);
+            let shallow=exp(-basin*.0024);
+            let teal=mix(vec3f(.008,.078,.126),vec3f(.018,.58,.47),shallow);
+            let fresnel=.04+.42*pow(1.+dir.y,5.);
+            let foam=(1.-smoothstep(1.,24.,basin+12.*ripple))*.67;
+            let wave=f32(sample3(surface,4u,64).w)/1024.;
+            let normal=normalize(vec3f(.125*ripple,1.,.084*wave));
+            let spec=pow(max(0.,dot(reflect(dir,normal),normalize(vec3f(-.94,.55,.13)))),310.);
+            let sea=mix(teal,vec3f(.21,.44,.69),fresnel)*(.95+.16*ripple+.06*wave)+foam+vec3f(2.3,1.92,1.29)*spec;
+            rgb=mix(mix(sea,sky,1.-exp(-water*.000006)),rgb,.48*exp(-basin*.025));
+        }
+    }
     if TEMPORAL && !reuse {
-        geometry[i]=vec4i(p,dot(vec3i(face)+1,vec3i(1,4,16)));
+        geometry[i]=vec4i(p,(plant<<8u)+dot(vec3i(face)+1,vec3i(1,4,16)));
     }
     pixels[i]=vec2u(bitcast<u32>(depth),pack4x8unorm(vec4f(pow(max(rgb,vec3f(0.)),vec3f(.454545)),1.)));
     if view.size.w>0u {reports[i]=Report(p,u32(depth>=0.),ray,steps);}

@@ -1,6 +1,8 @@
 //! Standalone volumetric experiment. Shares the engine window and display path.
 #[path = "volume_fbm/certificates.rs"]
 mod certificates;
+#[path = "volume_fbm/habitat.rs"]
+mod habitat;
 #[path = "polynomial_ground/window.rs"]
 mod window;
 use frontier_world::volume_fbm as field;
@@ -30,6 +32,8 @@ struct Options {
     predict: bool,
     alpine: bool,
     oblique: bool,
+    wild: bool,
+    trees: bool,
     split: u32,
 }
 #[repr(C)]
@@ -127,6 +131,9 @@ fn build(
     } else {
         vec![]
     };
+    if recipe.wild {
+        habitat::climate(origin, &mut a, recipe.seed);
+    }
     Grid { density: a, map }
 }
 // Keep the active grid bound until its replacement covers both primary
@@ -276,6 +283,8 @@ fn main() -> Result<()> {
         predict: false,
         alpine: false,
         oblique: false,
+        wild: false,
+        trees: false,
         split: 0,
     };
     let mut args = std::env::args().skip(1);
@@ -295,6 +304,18 @@ fn main() -> Result<()> {
         }
         if k == "--predict" {
             o.predict = true;
+            continue;
+        }
+        if k == "--trees" {
+            o.trees = true;
+            o.packed = true;
+            continue;
+        }
+        if k == "--wild" {
+            o.packed = true;
+            o.wild = true;
+            o.oblique = true;
+            o.alpine = true;
             continue;
         }
         if k == "--oblique" {
@@ -344,6 +365,9 @@ fn main() -> Result<()> {
             _ => return Err(format!("unknown argument {k}").into()),
         }
     }
+    if o.trees && (o.survey || o.predict) {
+        return Err("tree traversal supports --audit but not --predict or --certificates".into());
+    }
     if o.packed {
         o.cache = true;
     }
@@ -387,9 +411,17 @@ fn image(path: &Path, w: u32, h: u32, words: &[u32]) -> Result<()> {
     out.write_header()?.write_image_data(&rgb)?;
     Ok(())
 }
-fn audit(view: &View, hits: &[u32], stride: usize, survey: bool, recipe: field::Recipe) {
+fn audit(
+    view: &View,
+    hits: &[u32],
+    stride: usize,
+    survey: bool,
+    recipe: field::Recipe,
+    vegetation: Option<habitat::Audit>,
+) {
     let mut stats = certificates::Survey::default();
     // Independent, one-cell-at-a-time rational DDA. Ties cross all touched axes.
+    let mut tree_hits = 0;
     let mut checked = 0;
     let mut visited = 0u64;
     let mut steps = 0u64;
@@ -405,12 +437,27 @@ fn audit(view: &View, hits: &[u32], stride: usize, survey: bool, recipe: field::
             );
             continue;
         }
+        let mut key = IVec3::splat(i32::MAX);
+        let mut site = None;
         let mut n = [1i64; 3];
         let a = d.map(|v| i64::from(v.abs()));
         let len2 = a.iter().map(|v| v * v).sum::<i64>();
         loop {
             visited += 1;
-            if recipe.density(cell) > 0 {
+            let tree = vegetation.as_ref().is_some_and(|audit| {
+                let p = IVec3::from_array(cell);
+                let next = IVec3::new(p.x >> 7, p.y >> 8, p.z >> 7);
+                if next != key {
+                    key = next;
+                    site = audit.site(key);
+                }
+                site.as_ref()
+                    .is_some_and(|tree| tree.occupied(p, audit.atlas))
+            });
+            if tree {
+                tree_hits += 1;
+            }
+            if tree || recipe.density(cell) > 0 {
                 assert_eq!(&h[..3], &cell.map(|v| v as u32), "ray {d:?}");
                 assert_ne!(h[3], 0);
                 break;
@@ -439,6 +486,9 @@ fn audit(view: &View, hits: &[u32], stride: usize, survey: bool, recipe: field::
     if survey {
         stats.report();
         return;
+    }
+    if vegetation.is_some() {
+        println!("plant intersections={tree_hits}");
     }
     println!("native CPU ray matches {checked}, CPU cells {visited}, GPU iterations {steps}");
 }
@@ -533,6 +583,12 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         mapped_at_creation: false,
     });
     let geometry = storage(geometry_bytes);
+    let atlas = if o.trees { habitat::models() } else { vec![0] };
+    let plants = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("native flora"),
+        usage: wgpu::BufferUsages::STORAGE,
+        contents: bytemuck::cast_slice(&atlas),
+    });
     let src = include_str!("volume_fbm/trace.wgsl");
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
@@ -548,6 +604,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                 constants: &[
                     ("EXACT".into(), f64::from(o.exact)),
                     ("WIDTH".into(), f64::from(o.beam)),
+                    ("TREES".into(), f64::from(o.trees)),
                     ("CACHE".into(), f64::from(o.cache)),
                     ("PACKED".into(), f64::from(o.packed)),
                     ("ADAPTIVE".into(), f64::from(o.adaptive)),
@@ -555,6 +612,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     ("SPLIT".into(), f64::from(o.split)),
                     ("RESUME".into(), f64::from(resume)),
                     ("TEMPORAL".into(), f64::from(o.temporal)),
+                    ("WILD".into(), f64::from(o.wild)),
                     ("ALPINE".into(), f64::from(o.alpine)),
                 ]
                 .into(),
@@ -578,6 +636,8 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: &[
                     ("WIDTH".into(), f64::from(o.beam)),
+                    ("TREES".into(), f64::from(o.trees)),
+                    ("WILD".into(), f64::from(o.wild)),
                     ("PACKED".into(), f64::from(o.packed)),
                     ("TEMPORAL".into(), f64::from(o.temporal)),
                 ]
@@ -598,6 +658,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
     let recipe = field::Recipe {
         seed: o.seed,
         oblique: o.oblique,
+        wild: o.wild,
     };
     assert_eq!(field::bound(10), 28352, "shader tail must match the field");
     let mut previous = None;
@@ -638,10 +699,16 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             let map = &prepared.map;
             let mut bytes = 4;
             if o.cache {
-                bricks = map[data.len()];
-                bytes = (data.len() as u64
+                bricks = map[SIDE * SIDE * LAYERS];
+                bytes = ((SIDE * SIDE * LAYERS) as u64
                     + 2
-                    + (if o.packed { 64 } else { 126 }) * u64::from(map[data.len() + 1]))
+                    + (if o.trees {
+                        72
+                    } else if o.packed {
+                        64
+                    } else {
+                        126
+                    }) * u64::from(map[(SIDE * SIDE * LAYERS) + 1]))
                     * 4;
             }
             if bytes > u64::from(device.limits().max_storage_buffer_binding_size) {
@@ -666,6 +733,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     layout: &pipe.get_bind_group_layout(0),
                     entries: &[
                         &camera, &grid, &pixels, &records, &prefixes, buffer, &geometry, &work,
+                        &plants,
                     ]
                     .map(|b| b.as_entire_binding())
                     .into_iter()
@@ -812,7 +880,19 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     println!("steps_per_pixel={:.3}", sum(7));
                 }
                 if o.audit > 0 {
-                    audit(&view, hits, o.audit, o.survey, recipe);
+                    audit(
+                        &view,
+                        hits,
+                        o.audit,
+                        o.survey,
+                        recipe,
+                        o.trees.then(|| habitat::Audit {
+                            atlas: &atlas,
+                            climate: &stream.data.as_ref().unwrap().density[SIDE * SIDE * LAYERS..],
+                            origin,
+                            recipe,
+                        }),
+                    );
                 }
                 if depths.iter().any(|&d| d < -1.) {
                     return Err("unresolved rays".into());
