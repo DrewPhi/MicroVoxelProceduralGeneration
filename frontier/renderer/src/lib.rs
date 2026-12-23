@@ -3964,7 +3964,8 @@ impl Viewer {
         }
         self.update_resource_throughput(interval.as_secs_f64() * 1000.)?;
         let previous_cost = self.scene_cost;
-        for step in 0..steps {
+        let editing = self.studio_frame();
+        for step in 0..if editing { 0 } else { steps } {
             let last = step + 1 == steps;
             self.advance_scene(dt, now, weather_frame.as_deref(), weather_fraction, last)?;
         }
@@ -4538,7 +4539,9 @@ impl Viewer {
         self.total_frames += 1;
         let elapsed = now.duration_since(self.fps_start).as_secs_f64();
         if elapsed >= 0.5 {
-            if let Some(voyage) = &self.voyage {
+            if self.settings_ui.as_ref().is_some_and(|ui| ui.studio.is_some()) {
+                window.set_title(&format!("Frontier Studio | {:.0} FPS", self.frames as f64 / elapsed));
+            } else if let Some(voyage) = &self.voyage {
                 window.set_title(&format!("{} | {:.0} FPS", voyage.status(), self.frames as f64 / elapsed));
             } else if let Some(view) = &self.adaptive_view {
                 let state = if self.pending_edit.is_some() {
@@ -4585,7 +4588,7 @@ impl ApplicationHandler for Viewer {
             let window = Arc::new(
                 event_loop.create_window(
                     Window::default_attributes()
-                        .with_title("Frontier native fixture — click to capture mouse")
+                        .with_title(if project_host::studio::enabled() {"Frontier Studio"} else {"Frontier native fixture — click to capture mouse"})
                         .with_inner_size(winit::dpi::PhysicalSize::new(self.width, self.height)),
                 )?,
             );
@@ -4704,6 +4707,11 @@ impl ApplicationHandler for Viewer {
                     self.visual_settings.clone(),
                     self.rolling_terrain,
                 ));
+                if project_host::studio::enabled() {
+                    let host = self.project.as_ref().ok_or("Studio requires a mounted project")?;
+                    self.settings_ui.as_mut().unwrap().studio = Some(
+                        project_host::studio::Studio::new(host.session.clone(), self.world.clone())?);
+                }
             }
             if self.visual_menu_enabled
                 || self.visual_settings.atmosphere

@@ -13,6 +13,9 @@ use std::path::Path;
 #[path = "project_checkpoint.rs"]
 mod checkpoint;
 
+#[path = "studio.rs"]
+pub(crate) mod studio;
+
 pub(super) fn specification(playable: bool) -> Result<Option<Project>> {
     let Some(path) = env::var_os("FRONTIER_PROJECT") else {
         if env::var_os("FRONTIER_PROJECT_TICKS").is_some() {
@@ -34,6 +37,9 @@ pub(super) fn specification(playable: bool) -> Result<Option<Project>> {
         return Err("projects require an unsaved standalone native physics scene".into());
     }
     let project = Project::read(std::fs::File::open(path)?)?;
+    if studio::enabled() && !project.uses_volume_renderer() {
+        return Err("Studio requires a highlands or empty project".into());
+    }
     if project.uses_volume_renderer() && env::var_os("FRONTIER_ROWBOAT").is_some() {
         return Err("Volume projects require standalone play without a boat fixture".into());
     }
@@ -247,6 +253,7 @@ impl Host {
             return Ok(true);
         }
         let Some(ticks) = env::var_os("FRONTIER_PROJECT_TICKS") else {
+            if studio::enabled() { return Ok(false); }
             if let Some(path) = env::var_os("FRONTIER_PROJECT_RESTORE") {
                 let mut mining = Mining::new(true);
                 checkpoint::restore(Path::new(&path), &mut self.session, world, &mut mining)?;

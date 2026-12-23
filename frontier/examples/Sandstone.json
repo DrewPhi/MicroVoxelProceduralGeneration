@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "generator": "highlands",
+  "seed": 1213,
+  "site": [-31744, -38912],
+  "site_y": 400,
+  "eye": [0, 0, 0],
+  "target": [0, 18, 128]
+}

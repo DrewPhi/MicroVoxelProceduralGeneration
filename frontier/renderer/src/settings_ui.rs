@@ -125,6 +125,7 @@ fn distance_curve_editor(
 }
 
 pub struct SettingsUi {
+    pub(crate) studio: Option<crate::project_host::studio::Studio>,
     context: egui::Context,
     input: egui_winit::State,
     renderer: Renderer,
@@ -171,6 +172,7 @@ impl SettingsUi {
             Some(device.limits().max_texture_dimension_2d as usize),
         );
         Self {
+            studio: None,
             started: std::time::Instant::now(),
             settings_error: None,
             player_overlay: Default::default(),
@@ -218,7 +220,7 @@ impl SettingsUi {
     }
 
     pub fn owns_cursor(&self) -> bool {
-        self.open || self.radar.open
+        self.open || self.radar.open || self.studio.as_ref().is_some_and(|s| s.editing())
     }
 
     pub fn set_walking(&mut self, walking: bool) {
@@ -233,6 +235,14 @@ impl SettingsUi {
     /// Returns true for input owned by the menu. The caller still handles resize,
     /// close, focus and redraw events, and releases cursor grab while open.
     pub fn handle_event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+        if let Some(s) = &mut self.studio {
+            if s.handle(event) { return true; }
+            if s.editing() {
+                let _ = self.input.on_window_event(window, event);
+                return matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
+                     | WindowEvent::MouseWheel { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::Ime(_));
+            }
+        }
         if let WindowEvent::KeyboardInput { event, .. } = event {
             if event.physical_key == PhysicalKey::Code(KeyCode::F4) {
                 if event.state == ElementState::Pressed && !event.repeat {
@@ -303,6 +313,10 @@ impl SettingsUi {
             .native_pixels_per_point = Some(native_scale);
         let input = raw.take();
         let output = self.context.run(input, |ctx| {
+            if let Some(s) = &mut self.studio {
+                s.draw(ctx);
+                return;
+            }
             if let Some(flight) = stats.flight.filter(|_| !self.open) {
                 crate::flight_instruments::show(ctx, flight);
             }

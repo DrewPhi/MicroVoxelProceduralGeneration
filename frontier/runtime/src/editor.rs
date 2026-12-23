@@ -118,6 +118,12 @@ impl<'a, D: Dynamics> Editor<'a, D> {
         })
     }
 
+    /// A coherent read at a command boundary. A graphical host can publish
+    /// a snapshot without allowing its render loop to mutate the draft.
+    pub fn view(&self) -> (&Session, &World, &D) {
+        (self.session, self.world, self.host)
+    }
+
     /// Explicit publication so a rejected script never overwrites a save.
     pub fn finish(self) -> Result<()> {
         self.host.finish(self.session, self.world)

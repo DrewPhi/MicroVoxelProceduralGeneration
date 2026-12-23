@@ -1,5 +1,9 @@
 # MicroVoxel Procedural Generation
 
+## Frontier Studio 6.7 preview
+
+Run `cd frontier && ./tools/studio.sh` to open Sandstone in the native editor. See the [Studio guide](frontier/STUDIO.md) for Codex setup, controls, draft storage and Linux packaging.
+
 ## Play Frontier
 
 [Engine publication checklist and AI editor roadmap](frontier/PUBLICATION_CHECKLIST.md)
