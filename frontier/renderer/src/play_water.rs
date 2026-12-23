@@ -52,7 +52,17 @@ pub(crate) fn surface(world: &World, position: DVec3, bottom: f64) -> Option<f64
 }
 
 pub fn surface_flow(world: &World, point: DVec3, stage: Option<f64>) -> SurfaceFlow {
-    if world.is_highlands() { return SurfaceFlow::default(); }
+    if world.is_highlands() {
+        if let Some([head, lip, _]) = world.highlands_spring {
+            let c = Cell::from_meters(point.to_array());
+            if (head.z-11..=lip.z).contains(&c.z) && (c.x-lip.x).abs()<=16
+                && (lip.y-6..=head.y+32).contains(&c.y) && stage.is_some_and(|s| s>0.) {
+                let grade = (head.y-lip.y) as f64 / (lip.z-head.z) as f64;
+                return SurfaceFlow { downhill_grade: [0.,grade], velocity_mps:[0.,1.4] };
+            }
+        }
+        return SurfaceFlow::default();
+    }
     let Some((terrain, stage)) = world.fbm_terrain().zip(stage) else {
         return SurfaceFlow::default();
     };

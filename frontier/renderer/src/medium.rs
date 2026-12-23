@@ -71,7 +71,18 @@ impl Water<'_> {
     // centroid instead needs the current of the layer containing that point.
     pub(crate) fn incident(self, p: DVec3, reach: f64) -> Vec3 {
         let c = Cell::from_meters(p.to_array());
-        if self.world.is_highlands() { return self.current(p, 0.); }
+        if self.world.is_highlands() {
+            if let Some([head,lip,_]) = self.world.highlands_spring {
+                if self.surface.is_some_and(|s| s.stream.cells.binary_search(&c).is_ok()) {
+                    let drop=(lip.y-c.y).max(0) as f32 * voxel_size() as f32;
+                    return Vec3::new(0.,-(2.*9.81*drop).sqrt(),1.4);
+                }
+                if c.y>=lip.y-6 && c.y<=head.y+1 {
+                    return self.current(p,(c.y+1) as f64*voxel_size());
+                }
+            }
+            return self.current(p, 0.);
+        }
         let Some(h) = self.world.column(c.x, c.z).terrain_column() else {
             return Vec3::ZERO;
         };

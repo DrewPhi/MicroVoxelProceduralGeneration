@@ -1149,6 +1149,7 @@ pub(crate) struct Model {
     pub(crate) kind: ModelKind,
     chart: wgpu::Texture,
     chart_center: Option<[f64; 2]>,
+    chart_job: Option<std::thread::JoinHandle<([f64; 2], Vec<[f32; 2]>)>>,
     weather_chart: wgpu::Texture,
     weather_image: Option<std::sync::Arc<frontier_runtime::weather::radar::Image>>,
     weather_display: [f32; 4],
@@ -1366,6 +1367,7 @@ impl Model {
             kind,
             chart,
             chart_center: None,
+            chart_job: None,
             weather_chart,
             weather_image: None,
             weather_display: [0.; 4],
@@ -1572,6 +1574,43 @@ impl Model {
         {
             return;
         }
+        // The cockpit chart uses 4,096 exact top envelopes. In a volume
+        // these can require a full column scan. Retain the last complete
+        // chart while a single worker samples the next patch.
+        let (center, samples) = if world.is_highlands() {
+            if let Some(job) = &self.chart_job {
+                if !job.is_finished() { return; }
+                let Ok(result) = self.chart_job.take().unwrap().join() else { return; };
+                result
+            } else {
+                let source = world.clone();
+                self.chart_job = std::thread::Builder::new()
+                    .name("highlands-chart".into())
+                    .spawn(move || (center, Self::sample_chart(&source, center, None)))
+                    .ok();
+                return;
+            }
+        } else {
+            (center, Self::sample_chart(world, center, controls))
+        };
+        queue.write_texture(
+            self.chart.as_image_copy(),
+            bytemuck::cast_slice(&samples),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(CHART_SIZE * 8),
+                rows_per_image: None,
+            },
+            self.chart.size(),
+        );
+        self.chart_center = Some(center);
+    }
+
+    fn sample_chart(
+        world: &frontier_world::World,
+        center: [f64; 2],
+        controls: Option<&crate::native_lattice::Window>,
+    ) -> Vec<[f32; 2]> {
         let mut samples = Vec::with_capacity((CHART_SIZE * CHART_SIZE) as usize);
         for row in 0..CHART_SIZE {
             for col in 0..CHART_SIZE {
@@ -1591,17 +1630,7 @@ impl Model {
                 samples.push([ground as f32, (visible - ground) as f32]);
             }
         }
-        queue.write_texture(
-            self.chart.as_image_copy(),
-            bytemuck::cast_slice(&samples),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(CHART_SIZE * 8),
-                rows_per_image: None,
-            },
-            self.chart.size(),
-        );
-        self.chart_center = Some(center);
+        samples
     }
 
     pub(crate) fn prepare(

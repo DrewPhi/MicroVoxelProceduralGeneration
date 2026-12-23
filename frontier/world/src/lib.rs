@@ -46,6 +46,8 @@ pub mod volume_summary;
 pub mod volume;
 pub mod volume_fbm;
 pub mod highlands;
+pub mod highlands_water;
+pub mod highlands_caves;
 pub use terrain::{
     DirtRunway, FbmError, FbmParams, FbmRecipe, FbmTerrain, ALPINE_APPEARANCE_VERSION,
     ALPINE_FBM_SOURCE_VERSION, FBM_SOURCE_VERSION, REGIONAL_APPEARANCE_VERSION,
@@ -202,6 +204,8 @@ pub struct EditCursor {
 #[derive(Clone, Debug)]
 pub struct World {
     highlands_flora: Option<Arc<dyn highlands::HighlandsFlora>>,
+    /// World-space source, spill lip and receiving pool of a supplied channel.
+    pub highlands_spring: Option<[Cell;3]>,
     seed: u64,
     terrain: Option<FbmTerrain>,
     vegetation: Option<Arc<vegetation::TileCache>>,
@@ -234,7 +238,7 @@ impl WorldColumn<'_> {
     /// Top envelope only. Volumetric point queries do not require a vertical scan.
     pub fn terrain_column(&self) -> Option<terrain::TerrainColumn> {
         self.terrain_column.or_else(|| {
-            self.world.is_highlands().then(|| highlands::column(self.world.seed, self.x, self.z))
+            self.world.fbm_terrain().filter(|t| t.is_highlands()).map(|t| t.column_cells(self.x, self.z))
         })
     }
 
@@ -373,6 +377,7 @@ impl World {
             terrain: None,
             vegetation: None,
             highlands_flora: None,
+            highlands_spring: None,
             module_flora: false,
             tree_masks: Arc::default(),
             topology_base: None,
@@ -1064,7 +1069,7 @@ impl World {
         h
     }
     fn source(&self, c: Cell) -> Material {
-        if self.is_highlands() { return highlands::material(self.seed, c); }
+        if let Some(t) = self.fbm_terrain().filter(|t| t.is_highlands()) { return t.highlands_material(c); }
         let column = self
             .terrain
             .as_ref()
@@ -1102,7 +1107,7 @@ impl World {
         {
             return Material::Stone;
         }
-        if self.is_highlands() { return highlands::material(self.seed, c); }
+        if let Some(t) = self.fbm_terrain().filter(|t| t.is_highlands()) { return t.highlands_material(c); }
         let mut h = h;
         if let Some(base) = self.topology_base.filter(|_| self.volume_owned(c)) {
             // An open excavation reveals a tunnel mouth; a second trench runs

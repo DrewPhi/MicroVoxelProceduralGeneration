@@ -208,6 +208,20 @@ fn identity(world: &World) -> Vec<u8> {
         world.fbm_terrain().is_some() as u8,
     ]);
     if let Some(t) = world.fbm_terrain() {
+        if let Some(points) = world.highlands_spring {
+            bytes.extend(b"HighlandsSpring01");
+            for p in points {
+                for v in [p.x,p.y,p.z] { bytes.extend(v.to_le_bytes()); }
+            }
+        }
+        if let Some(r) = t.dirt_runway().filter(|_| t.is_highlands()) {
+            bytes.extend(b"HighlandsStrip01");
+            bytes.extend(r.top_cells().to_le_bytes());
+            let (lo, hi) = r.native_bounds();
+            for c in lo.into_iter().chain(hi) {
+                bytes.extend(c.to_le_bytes());
+            }
+        }
         let p = t.params();
         bytes.extend([
             p.recipe as u8,

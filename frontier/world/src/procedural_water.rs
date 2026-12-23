@@ -230,7 +230,7 @@ impl TileGeometry {
                 let column = world.column(o.x + x, o.z + z);
                 if world.is_highlands() {
                     let c = Cell { x: o.x + x, y: -1, z: o.z + z };
-                    if crate::highlands::material(world.seed(), c) == Material::Water {
+                    if world.source(c) == Material::Water {
                         source_head = Some(0.);
                     }
                 } else if let Some(c) = column.terrain_column {

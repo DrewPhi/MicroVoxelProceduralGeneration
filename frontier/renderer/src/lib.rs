@@ -82,6 +82,7 @@ mod procedural_water_live;
 mod rolling_terrain;
 mod native_lattice;
 mod highlands;
+mod highlands_play;
 mod highland_edits;
 mod rolling_walk;
 mod rolling_woodland_shadow;
@@ -3738,6 +3739,9 @@ impl Viewer {
                 .is_some_and(|p| p.session.has_channel())
             {
                 water.flow(&mut self.world, self.camera.position, dt);
+                if self.world.highlands_spring.is_some() {
+                    water.motion.stream.advance(&mut self.world, dt);
+                }
             }
             water.waves.apply_edits(&self.world);
             water.waves.advance(dt);
@@ -4012,7 +4016,10 @@ impl Viewer {
             );
             gpu.update_fragments(&self.destruction.bodies, display_camera);
             if let Some(water) = &self.play_water {
-                gpu.update_water_geometry(water.voxels.cells(), water.voxels.runs(), display_camera);
+                let cells = if self.world.highlands_spring.is_some() {
+                    water.motion.stream.cells.as_slice()
+                } else { water.voxels.cells() };
+                gpu.update_water_geometry(cells, water.voxels.runs(), display_camera);
             } else {
                 gpu.update_airborne_water(&[], display_camera);
             }
@@ -4996,9 +5003,9 @@ pub fn run() -> Result<()> {
     if highlands && (!rolling_terrain || !visual.native_lattice
         || voxel_size() != frontier_world::VOXEL_SIZE || seed > u64::from(u32::MAX)
         || msaa != 1 || capture_far.is_none_or(|d| d > 6000.)
-        || flight_parked || shared_world::enabled() || formation_site.is_some()
+        || (shared_world::enabled() && seed!=8) || formation_site.is_some()
         || std::env::var("FRONTIER_KARST").as_deref()==Ok("1")) {
-        return Err("Use tools/play_highlands.sh with a 32-bit seed and no runway, karst or formation fixture".into());
+        return Err("Use tools/play_highlands.sh with a 32-bit seed and no karst or formation fixture".into());
     }
     let voxel_filter = voxel_filter && !highlands;
     let visual_menu_enabled =
@@ -5089,7 +5096,14 @@ pub fn run() -> Result<()> {
         None
     };
     let world = if highlands {
-        highlands::world(seed)
+        if flight_parked || shared_world::enabled() {
+            let site = aircraft::highlands_runway();
+            let [x, z] = site.center_m();
+            eprintln!("Highlands runway: 520 × 24 m at ({x}, {z}), elevation {} m", site.height_m());
+            highlands::airfield(seed, site)
+        } else {
+            highlands::world(seed)
+        }
     } else if let Some(source) = graded_source {
         World::from_fbm_terrain(source)
     } else if scene == "hybrid-topology"
@@ -5116,6 +5130,9 @@ pub fn run() -> Result<()> {
         .with_vegetation_enabled(visual_settings.vegetation)
         .with_module_flora(visual_settings.module_flora);
 
+    let (eye, explicit_target) = if highlands {
+        highlands_play::prepare(&mut world, eye, explicit_target)?
+    } else { (eye, explicit_target) };
     let mut project = spec
         .map(|spec| project_host::Host::mount(spec, &mut world))
         .transpose()?;
@@ -6101,7 +6118,7 @@ pub fn run() -> Result<()> {
     }
     if shared_world::enabled() && (!physics::enabled() || !boarding::enabled()
         || play_path.is_none() || viewer.benchmark_input_lock || viewer.route != frontier_runtime::routes::Route::Stationary
-        || viewer.world.seed() != 19 || viewer.aircraft.is_some() || viewer.parked_aircraft.is_some()
+        || viewer.world.seed() != (if highlands {8} else {19}) || viewer.aircraft.is_some() || viewer.parked_aircraft.is_some()
         || !play_water::physical_surface(&viewer.world) || !ocean::coastal()
         || std::env::var_os("FRONTIER_ROWBOAT").is_some()) {
         return Err("Use tools/world_64.sh with interactive seed 19 and native water".into());
@@ -6118,7 +6135,11 @@ pub fn run() -> Result<()> {
             viewer.load_mine(false)?;
             if shared_world::enabled() && viewer.rowing.is_none() {
                 let (mut boat, pieces) = rowboat::Boat::from_launch(false)?;
-                boat.launch_river(&viewer.world)?;
+                if highlands {
+                    boat.launch_highlands(&viewer.world)?;
+                } else {
+                    boat.launch_river(&viewer.world)?;
+                }
                 let mut models = mining::Mining::default();
                 models.ingest_detached(pieces, Vec3::ZERO, viewer.world.seed());
                 viewer.rowing = Some((boat,models));
@@ -6605,6 +6626,10 @@ pub fn run() -> Result<()> {
             json.push_str(&format!(r#","{name}":{data}"#));
         }
         if let Some(water) = &viewer.play_water {
+            if let Some([_,lip,_])=viewer.world.highlands_spring {
+                let cells=water.motion.stream.cells.len();
+                json.push_str(&format!(r#","highlands_spring":{{"lip_cells":[{},{},{}],"airborne_cells":{cells}}}"#,lip.x,lip.y,lip.z));
+            }
             let [supplied, airborne, returned] = water.voxels.counts();
             let (sources, columns, ticks) = water.voxels.spillway_work();
             json.push_str(&format!(

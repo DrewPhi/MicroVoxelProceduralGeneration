@@ -45,6 +45,41 @@ impl DirtRunway {
         }
     }
 
+    /// Inclusive lower and exclusive upper native bounds. Highlands
+    /// grades the enclosed columns and retains the 3D field outside.
+    pub fn native_bounds(self) -> ([i64; 2], [i64; 2]) {
+        let extent = self.half_extents_m().map(|m| (m / voxel_size()).round() as i64);
+        (
+            std::array::from_fn(|i| self.center[i] - extent[i]),
+            std::array::from_fn(|i| self.center[i] + extent[i]),
+        )
+    }
+
+    pub(crate) fn contains_column(self, x: i64, z: i64) -> bool {
+        let ([x0, z0], [x1, z1]) = self.native_bounds();
+        (x0..x1).contains(&x) && (z0..z1).contains(&z)
+    }
+
+    // Native sand inlays on a compacted dirt cap. Keep in sync with
+    // runwayAt in trace.wgsl. A cut in either material exposes real rock.
+    pub(crate) fn grade(self, c: crate::Cell) -> crate::Material {
+        use crate::Material;
+        if c.y >= self.top { return Material::Air; }
+        if c.y < self.top - 4 { return Material::Stone; }
+        let [dx, dz] = [c.x - self.center[0], c.z - self.center[1]];
+        let (along, across) = if self.along_x { (dx, dz) } else { (dz, dx) };
+        let a = along.max(-1 - along);
+        let b = across.max(-1 - across);
+        if c.y == self.top - 1 && ((170..174).contains(&b)
+            || (b < 3 && a % 320 < 160)
+            || ((3808..4000).contains(&a) && b < 144 && b % 32 < 16))
+        {
+            Material::Sand
+        } else {
+            Material::Soil
+        }
+    }
+
     pub(super) fn weight(self, point: [f64; 2]) -> f64 {
         let center = self.center_m();
         let extent = self.half_extents_m();

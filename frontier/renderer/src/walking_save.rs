@@ -148,7 +148,9 @@ pub(crate) struct Slot {
 impl Slot {
     pub(crate) fn new(world: &World, spawn: Camera, red: bool, path: Option<&Path>) -> Self {
         let path = path.map(Path::to_owned).unwrap_or_else(|| {
-            let directory = if world.is_highlands() {
+            let directory = if world.is_highlands() && world.fbm_terrain().is_some_and(|t| t.dirt_runway().is_some()) {
+                "output/highlands-play/runway"
+            } else if world.is_highlands() {
                 "output/highlands-play"
             } else {
                 "output/play64"

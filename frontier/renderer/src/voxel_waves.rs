@@ -141,6 +141,7 @@ struct Patch {
 
 #[derive(Default)]
 pub(crate) struct Surface {
+    pub(crate) stream: crate::highlands_play::Stream,
     // Derived from the live hull each step, never persisted as solver data.
     pub(crate) dry_hull:Option<crate::rowboat::DryHull>,
     pub(crate) shore: Option<crate::shore::Shore>,
@@ -169,6 +170,7 @@ impl Surface {
     pub(crate) fn collision_snapshot(&self) -> Self {
         debug_assert!(self.shore.is_none() && self.dry_hull.is_none());
         let mut snapshot = Self {
+            stream: self.stream.clone(),
             patch: self.patch.clone(),
             bounds: self.bounds,
             positions: self.positions.clone(),
@@ -287,6 +289,9 @@ impl Surface {
     }
 
     pub fn occupancy(&self, cell: Cell) -> Option<bool> {
+        if !self.stream.cells.is_empty() && self.stream.cells.binary_search(&cell).is_ok() {
+            return Some(true);
+        }
         if let Some(world) = self.source.as_ref().filter(|w| w.is_highlands()) {
             // The game shader clips the raw analytical sea against rock
             // and explicit edits. Never infer an open column from a roof.
@@ -325,6 +330,7 @@ impl Surface {
     }
 
     pub fn touches(&self, low: Cell, high: Cell) -> bool {
+        if self.stream.intersects(low, high) { return true; }
         if self.shore.is_some() || self.satellites.iter().any(|s|s.touches(low,high)) { return true; }
         let extent = i64::from(self.ocean.field.limit());
         if extent > 0 && low.y <= extent && high.y >= -extent { return true; }

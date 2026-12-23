@@ -11,6 +11,7 @@ const WET: u8 = 64;
 const DRY: u8 = 128;
 const LEAF: u32 = 256;
 const ALL_CUT: u32 = 512;
+const RUNWAY: u32 = 1024;
 const WORDS: usize = 8;
 
 type Point = [i32; 3];
@@ -117,7 +118,21 @@ pub fn pack(world: &World) -> Vec<u32> {
         let [r, g, b] = m.color().map(|v| (v * 255.).round() as u32);
         out[m as usize] = r | (g << 8) | (b << 16);
     }
-    if pages.is_empty() {
+    if let Some(strip) = world.fbm_terrain().and_then(|t| t.dirt_runway()) {
+        // One analytic leaf instead of 3.2 million cells for every layer.
+        // Its skip link is the end of the entire stream. The subsequent
+        // ordinary BVH takes precedence wherever a player changed the strip.
+        let ([x0, z0], [x1, z1]) = strip.native_bounds();
+        let top = strip.top_cells() as i32 - frontier_world::highlands::DATUM;
+        out.extend([x0 as u32, (-24064i32) as u32, z0 as u32, 0,
+            (x1 - 1) as u32, (top - 1) as u32, (z1 - 1) as u32, 0]);
+        let mut flags = RUNWAY | LEAF | u32::from(PLACED | CUT);
+        if !pages.is_empty() {
+            flags |= emit(&mut out, &mut pages.into_values().collect::<Vec<_>>()) & 0xf0;
+        }
+        out[19] = flags;
+        out[23] = (out.len() / WORDS) as u32;
+    } else if pages.is_empty() {
         out.resize(3 * WORDS, 0);
         out[3 * WORDS - 1] = 3;
     } else {

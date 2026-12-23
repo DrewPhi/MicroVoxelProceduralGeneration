@@ -462,6 +462,12 @@ struct GearContact {
     forces: [Vec3; 3],
 }
 
+/// A compacted strip on a rock causeway at the Highlands ocean survey.
+pub(crate) fn highlands_runway() -> frontier_world::DirtRunway {
+    let center = frontier_world::Cell::from_meters([0., 6., -5500.]);
+    frontier_world::DirtRunway::new([center.x, center.z], center.y, true)
+}
+
 /// Grade a nearby dry corridor. Relief is scored over the entire strip and
 /// river bounds screen out narrow water features between terrain samples.
 pub(crate) fn find_dirt_runway(
@@ -1883,10 +1889,15 @@ pub(crate) mod tests {
     fn scout_takes_off_from_the_runway_on_its_own_flight_model() {
         let (world, mut pose) = runway();
         pose.position.y += 0.50;
-        let mut plane = Aircraft::enter_as(&world, &mut pose, ModelKind::Scout);
+        let plane = Aircraft::enter_as(&world, &mut pose, ModelKind::Scout);
+        check_scout_takeoff(&world, pose, plane);
+    }
+
+    fn check_scout_takeoff(world: &World, mut pose: Camera, mut plane: Aircraft) {
+        let yaw = pose.yaw;
         assert!(plane.on_ground());
         plane.enable_damage();
-        assert!(plane.step_out(&world, pose).is_some());
+        assert!(plane.step_out(world, pose).is_some());
         plane.door_open = false;
         plane.door = 0.;
         let start = pose.position;
@@ -1902,11 +1913,11 @@ pub(crate) mod tests {
                 } else {
                     0.
                 },
-                rudder: (2. * pose.yaw + 0.85 * plane.dynamics.angular_velocity.y).clamp(-0.5, 0.5),
+                rudder: (2. * (pose.yaw - yaw) + 0.85 * plane.dynamics.angular_velocity.y).clamp(-0.5, 0.5),
                 throttle_rate: 1.,
                 ..Default::default()
             };
-            assert!(plane.advance(&mut pose, &world, controls, STEP));
+            assert!(plane.advance(&mut pose, world, controls, STEP));
             if !plane.on_ground() && pose.position.y - start.y > 6. {
                 has_lifted = true;
                 break;
@@ -2183,6 +2194,42 @@ pub(crate) mod tests {
         flight.rudder =
             (1.6 * yaw_error + 0.85 * plane.dynamics.angular_velocity.y).clamp(-0.45, 0.45);
         flight
+    }
+
+    #[test]
+    fn highlands_runway_native_cut_and_departures() {
+        let strip = highlands_runway();
+        let world = crate::highlands::airfield(8, strip);
+        assert_eq!(crate::highland_edits::pack(&world).len(), 24);
+        let [x, z] = strip.center_m();
+        let c = Cell::from_meters([x, strip.height_m() - 0.01, z]);
+        assert_eq!(world.material(c), Material::Sand);
+        let mut cut = world.clone();
+        cut.set(c, Material::Air);
+        let hit = frontier_world::raycast_solid(
+            &cut, [x, strip.height_m() + 0.2, z], [0., -1., 0.], 1.,
+        ).unwrap();
+        assert_eq!(hit.cell.y, c.y - 1);
+        assert_eq!(cut.material(hit.cell), Material::Soil);
+        assert!(crate::highland_edits::pack(&cut).len() < 200);
+
+        let mut pose = Camera::fixture();
+        let scout = Aircraft::park_on_runway(&world, &mut pose, strip, ModelKind::Scout).unwrap();
+        check_scout_takeoff(&world, pose, scout);
+        let mut plane = Aircraft::park_on_runway(&world, &mut pose, strip, ModelKind::Da62).unwrap();
+        plane.enable_damage();
+        plane.select_flap(1);
+        let initial = pose;
+        for _ in 0..3360 {
+            let flight = da62_takeoff_input(&plane, pose, initial.yaw);
+            assert!(plane.advance(&mut pose, &world, flight, STEP));
+            if !plane.on_ground() && pose.position.y > initial.position.y + 0.25 {
+                break;
+            }
+        }
+        assert!(!plane.on_ground() && pose.position.y > initial.position.y + 0.25);
+        assert!((pose.position - initial.position).with_y(0.).length() < 498.);
+        assert_eq!(plane.attached(), aircraft_damage::intact(ModelKind::Da62));
     }
 
     #[test]

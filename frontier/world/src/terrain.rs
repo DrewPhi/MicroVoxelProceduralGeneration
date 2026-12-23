@@ -209,12 +209,18 @@ impl FbmTerrain {
         })
     }
     pub fn with_dirt_runway(mut self, runway: DirtRunway) -> Self {
-        if self.is_highlands() { return self; }
         self.runway = Some(runway);
         if self.native_lattice_enabled() {
             self.lattice_identity = next_lattice_identity();
         }
         self
+    }
+
+    pub(crate) fn highlands_material(&self, c: Cell) -> Material {
+        if let Some(r) = self.runway.filter(|r| r.contains_column(c.x, c.z)) {
+            return r.grade(c);
+        }
+        crate::highlands::material(self.seed, c)
     }
 
     pub fn is_highlands(&self) -> bool {
@@ -959,7 +965,19 @@ impl FbmTerrain {
     }
 
     fn column_and_cover(&self, x: i64, z: i64, sample_cover: bool) -> (TerrainColumn, f64) {
-        if self.is_highlands() { return (crate::highlands::column(self.seed, x, z), 0.); }
+        if self.is_highlands() {
+            if let Some(r) = self.runway.filter(|r| r.contains_column(x, z)) {
+                let top = r.top_cells();
+                return (TerrainColumn {
+                    ground_top: top,
+                    visible_top: top,
+                    ground_surface: r.grade(Cell { x, y: top - 1, z }),
+                    ground_subsurface: Material::Soil,
+                    cover_depth: 4,
+                }, 0.);
+            }
+            return (crate::highlands::column(self.seed, x, z), 0.);
+        }
         if self.native_lattice_enabled() {
             let column = native_lattice::column(self, self.lattice_identity, [x, z]);
             let cover = if sample_cover

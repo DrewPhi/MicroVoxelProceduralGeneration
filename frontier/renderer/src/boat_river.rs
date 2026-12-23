@@ -168,6 +168,29 @@ impl Boat {
         self.start.y
     }
 
+    pub(super) fn highlands_start() -> DVec3 {
+        let [x, z] = crate::aircraft::highlands_runway().center_m();
+        DVec3::new(x, 0., z + 25.)
+    }
+
+    pub fn launch_highlands(&mut self, world: &World) -> crate::Result<()> {
+        let strip = world.fbm_terrain().and_then(|t| t.dirt_runway()).ok_or("Missing Highlands strip")?;
+        let p = Self::highlands_start();
+        if world.seed()!=8 || !world.is_highlands() || strip.center_m()!=[p.x,p.z-25.] {
+            return Err("Wrong Highlands airfield".into());
+        }
+        for dx in -3..=3 {
+            for dz in -3..=3 {
+                let c = Cell::from_meters([p.x + dx as f64, -0.5, p.z + dz as f64]);
+                if !world.contains_water(c) || world.material(Cell { y: 2, ..c }).is_blocking() {
+                    return Err("Highlands boat launch obstructed".into());
+                }
+            }
+        }
+        self.set_launch(p, Quat::IDENTITY);
+        Ok(())
+    }
+
     pub fn launch_river(&mut self, world: &World) -> crate::Result<()> {
         if !self.trial() || world.seed() != 19 {
             return Err("River trial requires the seed 19 channel".into());

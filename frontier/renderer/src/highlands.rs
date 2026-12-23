@@ -433,6 +433,11 @@ struct Flora(u64);
 pub(super) fn world(seed: u64) -> World {
     World::highlands(seed).with_highlands_flora(std::sync::Arc::new(Flora(seed)))
 }
+pub(super) fn airfield(seed: u64, strip: frontier_world::DirtRunway) -> World {
+    let base = World::highlands(seed);
+    let terrain = base.fbm_terrain().unwrap().clone().with_dirt_runway(strip);
+    World::from_fbm_terrain(terrain).with_highlands_flora(std::sync::Arc::new(Flora(seed)))
+}
 impl Flora {
     fn lookup(&self, cell: frontier_world::Cell) -> Option<(habitat::Site, IVec3)> {
         let y = cell.y.checked_sub(i64::from(highlands::DATUM))?;

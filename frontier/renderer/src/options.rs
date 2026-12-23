@@ -1152,7 +1152,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     }
     params.validate()?;
     visual.cloud_phase = crate::cloud_shape::phase(seed);
-    if seeded_preset && !explicit_start && eye.is_none() && params.recipe.has_static_water() {
+    if seeded_preset && !explicit_start && eye.is_none() && params.recipe.has_static_water()
+        && std::env::var("FRONTIER_HIGHLANDS").as_deref()!=Ok("1") {
         start_xz = seeded_spawn(seed, params, visual.vegetation)?;
         eprintln!(
             "Seeded world seed={seed}, dry spawn=({:.1},{:.1})m",

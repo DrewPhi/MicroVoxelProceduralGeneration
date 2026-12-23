@@ -182,7 +182,7 @@ pub(crate) fn cached_control(terrain: &FbmTerrain, point: [i64;2]) -> TerrainCol
 pub fn ocean_support(terrain: &FbmTerrain, cell: [i64; 2]) -> i32 {
     if terrain.is_highlands() {
         let c = crate::Cell { x: cell[0], y: -1, z: cell[1] };
-        return i32::from(crate::highlands::material(terrain.seed(), c) == Material::Water) * 256;
+        return i32::from(terrain.highlands_material(c) == Material::Water) * 256;
     }
     let n = PITCH_CELLS;
     let local = cell.map(|p| p.rem_euclid(n));

@@ -762,6 +762,7 @@ const WET:u32=64u;
 const DRY:u32=128u;
 const LEAF:u32=256u;
 const ALL_CUT:u32=512u;
+const RUNWAY:u32=1024u;
 const EDIT_ROOT:u32=2u;
 fn editWord(i:u32)->u32 {
     let row=reports[i>>3u];
@@ -773,15 +774,40 @@ fn editByte(node:u32,p:vec3i)->u32 {
     let word=editWord((node+1u)*8u+(k>>2u));
     return (word>>(8u*(k&3u)))&255u;
 }
+// Native, destructible grade. Same integer half-open strip and inlay
+// dimensions as DirtRunway::grade, in the survey coordinate system.
+fn runwayAt(p:vec3i,strip:Report)->u32 {
+    if any(p.xz<strip.cell.xz) || any(p.xz>strip.ray.xz) {return 0u;}
+    if p.y>strip.ray.y {return CUT|RUNWAY;}
+    if p.y<=strip.ray.y-4 {return PLACED|3u;}
+    if p.y==strip.ray.y {
+        let center=(strip.cell.xz+strip.ray.xz+1)/2;
+        let delta=p.xz-center;
+        let m=max(delta,-delta-1);
+        let ab=select(m.yx,m,strip.ray.x-strip.cell.x>strip.ray.z-strip.cell.z);
+        if (ab.y>=170 && ab.y<174) || (ab.y<3 && ab.x%320<160) ||
+           (ab.x>=3808 && ab.x<4000 && ab.y<144 && ab.y%32<16) {
+            return PLACED|8u;
+        }
+    }
+    return PLACED|2u;
+}
 fn editAt(p:vec3i)->u32 {
-    var i=EDIT_ROOT;
-    let end=reports[EDIT_ROOT].steps;
+    let root=reports[EDIT_ROOT];
+    let runway=(root.hit&RUNWAY)!=0u;
+    var i=EDIT_ROOT+u32(runway);
+    let end=root.steps;
     while i<end {
         let n=reports[i];
         if any(p<n.cell) || any(p>n.ray) {i=n.steps;continue;}
-        if (n.hit&LEAF)!=0u {return editByte(i,p)|(n.hit&ALL_CUT);}
+        if (n.hit&LEAF)!=0u {
+            let v=editByte(i,p)|(n.hit&ALL_CUT);
+            if v!=0u {return v;}
+            break;
+        }
         i++;
     }
+    if runway {return runwayAt(p,root);}
     return 0u;
 }
 // Native edits and the terrain beam are independent. Intersect additions
@@ -796,18 +822,20 @@ fn editRay(eye:vec3i,sg:vec3i,d:vec3u,mask:u32,stop:i32)->Step {
     var i=EDIT_ROOT;
     while i<end {
         let n=reports[i];
-        if (n.hit&mask)==0u {i=n.steps;continue;}
+        let strip=(n.hit&RUNWAY)!=0u;
+        let nextIndex=select(n.steps,i+1u,strip);
+        if (n.hit&mask)==0u {i=nextIndex;continue;}
         let a=(n.cell-eye)*sg;
         let b=(n.ray-eye)*sg;
         let first=max(vec3i(0),min(a,b));
         let last=max(a,b);
         if any(last<vec3i(0)) || any(first>vec3i(96000)) ||
             any((first>vec3i(0))&(d==vec3u(0u))) || dot(first,vec3i(1))>=count {
-            i=n.steps;continue;
+            i=nextIndex;continue;
         }
         let near=(vec3f(first)-.6)*inv;
         let far=(vec3f(last)+.6)*inv;
-        if max(near.x,max(near.y,near.z))>min(far.x,min(far.y,far.z)) {i=n.steps;continue;}
+        if max(near.x,max(near.y,near.z))>min(far.x,min(far.y,far.z)) {i=nextIndex;continue;}
         if (n.hit&LEAF)==0u {i++;continue;}
         var s=Step(vec3i(0),0.,0u);
         if any(first>vec3i(0)) {
@@ -817,14 +845,22 @@ fn editRay(eye:vec3i,sg:vec3i,d:vec3u,mask:u32,stop:i32)->Step {
         while s.t<=96000. && all(s.delta<=last) {
             let rank=dot(s.delta,vec3i(1));
             if rank>=count {break;}
-            if (editByte(i,eye+sg*s.delta)&mask)!=0u {
+            let point=eye+sg*s.delta;
+            var code=0u;
+            if strip {
+                if mask!=PLACED {break;}
+                if all(s.delta>=first) {code=editAt(point);}
+            } else {
+                code=editByte(i,point);
+            }
+            if (code&mask)!=0u {
                 best=s;
                 count=rank;
                 break;
             }
             s=advance(s.delta,d);
         }
-        i=n.steps;
+        i=nextIndex;
     }
     return best;
 }
@@ -2165,6 +2201,17 @@ fn march(eye:vec3i,dir:vec3f,d:vec3u,sg:vec3i,start:vec3i,deep:i32,rangeLimit:f3
                         if (code&CUT)!=0u {
                             // Re-enter at the next cell unless all 512
                             // samples in the native leaf have been cut.
+                            if (code&RUNWAY)!=0u {
+                                // Resume on the first column outside the cut
+                                // or on the top of the compacted surface.
+                                let lower=reports[EDIT_ROOT].cell;
+                                let upper=reports[EDIT_ROOT].ray;
+                                let exitXZ=select(p.xz-lower.xz,upper.xz-p.xz,sg.xz>vec2i(0));
+                                let exitY=select(p.y-upper.y-1,200000,sg.y>0);
+                                let next=advance(q+vec3i(exitXZ.x,exitY,exitXZ.y),d);
+                                plant=0;q=next.delta;t=next.t;
+                                continue;
+                            }
                             let side=select(0,7,(code&ALL_CUT)!=0u);
                             let f=p&vec3i(side);
                             let next=advance(q+select(f,side-f,sg>vec3i(0)),d);
@@ -2527,7 +2574,14 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             var facets=normalize(vec3f(.045*ripple+.058*swell,1.,.031*wave+.06*chop));
             var whitecap=0.;
             var gap=basin;
-            if OCEAN {
+            if GAME_EDITS && surface.y+1440>peak {
+                // Elevated stream water cannot be an ocean breaker. Advect
+                // its highlights along the same +Z supply as the wet channel.
+                let uv=vec2f(surface.xz)-vec2f(0.,.28*view.drift.y);
+                let ripple2=vec2f(cloudNoise(uv*.13),cloudNoise(uv*.08+17.))-.5;
+                facets=normalize(vec3f(.13*ripple2.x,1.,.16*ripple2.y));
+                whitecap=.12*smoothstep(.2,.49,ripple2.x);
+            } else if OCEAN {
                 gap=shoreGap(surface);
                 let q=surface.xz;
                 let gradient=waveSlope(q);

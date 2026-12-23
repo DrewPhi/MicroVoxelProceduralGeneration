@@ -156,7 +156,9 @@ impl Boat {
 
     pub(crate) fn from_world_record(bytes: &[u8], seed: u64) -> Result<(Self, Mining)> {
         let (boat, mut models, _) = Self::decode_record(bytes, oar_hinge::enabled(), true)?;
-        if seed != if boat.stage() > 0. { 19 } else { 7 } {
+        let expected = if boat.start == Self::highlands_start() {8}
+            else if boat.stage() > 0. {19} else {7};
+        if seed != expected {
             return Err("Vessel launch differs from world seed".into());
         }
         for (model, (pivot, rotation)) in models.detached.iter_mut().zip(boat.poses()) {
@@ -279,12 +281,13 @@ impl Boat {
             *d = f64::from_le_bytes(bytes);
         }
         let start = DVec3::from_array(start);
-        let seed = if start.y > 0. { 19 } else { 7 };
+        let island = shared && start == Self::highlands_start();
+        let seed = if island {8} else if start.y > 0. { 19 } else { 7 };
         if start != START {
             let river =
                 seed == 19 && (start - DVec3::new(1844., 159., 3640.)).abs().max_element() < 90.;
             let beach = start.y == 0. && start.x == -1051. && (-1075. ..=-984.).contains(&start.z);
-            if !start.is_finite() || !(river || beach) || flags[2] != 0 {
+            if !start.is_finite() || !(river || beach || island) || flags[2] != 0 {
                 return Err("Invalid launch".into());
             }
             boat.set_launch(start, Quat::IDENTITY);

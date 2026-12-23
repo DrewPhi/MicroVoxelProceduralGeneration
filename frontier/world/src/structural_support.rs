@@ -163,7 +163,14 @@ impl SupportSearch {
                 i128::from(i64::MAX) + 1,
             ];
             if world.is_highlands() {
-                crate::highlands::extend_edges(world.seed(), x, z, &mut edges);
+                if let Some(strip) = world.fbm_terrain().and_then(|t| t.dirt_runway())
+                    .filter(|r| r.contains_column(x, z))
+                {
+                    let top = i128::from(strip.top_cells());
+                    edges.extend([top - 4, top - 1]);
+                } else {
+                    crate::highlands::extend_edges(world.seed(), x, z, &mut edges);
+                }
             }
             if let Some(r) = world.fbm_terrain().and_then(|t| t.gallery(x,z)) {
                 edges.extend([i128::from(r.start), i128::from(r.end)]);

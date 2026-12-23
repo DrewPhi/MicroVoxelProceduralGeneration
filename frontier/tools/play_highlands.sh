@@ -3,12 +3,17 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
+unset FRONTIER_HIGHLANDS_EXPLORE
 mode=meadow
 case "${1:-}" in
-    meadow|forest|shore|arch|high|rowboat|jetski|ship) mode=$1; shift ;;
+    runway) shift; exec tools/highlands_flight.sh "$@" ;;
+    random|waterfall|shared|meadow|forest|shore|arch|high|rowboat|jetski|ship) mode=$1; shift ;;
     -h|--help)
         cat <<'HELP'
-Usage: tools/play_highlands.sh [meadow|forest|shore|arch|high|rowboat|jetski|ship] [game flags]
+Usage: tools/play_highlands.sh [random|waterfall|shared|runway|meadow|forest|shore|arch|high|rowboat|jetski|ship] [game flags]
+Random picks a 32-bit world seed. Reopen it with random --seed NUMBER.
+Waterfall starts by a generated spring. Runway accepts scout or da62.
+Shared puts a rowboat and parked DA62 in the same saved world.
 Meadow starts on foot with the red pickaxe. Watercraft launch at sea. Other views start in flight.
 Set FRONTIER_HIGHLANDS_SAVE=off for an unsaved visit, or specify a dedicated path.
 Captures, fixed frame counts and explicit poses skip the default save.
@@ -21,6 +26,24 @@ wind=()
 unset FRONTIER_ROWBOAT FRONTIER_JETSKI FRONTIER_CONSTITUTION FRONTIER_SURF
 # Game sea level is 0 m. Survey positions use a datum 90 m higher.
 case "$mode" in
+    shared) seed=8; eye=2.9,2.5,-5471.5; aim=0,0.45,-5475; weather=clear ;;
+    random|waterfall)
+        if [[ ${1:-} == --seed ]]; then
+            seed=${2:?expected a seed}
+            shift 2
+        elif [[ $mode == waterfall ]]; then
+            seed=44
+        else
+            seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
+        fi
+        if [[ ! $seed =~ ^[0-9]{1,10}$ ]] || (( 10#$seed > 4294967295 )); then
+            echo "Expected an unsigned 32-bit seed" >&2
+            exit 2
+        fi
+        seed=$((10#$seed))
+        echo "Highlands seed $seed. Reopen with ./tools/play_highlands.sh $mode --seed $seed" >&2
+        export FRONTIER_HIGHLANDS_EXPLORE=$mode
+        ;;
     rowboat|jetski|ship)
         seed=8; eye=2.9,2.5,-5496.5; aim=0,0.45,-5500
         weather=clear; wind=(--weather-wind 6,9)
@@ -42,23 +65,37 @@ export FRONTIER_IMPACT_JOINTS="${FRONTIER_IMPACT_JOINTS:-1}"
 export FRONTIER_JOINT_RECOIL="${FRONTIER_JOINT_RECOIL:-1}"
 save=output/highlands-play/"$mode-$seed.bin"
 tool=(--red-pickaxe)
+if [[ $mode == shared ]]; then
+    export FRONTIER_SHARED_WORLD=1 FRONTIER_BOARDING=1 FRONTIER_HULL_TRIAL=1 FRONTIER_OAR_HINGES=1 FRONTIER_SURF=1
+    tool+=(--aircraft da62)
+fi
 if [[ $mode == rowboat || $mode == jetski || $mode == ship ]]; then
     tool=()
     save=off
 fi
+pose=()
+if [[ $mode != random && $mode != waterfall ]]; then pose=(--eye "$eye" --target "$aim"); fi
 for arg in "$@"; do
+    if [[ -n ${FRONTIER_HIGHLANDS_EXPLORE:-} && $arg == --seed ]]; then
+        echo "Put --seed NUMBER directly after $mode" >&2
+        exit 2
+    fi
     case "$arg" in
         --benchmark-input-lock|--benchmark-flight|--adaptive-wait-quality|--player-edit) tool=(); save=off ;;
         --seed|--eye|--target|--frames|--seconds|--capture|--capture-on-exit|--report|--route|--flight|--aircraft) save=off ;;
     esac
 done
 save=${FRONTIER_HIGHLANDS_SAVE:-$save}
+if [[ $mode == shared && $save == off ]]; then
+    echo "Shared mode needs a checkpoint. Set FRONTIER_HIGHLANDS_SAVE to a dedicated path." >&2
+    exit 2
+fi
 if [[ $save != off ]]; then
     mkdir -p -- "$(dirname -- "$save")"
     export FRONTIER_WORLD_SAVE="$save"
 fi
 binary=${FRONTIER_HIGHLANDS_BIN:-target/release/frontier}
-if [[ ! -x $binary ]] || ! grep -aq FRONTIER_HIGHLANDS "$binary"; then
+if [[ ! -x $binary ]] || ! grep -aq FRONTIER_HIGHLANDS_EXPLORE "$binary"; then
     echo "Build the experimental game first: cargo build --release --locked -p frontier-tools --bin frontier" >&2
     exit 1
 fi
@@ -66,4 +103,4 @@ fi
 # replaces the world before generating any terrain or starting a worker.
 exec "$binary" --preset eroded --native-detail --vegetation off --seed "$seed" --voxel-size 0.0625 --capture-far 6000 \
     --width 1280 --height 720 --render-scale 1 --msaa 1 --naadf off --voxel-filter off \
-    --native-shading-filter off --walk "$walk" "${tool[@]}" --eye "$eye" --target "$aim" --weather "$weather" "${wind[@]}" "$@"
+    --native-shading-filter off --walk "$walk" "${tool[@]}" "${pose[@]}" --weather "$weather" "${wind[@]}" "$@"

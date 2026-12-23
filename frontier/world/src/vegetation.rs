@@ -1595,6 +1595,8 @@ impl World {
     }
     pub fn vegetation_voxel(&self, c: Cell) -> Option<PlantVoxel> {
         if let Some(flora) = &self.highlands_flora {
+            if self.fbm_terrain().and_then(|t| t.dirt_runway())
+                .is_some_and(|r| r.contains_column(c.x, c.z)) { return None; }
             return if self.edits.contains_key(&c) { None } else { flora.voxel(c) };
         }
         if self.module_flora_enabled() {
@@ -1652,9 +1654,9 @@ impl World {
             return if m.is_blocking() { m } else { Material::Air };
         }
         let terrain = self.source(c);
-        if let Some(flora) = &self.highlands_flora {
+        if self.highlands_flora.is_some() {
             if matches!(terrain, Material::Air | Material::Water) {
-                if let Some(v) = flora.voxel(c).filter(|v| v.material.is_blocking()) {
+                if let Some(v) = self.vegetation_voxel(c).filter(|v| v.material.is_blocking()) {
                     return v.material;
                 }
             }
