@@ -147,11 +147,13 @@ With sun and sky enabled, release medians on the five 720p flights were 21.91, 1
 
 ### Rooted vegetation
 
-Highlands uses twelve native `living_flora` assets. At each suitable site the generator searches for a solid root among fifteen jittered elevations, then chooses a full shrub, sapling or tree independently of the remaining room in the layer. Four bits per site store the result. Roots can be buried, especially under a second crossing of the column. Leaves keep their original pigment and two flags for leaf lighting and snow exposure. The asset occupancy and empty-page tests cover all twelve models.
+Highlands uses twelve native `living_flora` assets. At each suitable site the generator searches for a solid root at two-cell intervals, then chooses a full shrub, sapling or tree independently of the remaining room in the layer. Adjacent vertical layers share a byte per horizontal site. One bit selects the layer and seven bits locate the last tested solid candidate. This keeps the original four bits per site on average. The chosen root is at most four cells below a tested air cell, though another crossing can still put rock above it. Leaves keep their original pigment and two flags for leaf lighting and snow exposure. The asset occupancy and empty-page tests cover all twelve models.
 
 The 64 m cache stride with trees rises from 71 to 95 words in Highlands. The cavern used 88.3 MB for this buffer, up from 68.7 MB. The moving ravine check matched 215 CPU rays including eleven plant hits. Wild retains the original four assets, packing and colors.
 
-The root column is shared vertically. A candidate must have rock at the bottom and air at the top, so consecutive layers cannot both use the same column. A crown can extend into the layer above, even across a 64 m boundary. Traversal considers both sources. The highest root offset is 232 cells and the tallest model has 219 cells. The maximum spill is 195 cells. An air-only neighbor reserves a conservative 224 cells without allocating a rock brick.
+The root column is shared vertically. A candidate must have rock at the bottom and air at the top, so consecutive layers cannot both use the same column. A crown can extend into the layer above, even across a 64 m boundary. Traversal considers both sources. The highest root offset is 252 cells and the tallest model has 219 cells. The maximum spill is 215 cells. An air-only neighbor reserves a conservative 224 cells without allocating a rock brick.
+
+The packed root search matched 645 CPU rays, including 125 plant hits, across timberline, forest and arch.
 
 The 125 packed controls leave an unused halfword. One bit per 16 m horizontal column in that halfword lets beams skip empty canopy searches before testing the complete model bounds. An audit across timberline, forest and arch matched 645 CPU rays including 116 plant hits. Of those, 33 reached the next 16 m layer, including three across a 64 m boundary.
 

@@ -108,7 +108,8 @@ const COUNT=225*225*49;
 // With vertical bias and two more octaves the packed magnitude
 // is at most 4*(3488+24*192)+96 = 32480. No quantization.
 // Four jittered planting sites per 16 m cube. Wild uses an occupancy bit per site.
-// Highlands stores a four-bit root code per site, in the same slot as rock.
+// Adjacent Highlands layers cannot both plant at the same XZ site.
+// Share one byte per pair, with a layer bit and seven elevation bits.
 // A 5³ brick leaves one unused halfword. Its 16 bits cover the 4×4
 // columns of root masks. The summary is independent of the active window.
 var<workgroup> coverBits:atomic<u32>;
@@ -118,7 +119,12 @@ fn treeIndex(c:vec3i)->i32 {return dot(c&vec3i(3),vec3i(1,16,4));}
 fn treeMask(c:vec3i,slot:i32)->u32 {
     let i=treeIndex(c);
     let addr=COUNT+2+bricks[COUNT+1]+strideWords()*slot+63;
-    if HIGHLANDS { return (u32(bricks[addr+i/2])>>u32(16*(i%2)))&65535u; }
+    if HIGHLANDS {
+        let pair=(i&15)+((i>>1)&16);
+        let sites=u32(bricks[addr+pair]);
+        let other=((sites^select(0u,0x80808080u,(i&16)!=0))>>7u)&0x01010101u;
+        return sites&0x7f7f7f7fu&~(other*127u);
+    }
     let word=bricks[addr+i/8];
     return (u32(word)>>u32(4*(i%8)))&15u;
 }
@@ -215,11 +221,15 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
                 if c.y>= -5 && c.y<15 && any(lo>vec4i(14)) && any(hi<vec4i(-14)) {
                     var mask=0u;
                     for(var k=0u;k<4u;k++){
-                        if HIGHLANDS {mask|=rootCode(c,lo,hi,k)<<(4u*k);}
+                        if HIGHLANDS {
+                            let code=rootCode(c,lo,hi,k);
+                            let layer=select(0u,128u,code!=0u && (j&16)!=0);
+                            mask|=(code|layer)<<(8u*k);
+                        }
                         else if canGrow(c,lo,hi,k) {mask|=1u<<k;}
                     }
                     if HIGHLANDS {
-                        atomicOr(&grove[j/2],mask<<u32(16*(j%2)));
+                        atomicOr(&grove[(j&15)+((j>>1)&16)],mask);
                         if mask!=0u {atomicOr(&coverBits,1u<<u32(j%16));}
                     }
                     else {atomicOr(&grove[j/8],mask<<u32(4*(j%8)));}
@@ -288,13 +298,13 @@ fn canGrow(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->bool {
 @group(0) @binding(8) var<storage,read> plants:array<u32>;
 // Model orientation follows the seed. Empty atlas pages report how
 // far the native ray may travel before it could touch a populated page.
-// Four bits encode absence or a candidate elevation. Jitter is reconstructed
-// from the site seed. The base candidate sits on the proven bottom face.
-fn rootLift(h:u32,code:u32)->i32 {
-    return select(0,16*(i32(code)-1)+i32((h>>20u)&15u)-7,code>1u);
+// A zero byte denotes absence. Each candidate is a solid voxel
+// within three cells of a bracketed air voxel, even under an overhang.
+fn rootLift(code:u32)->i32 {
+    return 2*(i32(code)-1);
 }
 fn plantCode(mask:u32,k:u32)->u32 {
-    if HIGHLANDS {return (mask>>(4u*k))&15u;}
+    if HIGHLANDS {return (mask>>(8u*k))&127u;}
     return (mask>>k)&1u;
 }
 // A model can span a second 16 m layer. Species and maturity are
@@ -319,10 +329,10 @@ fn rootCode(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
     let h=siteSeed(cell,k);
     let r=rootXZ(h,k);
     var low=1u;
-    var high=16u;
-    for(var i=0;i<4;i++) {
+    var high=128u;
+    for(var i=0;i<7;i++) {
         let code=(low+high)/2u;
-        let y=rootLift(h,code);
+        let y=rootLift(code);
         let mx=max(max(r.x,r.y),y);
         let mn=min(min(r.x,r.y),y);
         let md=r.x+r.y+y-mx-mn;
@@ -350,7 +360,7 @@ fn plantAt(p:vec3i,k:u32,sg:vec3i,code:u32,cell:vec3i) {
     let offset=local.xz-root;
     let rot=select(offset,offset.yx,(h&65536u)!=0u);
     let xz=rot*select(vec2i(1),vec2i(-1),(vec2u(h)&vec2u(131072u,262144u))!=vec2u(0u))+40;
-    let lift=rootLift(h,code);
+    let lift=rootLift(code);
     let u=vec3i(xz.x,local.y-lift,xz.y);
     let kind=plantKind(h,cell);
     var excess=max(-u,u-vec3i(79,223,79));
@@ -419,7 +429,7 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
                 if slot>=0 {lower=treeMask(prior,slot);}
             }
             // Code 1 is rooted at zero and never crosses a layer.
-            if (mask|(lower&0xeeeeu))!=0u {
+            if (mask|(lower&0x7e7e7e7eu))!=0u {
                 let k=quadrant(p);
                 let code=plantCode(mask|lower,k);
                 if code!=0u {
@@ -796,7 +806,7 @@ fn rootShade(p:vec3i)->f32 {
     if code==0u {return 1.;}
     let h=siteSeed(c,k);
     let q=(p.xz&vec2i(255))-rootXZ(h,k);
-    let y=(p.y&255)-rootLift(h,code);
+    let y=(p.y&255)-rootLift(code);
     let span=select(38.,17.,((h>>8u)&15u)<3u);
     let r=length(vec2f(q));
     return 1.-.76*(1.-smoothstep(2.,span,r))*(1.-smoothstep(17.,59.,abs(f32(y))));
@@ -811,7 +821,7 @@ fn canopy(p:vec3i,sun:vec3f)->f32 {
         let k=quadrant(v);
         var code=plantCode(siteMask(c),k);
         var below=0;
-        if HIGHLANDS && code==0u && (v.y&255)<195 {
+        if HIGHLANDS && code==0u && (v.y&255)<224 {
             code=plantCode(siteMask(c-vec3i(0,1,0)),k);
             below=1;
         }
@@ -820,7 +830,7 @@ fn canopy(p:vec3i,sun:vec3f)->f32 {
         let root=rootXZ(h,k);
         var down=182+i32((h>>14u)&63u)-(v.y&255);
         if HIGHLANDS {
-            let lift=rootLift(h,code);
+            let lift=rootLift(code);
             let kind=plantKind(h,c-vec3i(0,below,0));
             let local=(v.y&255)+256*below-lift;
             down=modelBounds(kind).y-local;
@@ -1128,7 +1138,7 @@ fn canopyIntersects(c:vec3i,sites:u32,lo:vec3i,hi:vec3i)->bool {
         if code==0u {continue;}
         let h=siteSeed(c,k);
         let xz=start.xz+rootXZ(h,k);
-        let lift=start.y+rootLift(h,code);
+        let lift=start.y+rootLift(code);
         let bound=modelBounds(plantKind(h,c));
         if any(xz+bound.x<lo.xz) || any(xz-bound.x>hi.xz) || lift>hi.y {continue;}
         if lift+bound.y>lo.y {return true;}
@@ -1169,7 +1179,7 @@ fn planeAir(tile:vec3i,low:vec3i,high:vec3i)->bool {
                         if HIGHLANDS {
                             let source=cell-vec3i(0,1,0);
                             let mask=siteMask(source);
-                            if (mask&0xeeeeu)!=0u && canopyIntersects(source,mask,low,high) {return false;}
+                            if (mask&0x7e7e7e7eu)!=0u && canopyIntersects(source,mask,low,high) {return false;}
                         }
                         if slot>=0 && treeMask(cell,slot)!=0u {
                             if HIGHLANDS {

@@ -343,13 +343,13 @@ impl Audit<'_> {
         let mut lift = 0;
         if r.highlands {
             let mut low = 1;
-            let mut high = 16;
-            for _ in 0..4 {
+            let mut high = 128;
+            for _ in 0..7 {
                 let code = (low + high) / 2;
                 if code == low {
                     break;
                 }
-                let y = 16 * (code - 1) + ((h >> 20) & 15) as i32 - 7;
+                let y = 2 * (code - 1);
                 if sampler.partial((root + IVec3::Y * y).to_array(), super::field::LAST) > 0 {
                     low = code;
                     lift = y;
