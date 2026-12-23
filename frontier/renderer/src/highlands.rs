@@ -406,6 +406,25 @@ impl Highlands {
             }),
         }
     }
+    /// Only for the fixed-light, no-simulation survey. Keep the immutable
+    /// plant atlas and pipelines. All seed-specific buffers, streaming work
+    /// and projection history must start fresh, even at identical coordinates.
+    pub(super) fn survey_seed(&mut self, world: &World) {
+        self.seed = world.seed();
+        let s = self.state.get_mut();
+        s.origin = IVec3::splat(i32::MAX / 4);
+        s.stream = Stream { data: None, pending: None };
+        s.journal = crate::highland_edits::Edits::new(world);
+        s.crowns = CrownCache { tops: [[0; 4]; 128], pending: None, needed: true, source: None };
+        s.grid = None;
+        s.cache = None;
+        s.edits = None;
+        s.bind = None;
+        s.frame = None;
+        s.last = None;
+        s.recorded = false;
+        s.projection_epoch = 0;
+    }
     pub(super) fn update(&mut self, _d: &wgpu::Device, world: &World) {
         let state = self.state.get_mut();
         let changed = state.journal.update(world);

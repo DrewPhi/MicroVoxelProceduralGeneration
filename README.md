@@ -1,5 +1,9 @@
 # MicroVoxel Procedural Generation
 
+## Aerial survey · 6.8
+
+[Capture random landscapes and replay the same cameras](frontier/SURVEY_68.md) for visual comparisons.
+
 ## Frontier Studio 6.7 preview
 
 Run `cd frontier && ./tools/studio.sh` to open Sandstone in the native editor. See the [Studio guide](frontier/STUDIO.md) for Codex setup, controls, draft storage and Linux packaging.

@@ -85,6 +85,7 @@ mod highlands;
 mod highlands_play;
 mod highland_edits;
 mod rolling_walk;
+mod flyover;
 mod rolling_woodland_shadow;
 mod settings;
 mod settings_ui;
@@ -1598,6 +1599,21 @@ impl Gpu {
         height: u32,
         diagnostics: bool,
     ) -> Result<()> {
+        self.capture_with_post(world, camera, path, width, height, diagnostics, &mut None)
+    }
+
+    // A batch can reuse the postprocess pipeline while device, resolution
+    // and settings stay fixed. Single captures always use a fresh attachment.
+    fn capture_with_post(
+        &self,
+        world: &World,
+        camera: &Camera,
+        path: &Path,
+        width: u32,
+        height: u32,
+        diagnostics: bool,
+        post: &mut Option<atmosphere::Atmosphere>,
+    ) -> Result<()> {
         // F12 must capture the wave phase on screen. Standalone stills start at zero.
         let elapsed = self.water_time.get();
         self.observe_water_camera(camera, world, elapsed);
@@ -1631,7 +1647,7 @@ impl Gpu {
         });
         let mut post_attachment_bytes = 0u64;
         if let Some(settings) = post_settings {
-            let atmosphere = atmosphere::Atmosphere::new_with_scene_format(
+            let atmosphere = post.get_or_insert_with(|| atmosphere::Atmosphere::new_with_scene_format(
                 &self.device,
                 self.format,
                 width,
@@ -1639,7 +1655,7 @@ impl Gpu {
                 settings.render_scale,
                 self.sample_count,
                 self.scene_format,
-            );
+            ));
             post_attachment_bytes = atmosphere.attachment_bytes();
             let (rw, rh) = atmosphere.dimensions();
             atmosphere.set_medium_ground_height(self.medium_ground_height);
@@ -5762,6 +5778,12 @@ pub fn run() -> Result<()> {
             gpu.init_pages(&cover);
         }
         gpu.configure_visuals(&world, &visual_settings);
+        if std::env::var_os("FRONTIER_FLYOVER_PIPE").is_some() {
+            if !highlands || project.is_some() || capture_linear || world_weather.is_some() {
+                return Err("flyover requires a generated Highlands still, weather off".into());
+            }
+            return flyover::run(&mut gpu, camera, &path, width, height);
+        }
         gpu.set_aircraft_pose(&world, aircraft.as_ref(), parked_aircraft.as_ref(), camera);
         if let Some(weather) = &world_weather {
             let frame = weather.frame();

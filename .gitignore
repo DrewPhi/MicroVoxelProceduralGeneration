@@ -32,3 +32,5 @@
 # Diagnostics also run from crate working directories under cargo test.
 /successor/viewer/output/
 /successor/world/output/
+
+/frontier/tools/__pycache__/
