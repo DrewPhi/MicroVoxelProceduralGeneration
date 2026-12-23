@@ -307,7 +307,16 @@ impl Jet {
             // Probe the leading end every substep so a fast craft cannot
             // teleport up a beach. Reverse remains available after contact.
             let probe = r.pos + r.v.with_y(0.).normalize_or_zero().as_dvec3() * 1.45;
-            let bottom = bed(world, probe);
+            // Only the 24 cm draft and two-metre restart threshold
+            // matter here. Avoid a full column survey every substep.
+            let bottom = if world.is_highlands() && probe.y.abs() <= 2. {
+                let c = frontier_world::Cell::from_meters(probe.to_array());
+                (c.y.saturating_sub(5).min(-33)..=c.y).rev()
+                    .find(|&y| world.blocking_material(frontier_world::Cell { y, ..c }).is_blocking())
+                    .map_or(-1000., |y| (y + 1) as f32 / 16.)
+            } else {
+                bed(world, probe)
+            };
             if bottom > r.pos.y as f32 - 0.24 {
                 r.pos = old;
                 r.v.x = 0.;

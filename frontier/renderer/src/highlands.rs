@@ -16,13 +16,151 @@ struct Frame {
     work: wgpu::Buffer,
     display: wgpu::BindGroup,
 }
+struct Sky {
+    clock: Option<f32>,
+    drift: glam::Vec2,
+    light: glam::Vec3,
+    job: Option<std::thread::JoinHandle<(glam::Vec3, Vec<u32>)>>,
+}
+
+impl Sky {
+    fn advance(
+        &mut self,
+        time: f32,
+        wind: glam::Vec2,
+        sun: glam::Vec3,
+        gpu: &Gpu,
+        plants: &wgpu::Buffer,
+    ) -> bool {
+        let dt = time - self.clock.replace(time).unwrap_or(0.);
+        if dt < 0. {
+            self.drift = glam::Vec2::ZERO;
+        }
+        self.drift += wind * dt.max(0.) * 16.;
+        let mut refreshed = false;
+        if self.job.as_ref().is_some_and(|job| job.is_finished()) {
+            if let Ok((light, data)) = self.job.take().unwrap().join() {
+                // The immutable pigments precede the oriented shadow maps.
+                let offset = atlas().len() - habitat::ATLAS_VARIANTS;
+                gpu.queue.write_buffer(
+                    plants,
+                    offset as u64 * 4,
+                    bytemuck::cast_slice(&data[offset..]),
+                );
+                self.light = light;
+                refreshed = true;
+            }
+        }
+        if self.job.is_none() && self.light.dot(sun) < 0.99939 {
+            self.job = std::thread::Builder::new()
+                .name("highlands-sun".into())
+                .spawn(move || {
+                    let mut data = atlas().to_vec();
+                    habitat::shadow_maps(&mut data, sun);
+                    (sun, data)
+                })
+                .ok();
+        }
+        refreshed
+    }
+}
+type Tops = [[i32; 4]; 128];
+
+/// A missing or colliding entry simply pays for the regular edit walk.
+/// Only lower an instance bound after checking every occupied sample.
+fn crown_tops(world: &World) -> Tops {
+    let mut tops = [[0; 4]; 128];
+    let mut checked = std::collections::HashSet::new();
+    let flora = Flora(world.seed());
+    for (c, m) in world.terrain_edits().step_by(113).take(4096) {
+        if m != frontier_world::Material::Air {
+            continue;
+        }
+        let Some((site, _)) = flora.lookup(c) else {
+            continue;
+        };
+        if !site.is_tree() || !checked.insert(site.root) {
+            continue;
+        }
+        let mut height = 0;
+        site.visit_occupied(atlas(), |v| {
+            if v.y < height {
+                return;
+            }
+            let p = site.root + v;
+            let at = frontier_world::Cell {
+                x: p.x.into(),
+                y: (p.y + highlands::DATUM).into(),
+                z: p.z.into(),
+            };
+            if world.cell_overrides(at).0 != Some(frontier_world::Material::Air) {
+                height = v.y + 1;
+            }
+        });
+        let [x, y, z] = site.root.to_array();
+        let index = ((x as u32)
+            .wrapping_mul(73)
+            .wrapping_add((z as u32).wrapping_mul(37)))
+            & 127;
+        tops[index as usize] = [x, y, z, height + 1];
+        if checked.len() == 128 {
+            break;
+        }
+    }
+    tops
+}
+
+struct CrownCache {
+    tops: Tops,
+    pending: Option<std::thread::JoinHandle<(World, Tops)>>,
+    needed: bool,
+    source: Option<World>,
+}
+impl CrownCache {
+    fn refresh(&mut self, world: &World, changed: bool) {
+        if changed
+            && !self.source.as_ref().is_some_and(|old| {
+                world.shares_terrain_edits(old) && world.shares_source_lineage(old)
+            })
+        {
+            self.source = None;
+            self.tops = [[0; 4]; 128];
+            self.needed = true;
+        }
+        if self.pending.as_ref().is_some_and(|job| job.is_finished()) {
+            if let Ok((source, tops)) = self.pending.take().unwrap().join() {
+                if world.shares_source_lineage(&source) && world.shares_terrain_edits(&source) {
+                    self.tops = tops;
+                    self.source = Some(source);
+                    self.needed = false;
+                }
+            }
+        }
+        if self.needed && self.pending.is_none() {
+            self.needed = false;
+            if world.terrain_edits().len() > 512 {
+                let source = world.clone();
+                self.pending = std::thread::Builder::new()
+                    .name("edited plant bounds".into())
+                    .spawn(move || {
+                        let tops = crown_tops(&source);
+                        (source, tops)
+                    })
+                    .ok();
+            }
+        }
+    }
+}
+
 struct State {
+    crowns: CrownCache,
+    sky: Sky,
     origin: IVec3,
     stream: Stream,
     grid: Option<wgpu::Buffer>,
     cache: Option<wgpu::Buffer>,
-    edits: wgpu::Buffer,
-    cursor: frontier_world::EditCursor,
+    edits: Option<wgpu::Buffer>,
+    journal: crate::highland_edits::Edits,
     bind: Option<wgpu::BindGroup>,
     frame: Option<Frame>,
     last: Option<([f32; 16], i32)>,
@@ -54,13 +192,6 @@ fn buffer(d: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffe
         mapped_at_creation: false,
     })
 }
-fn edit_buffer(d: &wgpu::Device, world: &World) -> wgpu::Buffer {
-    d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("Highlands edits"),
-        contents: bytemuck::cast_slice(&crate::highland_edits::pack(world)),
-        usage: wgpu::BufferUsages::STORAGE,
-    })
-}
 fn bind(
     d: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -80,8 +211,23 @@ fn bind(
     })
 }
 impl Highlands {
-    pub(super) fn new(gpu: &Gpu, world: &World) -> Self {
+    pub(super) fn new(gpu: &Gpu, world: &World, initial: Camera) -> Self {
         let d = &gpu.device;
+        // Overlap the first exact density and climate window with plant
+        // shadows and pipeline creation. Stream::update validates its bounds
+        // against the actual first eye, including a late checkpoint restore.
+        let base = (initial.position * 16.).floor().as_ivec3() >> 10u32;
+        let origin = IVec3::new(base.x - 112, -24, base.z - 112);
+        let device = d.clone();
+        let recipe = highlands::recipe(world.seed());
+        let pending = std::thread::Builder::new()
+            .name("initial Highlands".into())
+            .spawn(move || {
+                let grid = build(origin, recipe, true, None);
+                let upload = grid.upload(&device);
+                (origin, grid, upload)
+            })
+            .ok();
         let uniform = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
         let camera = buffer(d, std::mem::size_of::<View>() as u64, uniform);
         let waves = buffer(d, std::mem::size_of::<OceanField>() as u64, uniform);
@@ -96,7 +242,7 @@ impl Highlands {
         let plants = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Highlands plant atlas"),
             contents: bytemuck::cast_slice(&flora),
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let src = format!(
             "const ATLAS_VARIANTS:u32={}u;\n{}\n{}",
@@ -201,12 +347,31 @@ impl Highlands {
             roof: make("roofMap", false, Some(&layout)),
             light: make("illuminate", false, Some(&layout)),
             state: RefCell::new(State {
+                crowns: CrownCache {
+                    tops: [[0; 4]; 128],
+                    pending: None,
+                    needed: true,
+                    source: None,
+                },
+                sky: Sky {
+                    clock: None,
+                    drift: glam::Vec2::ZERO,
+                    light: gpu
+                        .visual_settings
+                        .as_ref()
+                        .unwrap()
+                        .terrain_light_direction(),
+                    job: None,
+                },
                 origin: IVec3::splat(i32::MAX / 4),
-                stream: Stream::default(),
+                stream: Stream {
+                    data: None,
+                    pending,
+                },
                 grid: None,
                 cache: None,
-                edits: edit_buffer(d, world),
-                cursor: world.edit_cursor(),
+                edits: None,
+                journal: crate::highland_edits::Edits::new(world),
                 bind: None,
                 frame: None,
                 last: None,
@@ -214,15 +379,13 @@ impl Highlands {
             }),
         }
     }
-    pub(super) fn update(&mut self, d: &wgpu::Device, world: &World) {
+    pub(super) fn update(&mut self, _d: &wgpu::Device, world: &World) {
         let state = self.state.get_mut();
-        if !world
-            .edit_candidates(&state.cursor)
-            .is_some_and(|v| v.is_empty())
-        {
-            state.edits = edit_buffer(d, world);
-            state.cursor = world.edit_cursor();
-            state.bind = None;
+        let changed = state.journal.update(world);
+        state.crowns.refresh(world, changed);
+        if changed {
+            state.last = None;
+            state.recorded = false;
         }
     }
     pub(super) fn ocean(&self, q: &wgpu::Queue, surface: Option<&crate::voxel_waves::Surface>) {
@@ -262,11 +425,16 @@ impl Highlands {
         let d = &gpu.device;
         let [width, height] = size;
         let mut s = self.state.borrow_mut();
+        let State { journal, edits, .. } = &mut *s;
+        if journal.upload(d, &gpu.queue, edits)? {
+            s.bind = None;
+        }
         let storage = wgpu::BufferUsages::STORAGE;
         let n = u64::from(width) * u64::from(height);
         let history = n * 32 <= u64::from(d.limits().max_storage_buffer_binding_size);
         if s.frame.as_ref().is_none_or(|f| f.size != size) {
             let pixels = buffer(d, n * if history { 32 } else { 8 }, storage);
+            let work = buffer(d, 16 + n * 16, storage | wgpu::BufferUsages::COPY_DST);
             s.frame = Some(Frame {
                 size,
                 display: bind(
@@ -280,7 +448,7 @@ impl Highlands {
                     u64::from(width.div_ceil(4) * height.div_ceil(4)) * 48,
                     storage,
                 ),
-                work: buffer(d, 16 + n * 16, storage | wgpu::BufferUsages::COPY_DST),
+                work,
             });
             s.bind = None;
         }
@@ -319,7 +487,7 @@ impl Highlands {
                     &self.camera,
                     s.grid.as_ref().unwrap(),
                     &f.pixels,
-                    &s.edits,
+                    s.edits.as_ref().unwrap(),
                     &f.beams,
                     s.cache.as_ref().unwrap(),
                     &self.wake,
@@ -339,6 +507,33 @@ impl Highlands {
             sun = settings.terrain_light_direction();
         }
         let time = gpu.water_time.get();
+        let mut wind = glam::Vec2::new(4., 5.);
+        let mut rain = 0f32;
+        if let Some(frame) = &gpu.weather_frame {
+            let fraction = gpu.weather_fraction;
+            let v = frame.interpolate_wind(camera.position, fraction);
+            wind = glam::Vec2::new(v.x, v.z);
+            let sample = |snapshot: &frontier_runtime::weather::Snapshot| {
+                let rain = snapshot.sample(camera.position).rain_rate_mm_h();
+                let mut deck = 0f32;
+                for h in [300., 800., 1500., 2500.] {
+                    let at = camera.position + glam::DVec3::Y * h;
+                    deck = deck.max(snapshot.sample(at).cloud_potential(at.y as f32));
+                }
+                glam::Vec2::new(rain, deck)
+            };
+            let air = sample(&frame.previous).lerp(sample(&frame.current), fraction);
+            rain = (air.x / 15.).clamp(0., 1.).sqrt();
+            clouds = clouds.max((1. - (-air.y * 2600.).exp()).max(rain));
+        }
+        let (day, moon) = gpu
+            .visual_settings
+            .as_ref()
+            .and_then(|v| v.celestial)
+            .map_or((1., 0.), |l| {
+                ((l.daylight + 0.26 * l.twilight).min(1.), l.moonlight)
+            });
+        let relight = s.sky.advance(time, wind, sun, gpu, &self.plants);
         let mut view = View {
             eye: cell.as_vec3().extend(96000.).to_array(),
             forward: forward.extend(camera.far).to_array(),
@@ -351,7 +546,18 @@ impl Highlands {
             size: [width, height, self.seed as u32, 0],
             origin: s.origin.extend(2).to_array(),
             sunlight: sun.extend(clouds).to_array(),
-            drift: [time * 64., time * 80., 4., 5.],
+            drift: [s.sky.drift.x, s.sky.drift.y, wind.x, wind.y],
+            weather: [day, moon, rain, time],
+            shadow: s
+                .sky
+                .light
+                .extend(if s.crowns.tops.iter().any(|c| c[3] > 0) {
+                    1.
+                } else {
+                    0.
+                })
+                .to_array(),
+            crowns: s.crowns.tops,
         };
         // Record only the second identical projection. Moving players pay
         // no extra history writes. No reprojection or color history.
@@ -380,12 +586,15 @@ impl Highlands {
         if let Some(count) = refresh {
             p.set_pipeline(&self.roof);
             p.dispatch_workgroups(29, 29, 1);
-            p.set_pipeline(&self.light);
-            p.dispatch_workgroups(29, 57, 13);
+
             if count > 0 {
                 p.set_pipeline(&self.expand);
                 p.dispatch_workgroups(256, count.div_ceil(256), 1);
             }
+        }
+        if refresh.is_some() || relight {
+            p.set_pipeline(&self.light);
+            p.dispatch_workgroups(29, 57, 13);
         }
         if (cell.y + highlands::DATUM).abs() <= 256 {
             p.set_pipeline(&self.water_tile);
@@ -439,9 +648,11 @@ pub(super) fn airfield(seed: u64, strip: frontier_world::DirtRunway) -> World {
     World::from_fbm_terrain(terrain).with_highlands_flora(std::sync::Arc::new(Flora(seed)))
 }
 impl Flora {
+    const ALTITUDE: std::ops::Range<i64> = -1536..4096;
+
     fn lookup(&self, cell: frontier_world::Cell) -> Option<(habitat::Site, IVec3)> {
         let y = cell.y.checked_sub(i64::from(highlands::DATUM))?;
-        if !(-1536..4096).contains(&y) {
+        if !Self::ALTITUDE.contains(&y) {
             return None;
         }
         let p = IVec3::new(cell.x.try_into().ok()?, y as i32, cell.z.try_into().ok()?);
@@ -497,6 +708,10 @@ impl Flora {
     }
 }
 impl highlands::HighlandsFlora for Flora {
+    fn may_intersect(&self, region: frontier_world::volume_summary::CellBounds) -> bool {
+        let datum = i64::from(highlands::DATUM);
+        region.max.y > datum + Self::ALTITUDE.start && region.min.y < datum + Self::ALTITUDE.end
+    }
     fn voxel(&self, cell: frontier_world::Cell) -> Option<frontier_world::vegetation::PlantVoxel> {
         let (site, p) = self.lookup(cell)?;
         Self::sample(site, p, cell)
@@ -521,34 +736,28 @@ impl highlands::HighlandsFlora for Flora {
         let mut voxels = Vec::new();
         let mut min = Cell { x: 0, y: -1, z: 0 };
         let mut max = Cell { x: 1, y: 1, z: 1 };
-        for x in -40..=40 {
-            for y in 0..224 {
-                for z in -40..=40 {
-                    let local = Cell {
-                        x: x.into(),
-                        y: y.into(),
-                        z: z.into(),
-                    };
-                    let Some(v) = Self::sample(site, site.root + IVec3::new(x, y, z), local) else {
-                        continue;
-                    };
-                    min.x = min.x.min(local.x);
-                    min.z = min.z.min(local.z);
-                    max.x = max.x.max(local.x + 1);
-                    max.y = max.y.max(local.y + 1);
-                    max.z = max.z.max(local.z + 1);
-                    voxels.push(v);
-                }
-            }
-        }
+        site.visit_occupied(atlas(), |p| {
+            let local = Cell {
+                x: p.x.into(),
+                y: p.y.into(),
+                z: p.z.into(),
+            };
+            let v = Self::sample(site, site.root + p, local).expect("occupied atlas page");
+            min.x = min.x.min(local.x);
+            min.z = min.z.min(local.z);
+            max.x = max.x.max(local.x + 1);
+            max.y = max.y.max(local.y + 1);
+            max.z = max.z.max(local.z + 1);
+            voxels.push(v);
+        });
+        // Keep the original X,Y,Z order for deterministic fracture and saves.
+        voxels.sort_unstable_by_key(|v| v.cell);
         Some(PlantModel { voxels, min, max })
     }
 }
 
-#[test]
-fn highlands_forest_cut_releases_native_crown_once() {
+pub(crate) fn forest_slices(w: &World) -> Vec<Vec<frontier_world::Cell>> {
     use frontier_world::{Cell, Material};
-    let mut w = world(19);
     let origin = IVec3::new(-140, -24, -160);
     let mut climate = Vec::new();
     habitat::climate(origin, &mut climate, 19);
@@ -561,48 +770,100 @@ fn highlands_forest_cut_releases_native_crown_once() {
         recipe,
     };
     // Search around the forest start and cut a full trunk cross-section.
-    for x in -229..=-220 {
-        for z in -390..=-380 {
-            for y in 4..=8 {
-                let Some(site) = audit.site(IVec3::new(x, y, z), &mut sampler) else {
-                    continue;
-                };
-                if !site.is_tree() || site.height_m(atlas()) < 4. {
-                    continue;
-                }
-                let mut cuts = Vec::new();
-                for dx in -40..=40 {
-                    for dz in -40..=40 {
-                        let p = site.root + IVec3::new(dx, 24, dz);
-                        if !site.occupied(p, atlas()) {
-                            continue;
-                        }
-                        let c = Cell {
-                            x: p.x.into(),
-                            y: (p.y + highlands::DATUM).into(),
-                            z: p.z.into(),
-                        };
-                        if w.material(c) == Material::Wood {
-                            cuts.push(c);
-                        }
+    let mut trunks = Vec::new();
+    let mut sites: Vec<_> = (-229i32..=-212)
+        .flat_map(|x| (-390i32..=-373).map(move |z| (x, z)))
+        .collect();
+    sites.sort_by_key(|&(x, z)| (x + 225).pow(2) + (z + 385).pow(2));
+    'survey: for (x, z) in sites {
+        for y in 4..=8 {
+            let Some(site) = audit.site(IVec3::new(x, y, z), &mut sampler) else {
+                continue;
+            };
+            if !site.is_tree() || site.height_m(atlas()) < 4. {
+                continue;
+            }
+            let mut cuts = Vec::new();
+            for dx in -40..=40 {
+                for dz in -40..=40 {
+                    let p = site.root + IVec3::new(dx, 24, dz);
+                    if !site.occupied(p, atlas()) {
+                        continue;
+                    }
+                    let c = Cell {
+                        x: p.x.into(),
+                        y: (p.y + highlands::DATUM).into(),
+                        z: p.z.into(),
+                    };
+                    if w.material(c) == Material::Wood {
+                        cuts.push(c);
                     }
                 }
-                if cuts.is_empty() {
-                    continue;
-                }
-                w.replay_terrain_edits(cuts.iter().map(|&c| (c, Material::Air)));
-                let pieces = w.detach_cut_trees(&cuts);
-                assert!(pieces
-                    .iter()
-                    .flat_map(|b| &b.voxels)
-                    .any(|v| v.material == Material::Wood));
-                for v in pieces.iter().flat_map(|b| &b.voxels) {
-                    assert_eq!(w.material(v.cell), Material::Air);
-                }
-                assert!(w.detach_cut_trees(&cuts).is_empty());
-                return;
+            }
+            if cuts.is_empty() {
+                continue;
+            }
+            trunks.push(cuts);
+            if trunks.len() == 6 {
+                break 'survey;
             }
         }
     }
-    panic!("no tree at the forest start");
+    trunks
+}
+
+#[test]
+fn highlands_forest_cut_releases_six_native_crowns_once() {
+    use frontier_world::{Cell, Material};
+    let mut w = world(19);
+    let trunks = forest_slices(&w);
+    assert_eq!(trunks.len(), 6);
+    let cuts: Vec<_> = trunks.concat();
+    w.replay_terrain_edits(cuts.iter().map(|&c| (c, Material::Air)));
+    let pieces = w.detach_cut_trees(&cuts);
+    let tops = crown_tops(&w);
+    assert!(tops.iter().any(|t| t[3] > 0 && t[3] <= 25));
+    for &[x, y, z, h] in &tops {
+        if h == 0 {
+            continue;
+        }
+        let root = Cell {
+            x: x.into(),
+            y: (y + highlands::DATUM).into(),
+            z: z.into(),
+        };
+        let (site, _) = trunks
+            .iter()
+            .flatten()
+            .filter_map(|c| Flora(19).lookup(*c))
+            .find(|(site, _)| site.root == IVec3::new(x, y, z))
+            .unwrap();
+        site.visit_occupied(atlas(), |v| {
+            if v.y >= h - 1 {
+                assert_eq!(
+                    w.material(Cell {
+                        x: root.x + i64::from(v.x),
+                        y: root.y + i64::from(v.y),
+                        z: root.z + i64::from(v.z)
+                    }),
+                    Material::Air
+                );
+            }
+        });
+    }
+    let mut occupied = std::collections::HashSet::new();
+    for v in pieces.iter().flat_map(|b| &b.voxels) {
+        assert!(occupied.insert(v.cell));
+        assert_eq!(w.material(v.cell), Material::Air);
+    }
+    for trunk in trunks {
+        assert!(
+            trunk
+                .iter()
+                .any(|c| occupied.contains(&Cell { y: c.y + 1, ..*c })),
+            "no crown above cut {:?}",
+            trunk[0]
+        );
+    }
+    assert!(w.detach_cut_trees(&cuts).is_empty());
 }

@@ -1,6 +1,8 @@
 //! A surveyed spring for Highlands. The bed and static water are ordinary
 //! native terrain edits. The free fall between them belongs to the live solver.
 use crate::{highlands, Cell, Material, World};
+mod watershed;
+pub use watershed::{generate_watershed, Watershed};
 
 const MAX_EDITS: usize = 50_000;
 const HEAD: i64 = 55;

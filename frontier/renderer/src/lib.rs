@@ -4016,9 +4016,17 @@ impl Viewer {
             );
             gpu.update_fragments(&self.destruction.bodies, display_camera);
             if let Some(water) = &self.play_water {
-                let cells = if self.world.highlands_spring.is_some() {
-                    water.motion.stream.cells.as_slice()
-                } else { water.voxels.cells() };
+                let jet = water.motion.stream.cells.as_slice();
+                let local = water.voxels.cells();
+                let combined;
+                let cells = if self.world.highlands_spring.is_none() || jet.is_empty() {
+                    local
+                } else if local.is_empty() {
+                    jet
+                } else {
+                    combined = [jet, local].concat();
+                    combined.as_slice()
+                };
                 gpu.update_water_geometry(cells, water.voxels.runs(), display_camera);
             } else {
                 gpu.update_airborne_water(&[], display_camera);
@@ -4999,7 +5007,21 @@ pub fn run() -> Result<()> {
     else {
         return Ok(());
     };
-    let highlands = std::env::var("FRONTIER_HIGHLANDS").as_deref() == Ok("1");
+    let visual_menu_enabled =
+        scene == "adaptive" && !benchmark_input_lock && !adaptive_wait_quality;
+    let jet_trial = std::env::var("FRONTIER_JETSKI").as_deref() == Ok("1");
+    let sail_trial = std::env::var("FRONTIER_CONSTITUTION").as_deref() == Ok("1");
+    let mining_enabled = rolling_terrain && visual.native_lattice && visual_menu_enabled
+        && !live_water_enabled && !player_edit_enabled
+        && !jet_trial && !sail_trial;
+    let spec = project_host::specification(mining_enabled)?;
+    let seed = spec.as_ref().map_or(seed, |project| project.seed);
+    // Resolve the manifest before validating the native backend and seed.
+    // Authored projects own their camera and generator, including headless.
+    let highlands = spec.as_ref().map_or_else(
+        || std::env::var("FRONTIER_HIGHLANDS").as_deref() == Ok("1"),
+        |project| project.is_highlands(),
+    );
     if highlands && (!rolling_terrain || !visual.native_lattice
         || voxel_size() != frontier_world::VOXEL_SIZE || seed > u64::from(u32::MAX)
         || msaa != 1 || capture_far.is_none_or(|d| d > 6000.)
@@ -5008,21 +5030,10 @@ pub fn run() -> Result<()> {
         return Err("Use tools/play_highlands.sh with a 32-bit seed and no karst or formation fixture".into());
     }
     let voxel_filter = voxel_filter && !highlands;
-    let visual_menu_enabled =
-        scene == "adaptive" && !benchmark_input_lock && !adaptive_wait_quality;
-    let jet_trial = std::env::var("FRONTIER_JETSKI").as_deref() == Ok("1");
-    let sail_trial = std::env::var("FRONTIER_CONSTITUTION").as_deref() == Ok("1");
-    let mining_enabled = rolling_terrain && visual.native_lattice && visual_menu_enabled
-        && !live_water_enabled && !player_edit_enabled
-        && !jet_trial && !sail_trial
+    let mining_enabled = mining_enabled
         && !(highlands && std::env::var_os("FRONTIER_ROWBOAT").is_some());
     if red_pickaxe && !mining_enabled {
         return Err("--red-pickaxe requires the playable native terrain renderer".into());
-    }
-    let spec = project_host::specification(mining_enabled)?;
-    let seed = spec.as_ref().map_or(seed, |project| project.seed);
-    if highlands && spec.is_some() {
-        return Err("The Highlands generator requires a separate world from authored projects".into());
     }
     let visual_disk_cache = adaptive_disk_cache.clone();
     let mut visual_settings = settings::VisualSettings {
@@ -5130,7 +5141,7 @@ pub fn run() -> Result<()> {
         .with_vegetation_enabled(visual_settings.vegetation)
         .with_module_flora(visual_settings.module_flora);
 
-    let (eye, explicit_target) = if highlands {
+    let (eye, explicit_target) = if highlands && spec.is_none() {
         highlands_play::prepare(&mut world, eye, explicit_target)?
     } else { (eye, explicit_target) };
     let mut project = spec

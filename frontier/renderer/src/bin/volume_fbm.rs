@@ -914,6 +914,9 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
             origin: origin.extend(0).to_array(),
             sunlight: sun.extend(cover).to_array(),
             drift: [0.; 4],
+            weather: [1.,0.,0.,0.],
+            shadow: [0.;4],
+            crowns: [[0;4];128],
         };
         let capture = preview
             .as_ref()

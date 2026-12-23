@@ -6,11 +6,19 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 unset FRONTIER_HIGHLANDS_EXPLORE
 mode=meadow
 case "${1:-}" in
+    view)
+        shift
+        source tools/highlands_views.sh
+        highlands_view "${1:-}"
+        mode="view-$1"
+        shift
+        ;;
     runway) shift; exec tools/highlands_flight.sh "$@" ;;
     random|waterfall|shared|meadow|forest|shore|arch|high|rowboat|jetski|ship) mode=$1; shift ;;
     -h|--help)
         cat <<'HELP'
-Usage: tools/play_highlands.sh [random|waterfall|shared|runway|meadow|forest|shore|arch|high|rowboat|jetski|ship] [game flags]
+Usage: tools/play_highlands.sh [view NAME|random|waterfall|shared|runway|meadow|forest|shore|arch|high|rowboat|jetski|ship] [game flags]
+Try view skybridge, view pinnacle or view sandstone. Run view alone for names.
 Random picks a 32-bit world seed. Reopen it with random --seed NUMBER.
 Waterfall starts by a generated spring. Runway accepts scout or da62.
 Shared puts a rowboat and parked DA62 in the same saved world.
@@ -26,6 +34,13 @@ wind=()
 unset FRONTIER_ROWBOAT FRONTIER_JETSKI FRONTIER_CONSTITUTION FRONTIER_SURF
 # Game sea level is 0 m. Survey positions use a datum 90 m higher.
 case "$mode" in
+    view-*)
+        # Game datum is 90 m above the viewer datum. Convert azimuth from +X to +Z.
+        game_point() { LC_ALL=C awk -F, '{printf "%s,%.6f,%s", $1, $2+90, $3}' <<< "$1"; }
+        eye=$(game_point "$eye")
+        aim=$(game_point "$aim")
+        wind=(--sun-azimuth "$(( (450 - ${light%,*}) % 360 ))" --sun-elevation "${light#*,}")
+        ;;
     shared) seed=8; eye=2.9,2.5,-5471.5; aim=0,0.45,-5475; weather=clear ;;
     random|waterfall)
         if [[ ${1:-} == --seed ]]; then

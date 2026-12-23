@@ -12,6 +12,7 @@ may no longer exist; curated reference files remain versioned.
 | Need | Document |
 | --- | --- |
 | Build, launch, controls and workspace layout | [Developer guide](../guide_for_devs.md) |
+| Experimental volumetric game, gallery starts and verification | [Highlands](HIGHLANDS_GAME.md) |
 | Phase 1 play controls, mechanics and performance | [Mechanics](MECHANICS.md) |
 | Native project format, headless queries and checkpoints | [Projects](PROJECTS.md) |
 | Engine release milestones, AI editor and first game | [Publication checklist](PUBLICATION_CHECKLIST.md) |

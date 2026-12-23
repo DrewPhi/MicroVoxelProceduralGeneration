@@ -55,6 +55,9 @@ pub fn surface_flow(world: &World, point: DVec3, stage: Option<f64>) -> SurfaceF
     if world.is_highlands() {
         if let Some([head, lip, _]) = world.highlands_spring {
             let c = Cell::from_meters(point.to_array());
+            if let Some(basin) = &world.highlands_watershed {
+                return stage.map_or_else(SurfaceFlow::default, |h| basin.surface_flow(c, h));
+            }
             if (head.z-11..=lip.z).contains(&c.z) && (c.x-lip.x).abs()<=16
                 && (lip.y-6..=head.y+32).contains(&c.y) && stage.is_some_and(|s| s>0.) {
                 let grade = (head.y-lip.y) as f64 / (lip.z-head.z) as f64;
@@ -406,6 +409,7 @@ struct FlowResult {
 
 #[derive(Default)]
 pub(crate) struct Interactions {
+    caves: crate::highlands_play::CaveSurvey,
     pub waves: Waves,
     pub motion: crate::voxel_waves::Surface,
     pub voxels: crate::water_voxels::WaterVoxels,
@@ -453,11 +457,14 @@ impl Interactions {
                 let v = movement.as_vec3() / dt;
                 let area = 0.32 * (wet as f32 * 1.7).min(0.48);
                 let momentum = v.clamp_length_max(5.) * (500. * area * v.length().min(5.) * dt);
-                let c = Cell::from_meters(after.to_array());
-                let base = world
-                    .column(c.x, c.z)
-                    .terrain_column()
-                    .map_or(stage, |c| c.visible_top as f64 * voxel_size());
+                let base = if world.is_highlands() {
+                    // The connected run at the feet can be under a roof.
+                    stage
+                } else {
+                    let c = Cell::from_meters(after.to_array());
+                    world.column(c.x, c.z).terrain_column()
+                        .map_or(stage, |c| c.visible_top as f64 * voxel_size())
+                };
                 self.motion.push(world, after, base, momentum, 0.19);
             }
             let walking = !coupled || (wet < 0.80 &&
@@ -536,6 +543,7 @@ impl Interactions {
     }
 
     pub fn flow(&mut self, world: &mut World, eye: DVec3, dt: f32) {
+        if world.is_highlands() { self.caves.observe(world, eye); }
         let previous = self.observed.get_or_insert_with(|| world.clone());
         if !world.shares_terrain_source_lineage(previous) {
             // A result from a different world cannot publish into this one.

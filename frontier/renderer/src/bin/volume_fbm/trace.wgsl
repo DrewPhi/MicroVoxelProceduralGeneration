@@ -4,6 +4,7 @@ override WILD:bool=false;
 struct View {
     eye:vec4f,forward:vec4f,right:vec4f,up:vec4f,
     size:vec4u,origin:vec4i,sunlight:vec4f,drift:vec4f,
+    weather:vec4f,shadow:vec4f,crowns:array<vec4i,128>,
 }
 override SPLIT:u32=0u;
 override AUTO_SPLIT:bool=false;
@@ -529,7 +530,15 @@ fn plantAt(p:vec3i,k:u32,sg:vec3i,code:u32,cell:vec3i) {
     let kind=plantKind(h,cell,code);
     var excess=max(-u,u-vec3i(79,223,79));
     if HIGHLANDS {
-        let bounds=modelBounds(kind);
+        var bounds=modelBounds(kind);
+        if GAME_EDITS && view.shadow.w>0. {
+            // Exact top of the surviving atlas instance. Hash collisions
+            // fall through to the unmodified atlas and point edit walk.
+            let base=cell*256+vec3i(root.x,lift,root.y);
+            let slot=(u32(base.x)*73u+u32(base.z)*37u)&127u;
+            let entry=view.crowns[slot];
+            if entry.w>0 && all(entry.xyz==base) {bounds.y=min(bounds.y,entry.w-1);}
+        }
         let sides=abs(rot)-bounds.x;
         excess=max(excess,vec3i(sides.x,u.y+1-bounds.y,sides.y));
     }
@@ -754,7 +763,7 @@ fn advance(edge:vec3i,d:vec3u)->Step {
 override OCEAN:bool=false;
 // Game mode reuses the diagnostic buffer. Two records store the palette.
 // Nodes follow in preorder: cell/ray = inclusive bounds, hit = flags,
-// steps = next record after the subtree. Each leaf owns 512 packed bytes.
+// steps = next record after the subtree. A uniform dry cut omits its 512-byte payload.
 override GAME_EDITS:bool=false;
 const CUT:u32=16u;
 const PLACED:u32=32u;
@@ -770,6 +779,7 @@ fn editWord(i:u32)->u32 {
     return word[i&3u];
 }
 fn editByte(node:u32,p:vec3i)->u32 {
+    if reports[node].steps==node+1u {return CUT|DRY;}
     let k=dot(vec3u(p)&vec3u(7u),vec3u(1u,8u,64u));
     let word=editWord((node+1u)*8u+(k>>2u));
     return (word>>(8u*(k&3u)))&255u;
@@ -795,6 +805,9 @@ fn runwayAt(p:vec3i,strip:Report)->u32 {
 fn editAt(p:vec3i)->u32 {
     let root=reports[EDIT_ROOT];
     let runway=(root.hit&RUNWAY)!=0u;
+    // A normal root encloses every append tree. The runway header
+    // describes only its strip, with independent edits allowed outside.
+    if !runway && (any(p<root.cell) || any(p>root.ray)) {return 0u;}
     var i=EDIT_ROOT+u32(runway);
     let end=root.steps;
     while i<end {
@@ -1326,7 +1339,8 @@ fn shadowTest(p:vec3i,root:vec3i,h:u32,kind:i32,sun:vec3f,axis:vec3f)->f32 {
 }
 // Walk every 8 x 16 x 8 m site crossed on a path toward the sun.
 // Up to floor(448 * length(1/128,1/256,1/128)) + 3 crossings.
-fn plantShadow(p:vec3i,sun:vec3f)->f32 {
+fn plantShadow(p:vec3i,direction:vec3f)->f32 {
+    let sun=select(direction,view.shadow.xyz,GAME_EDITS);
     let axis=normalize(select(vec3f(-sun.z,0.,sun.x),vec3f(1.,0.,0.),dot(sun.xz,sun.xz)<1.e-12));
     let sign=select(vec3i(-1),vec3i(1),sun>=vec3f(0.));
     let edge=vec3i(128,256,128);
@@ -2280,7 +2294,24 @@ fn shadeSurface(dir:vec3f,input:vec3f,p:vec3i,face:vec3f,t:f32,depth:f32,sky:vec
     var rgb=input;
     if depth>=0. && p.y>= -24064 && plant==0 && transmission>0. {rgb=color(p,face,t,sky);}
     if GAME_EDITS && plant<0 {
-        let pigment=unpack4x8unorm(editWord(u32(-plant))).rgb;
+        let material=u32(-plant);
+        var pigment=unpack4x8unorm(editWord(material)).rgb;
+        // Pigment is attached to native cells. Use a continuous mottled
+        // grain across page boundaries, independent of eye and distance.
+        let q=vec3f(p);
+        let fleck=f32(hash(p,93u)&255u)/255.-.5;
+        if material==3u {
+            let grain=cloudNoise((q.xz+q.y*vec2f(.42,-.76))*.067)-.5;
+            let seam=cloudNoise(vec2f(dot(q.xz,vec2f(.012,.014)),q.y*.18+grain))-.5;
+            let stain=1.-smoothstep(-2.,12.,q.y+1440.+4.*grain);
+            pigment*=vec3f(.90,.88,.87)+vec3f(.32,.24,.16)*seam+.32*grain+.14*fleck;
+            pigment*=mix(vec3f(1.),vec3f(.46,.57,.54),stain);
+        } else if material==4u {
+            let grain=cloudNoise(vec2f(q.x+.38*q.z,.09*q.y))-.5;
+            pigment*=.88+.42*grain+.11*fleck;
+        } else if material==2u || material==8u {
+            pigment*=.94+.18*fleck+.18*(cloudNoise(q.xz*.1)-.5);
+        }
         let key=max(0.,dot(face,view.sunlight.xyz));
         let ambient=vec3f(.21,.28,.40)*(.76+.24*face.y);
         let light=ambient+sunlight()*(.16+.84*key)*cloudShade(vec3f(p));
@@ -2577,7 +2608,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             if GAME_EDITS && surface.y+1440>peak {
                 // Elevated stream water cannot be an ocean breaker. Advect
                 // its highlights along the same +Z supply as the wet channel.
-                let uv=vec2f(surface.xz)-vec2f(0.,.28*view.drift.y);
+                let uv=vec2f(surface.xz)-vec2f(0.,22.4*view.weather.w);
                 let ripple2=vec2f(cloudNoise(uv*.13),cloudNoise(uv*.08+17.))-.5;
                 facets=normalize(vec3f(.13*ripple2.x,1.,.16*ripple2.y));
                 whitecap=.12*smoothstep(.2,.49,ripple2.x);

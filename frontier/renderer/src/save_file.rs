@@ -132,6 +132,22 @@ impl Atmosphere<'_> {
     }
 }
 
+/// Select the generator before restore without copying a large climate or mine.
+/// The normal loader still validates the full header, identity and checksum.
+pub(crate) fn play_prefix(path: &Path, dst: &mut [u8]) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let mut tag = [0; 16];
+    file.read_exact(&mut tag)?;
+    let offset = if tag.starts_with(b"FVPLAYW1") {
+        let length = u64::from_le_bytes(tag[8..].try_into().unwrap());
+        if length > EXTRA as u64 { return Err(io::ErrorKind::InvalidData.into()); }
+        24 + length
+    } else { 0 };
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(dst)
+}
+
 pub(crate) fn split_play(bytes: &[u8]) -> crate::Result<(&[u8], Option<Climate<'_>>)> {
     let Some(mut src) = bytes.strip_prefix(b"FVPLAYW1") else {
         return Ok((bytes, None));

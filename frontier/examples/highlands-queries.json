@@ -1,0 +1,8 @@
+[
+  {"op":"scene"},
+  {"op":"cell","at":[0,8,0]},
+  {"op":"ray","origin_m":[0,0.5,-1.5],"direction":[0,0,1],"max_distance_m":3},
+  {"op":"bounds","min":[-8,0,-1],"max":[8,16,1]},
+  {"op":"mass","min":[-8,0,-1],"max":[8,16,1]},
+  {"op":"part","id":"arch"}
+]

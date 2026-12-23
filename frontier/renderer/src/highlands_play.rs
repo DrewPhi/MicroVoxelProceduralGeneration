@@ -3,6 +3,63 @@ use frontier_world::{highlands, highlands_water, Cell, Material, World};
 use glam::DVec3;
 use std::sync::Arc;
 
+#[derive(Default)]
+pub(crate) struct CaveSurvey {
+    last: Option<Cell>,
+    job: Option<std::thread::JoinHandle<(frontier_world::EditCursor, Vec<Cell>)>>,
+}
+
+impl CaveSurvey {
+    pub fn observe(&mut self, world: &mut World, eye: DVec3) {
+        if let Some(job) = &self.job {
+            if !job.is_finished() {
+                return;
+            }
+            if let Ok((cursor, dry)) = self.job.take().unwrap().join() {
+                let at = self.last.unwrap();
+                if !dry.is_empty() {
+                    // Include the survey boundary, plus one voxel for the seal.
+                    let nearby = |c: Cell| {
+                        c.x.abs_diff(at.x) <= 129
+                            && c.y.abs_diff(at.y) <= 129
+                            && c.z.abs_diff(at.z) <= 129
+                    };
+                    if world
+                        .edit_candidates(&cursor)
+                        .is_some_and(|v| !v.into_iter().any(nearby))
+                    {
+                        world.set_fluid_occupancy(dry.into_iter().map(|c| (c, false)));
+                    } else {
+                        self.last = None;
+                    }
+                }
+            }
+        }
+        if eye.y > 1. {
+            self.last = None;
+            return;
+        }
+        let mut at = Cell::from_meters(eye.to_array());
+        at.y = at.y.min(-1);
+        if self.last.is_some_and(|p| {
+            p.x.abs_diff(at.x) < 64 && p.y.abs_diff(at.y) < 64 && p.z.abs_diff(at.z) < 64
+        }) {
+            return;
+        }
+        self.last = Some(at);
+        let snapshot = world.clone();
+        self.job = std::thread::Builder::new()
+            .name("cave survey".into())
+            .spawn(move || {
+                (
+                    snapshot.edit_cursor(),
+                    frontier_world::highlands_caves::sealed_near(&snapshot, at),
+                )
+            })
+            .ok();
+    }
+}
+
 type Pose = (Option<[f64; 3]>, Option<[f64; 3]>);
 
 fn overlook(world: &World, focus: DVec3, close: bool) -> DVec3 {
@@ -30,7 +87,14 @@ fn overlook(world: &World, focus: DVec3, close: bool) -> DVec3 {
             delta.length(),
         );
         let penalty = hit.map_or(0., |h| (delta.length() - h.distance).max(0.) * 10.);
-        let score = eye.y + penalty;
+        // Prefer a three-quarter view so the curvature of the falling
+        // stream and the receiving basin are both visible.
+        let angle_cost = if close {
+            1.5 * (dx.abs() - 0.7).abs()
+        } else {
+            0.
+        };
+        let score = eye.y + penalty + angle_cost;
         if score < best.0 {
             best = (score, eye);
         }
@@ -68,8 +132,36 @@ pub(crate) fn prepare(
         if close && seed == 44 {
             land = [53204, -94475];
         }
-        let spring = highlands_water::generate(world, land);
-        let focus = if let Some(spring) = spring {
+        // Original Highland checkpoints already contain their stream edits.
+        // Regenerate their original geometry before replaying the checkpoint.
+        let old = std::env::var_os("FRONTIER_WORLD_SAVE").is_some_and(|path| {
+            let mut prefix = [0; 44];
+            crate::save_file::play_prefix(std::path::Path::new(&path), &mut prefix).is_ok()
+                && prefix.starts_with(b"FVPLAY01")
+                && prefix[27..].starts_with(b"HighlandsSpring01")
+        });
+        let mut basin = (!old)
+            .then(|| highlands_water::generate_watershed(world, land))
+            .flatten();
+        let legacy = old
+            .then(|| highlands_water::generate(world, land))
+            .flatten();
+        let focus = if let Some(spring) = legacy.or_else(|| {
+            basin.as_mut().map(|b| {
+                eprintln!(
+                    "Highlands drainage: {} tributaries, {} lakes, {} spillways",
+                    b.tributaries.len(),
+                    b.lakes.len(),
+                    b.spillways.len()
+                );
+                let edits = std::mem::take(&mut b.spring.edits);
+                highlands_water::Spring {
+                    edits,
+                    ..b.spring.clone()
+                }
+            })
+        }) {
+            world.highlands_watershed = basin.map(Arc::new);
             world.highlands_spring = Some([spring.source, spring.lip, spring.pool]);
             let lip = DVec3::from_array(spring.lip.center_m());
             eprintln!(
@@ -118,6 +210,7 @@ pub(crate) struct Stream {
     frame: Option<u64>,
     revision: u64,
     supplied: u16,
+    speed: [f64; 15],
 }
 // Recheck the actual wet path after an edit. A dam across the channel
 // must shut off the jet, even when the old lip is still wet.
@@ -160,6 +253,14 @@ fn supplied_lanes(world: &World, head: Cell, lip: Cell) -> u16 {
     lanes
 }
 impl Stream {
+    pub fn velocity(&self, lip: Cell, c: Cell) -> glam::Vec3 {
+        let drop = (lip.y - c.y).max(0) as f32 * frontier_world::voxel_size() as f32;
+        glam::Vec3::new(
+            0.,
+            -(2. * 9.81 * drop).sqrt(),
+            self.speed[(c.x - lip.x + 7).clamp(0, 14) as usize] as f32,
+        )
+    }
     pub fn intersects(&self, lo: Cell, hi: Cell) -> bool {
         self.bounds.is_some_and(|(a, b)| {
             lo.x <= b.x && hi.x >= a.x && lo.y <= b.y && hi.y >= a.y && lo.z <= b.z && hi.z >= a.z
@@ -186,11 +287,33 @@ impl Stream {
                 sources.push((c, true));
             }
         }
+        if let Some(basin) = &world.highlands_watershed {
+            for &c in basin.tributaries.iter().filter_map(|route| route.first()) {
+                if world.material(c) == Material::Air {
+                    sources.push((c, true));
+                }
+            }
+        }
         if !sources.is_empty() {
             world.set_fluid_occupancy(sources);
         }
         if initial || self.revision != world.revision() {
             self.supplied = supplied_lanes(world, head, lip);
+            // Critical shallow flow at a free overfall. Resolve each lane's
+            // wet depth against the edited sill so a stone splits the sheet.
+            for (i, speed) in self.speed.iter_mut().enumerate() {
+                let x = lip.x + i as i64 - 7;
+                let depth = (0..12)
+                    .take_while(|dy| {
+                        world.contains_water(Cell {
+                            x,
+                            y: lip.y - dy,
+                            ..lip
+                        })
+                    })
+                    .count();
+                *speed = (9.81 * depth as f64 * frontier_world::voxel_size()).sqrt();
+            }
         }
         self.revision = world.revision();
         let cells = Arc::make_mut(&mut self.cells);
@@ -210,7 +333,7 @@ impl Stream {
             for step in 1..=320 {
                 let age = step as f64 / 240.;
                 let phase = (self.clock - age) * 8. + lane as f64 * 0.41;
-                let speed = 1.40 + 0.13 * phase.sin();
+                let speed = self.speed[(lane + 7) as usize] * (1. + 0.10 * phase.sin());
                 let c = Cell {
                     x: start.x,
                     y: start.y - (0.5 * 9.81 * age * age * 16.).round() as i64,
@@ -257,6 +380,7 @@ fn highlands_spring_obeys_a_dam_and_resumes_after_removal() {
         .cells
         .iter()
         .all(|&c| world.material(c) == Material::Air));
+    assert!(jet.speed[7] > jet.speed[0]);
     let initial = jet.cells.clone();
     jet.advance(&mut world, 0.25);
     assert_ne!(jet.cells, initial);

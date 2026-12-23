@@ -212,16 +212,19 @@ pub fn build(
     region: CellBounds,
     cancelled: impl FnMut() -> bool,
 ) -> Result<VolumeSummary, String> {
-    let safe = !world.vegetation_enabled()
+    use crate::volume::Volume;
+    let safe = !world.is_highlands()
+        && !world.vegetation_enabled()
         && world.fbm_terrain().is_some()
         && world.topology_base_cells().is_none()
         && world.revision() == 0;
-    sample(
+    sample_with_proof(
         source_id,
         world.revision(),
         region,
         safe,
         |c| world.material(c),
+        |b| world.uniform(b),
         cancelled,
     )
 }
@@ -232,7 +235,19 @@ pub fn sample(
     revision: u64,
     region: CellBounds,
     heightfield_safe: bool,
+    query: impl FnMut(Cell) -> Material,
+    cancelled: impl FnMut() -> bool,
+) -> Result<VolumeSummary, String> {
+    sample_with_proof(source_id, revision, region, heightfield_safe, query, |_| None, cancelled)
+}
+
+fn sample_with_proof(
+    source_id: u64,
+    revision: u64,
+    region: CellBounds,
+    heightfield_safe: bool,
     mut query: impl FnMut(Cell) -> Material,
+    proof: impl FnOnce(CellBounds) -> Option<Material>,
     mut cancelled: impl FnMut() -> bool,
 ) -> Result<VolumeSummary, String> {
     let dims = dimensions(region)?;
@@ -241,7 +256,6 @@ pub fn sample(
         .try_fold(1usize, |a, &b| a.checked_mul(b))
         .filter(|&n| n <= MAX_INTERIOR_CELLS)
         .ok_or("volume summary exceeds bounded interior work")?;
-    let _ = count;
     let halo = dims
         .map(|n| n.checked_add(2).ok_or("volume halo overflow"))
         .into_iter()
@@ -256,6 +270,33 @@ pub fn sample(
     }
     for v in [region.max.x, region.max.y, region.max.z] {
         v.checked_add(1).ok_or("volume halo coordinate overflow")?;
+    }
+    let mut out = VolumeSummary {
+        source_id,
+        revision,
+        region,
+        occupancy: Occupancy::Empty,
+        occupied_bounds: None,
+        material_cells: [0; Material::ALL.len()],
+        exposed_faces: [[0; Material::ALL.len()]; 6],
+        topology: if heightfield_safe {
+            TopologyEvidence::HeightfieldSafe
+        } else {
+            TopologyEvidence::Unknown
+        },
+    };
+    // A uniform interior alone cannot prove zero exposed faces. Include
+    // all six neighboring layers in the certificate before skipping them.
+    let (a, b) = (region.min, region.max);
+    if let Some(m) = proof(CellBounds {
+        min: Cell { x: a.x - 1, y: a.y - 1, z: a.z - 1 },
+        max: Cell { x: b.x + 1, y: b.y + 1, z: b.z + 1 },
+    }) {
+        if cancelled() { return Err("volume summary cancelled".into()); }
+        out.material_cells[material_index(m)] = count as u64;
+        out.occupancy = occupancy(out.material_cells);
+        out.occupied_bounds = (m != Material::Air).then_some(region);
+        return Ok(out);
     }
     let mut values = Vec::with_capacity(halo_count);
     for z in 0..halo[2] {
@@ -273,20 +314,6 @@ pub fn sample(
         }
     }
     let at = |x: usize, y: usize, z: usize| values[(z * halo[1] + y) * halo[0] + x];
-    let mut out = VolumeSummary {
-        source_id,
-        revision,
-        region,
-        occupancy: Occupancy::Empty,
-        occupied_bounds: None,
-        material_cells: [0; Material::ALL.len()],
-        exposed_faces: [[0; Material::ALL.len()]; 6],
-        topology: if heightfield_safe {
-            TopologyEvidence::HeightfieldSafe
-        } else {
-            TopologyEvidence::Unknown
-        },
-    };
     for z in 1..=dims[2] {
         if cancelled() {
             return Err("volume summary cancelled".into());
@@ -557,6 +584,11 @@ mod tests {
         let world = World::fbm(7, crate::FbmParams::default()).unwrap();
         let summary = build(&world, 4, bounds([0, 0, 0], 4), || false).unwrap();
         assert_eq!(summary.topology, TopologyEvidence::HeightfieldSafe);
+        let volume = World::highlands(7);
+        let b = bounds([0, 30_000, 0], 4);
+        let sky = build(&volume, 4, b, || false).unwrap();
+        assert_eq!(sky.topology, TopologyEvidence::Unknown);
+        assert_eq!(sky, sample(4, volume.revision(), b, false, |c| volume.material(c), || false).unwrap());
         let children = std::array::from_fn(|i| {
             sample(
                 2,

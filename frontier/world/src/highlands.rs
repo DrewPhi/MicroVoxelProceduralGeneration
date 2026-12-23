@@ -10,6 +10,10 @@ use std::{cell::RefCell, collections::HashMap};
 /// Native flora in game coordinates, shared with the procedural renderer.
 pub trait HighlandsFlora: Send + Sync + std::fmt::Debug {
     fn voxel(&self, cell: Cell) -> Option<crate::vegetation::PlantVoxel>;
+    /// False certifies that the provider has no cells in the half-open box.
+    fn may_intersect(&self, _region: crate::volume_summary::CellBounds) -> bool {
+        true
+    }
     /// Find the owner in the untouched atlas, even after a cut.
     fn tree_root(&self, _cell: Cell) -> Option<Cell> {
         None
@@ -75,6 +79,53 @@ pub fn material(seed: u64, c: Cell) -> Material {
     } else {
         Material::Air
     }
+}
+
+/// Uniform native occupancy for a half-open box, before local edits or
+/// plants. The dyadic simplex subdivisions agree at every scale. Over each
+/// aligned cube, the retained field has extrema at its eight vertices.
+/// Include the entire unresolved amplitude before deciding either sign.
+pub(crate) fn uniform(seed: u64, b: crate::volume_summary::CellBounds) -> Option<Material> {
+    let y0 = b.min.y.saturating_sub(i64::from(DATUM));
+    let y1 = b.max.y.saturating_sub(i64::from(DATUM));
+    if y1 <= i64::from(FLOOR) { return Some(Material::Stone); }
+    if y0 >= i64::from(CEILING) { return Some(Material::Air); }
+    if y0 < i64::from(FLOOR) || y1 > i64::from(CEILING) { return None; }
+
+    let lo = [b.min.x, y0, b.min.z];
+    let hi = [b.max.x, y1, b.max.z];
+    let side = (0..3).map(|i| lo[i].abs_diff(hi[i])).max()?;
+    if !(2..=256).contains(&side)
+        || lo.iter().chain(&hi).any(|v| v.unsigned_abs() > (1 << 26))
+    {
+        return None;
+    }
+    // Highlands' sculpted controls are sampled at 2^8. At most two
+    // adjacent cubes per axis cover even a misaligned query.
+    let k = side.next_power_of_two().ilog2().max(field::LAST);
+    let step = 1i32 << k;
+    let first = lo.map(|v| (v as i32) & -step);
+    let last = hi.map(|v| ((v as i32 - 1) & -step) + step);
+    let tail = i64::from(field::bound(k));
+    cached(seed, |cache| {
+        let mut solid = true;
+        let mut clear = true;
+        let axis = |i: usize| (first[i]..=last[i]).step_by(step as usize);
+        for x in axis(0) {
+            for z in axis(2) {
+                for y in axis(1) {
+                    let density = cache.field.partial([x, y, z], k);
+                    solid &= density > tail;
+                    clear &= density <= -tail;
+                    if !solid && !clear { return None; }
+                }
+            }
+        }
+        if solid { Some(Material::Stone) }
+        else if b.max.y <= 0 { Some(Material::Water) }
+        else if b.min.y >= 0 { Some(Material::Air) }
+        else { None }
+    })
 }
 
 // Sorted game-space transitions between stone and empty space. Below
@@ -185,6 +236,48 @@ pub(crate) fn stone_interval(seed: u64, x: i64, z: i64, low: i64, high: i64) -> 
     })
 }
 
+/// Highest blocking face at or below a vessel probe. Skip whole empty
+/// runs between exact field transitions. An overhanging roof above the
+/// probe is never a bed. Edits, grade and blocking plants remain visible.
+pub fn bed_below(world: &crate::World, probe: Cell, floor: i64) -> Option<i64> {
+    use crate::volume_summary::CellBounds;
+    let Cell { x, y, z } = probe;
+    let end = y.checked_add(1)?;
+    if floor >= end { return None; }
+    let x1 = x.checked_add(1)?;
+    let z1 = z.checked_add(1)?;
+    let mut edges = vec![i128::from(floor), i128::from(end)];
+    if let Some(strip) = world.fbm_terrain()?.dirt_runway().filter(|r| r.contains_column(x,z)) {
+        edges.push(i128::from(strip.top_cells()));
+    } else {
+        extend_edges(world.seed(), x, z, &mut edges);
+    }
+    if !world.edits.is_empty() {
+        for c in world.edit_boundaries_in_columns([x,z], [x1,z1]) {
+            edges.extend([i128::from(c.y), i128::from(c.y) + 1]);
+        }
+    }
+    edges.retain(|&v| v >= i128::from(floor) && v <= i128::from(end));
+    edges.sort_unstable();
+    edges.dedup();
+    for span in edges.windows(2).rev() {
+        let low = span[0] as i64;
+        for y in (low..span[1] as i64).rev() {
+            if world.blocking_material(Cell { x, y, z }).is_blocking() {
+                return Some(y + 1);
+            }
+            let rest = CellBounds {
+                min: Cell { x, y: low, z },
+                max: Cell { x: x1, y, z: z1 },
+            };
+            if world.highlands_flora.as_ref().is_none_or(|f| !f.may_intersect(rest)) {
+                break;
+            }
+        }
+    }
+    None
+}
+
 pub fn column(seed: u64, x: i64, z: i64) -> TerrainColumn {
     let top = cached(seed, |cache| {
         *cache.profile(x as i32, z as i32).last().unwrap()
@@ -243,6 +336,44 @@ mod tests {
             }
         }
         assert!(saw_roof);
+    }
+
+    #[test]
+    fn highlands_box_proofs_match_points_across_shore_arch_and_edits() {
+        use crate::{volume::Volume, volume_summary::CellBounds};
+        for (seed, x, z, y) in [
+            (93, -1135 * 16, 546 * 16, 0),
+            (554, 25600, 32768, column(554, 25600, 32768).ground_top),
+            (44, 53204, -94419, 3186),
+            (8, 0, -5500 * 16, i64::from(CEILING + DATUM) + 20),
+        ] {
+            let mut world = World::highlands(seed);
+            let b = CellBounds {
+                min: Cell { x: x - 5, y: y - 7, z: z - 9 },
+                max: Cell { x: x + 11, y: y + 9, z: z + 7 },
+            };
+            if seed == 8 { assert_eq!(world.uniform(b), Some(Material::Air)); }
+            let verify = |w: &World| {
+                let mut visited = 0;
+                w.boxes(b, &mut |region, m| {
+                    for x in region.min.x..region.max.x {
+                        for z in region.min.z..region.max.z {
+                            for y in region.min.y..region.max.y {
+                                assert_eq!(w.material(Cell { x, y, z }), m);
+                                visited += 1;
+                            }
+                        }
+                    }
+                });
+                assert_eq!(visited, 4096);
+            };
+            verify(&world);
+            let c = Cell { x, y, z };
+            world.set(c, Material::Wood);
+            world.set_fluid_occupancy([(Cell { x: x + 1, ..c }, true)]);
+            assert_eq!(world.uniform(b), None);
+            verify(&world);
+        }
     }
 
     #[test]

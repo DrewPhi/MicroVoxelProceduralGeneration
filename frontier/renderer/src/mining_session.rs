@@ -209,6 +209,7 @@ fn identity(world: &World) -> Vec<u8> {
     ]);
     if let Some(t) = world.fbm_terrain() {
         if let Some(points) = world.highlands_spring {
+            if world.highlands_watershed.is_some() { bytes.extend(b"HighlandsWatershed01"); }
             bytes.extend(b"HighlandsSpring01");
             for p in points {
                 for v in [p.x,p.y,p.z] { bytes.extend(v.to_le_bytes()); }

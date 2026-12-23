@@ -133,13 +133,12 @@ impl Session {
                         json!({"kg":m.kg,"center_m":m.center.to_array(),"inertia_kg_m2":m.inertia.to_cols_array()}))
                 } else {
                     let mut counts = [0_u64; Material::ALL.len()];
-                    for x in first.x..end.x {
-                        for z in first.z..end.z {
-                            for y in first.y..end.y {
-                                counts[world.material(Cell { x, y, z }) as usize] += 1;
-                            }
-                        }
-                    }
+                    use frontier_world::{volume::Volume, volume_summary::CellBounds};
+                    world.boxes(CellBounds { min: first, max: end }, &mut |b, m| {
+                        counts[m as usize] += b.min.x.abs_diff(b.max.x)
+                            * b.min.y.abs_diff(b.max.y)
+                            * b.min.z.abs_diff(b.max.z);
+                    });
                     let histogram: BTreeMap<_, _> = Material::ALL.into_iter().zip(counts)
                         .filter(|&(_, count)| count != 0)
                         .map(|(m, count)| (name(m), count)).collect();

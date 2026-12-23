@@ -57,6 +57,12 @@ pub struct Air {
 }
 
 impl Air {
+    /// Liquid water plus vapour still awaiting saturation adjustment at
+    /// startup or between solver steps, in kg/kg. Does not seed rainfall.
+    pub fn cloud_potential(&self, height_m: f32) -> f32 {
+        self.cloud + (self.vapor - saturation(self.temperature_k, pressure(height_m))).max(0.)
+    }
+
     pub fn rain_rate_mm_h(self) -> f32 {
         self.rain * 1.08 * RAIN_FALL * 3600.
     }

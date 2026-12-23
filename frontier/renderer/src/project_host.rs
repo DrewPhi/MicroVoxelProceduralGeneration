@@ -32,7 +32,11 @@ pub(super) fn specification(playable: bool) -> Result<Option<Project>> {
     {
         return Err("projects require an unsaved standalone native physics scene".into());
     }
-    Ok(Some(Project::read(std::fs::File::open(path)?)?))
+    let project = Project::read(std::fs::File::open(path)?)?;
+    if project.is_highlands() && env::var_os("FRONTIER_ROWBOAT").is_some() {
+        return Err("Highlands projects require standalone play without a boat fixture".into());
+    }
+    Ok(Some(project))
 }
 
 struct Prepared {

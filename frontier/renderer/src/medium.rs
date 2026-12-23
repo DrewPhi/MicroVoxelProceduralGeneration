@@ -73,11 +73,10 @@ impl Water<'_> {
         let c = Cell::from_meters(p.to_array());
         if self.world.is_highlands() {
             if let Some([head,lip,_]) = self.world.highlands_spring {
-                if self.surface.is_some_and(|s| s.stream.cells.binary_search(&c).is_ok()) {
-                    let drop=(lip.y-c.y).max(0) as f32 * voxel_size() as f32;
-                    return Vec3::new(0.,-(2.*9.81*drop).sqrt(),1.4);
+                if let Some(s) = self.surface.filter(|s| s.stream.cells.binary_search(&c).is_ok()) {
+                    return s.stream.velocity(lip,c);
                 }
-                if c.y>=lip.y-6 && c.y<=head.y+1 {
+                if (c.y > 0 && self.world.highlands_watershed.is_some()) || (c.y>=lip.y-6 && c.y<=head.y+1) {
                     return self.current(p,(c.y+1) as f64*voxel_size());
                 }
             }

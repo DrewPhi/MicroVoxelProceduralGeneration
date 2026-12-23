@@ -11,6 +11,77 @@ const DRY: f32 = -1e12;
 enum Column {
     Fixed(Head),
     Sea(SeaColumn),
+    Highlands(SeaBand),
+}
+
+/// Static state for the four metres around sea level. Cache only probed
+/// cells. The same X,Z can contain a shelf, a dry cave and an open ocean.
+/// Wave phase never enters this cache and edits invalidate its whole slot.
+#[derive(Default, Clone, Copy)]
+struct SeaBand {
+    known: u64,
+    natural: u64,
+    air: u64,
+    wet: u64,
+}
+
+impl SeaBand {
+    fn material(&mut self, w: &World, c: Cell, head: i64) -> Material {
+        let bit = if (-32..32).contains(&c.y) { 1u64 << (c.y + 32) } else { 0 };
+        if bit == 0 || self.known & bit == 0 {
+            let base = w.material(c);
+            self.known |= bit;
+            if matches!(base, Material::Air | Material::Water) && !w.has_cell_override(c) {
+                self.natural |= bit;
+                return if c.y < head { Material::Water } else { Material::Air };
+            }
+            if base == Material::Water { self.wet |= bit; }
+            if base == Material::Air { self.air |= bit; }
+            return base;
+        }
+        if self.natural & bit != 0 {
+            if c.y < head { Material::Water } else { Material::Air }
+        } else if self.wet & bit != 0 {
+            Material::Water
+        } else if self.air & bit != 0 {
+            Material::Air
+        } else {
+            Material::Stone // all other samples stop the connected run
+        }
+    }
+
+    fn sample(&mut self, w: &World, c: Cell, head: i64) -> (f32, bool) {
+        let at = |y| Cell { y, ..c };
+        let mut y = c.y;
+        match self.material(w, c, head) {
+            Material::Water => {
+                // A submerged hull can sink far below the coupled slab.
+                // Jump static runs below both the crest and the datum.
+                if y < head.min(0) - 32 {
+                    let end = w.column(c.x, c.z).water_top(y).unwrap_or(y + 1);
+                    y = (end - 1).min(head.min(0) - 1);
+                }
+                y += 1;
+                while self.material(w, at(y), head) == Material::Water {
+                    if y >= head.max(0) {
+                        y = w.column(c.x, c.z).water_top(y).unwrap_or(y + 1);
+                        break;
+                    }
+                    y += 1;
+                }
+            }
+            Material::Air => {
+                // Match the legacy three-cell oar blade's partial immersion.
+                match self.material(w, at(y - 1), head) {
+                    Material::Water => (),
+                    Material::Air if self.material(w, at(y - 2), head) == Material::Water => y -= 1,
+                    _ => return (DRY, false),
+                }
+            }
+            _ => return (DRY, false),
+        }
+        (y as f32 * E, y == head && !w.has_cell_override(at(y - 1)))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +134,8 @@ pub(super) struct Channel {
 
 impl Channel {
     pub(super) fn observe(&mut self, w: &World, stage: i64, limit: i32) {
+        // Only the legacy coast certificate depends on wave amplitude.
+        let limit = if w.is_highlands() { 0 } else { limit };
         if self.stage != stage
             || self.limit != limit
             || self
@@ -93,7 +166,21 @@ impl Channel {
         self.cursor = Some((w.revision(), w.edit_cursor()));
     }
 
+    pub(super) fn highlands_sample(&mut self, w: &World, c: Cell, top: i16) -> (f32, bool) {
+        let entry = &mut self.columns[slot(c)];
+        if !matches!(entry, Some((x, z, Column::Highlands(_))) if *x == c.x && *z == c.z) {
+            *entry = Some((c.x, c.z, Column::Highlands(SeaBand::default())));
+        }
+        let Some((_, _, Column::Highlands(band))) = entry else { unreachable!() };
+        band.sample(w, c, i64::from(top))
+    }
+
     pub(super) fn head(&mut self, w: &World, field: &Field, c: Cell) -> Head {
+        if w.is_highlands() {
+            // Cache the undisturbed ocean plane per integration batch.
+            // highlands_sample clips it at the actual depth of every probe.
+            return Head::Stage(field.displacement(c.x, c.z) as i16);
+        }
         let entry = &mut self.columns[slot(c)];
         let column = match *entry {
             Some((x, z, col)) if x == c.x && z == c.z => col,
@@ -104,6 +191,7 @@ impl Channel {
             }
         };
         match column {
+            Column::Highlands(_) => unreachable!("source changes invalidate the channel"),
             Column::Fixed(h) => h,
             Column::Sea(col) => {
                 let (bed, top) = col.level(field, c, 0);
@@ -272,4 +360,35 @@ fn edited_column_samples_the_water_run_at_each_hull_probe() {
         query(&world).sample(Some(&world), cell(0), -1.5 * f64::from(E)),
         -E
     );
+}
+
+
+#[test]
+fn highlands_shared_hull_stays_afloat_and_rechecks_edited_layers() {
+    let mut world = crate::highlands::airfield(8, crate::aircraft::highlands_runway());
+    let (mut boat, _) = Boat::configured(false, true);
+    boat.launch_highlands(&world).unwrap();
+    let mut sea = crate::voxel_waves::Surface::default();
+    sea.observe(&world);
+    for _ in 0..120 {
+        boat.advance_on(&world, &sea, Vec3::ZERO, 1. / 60., [0.; 2]);
+    }
+    assert!(boat.elapsed > 1.9 && boat.position().y.abs() < 0.5);
+    let origin = Cell::from_meters(Boat::highlands_start().to_array());
+    let at = |y| Cell { y, ..origin };
+    let mut ch = Channel::default();
+    let mut sample = |world: &World, probe, plane| {
+        ch.observe(world, 0, 8);
+        ch.highlands_sample(world, at(probe), plane).0
+    };
+    // A crest and a trough pass the same native cells without invalidating
+    // terrain. A new low ceiling splits the water at the edited voxel.
+    assert_eq!(sample(&world, -3, 2), 2. * E);
+    assert_eq!(sample(&world, -3, -1), -E);
+    world.set(at(-2), Material::Stone);
+    assert_eq!(sample(&world, -3, 2), -2. * E);
+    assert_eq!(sample(&world, -2, 2), DRY);
+    assert_eq!(sample(&world, -1, 2), 2. * E);
+    world.set_fluid_occupancy([(at(-1), false)]);
+    assert_eq!(sample(&world, -1, 2), DRY);
 }

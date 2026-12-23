@@ -724,8 +724,9 @@ impl Boat {
         dt: f32,
         drive: [f32; 2],
     ) {
-        // Preserve the stock trial's open-water boundary conditions.
-        let coast = self.trial().then_some(world);
+        // The legacy open-water trial has no bank. Highlands always
+        // clips the hull and its displacement probes against real terrain.
+        let coast = (self.trial() || world.is_highlands()).then_some(world);
         self.advance_medium(&surface.ocean.field, wind, dt, drive, coast, Some(surface));
     }
 
@@ -776,7 +777,8 @@ impl Boat {
         let flow = |point| current + surface.map_or(Vec3::ZERO, |s| s.wake_current(point, stage));
         let mut channel = std::mem::take(&mut self.channel);
         let mut heights = [None; 64 * 64];
-        let mut height = |c: Cell| {
+        let highlands = world.filter(|w| w.is_highlands());
+        let height = |channel: &mut boat_river::Channel, c: Cell| {
             if let Some(w) = world {
                 // Cache the undisturbed head, never the wake we just emitted.
                 // Edited columns resolve individual water runs per probe.
@@ -803,11 +805,14 @@ impl Boat {
             let x = (c.x - origin.x + 32) as usize;
             let z = (c.z - origin.z + 32) as usize;
             let h = if x >= 64 || z >= 64 {
-                height(c)
+                height(&mut channel, c)
             } else {
-                *heights[x + 64 * z].get_or_insert_with(|| height(c))
+                *heights[x + 64 * z].get_or_insert_with(|| height(&mut channel, c))
             };
-            if matches!(h, boat_river::Head::Edited) {
+            if let (Some(w), boat_river::Head::Stage(top)) = (highlands, h) {
+                let y = (p.y / f64::from(E)).floor() as i64;
+                channel.highlands_sample(w, Cell { y, ..c }, top)
+            } else if matches!(h, boat_river::Head::Edited) {
                 let key = Cell::from_meters(p.to_array());
                 let level = edited.entry(key).or_insert_with(|| h.sample(world, key, p.y));
                 (*level, false)

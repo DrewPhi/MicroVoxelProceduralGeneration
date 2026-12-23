@@ -1,4 +1,4 @@
-//! Conservative startup correction for small sealed pockets in the analytic ocean.
+//! Conservative correction for small sealed pockets in the analytic ocean.
 //! A component is dry only after checking its complete native face boundary.
 //! Unknown, large, edited, and surface-connected regions retain their original water.
 
@@ -78,13 +78,21 @@ fn sealed_cells(
 /// Probe the spawn and a few nearby native cells. Returns the number of new
 /// explicit dry overrides. A subsequent breach is left to the live fluid solver.
 pub fn dry_near_spawn(world: &mut World, spawn: Cell) -> usize {
+    let dry = sealed_near(world, spawn);
+    let count = dry.len();
+    world.set_fluid_occupancy(dry.into_iter().map(|c| (c, false)));
+    count
+}
+
+/// Survey a snapshot. Discard the result if nearby occupancy changes.
+pub fn sealed_near(world: &World, spawn: Cell) -> Vec<Cell> {
     if !world.is_highlands()
         || spawn.y > RADIUS
         || spawn.y < (highlands::HEIGHT_RANGE[0] * 16.) as i64
         || spawn.x.unsigned_abs() > 8_000_000
         || spawn.z.unsigned_abs() > 8_000_000
     {
-        return 0;
+        return Vec::new();
     }
     let center = Cell {
         y: spawn.y.min(-1),
@@ -98,12 +106,10 @@ pub fn dry_near_spawn(world: &mut World, spawn: Cell) -> usize {
     );
     // Ignore vegetation as a seal. Player edits and fluid history are
     // ambiguous, so reject the entire component if either is encountered.
-    let dry = sealed_cells(center, probes, SAMPLE_BUDGET, |c| {
-        (!world.has_cell_override(c)).then(|| highlands::material(world.seed(), c))
-    });
-    let before = world.fluid_edits().len();
-    world.set_fluid_occupancy(dry.into_iter().map(|c| (c, false)));
-    world.fluid_edits().len() - before
+    let terrain = world.fbm_terrain().unwrap();
+    sealed_cells(center, probes, SAMPLE_BUDGET, |c| {
+        (!world.has_cell_override(c)).then(|| terrain.highlands_material(c))
+    })
 }
 
 #[cfg(test)]

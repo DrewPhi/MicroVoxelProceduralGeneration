@@ -786,6 +786,39 @@ impl Site {
     pub fn occupied(&self, p: IVec3, atlas: &[u32]) -> bool {
         self.pigment(p, atlas).is_some()
     }
+    /// Walk only populated 4³ pages. Invert the same mirror and swap as
+    /// pigment() to recover each native voxel in site-local coordinates.
+    pub(super) fn visit_occupied(&self, atlas: &[u32], mut emit: impl FnMut(IVec3)) {
+        for (j, &page) in atlas[self.kind * PAGES..(self.kind + 1) * PAGES]
+            .iter()
+            .enumerate()
+        {
+            if page >> 31 == 0 {
+                continue;
+            }
+            let base = (page & 0x7fff_ffff) as usize;
+            let x0 = 4 * (j % SIDE) as i32 - 40;
+            let z0 = 4 * (j / SIDE % SIDE) as i32 - 40;
+            let y0 = 4 * (j / (SIDE * SIDE)) as i32;
+            for (i, &v) in atlas[base..base + 64].iter().enumerate() {
+                if v >> 31 != 0 {
+                    continue;
+                }
+                let mut x = x0 + (i & 3) as i32;
+                let mut z = z0 + ((i >> 2) & 3) as i32;
+                if self.h & 131072 != 0 {
+                    x = -x;
+                }
+                if self.h & 262144 != 0 {
+                    z = -z;
+                }
+                if self.h & 65536 != 0 {
+                    std::mem::swap(&mut x, &mut z);
+                }
+                emit(IVec3::new(x, y0 + (i >> 4) as i32, z));
+            }
+        }
+    }
     pub(super) fn pigment(&self, p: IVec3, atlas: &[u32]) -> Option<u32> {
         let h = self.h;
         let IVec3 { mut x, y, mut z } = p - self.root;
@@ -873,6 +906,22 @@ fn atlas_preserves_native_occupancy() {
             h: 0,
             root: IVec3::ZERO,
         };
+        if site.is_tree() {
+            let mut expected = None;
+            for flip in 0..8 {
+                let transformed = Site {
+                    h: flip << 16,
+                    ..site
+                };
+                let mut count = 0;
+                transformed.visit_occupied(&atlas, |p| {
+                    assert!(transformed.occupied(p, &atlas));
+                    count += 1;
+                });
+                assert!(count > 0);
+                assert_eq!(count, *expected.get_or_insert(count));
+            }
+        }
         for v in model {
             // With overhead light the unrotated map must cover every
             // original cell at its own height or a higher occupied cell.

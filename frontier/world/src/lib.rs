@@ -187,6 +187,7 @@ impl ChangeJournal {
 /// journal miss. Keeping this cursor does not force copy-on-write on edits.
 #[derive(Clone, Debug)]
 pub struct EditCursor {
+    cavities: std::sync::Weak<Vec<terrain_edits::Cavity>>,
     highlands_flora: Option<std::sync::Weak<dyn highlands::HighlandsFlora>>,
     vegetation: Option<std::sync::Weak<vegetation::TileCache>>,
     formation: std::sync::Weak<[rock_formation::RockFormation]>,
@@ -205,6 +206,7 @@ pub struct EditCursor {
 pub struct World {
     highlands_flora: Option<Arc<dyn highlands::HighlandsFlora>>,
     /// World-space source, spill lip and receiving pool of a supplied channel.
+    pub highlands_watershed: Option<Arc<highlands_water::Watershed>>,
     pub highlands_spring: Option<[Cell;3]>,
     seed: u64,
     terrain: Option<FbmTerrain>,
@@ -377,6 +379,7 @@ impl World {
             terrain: None,
             vegetation: None,
             highlands_flora: None,
+            highlands_watershed: None,
             highlands_spring: None,
             module_flora: false,
             tree_masks: Arc::default(),
@@ -596,6 +599,7 @@ impl World {
 
     pub fn edit_cursor(&self) -> EditCursor {
         EditCursor {
+            cavities: Arc::downgrade(&self.edits.cavities),
             vegetation: self.vegetation.as_ref().map(Arc::downgrade),
             highlands_flora: self.highlands_flora.as_ref().map(Arc::downgrade),
             formation: Arc::downgrade(&self.rock_formations),
@@ -608,7 +612,8 @@ impl World {
     }
 
     pub fn matches_edit_source(&self, cursor: &EditCursor) -> bool {
-        cursor.journal.ptr_eq(&Arc::downgrade(&self.changes))
+        cursor.cavities.ptr_eq(&Arc::downgrade(&self.edits.cavities))
+            && cursor.journal.ptr_eq(&Arc::downgrade(&self.changes))
             && cursor.masks.ptr_eq(&Arc::downgrade(&self.tree_masks))
             && cursor.formation.ptr_eq(&Arc::downgrade(&self.rock_formations))
             && match (&cursor.highlands_flora, &self.highlands_flora) {
@@ -721,6 +726,16 @@ impl World {
                         .canonical_material(c.y)
             })
             .collect()
+    }
+
+    /// Inclusive endpoints of archived excavations, before point overrides.
+    pub fn stone_cuts(&self) -> impl ExactSizeIterator<Item = (Cell, i64)> + '_ {
+        self.edits.cavities.iter().map(|r| (r.endpoints()[0], r.high))
+    }
+
+    /// Journal values only. Avoid a procedural sample for sparse GPU updates.
+    pub fn cell_overrides(&self, c: Cell) -> (Option<Material>, Option<bool>) {
+        (self.edits.get(&c).copied(), self.fluid.get(&c).copied())
     }
 
     /// Point overrides for a save transaction. Pair with write_tree_history,

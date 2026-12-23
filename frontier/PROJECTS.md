@@ -30,9 +30,21 @@ A headless tick is 1/60 second. Zero ticks inspects the initial project. The run
 
 The scene query reports units and coordinate frames. The [example query batch](examples/queries.json) also illustrates material properties, authored part membership, cell occupancy, a bounded histogram, a static ray and nearest part lookup. Static queries report the world after handoff. A matching voxel is identified by authored position and material. Replacing it with identical material can look like the original. Live dynamic poses are reported separately for up to 64 bodies, with run-local IDs. Do not reuse these IDs after restoring.
 
+## Author in the volumetric Highlands
+
+[The meadow gate](examples/highlands.json) places a stone arch over a timber gate. Its terrain layers clear a passage and lay the footings. The gate is removed at tick 180. Run a live preview or inspect the same cell before and after that tick.
+
+```bash
+./tools/project.sh examples/highlands.json
+./tools/project.sh examples/highlands.json --headless 180 --query examples/highlands-queries.json --checkpoint output/highlands-gate.bin
+./tools/project.sh examples/highlands.json --headless 1 --restore output/highlands-gate.bin --query examples/highlands-queries.json
+```
+
+Set `"generator": "highlands"` in a version 1 manifest to use the 3D field. The generator uses a 32-bit unsigned seed. Existing projects default to `eroded`. Both modes use native X and Z cell addresses in `site`. The optional Highlands field `site_y` sets the absolute native Y cell of the project origin, so a room can be placed under an overhang without projecting onto its roof. Sea level is zero. Omit `site_y` for the generated visible top. In Highlands, use explicit air terrain layers to clear plants or rock before placing parts. Every layer, footing and solid part counts toward the existing cell budget.
+
 ## Author a fixture
 
-Start from [bridge.json](examples/bridge.json). Set version 1, the world seed, horizontal site in native X and Z cells, and eye and target in meters relative to the center of the datum cell. The datum Y is the generated visible top. Parts use local cells. By default each part fills an axis-aligned box starting at `at`, with three positive dimensions in `size`. IDs are unique ASCII letters, digits, underscores or hyphens. A foundation extends downward to a blocking surface within 512 cells. It can clear generated grass. Placement rejects overlapping solid cells, occupied terrain and water. All parts are staged before publication.
+Start from [bridge.json](examples/bridge.json). Set version 1, the world seed, horizontal site in native X and Z cells, and eye and target in meters relative to the center of the datum cell. The default datum Y is the generated visible top. Parts use local cells. By default each part fills an axis-aligned box starting at `at`, with three positive dimensions in `size`. IDs are unique ASCII letters, digits, underscores or hyphens. A foundation extends downward to a blocking surface within 512 cells. In Eroded worlds it can clear generated grass. Placement rejects overlapping solid cells, occupied terrain and water. All parts are staged before publication.
 
 The [stone arch](examples/arch.json) ([in-game capture](reference/physics64/arch.png)) uses a bounded 3D function. The [grotto](examples/grotto.json) ([in-game capture](reference/physics65/grotto.png)) uses the same sampler to change the generated terrain. Run these from `frontier/`.
 

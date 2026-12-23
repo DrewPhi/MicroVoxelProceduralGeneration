@@ -642,6 +642,10 @@ impl Voyage {
 }
 fn bed(world: &World, p: DVec3) -> f32 {
     let c = frontier_world::Cell::from_meters(p.to_array());
+    if world.is_highlands() {
+        return frontier_world::highlands::bed_below(world, c, -16_000)
+            .map_or(-1000., |top| top as f32 / 16.);
+    }
     world
         .column(c.x, c.z)
         .terrain_column()
@@ -817,4 +821,20 @@ fn level_and_small_roll_hold_footing_but_steep_decks_slide_downhill() {
     }
     let slip = deck_slip(Quat::from_rotation_z(20_f32.to_radians()));
     assert!(slip.x < 0. && slip.y == 0. && slip.z == 0.);
+}
+
+#[test]
+fn highlands_bed_ignores_a_roof_and_tracks_a_removed_bank() {
+    use frontier_world::{Cell, Material};
+    let mut world = World::highlands(8);
+    let p = DVec3::new(0., 0., -5500.);
+    let c = Cell::from_meters(p.to_array());
+    let original = bed(&world, p);
+    assert!(original < -1.);
+    world.set(Cell { y: 90, ..c }, Material::Stone);
+    assert_eq!(bed(&world, p), original);
+    world.set(Cell { y: -2, ..c }, Material::Wood);
+    assert_eq!(bed(&world, p), -0.0625);
+    world.set(Cell { y: -2, ..c }, Material::Air);
+    assert_eq!(bed(&world, p), original);
 }

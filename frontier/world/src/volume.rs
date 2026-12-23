@@ -82,6 +82,33 @@ impl Volume for World {
     fn sample(&self, cell: Cell) -> Material {
         self.material(cell)
     }
+
+    fn uniform(&self, b: CellBounds) -> Option<Material> {
+        let (lo, hi) = (b.min, b.max);
+        if !self.is_highlands() || lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z
+            || self.topology_base.is_some() || !self.rock_formations.is_empty()
+            || self.edits.may_intersect(lo, hi)
+            || self.fluid.range(lo..hi).next().is_some()
+        {
+            return None;
+        }
+        if let Some(strip) = self.fbm_terrain()?.dirt_runway() {
+            let ([x0, z0], [x1, z1]) = strip.native_bounds();
+            if lo.x < x1 && lo.z < z1 && hi.x > x0 && hi.z > z0 { return None; }
+        }
+        // Small unresolved boxes are cheaper to query directly.
+        let count = lo.x.abs_diff(hi.x).saturating_mul(lo.y.abs_diff(hi.y))
+            .saturating_mul(lo.z.abs_diff(hi.z));
+        if count < 32 { return None; }
+        let material = crate::highlands::uniform(self.seed, b)?;
+        if material != Material::Stone && (self.vegetation_enabled()
+            || self.module_flora_enabled()
+            || self.highlands_flora.as_ref().is_some_and(|f| f.may_intersect(b)))
+        {
+            return None;
+        }
+        Some(material)
+    }
 }
 
 /// A moved or clipped region shares its immutable source. Coordinates here

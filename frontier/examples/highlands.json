@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "generator": "highlands",
+  "seed": 44,
+  "site": [53204, -94419],
+  "site_y": 3186,
+  "eye": [0.18, 1.95, -3.5],
+  "target": [0, 1.52, 0],
+  "terrain": [
+    {
+      "at": [-32, -16, -15], "size": [64, 16, 30], "material": "stone",
+      "field": {"union": [{"shape": "box", "center": [0, 0, 0], "radii": [2, 0.5, 1]}]}
+    },
+    {
+      "at": [-32, 0, -15], "size": [64, 54, 30], "material": "air",
+      "field": {"union": [{"shape": "box", "center": [0, 0, 0], "radii": [2, 1.7, 1]}]}
+    }
+  ],
+  "parts": [
+    {
+      "id": "arch", "at": [-28, 0, -6], "size": [56, 44, 12], "material": "stone",
+      "field": {
+        "union": [{"shape":"box", "center":[0,0,0], "radii":[1.75,1.375,0.375]}],
+        "subtract": [{"center":[0,-1.375,0], "radii":[1.05,2.5,4]}]
+      }
+    },
+    {"id":"lintel", "at":[-31,44,-8], "size":[62,3,16], "material":"wood"},
+    {"id":"cap", "at":[-28,47,-7], "size":[56,3,14], "material":"stone"},
+    {"id":"gate", "at":[-14,0,-1], "size":[28,18,2], "material":"wood"}
+  ],
+  "actions": [{"tick":180,"op":"remove","id":"gate"}]
+}

@@ -268,13 +268,22 @@ impl FallingBody {
                         // both contacts must be in compression.
                         let share = planar(arm).dot(planar(edge));
                         let span = planar(edge).length_squared();
-                        if gravity_impulse.dot(axis).abs() <= limit
-                            && share > 0.
-                            && share < span
-                            && self.velocity.y <= destruction::GRAVITY * step
-                        {
-                            self.settle_on_supports();
-                            return (self.rotation, self.center);
+                        if gravity_impulse.dot(axis).abs() <= limit {
+                            // A swing about a sloping edge can move the load
+                            // past an endpoint. Stopping the spin here with
+                            // both feet pinned would require one to pull.
+                            // Restart at the loaded foot before applying this
+                            // step's gravity, just as for lift-off below.
+                            if share <= 0. || share >= span {
+                                let unloaded = if share <= 0. { 1 } else { 0 };
+                                self.anchors.remove(unloaded);
+                                self.pin();
+                                return self.predict_for(step);
+                            }
+                            if self.velocity.y <= destruction::GRAVITY * step {
+                                self.settle_on_supports();
+                                return (self.rotation, self.center);
+                            }
                         }
                         momentum = DVec3::ZERO;
                     } else {
@@ -523,6 +532,39 @@ mod tests {
         assert_eq!(b.kinetic_energy(), 0.);
         assert!(b.center.y < initial.y);
         assert!((b.center.z - b.anchors[0].world.z).abs() <= voxel_size() * 0.25);
+    }
+
+    #[test]
+    fn sloping_edge_releases_tensile_foot_at_rest() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        // Projected load lies 25 cm beyond the high support. The axial
+        // gravity torque vanishes, but the other endpoint cannot pull down.
+        for reverse in [false, true] {
+            let mut b = mixed_rod();
+            b.velocity = Vec3::ZERO;
+            b.angular = Vec3::ZERO;
+            b.rotation = Quat::IDENTITY;
+            let lower = Vec3::new(-1.25, 0.25, 0.);
+            let upper = Vec3::new(-0.25, 1.25, 0.);
+            for local in [lower, upper] {
+                let world = b.center + local.as_dvec3();
+                b.anchors.push(Support {
+                    world,
+                    local,
+                    cell: Cell::from_meters(world.to_array()),
+                });
+            }
+            if reverse {
+                b.anchors.reverse();
+            }
+            let (_, next) = b.predicted_motion();
+            assert!(!b.resting);
+            assert_eq!(b.anchors.len(), 1);
+            assert_eq!(b.anchors[0].local, upper);
+            assert!(next.y < b.center.y && b.angular.z < 0.);
+        }
     }
 
     #[test]

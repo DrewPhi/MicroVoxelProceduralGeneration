@@ -1153,6 +1153,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     params.validate()?;
     visual.cloud_phase = crate::cloud_shape::phase(seed);
     if seeded_preset && !explicit_start && eye.is_none() && params.recipe.has_static_water()
+        && std::env::var_os("FRONTIER_PROJECT").is_none()
         && std::env::var("FRONTIER_HIGHLANDS").as_deref()!=Ok("1") {
         start_xz = seeded_spawn(seed, params, visual.vegetation)?;
         eprintln!(

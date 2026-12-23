@@ -21,6 +21,15 @@ pub use queries::Query;
 type Result<T> = std::result::Result<T, String>;
 const MAX_PROJECT: usize = 1024 * 1024;
 const MAX_CELLS: usize = 262144;
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Generator {
+    #[default]
+    Eroded,
+    Highlands,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
@@ -28,8 +37,12 @@ pub struct Project {
     source: Vec<u8>,
     version: u32,
     pub seed: u64,
-    // Native X,Z. The datum is the first cell above the generated surface.
+    #[serde(default)]
+    generator: Generator,
+    // Native X,Z. An explicit native Y anchors underground scenes. Without
+    // it the datum is the first cell above the generated top envelope.
     site: [i64; 2],
+    site_y: Option<i64>,
     eye: [f64; 3],
     target: [f64; 3],
     parts: Vec<Part>,
@@ -104,6 +117,10 @@ fn offset(o: Cell, a: [i64; 3]) -> Result<Cell> {
 }
 
 impl Project {
+    pub fn is_highlands(&self) -> bool {
+        self.generator == Generator::Highlands
+    }
+
     pub fn read(reader: impl Read) -> Result<Self> {
         let mut b = Vec::new();
         reader
@@ -115,6 +132,18 @@ impl Project {
         }
         let mut scene: Self = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
         scene.source = b;
+        if scene.is_highlands() {
+            // Native page addresses must fit the same signed coordinate
+            // domain as the renderer, including all project-local offsets.
+            if scene.seed > u64::from(u32::MAX)
+                || scene.site.iter().any(|v| v.unsigned_abs() > 8_000_000)
+                || scene.site_y.is_some_and(|v| v.unsigned_abs() > 8_000_000)
+            {
+                return Err("Highlands requires a 32-bit seed and site within 500 km".into());
+            }
+        } else if scene.site_y.is_some() {
+            return Err("site_y requires the highlands generator".into());
+        }
         if scene.version != 1
             || scene.parts.len() > 1024
             || scene.actions.len() > 4096
@@ -177,12 +206,18 @@ impl Project {
         if world.seed() != self.seed {
             return Err("project seed mismatch".into());
         }
+        if world.is_highlands() != self.is_highlands() {
+            return Err("project terrain generator mismatch".into());
+        }
         let [x, z] = self.site;
-        let y = world
-            .column(x, z)
-            .terrain_column()
-            .ok_or("project requires generated terrain")?
-            .visible_top;
+        let y = match self.site_y {
+            Some(y) => y,
+            None => world
+                .column(x, z)
+                .terrain_column()
+                .ok_or("project requires generated terrain")?
+                .visible_top,
+        };
         let origin = Cell { x, y, z };
         let mut next = world.clone();
         let mut parts = BTreeMap::new();
@@ -286,7 +321,7 @@ impl Project {
                     }
                     // Footings displace generated ground cover. Never erase a
                     // tree, player edit or a liquid to make the blueprint fit.
-                    if part.foundation {
+                    if part.foundation && !next.is_highlands() {
                         let column = next.column(x, z);
                         let surface = column.terrain_column().ok_or("missing column")?.ground_top;
                         for y in low.max(surface)
@@ -547,6 +582,29 @@ mod tests {
         World::from_fbm_terrain(source.with_native_detail().with_physical_waterfalls())
             .with_vegetation()
             .with_module_flora(true)
+    }
+
+    #[test]
+    fn highlands_project_uses_native_anchor_and_queries_live_gate() {
+        let read = || Project::read(include_bytes!("../../examples/highlands.json").as_slice()).unwrap();
+        let project = read();
+        assert!(project.is_highlands());
+        let mut world = World::highlands(project.seed);
+        let mut session = project.mount(&mut world).unwrap();
+        assert_eq!(session.origin, Cell { x: 53204, y: 3186, z: -94419 });
+        let inspect = |session: &Session, world: &World| {
+            session.inspect(world, include_bytes!("../../examples/highlands-queries.json").as_slice()).unwrap()
+        };
+        let before = inspect(&session, &world);
+        assert_eq!(before[1]["result"]["material"], "wood");
+        assert_eq!(before[3]["result"]["materials"]["wood"], 512);
+        assert!(before[4]["result"]["kg"].as_f64().unwrap() > 0.);
+        for _ in 0..181 { session.step(&mut world).unwrap(); }
+        let after = inspect(&session, &world);
+        assert_eq!(after[1]["result"]["material"], "air");
+        assert_eq!(after[3]["result"]["materials"]["air"], 512);
+        assert!(after[4]["result"].is_null());
+        assert!(read().mount(&mut fresh(world.seed())).is_err());
     }
 
     #[test]

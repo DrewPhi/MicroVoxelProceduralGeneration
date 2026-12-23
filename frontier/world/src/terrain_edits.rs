@@ -143,6 +143,23 @@ impl TerrainEdits {
         Some(&data.ordered[usize::from(index)].1)
     }
 
+    /// Conservative rejection for a half-open native box. Points are
+    /// ordered X,Y,Z, cavities X,Z,Y. Only the first overlapping key in
+    /// each index is needed to disprove a possible intersection.
+    pub(crate) fn may_intersect(&self, lo: Cell, hi: Cell) -> bool {
+        let cavity = self.cavities.partition_point(|c| c.x < lo.x);
+        if self.cavities.get(cavity).is_some_and(|c| c.x < hi.x) {
+            return true;
+        }
+        let Some(leaf) = self.leaves.get(self.leaf(&lo)) else {
+            return false;
+        };
+        let points = &leaf.data.ordered;
+        let i = points.partition_point(|(c, _)| *c < lo);
+        let last = Cell { x: hi.x - 1, y: hi.y - 1, z: hi.z - 1 };
+        points.get(i).is_some_and(|(c, _)| *c <= last)
+    }
+
     pub fn contains_key(&self, cell: &Cell) -> bool {
         self.get(cell).is_some()
     }

@@ -356,10 +356,16 @@ impl Detector {
             if s.reaction != Vec3::ZERO {
                 if let Some(surface) = motion.as_deref_mut() {
                     let p = s.contact.unwrap_or_else(|| s.before.center.lerp(s.after.center, 0.5));
-                    let c = Cell::from_meters(p.to_array());
-                    let stage = world.column(c.x, c.z).terrain_column()
-                        .filter(|h| h.visible_top > h.ground_top)
-                        .map_or(p.y, |h| h.visible_top as f64 * voxel_size());
+                    let stage = if world.is_highlands() {
+                        // The incident depth belongs to the struck layer.
+                        // Surface::deposit normalizes sea crests to zero.
+                        p.y
+                    } else {
+                        let c = Cell::from_meters(p.to_array());
+                        world.column(c.x, c.z).terrain_column()
+                            .filter(|h| h.visible_top > h.ground_top)
+                            .map_or(p.y, |h| h.visible_top as f64 * voxel_size())
+                    };
                     surface.push(world, p, stage, s.reaction, f64::from(s.radius.clamp(0.13, 0.4)));
                     continue;
                 }

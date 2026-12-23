@@ -9,6 +9,7 @@ pub(super) struct Trial {
     last: usize,
     initial_yaw: Option<f32>,
     recuts: usize,
+    highland_cut: Option<Vec<Cell>>,
     moving: HashSet<u64>,
     motion_roots: HashSet<(i64, i64)>,
 }
@@ -44,6 +45,59 @@ impl Mining {
     }
 
     pub(crate) fn grove_trial(&mut self, world: &mut World) {
+        if world.is_highlands() {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*ENABLED
+                .get_or_init(|| std::env::var("FRONTIER_HIGHLANDS_GROVE").as_deref() == Ok("1"))
+                || world.seed() != 19
+                || std::env::var_os("FRONTIER_WORLD_SAVE").is_some()
+            {
+                return;
+            }
+            if let Some(cut) = self.grove.cut {
+                let tick = (cut.elapsed().as_secs_f64() * 5.) as usize;
+                if tick > self.grove.last {
+                    self.grove.last = tick;
+                    let tilt: Vec<_> = self
+                        .detached
+                        .iter()
+                        .filter(|b| b.grids.cells.len() > 500)
+                        .map(|b| {
+                            (
+                                b.id,
+                                ((b.world_pose().1 * Vec3::Y)
+                                    .y
+                                    .clamp(-1., 1.)
+                                    .acos()
+                                    .to_degrees()
+                                    * 10.)
+                                    .round() as i32,
+                                b.sleeping(),
+                            )
+                        })
+                        .collect();
+                    eprintln!(
+                        "Highlands grove t={:.3} bodies={} tilt_tenths={tilt:?}",
+                        cut.elapsed().as_secs_f64(),
+                        self.detached.len()
+                    );
+                }
+                return;
+            }
+            if self.grove.highland_cut.is_none() {
+                let trunks = crate::highlands::forest_slices(world);
+                eprintln!("Highlands grove trunks={}", trunks.len());
+                self.grove.highland_cut = Some(trunks.concat());
+                self.grove.start = Some(Instant::now());
+            }
+            if self.grove.start.unwrap().elapsed().as_secs_f64() >= 2. {
+                let cuts = self.grove.highland_cut.take().unwrap();
+                eprintln!("Highlands grove cut cells={}", cuts.len());
+                self.grove.cut = Some(Instant::now());
+                self.remove_terrain(world, cuts, Vec3::X);
+            }
+            return;
+        }
         static ROOTS: std::sync::OnceLock<Option<Vec<(i64, i64)>>> = std::sync::OnceLock::new();
         let Some(roots) = ROOTS.get_or_init(|| {
             let value = std::env::var("FRONTIER_GROVE_TRIAL").ok()?;

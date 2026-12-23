@@ -1739,7 +1739,7 @@ impl Gpu {
             self.rolling = None;
             self.vegetation = None;
             self.mining_display = None;
-            self.highlands = Some(crate::highlands::Highlands::new(self, world));
+            self.highlands = Some(crate::highlands::Highlands::new(self, world, camera));
             return Ok(());
         }
         self.highlands = None;

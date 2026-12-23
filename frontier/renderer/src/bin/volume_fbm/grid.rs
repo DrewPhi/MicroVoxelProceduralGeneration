@@ -10,6 +10,9 @@ struct View {
     origin: [i32; 4],
     sunlight: [f32; 4],
     drift: [f32; 4],
+    weather: [f32; 4],
+    shadow: [f32; 4],
+    crowns: [[i32; 4]; 128],
 }
 
 const SIDE: usize = 225;
