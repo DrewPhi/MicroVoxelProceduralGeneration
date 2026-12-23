@@ -671,7 +671,11 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         mapped_at_creation: false,
     });
     let geometry = storage(geometry_bytes);
-    let atlas = if o.trees { habitat::models() } else { vec![0] };
+    let atlas = if o.trees {
+        habitat::models(o.highlands)
+    } else {
+        vec![0]
+    };
     let plants = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("native flora"),
         usage: wgpu::BufferUsages::STORAGE,
@@ -801,7 +805,11 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                 bytes = ((SIDE * SIDE * LAYERS) as u64
                     + 2
                     + (if o.trees {
-                        72
+                        if o.highlands {
+                            96
+                        } else {
+                            72
+                        }
                     } else if o.packed {
                         64
                     } else {

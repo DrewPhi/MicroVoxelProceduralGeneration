@@ -33,15 +33,25 @@ pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
 const SIDE: usize = 20;
 const HEIGHT: usize = 56;
 const PAGES: usize = SIDE * SIDE * HEIGHT;
-pub fn models() -> Vec<u32> {
-    let variants = [
-        living_flora::CONIFER,
-        living_flora::CONIFER + 1,
-        living_flora::ASPEN + 1,
-        living_flora::ALDER + 1,
-    ];
+const MODELS: [u8; 12] = [
+    living_flora::CONIFER,
+    living_flora::CONIFER + 1,
+    living_flora::ASPEN + 1,
+    living_flora::ALDER + 1,
+    living_flora::CONIFER + 4,
+    living_flora::ASPEN,
+    living_flora::SAPLING + 3,
+    living_flora::ALDER,
+    living_flora::SAPLING + 1,
+    living_flora::SAPLING,
+    living_flora::SHRUB + 2,
+    living_flora::SHRUB,
+];
+const HEIGHTS: [i64; 12] = [205, 219, 209, 187, 194, 158, 156, 119, 114, 75, 33, 21];
+pub fn models(highlands: bool) -> Vec<u32> {
+    let variants = &MODELS[..if highlands { MODELS.len() } else { 4 }];
     let mut atlas = vec![0; PAGES * variants.len()];
-    for (id, variant) in variants.into_iter().enumerate() {
+    for (id, variant) in variants.iter().copied().enumerate() {
         let model = model_for(&PlantRecord {
             species: Species::Rowan,
             seed: 8586 + u64::from(variant),
@@ -50,6 +60,17 @@ pub fn models() -> Vec<u32> {
             root: Cell { x: 0, y: 0, z: 0 },
         });
 
+        assert_eq!(model.max.y, HEIGHTS[id]);
+        // Keep two material flags with each original pigment. A leaf
+        // can collect snow only where the vertical column is exposed.
+        let mut top = [-1i64; 80 * 80];
+        if highlands {
+            for v in &model.voxels {
+                let Cell { x, y, z } = v.cell;
+                let column = (x + 40 + 80 * (z + 40)) as usize;
+                top[column] = top[column].max(y);
+            }
+        }
         let index = |x, y, z| id * PAGES + x + SIDE * (z + SIDE * y);
         for voxel in &model.voxels {
             let Cell { x, y, z } = voxel.cell;
@@ -62,7 +83,16 @@ pub fn models() -> Vec<u32> {
             }
             let [r, g, b] = voxel.color.map(|v| (v.clamp(0., 1.) * 255.).round() as u32);
             let cell = atlas[page] as usize + x % 4 + 4 * (z % 4 + 4 * (y % 4));
-            atlas[cell] = (r | (g << 8) | (b << 16)).max(1);
+            let mut pigment = (r | (g << 8) | (b << 16)).max(1);
+            if highlands {
+                if voxel.material == frontier_world::Material::Leaf {
+                    pigment |= 1 << 24;
+                }
+                if top[x + 80 * z] - y as i64 <= 2 {
+                    pigment |= 1 << 25;
+                }
+            }
+            atlas[cell] = pigment;
         }
         // In each octant, visit pages from front to back in reverse ray
         // order. A forward cube of radius n is covered by the page and
@@ -200,10 +230,64 @@ impl Audit<'_> {
         if (1..=6).any(|i| sampler.probe((root + IVec3::Y * (512 * i)).to_array()) > 0) {
             return None;
         }
-        Some(Site { h, root })
+        let mut lift = 0;
+        if r.highlands {
+            let mut low = 1;
+            let mut high = 16;
+            for _ in 0..4 {
+                let code = (low + high) / 2;
+                if code == low {
+                    break;
+                }
+                let y = 16 * (code - 1) + ((h >> 20) & 15) as i32 - 7;
+                if sampler.partial((root + IVec3::Y * y).to_array(), super::field::LAST) > 0 {
+                    low = code;
+                    lift = y;
+                } else {
+                    high = code;
+                }
+            }
+        }
+        let species = (h >> 14) as usize & if c.y >= 8 { 1 } else { 3 };
+        let conifer = c.y >= 8 || species < 2;
+        let roll = (h >> 8) & 15;
+        let kind = if !r.highlands || (lift <= 37 && roll > 2) {
+            species
+        } else if lift <= 62 && roll > 3 {
+            if conifer {
+                4
+            } else {
+                3
+            }
+        } else if lift <= 98 && roll > 3 {
+            if conifer {
+                6
+            } else {
+                5
+            }
+        } else if lift <= 137 && roll > 2 {
+            if conifer {
+                8
+            } else {
+                7
+            }
+        } else if lift <= 181 && roll > 1 {
+            9
+        } else if lift <= 223 && roll > 6 {
+            10
+        } else {
+            11
+        };
+        debug_assert!(HEIGHTS[kind] + i64::from(lift) <= 256);
+        Some(Site {
+            h,
+            root: root + IVec3::Y * lift,
+            kind,
+        })
     }
 }
 pub struct Site {
+    kind: usize,
     h: u32,
     root: IVec3,
 }
@@ -224,7 +308,7 @@ impl Site {
         if x >= 80 || z >= 80 || y >= 224 {
             return false;
         }
-        let kind = (h >> 14) as usize & if p.y >= 2048 { 1 } else { 3 };
+        let kind = self.kind;
         let page = atlas[kind * PAGES + x / 4 + SIDE * (z / 4 + SIDE * (y / 4))] as usize;
         page >> 31 != 0
             && atlas[(page & 0x7fffffff) + x % 4 + 4 * (z % 4 + 4 * (y % 4))] < (1 << 31)
@@ -233,20 +317,8 @@ impl Site {
 
 #[test]
 fn atlas_preserves_native_occupancy() {
-    let atlas = models();
-    let audit_site = |h| Site {
-        h,
-        root: IVec3::ZERO,
-    };
-    for (k, variant) in [
-        living_flora::CONIFER,
-        living_flora::CONIFER + 1,
-        living_flora::ASPEN + 1,
-        living_flora::ALDER + 1,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let atlas = models(true);
+    for (k, variant) in MODELS.into_iter().enumerate() {
         let model = model_for(&PlantRecord {
             species: Species::Rowan,
             seed: 8586 + u64::from(variant),
@@ -254,7 +326,11 @@ fn atlas_preserves_native_occupancy() {
             rotation: 0,
             root: Cell { x: 0, y: 0, z: 0 },
         });
-        let site = audit_site((k as u32) << 14);
+        let site = Site {
+            kind: k,
+            h: 0,
+            root: IVec3::ZERO,
+        };
         for v in &model.voxels {
             assert!(site.occupied(
                 IVec3::new(v.cell.x as i32, v.cell.y as i32, v.cell.z as i32),
@@ -313,11 +389,11 @@ fn empty_cubes_match_independent_summed_volumes() {
             }
         }
     }
-    let atlas = models();
-    for pages in atlas[..PAGES * 4].chunks_exact(PAGES) {
+    let atlas = models(true);
+    for pages in atlas[..PAGES * MODELS.len()].chunks_exact(PAGES) {
         check(pages, SIDE, HEIGHT, true);
     }
-    for block in atlas[PAGES * 4..].chunks_exact(64) {
+    for block in atlas[PAGES * MODELS.len()..].chunks_exact(64) {
         check(block, 4, 4, false);
     }
 }

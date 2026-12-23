@@ -144,3 +144,9 @@ Each 16 m control samples all eight surrounding 64 m corners using trilinear wei
 Streaming keeps the conditioned controls before the connectivity check, so newly exposed regions see the same boundary data as a fresh build. The CPU ray audit retains a copy of the active climate during a handoff. In a 640×360 stress test flying 1,960 m at 1,200 m/s, two earlier prefetch runs measured maximum frame times of 11.5 and 12.6 ms. Both matched a fresh final view in color, geometry and depth. First preparation remained around 400 ms on this machine.
 
 With sun and sky enabled, release medians on the five 720p flights were 21.91, 13.26, 25.90, 24.69 and 20.49 ms. All five original Wild frames matched f164f08. The revised Highlands ravine matched 215 CPU rays including eight plant intersections. A separate audit during a live handoff matched 29 rays.
+
+### Rooted vegetation
+
+Highlands uses twelve native `living_flora` assets. At each suitable site the generator searches for a solid root among fifteen jittered elevations, then chooses a full shrub, sapling or tree that fits. Four bits per site store the result. Roots can be buried, especially under a second crossing of the column. Leaves keep their original pigment and two flags for leaf lighting and snow exposure. The asset occupancy and empty-page tests cover all twelve models.
+
+The 64 m cache stride with trees rises from 71 to 95 words in Highlands. The cavern used 88.3 MB for this buffer, up from 68.7 MB. The moving ravine check matched 215 CPU rays including eleven plant hits. Wild retains the original four assets, packing and colors.
