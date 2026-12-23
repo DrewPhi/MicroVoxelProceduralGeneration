@@ -19,6 +19,7 @@ Fly with WASD, rise with Space, descend with left Ctrl, accelerate with Shift, t
 | Arches | `skybridge`, `archway`, `forestbridge`, `snowgate`, `seaarch` |
 | Caves and stone formations | `cenote`, `vault`, `dripstone`, `grotto`, `portal` |
 | Coastlines | `outcrop`, `sandbar`, `marram`, `strand`, `cove`, `lagoon`, `headland` |
+| Flowering hillsides | `lupines`, `poppies`, `meadow` |
 | Arid landscapes | `dune`, `ochre`, `arroyo`, `agave`, `yucca` |
 | Long views | `caldera`, `bridge`, `daybreak` |
 
@@ -440,3 +441,9 @@ With the crossing fixed, all color digests matched on 270 frames with and withou
 Wind-scoured ribs and cooler snow in sheltered grooves use elongated 3D fields fixed to world coordinates. The material depends on local slope, climate, exposure and stone. Snow on upper branches also depends on sky access. These terms affect the pigment of the actual voxel hit. They do not change terrain geometry.
 
 Headless paths accept `--mid-eye` with `--end-eye` and `--mid-aim` with `--end-aim`. The middle position lies on the curve at half time. Each curve adds 4t(1−t) times the displacement from the straight midpoint to the specified midpoint. Omitting a midpoint preserves linear interpolation on that track. All 26 scripted paths cleared the terrain when sampled at steps of at most half a native cell on each axis.
+
+### Hillside flora
+
+Four flowering forms reuse the game's native flower and grass generators. Each small clump has five shoots linked by creeping stems to the tested root. All clump voxels connect to the anchor through face neighbors. The shader reuses the finest two relief bands to distribute green shoots, straw and soil pigments on the terrain. Bright flowers use the same highlight response as sunlit rock.
+
+For close views, run `tools/fbm_wild.sh lupines play`, `tools/fbm_wild.sh poppies play` or `tools/fbm_wild.sh meadow play`. The four sampled views matched 768 CPU rays including 120 plant intersections.

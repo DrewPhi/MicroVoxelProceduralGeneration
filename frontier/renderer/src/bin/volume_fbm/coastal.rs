@@ -1,4 +1,4 @@
-//! Native-cell plants for warm sites. Each stroke walks face neighbors,
+//! Native-cell plants for coastal sites and meadow openings. Each stroke walks face neighbors,
 //! including on diagonals. Later strokes win where they meet.
 use frontier_world::{vegetation::PlantVoxel, Cell, Material};
 use glam::IVec3;
@@ -366,4 +366,33 @@ pub fn beach_grass(tall: bool) -> Vec<PlantVoxel> {
         }
     }
     clump.0
+}
+
+// Reuse the native grass and flower growth recipes. The offshoots
+// share a single tested anchor through a connected creeping stem.
+pub fn meadow(variant: u8) -> Vec<PlantVoxel> {
+    use frontier_world::vegetation::{generate_edelweiss, generate_grass, living_flora};
+    let mut tuft = Plant::default();
+    for (i, (x, z)) in [(0, 0), (7, 3), (-5, 5), (-2, -7), (6, -6)]
+        .into_iter()
+        .enumerate()
+    {
+        let seed = 8586 + u64::from(variant) + i as u64 * 3107;
+        let origin = IVec3::new(x, 0, z);
+        tuft.stroke(
+            IVec3::ZERO,
+            origin,
+            0,
+            Material::Leaf,
+            [0.086, 0.105, 0.026],
+        );
+        let grass = generate_grass(seed, living_flora::GRASS + ((i + 1) % 4) as u8);
+        let bloom = generate_edelweiss(seed, variant + (i % 4) as u8);
+        for mut voxel in grass.voxels.into_iter().chain(bloom.voxels) {
+            voxel.cell.x += i64::from(x);
+            voxel.cell.z += i64::from(z);
+            tuft.0.push(voxel);
+        }
+    }
+    tuft.0
 }

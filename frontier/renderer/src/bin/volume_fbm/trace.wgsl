@@ -417,7 +417,11 @@ fn plantKind(h:u32,cell:vec3i,code:u32)->i32 {
         if cell.y== -5 {return 13;}
         return select(12,14,cell.y>5 || (h&32u)!=0u);
     }
-    if roll==1u {return select(11,15,(h&64u)!=0u);}
+    if (roll==1u && (h&64u)!=0u) || (roll==2u && (h&3u)==0u && cell.y<7) {
+        let form=i32((h>>22u)&3u);
+        return select(33+form,15,form==0);
+    }
+    if roll==1u {return 11;}
     if roll==2u {return 9;}
     if roll==3u {return 10;}
     if roll<6u {return select(7,8,conifer);}
@@ -1304,12 +1308,14 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     let coarse=sample3(p,10u,64);
     var grad=vec3f(0.);
     var vein=0.;
+    var fineSoil=0.;
     for(var k=9i;k>=3;k--){
         let a=32i>>u32((10-k)/3);
         var v=vec4f(0.);
         if HIGHLANDS && k>=5 {v=pigment(p,u32(k),a);}
         else {v=vec4f(sample3(p,u32(k),a));}
         grad+=select(v.xyz,vec3f(0.),k<5 || (HIGHLANDS && k>=8));
+        if HIGHLANDS && k<5 {fineSoil+=v.w*select(.0061,.0043,k==4);}
         vein+=f32(k-2)*.115*v.w/f32(a<<u32(k));
     }
     var smoothGrad=vec3f(coarse.xyz);
@@ -1410,9 +1416,21 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             let grain=scalar(p+vec3i(48,119,-75),4u,64);
             let rough=f32(grain)/1024.;
             let heather=smoothstep(.18,.65,.42*moss+.46*climate+.13*rough+.16*vein);
-            let grass=field*(.80+.33*h+.23*rough);
-            let brush=mix(grass,vec3f(.37,.127,.109)*(.34+.65*h),heather*.65);
             let turf=smoothstep(.47,.81,bank+.12*moss+.044*mottle+.07*rough)*(1.-smoothstep(166.,290.,y+98.*cold-44.*climate));
+            var grass=field*(.80+.33*h+.23*rough);
+            if turf>0. && arid<1. && skyView>.08 {
+                // Reuse the finest relief bands at this actual hit.
+                // Vertical faces expose roots among the upper blades.
+                let blade=fineSoil+.45*rough+.14*vein;
+                let ripe=smoothstep(.14,.54,blade+.22*climate-.28*rain+.12*moss);
+                let lush=smoothstep(-.28,.27,blade+.18*moss+.06*h);
+                let shoot=mix(field*vec3f(.46,.61,.70),field*vec3f(1.52,1.37,.99),lush);
+                let straw=mix(shoot,vec3f(.53,.378,.105),.67*ripe);
+                let dirt=vec3f(.134,.071,.033)*(.86+.34*soil);
+                let roots=(1.-smoothstep(-.38,-.05,blade+.13*moss))*(1.-.46*face.y);
+                grass=mix(grass,mix(straw,dirt,.62*roots)*(.91+.18*h),.64);
+            }
+            let brush=mix(grass,vec3f(.37,.127,.109)*(.34+.65*h),heather*.65);
             let cleavage=f32(scalar(p+vec3i(327,-415,138),8u,64))/16384.;
             let exposure=smoothstep(.036,.89,.60*soil+.13*seam+.15*moss+.09*rough+.29*cleavage);
             let schist=smoothstep(.32,.72,seam+.11*rough+.091*moss);
@@ -1996,7 +2014,10 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                     lit=dry*mix(vec3f(1.),vec3f(.55,.68,.77),wetness);
                 }
             }
-            rgb=atmosphere(lit,sky,p,t);
+            // Match the terrain highlight shoulder so bright petals
+            // retain their shade and hue in direct sunlight.
+            let peakLight=max(lit.x,max(lit.y,lit.z));
+            rgb=atmosphere(lit/(1.+.62*max(0.,peakLight-.5)),sky,p,t);
         }
     }
     // Translucent sea over the terrain hit. Keep the rock depth available

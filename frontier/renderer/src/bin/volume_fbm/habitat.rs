@@ -39,7 +39,7 @@ pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
 const SIDE: usize = 20;
 const HEIGHT: usize = 56;
 const PAGES: usize = SIDE * SIDE * HEIGHT;
-const MODELS: [u8; 34] = [
+const MODELS: [u8; 37] = [
     living_flora::CONIFER,
     living_flora::CONIFER + 1,
     living_flora::ASPEN + 1,
@@ -74,13 +74,16 @@ const MODELS: [u8; 34] = [
     1,
     0,
     1,
+    living_flora::FLOWER + 4,
+    living_flora::FLOWER + 8,
+    living_flora::FLOWER + 12,
 ];
 pub const ATLAS_VARIANTS: usize = MODELS.len();
 fn source(id: usize) -> Vec<PlantVoxel> {
     let variant = MODELS[id];
     let species = match id {
         12..=14 => Species::Grass,
-        15 => Species::Edelweiss,
+        15 | 34..=36 => return coastal::meadow(variant),
         16..=17 => return coastal::palm(variant != 0),
         18..=19 => return coastal::cactus(variant != 0),
         20..=23 => return dripstone::mineral(id < 22, variant != 0),
@@ -345,7 +348,7 @@ pub fn models(highlands: bool) -> Vec<u32> {
             .map(|v| v.cell.x.abs().max(v.cell.z.abs()))
             .max()
             .unwrap();
-        let limit = if matches!(id, 9 | 11..=15 | 22..=25 | 28..=29) {
+        let limit = if matches!(id, 9 | 11..=15 | 22..=25 | 28..=29 | 34..=36) {
             17
         } else {
             40
@@ -672,8 +675,9 @@ impl Audit<'_> {
                 0 if c.y == -5 => 13,
                 0 if c.y > 5 || h & 32 != 0 => 14,
                 0 => 12,
-                1 if h & 64 != 0 => 15,
+                1 if h & 64 != 0 => [15, 34, 35, 36][((h >> 22) & 3) as usize],
                 1 => 11,
+                2 if h & 3 == 0 && c.y < 7 => [15, 34, 35, 36][((h >> 22) & 3) as usize],
                 2 => 9,
                 3 => 10,
                 4..=5 => {
@@ -741,9 +745,9 @@ impl Site {
 }
 
 #[test]
-fn outcrops_attach_and_surf_follows_voxels() {
+fn clusters_attach_and_surf_follows_voxels() {
     use std::collections::{HashSet, VecDeque};
-    for kind in 28..34 {
+    for kind in (28..37).chain([15]) {
         let model = source(kind);
         let mut cells: HashSet<_> = model
             .iter()
@@ -767,7 +771,7 @@ fn outcrops_attach_and_surf_follows_voxels() {
             }
         }
         assert!(cells.is_empty(), "disconnected model {kind}");
-        if kind >= 32 {
+        if !(28..32).contains(&kind) {
             continue;
         }
         let dist = surf_distances(&model);
