@@ -116,6 +116,7 @@ fn sprays(
 pub fn models(highlands: bool) -> Vec<u32> {
     let variants = &MODELS[..if highlands { MODELS.len() } else { 4 }];
     let mut atlas = vec![0; PAGES * variants.len()];
+    let mut bounds = Vec::with_capacity(variants.len());
     for (id, variant) in variants.iter().copied().enumerate() {
         let model = model_for(&PlantRecord {
             species: Species::Rowan,
@@ -142,6 +143,16 @@ pub fn models(highlands: bool) -> Vec<u32> {
                 top[column] = top[column].max(y);
             }
         }
+        // Pack dimensions from the actual voxels, including sprays.
+        // Rotation and reflection keep this horizontal radius valid.
+        let radius = cells
+            .clone()
+            .map(|v| v.cell.x.abs().max(v.cell.z.abs()))
+            .max()
+            .unwrap();
+        let limit = if matches!(id, 9 | 11) { 17 } else { 40 };
+        assert!(radius <= limit);
+        bounds.push((radius as u32) | ((HEIGHTS[id] as u32) << 8));
         let index = |x, y, z| id * PAGES + x + SIDE * (z + SIDE * y);
         for voxel in cells {
             let Cell { x, y, z } = voxel.cell;
@@ -243,6 +254,9 @@ pub fn models(highlands: bool) -> Vec<u32> {
             }
         }
     }
+    if highlands {
+        atlas.extend(bounds);
+    }
     atlas
 }
 
@@ -273,7 +287,10 @@ impl Audit<'_> {
             return None;
         }
         let k = (key.x & 1) + 2 * (key.z & 1);
-        let h = r.site_hash(c.to_array(), 19 + k as u32);
+        // Consecutive vertical sites share the root column. Their
+        // solid-bottom and empty-top tests are mutually exclusive.
+        let column = if r.highlands { c.with_y(0) } else { c };
+        let h = r.site_hash(column.to_array(), 19 + k as u32);
         let base = c * 256;
         let (pad, width) = if r.highlands && ((h >> 8) & 15) < 3 {
             (18, 92)
@@ -344,34 +361,38 @@ impl Audit<'_> {
         let species = (h >> 14) as usize & if c.y >= 8 { 1 } else { 3 };
         let conifer = c.y >= 8 || species < 2;
         let roll = (h >> 8) & 15;
-        let kind = if !r.highlands || (lift <= 37 && roll > 2) {
+        let kind = if !r.highlands {
             species
-        } else if lift <= 62 && roll > 3 {
-            if conifer {
-                4
-            } else {
-                3
-            }
-        } else if lift <= 98 && roll > 3 {
-            if conifer {
-                6
-            } else {
-                5
-            }
-        } else if lift <= 137 && roll > 2 {
-            if conifer {
-                8
-            } else {
-                7
-            }
-        } else if lift <= 181 && roll > 1 {
-            9
-        } else if lift <= 223 && roll > 6 {
-            10
         } else {
-            11
+            match roll {
+                0..=1 => 11,
+                2 => 9,
+                3 => 10,
+                4..=5 => {
+                    if conifer {
+                        8
+                    } else {
+                        7
+                    }
+                }
+                6..=7 => {
+                    if conifer {
+                        6
+                    } else {
+                        5
+                    }
+                }
+                8..=9 => {
+                    if conifer {
+                        4
+                    } else {
+                        3
+                    }
+                }
+                _ => species,
+            }
         };
-        debug_assert!(HEIGHTS[kind] + i64::from(lift) <= 256);
+        debug_assert!(HEIGHTS[kind] + i64::from(lift) <= 512);
         Some(Site {
             h,
             root: root + IVec3::Y * lift,

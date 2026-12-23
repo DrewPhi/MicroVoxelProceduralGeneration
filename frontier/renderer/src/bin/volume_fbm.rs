@@ -168,7 +168,20 @@ fn build(
                     max = max.max(a[i + d] as i16).max(a[i + d + 1] as i16);
                 }
                 if i32::from(max) * 1024 + field::bound(10) <= 0 {
-                    a[i] |= 1 << 16;
+                    // An empty tile immediately over a possible root
+                    // may still contain its crown. Keep these out of
+                    // empty ancestors without allocating a rock brick.
+                    let canopy = recipe.highlands
+                        && (23..=27).contains(&y)
+                        && a[i - SIDE * SIDE] >> 16 == 0
+                        // At the bottom of the highest 16 m layer, the
+                        // quarter-knot is a convex combination of these
+                        // four values. Octaves 9 and 8 can add at most
+                        // 2*31+31. A solid root base requires > 14.
+                        && [0, 1, SIDE, SIDE + 1].into_iter().any(|d| {
+                            i32::from(a[i+d-SIDE*SIDE] as i16) + 3*i32::from(a[i+d] as i16) + 93 > 14
+                        });
+                    a[i] |= if canopy { 1 << 31 } else { 1 << 16 };
                 }
             }
         }
@@ -185,7 +198,7 @@ fn build(
                             (0..n).map(move |dz| i + dy * SIDE * SIDE + dz * SIDE)
                         })
                     };
-                    if rows().all(|j| a[j..j + n].iter().all(|v| v >> 16 > 0)) {
+                    if rows().all(|j| a[j..j + n].iter().all(|v| v >> 16 > 0 && v >> 31 == 0)) {
                         for j in rows() {
                             for v in &mut a[j..j + n] {
                                 *v = (*v & 65535) | ((level + 1) << 16);
@@ -612,6 +625,8 @@ fn audit(
     let mut sampler = field::Sampler::new(recipe);
     let mut sea_hits = 0;
     let mut tree_hits = 0;
+    let mut overhangs = 0;
+    let mut tile_overhangs = 0usize;
     let mut checked = 0;
     let mut visited = 0u64;
     let mut steps = 0u64;
@@ -637,7 +652,7 @@ fn audit(
         let start_wet = submerged(cell);
         let mut water = 0u32;
         let mut key = IVec3::splat(i32::MAX);
-        let mut site = None;
+        let mut sites = [None, None];
         let mut n = [1i64; 3];
         let a = d.map(|v| i64::from(v.abs()));
         let len2 = a.iter().map(|v| v * v).sum::<i64>();
@@ -648,13 +663,23 @@ fn audit(
                 let next = IVec3::new(p.x >> 7, p.y >> 8, p.z >> 7);
                 if next != key {
                     key = next;
-                    site = audit.site(key, &mut sampler);
+                    sites[0] = audit.site(key, &mut sampler);
+                    if recipe.highlands {
+                        sites[1] = audit.site(key - IVec3::Y, &mut sampler);
+                        assert!(sites[0].is_none() || sites[1].is_none());
+                    }
                 }
-                site.as_ref()
-                    .is_some_and(|tree| tree.occupied(p, audit.atlas))
+                sites
+                    .iter()
+                    .flatten()
+                    .any(|tree| tree.occupied(p, audit.atlas))
             });
             if tree {
                 tree_hits += 1;
+                if sites[1].is_some() {
+                    overhangs += 1;
+                    tile_overhangs += usize::from(key.y & 3 == 0);
+                }
             }
             if tree || sampler.partial(cell, field::LAST) > 0 {
                 assert_eq!(&h[..3], &cell.map(|v| v as u32), "ray {d:?}");
@@ -696,6 +721,9 @@ fn audit(
     }
     if vegetation.is_some() {
         println!("plant intersections={tree_hits}");
+        if recipe.highlands {
+            println!("crowns crossing 16m={overhangs}, crossing 64m={tile_overhangs}");
+        }
     }
     println!("native CPU ray matches {checked}, CPU cells {visited}, GPU iterations {steps}");
 }

@@ -108,6 +108,9 @@ const COUNT=225*225*49;
 // is at most 4*(3488+24*192)+96 = 32480. No quantization.
 // Four jittered planting sites per 16 m cube. Wild uses an occupancy bit per site.
 // Highlands stores a four-bit root code per site, in the same slot as rock.
+// A 5³ brick leaves one unused halfword. Its 16 bits cover the 4×4
+// columns of root masks. The summary is independent of the active window.
+var<workgroup> coverBits:atomic<u32>;
 var<workgroup> grove:array<atomic<u32>,32>;
 fn strideWords()->i32 {return select(63,select(71,95,HIGHLANDS),TREES);}
 fn treeIndex(c:vec3i)->i32 {return dot(c&vec3i(3),vec3i(1,16,4));}
@@ -119,6 +122,12 @@ fn treeMask(c:vec3i,slot:i32)->u32 {
     return (u32(word)>>u32(4*(i%8)))&15u;
 }
 fn quadrant(p:vec3i)->u32 {return u32(((p.x>>7u)&1)+((p.z>>6u)&2));}
+// At the same XZ, an upper site requires a solid base precisely
+// where the site below requires air. At most one of them can grow.
+fn siteSeed(cell:vec3i,k:u32)->u32 {
+    let column=select(cell,vec3i(cell.x,0,cell.z),HIGHLANDS);
+    return hash(column,19u+k);
+}
 fn rootXZ(h:u32,k:u32)->vec2i {
     // Shrub and short sapling models have a smaller footprint, so
     // they can use a wider range without crossing a site boundary.
@@ -172,14 +181,21 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
                         if HIGHLANDS {mask|=rootCode(c,lo,hi,k)<<(4u*k);}
                         else if canGrow(c,lo,hi,k) {mask|=1u<<k;}
                     }
-                    if HIGHLANDS {atomicOr(&grove[j/2],mask<<u32(16*(j%2)));}
+                    if HIGHLANDS {
+                        atomicOr(&grove[j/2],mask<<u32(16*(j%2)));
+                        if mask!=0u {atomicOr(&coverBits,1u<<u32(j%16));}
+                    }
                     else {atomicOr(&grove[j/8],mask<<u32(4*(j%8)));}
                 }
             }
             workgroupBarrier();
             if j<select(8,32,HIGHLANDS) {bricks[addr+63+j]=i32(atomicLoad(&grove[j]));}
         }
-        if j<63 {bricks[addr+j]=(knots[2*j]&65535)|(knots[2*j+1]<<16u);}
+        if j<63 {
+            var hi=knots[2*j+1];
+            if TREES && HIGHLANDS && j==62 {hi=i32(atomicLoad(&coverBits));}
+            bricks[addr+j]=(knots[2*j]&65535)|(hi<<16u);
+        }
     } else {bricks[start+125*bricks[tile]+j]=knot;}
 }
 fn control(i:i32)->i32 {
@@ -197,7 +213,7 @@ var<private> plant:i32;
 // solid rock even with the maximum negative fine tail. The crown
 // fits completely inside the same cell, including all twig voxels.
 fn canGrow(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->bool {
-    let h=hash(cell,19u+k);
+    let h=siteSeed(cell,k);
     let root=rootXZ(h,k);
     let a=min(root.x,root.y);
     let b=max(root.x,root.y);
@@ -244,24 +260,26 @@ fn plantCode(mask:u32,k:u32)->u32 {
     if HIGHLANDS {return (mask>>(4u*k))&15u;}
     return (mask>>k)&1u;
 }
-fn plantKind(h:u32,cell:vec3i,lift:i32)->i32 {
+// A model can span a second 16 m layer. Species and maturity are
+// independent of the remaining space above its root in this layer.
+fn plantKind(h:u32,cell:vec3i)->i32 {
     let kind=select(i32((h>>14u)&3u),i32((h>>14u)&1u),cell.y>=8);
     if !HIGHLANDS {return kind;}
     let roll=(h>>8u)&15u;
-    // All dimensions are bounds on complete living_flora assets.
-    if lift<=37 && roll>2u {return kind;}
-    if lift<=62 && roll>3u {return select(3,4,cell.y>=8 || kind<2);}
-    if lift<=98 && roll>3u {return select(5,6,cell.y>=8 || kind<2);}
-    if lift<=137 && roll>2u {return select(7,8,cell.y>=8 || kind<2);}
-    if lift<=181 && roll>1u {return 9;}
-    if lift<=223 && roll>6u {return 10;}
-    return 11;
+    let conifer=cell.y>=8 || kind<2;
+    if roll<2u {return 11;}
+    if roll==2u {return 9;}
+    if roll==3u {return 10;}
+    if roll<6u {return select(7,8,conifer);}
+    if roll<8u {return select(5,6,conifer);}
+    if roll<10u {return select(3,4,conifer);}
+    return kind;
 }
 // Search a bracket with a solid lower endpoint. A nonmonotone column
 // may have multiple surfaces. Every accepted root is still a solid cell.
 fn rootCode(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
     if !canGrow(cell,lo,hi,k) {return 0u;}
-    let h=hash(cell,19u+k);
+    let h=siteSeed(cell,k);
     let r=rootXZ(h,k);
     var low=1u;
     var high=16u;
@@ -283,17 +301,27 @@ fn rootCode(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
     return low;
 }
 
-fn plantAt(p:vec3i,k:u32,sg:vec3i,code:u32) {
-    let cell=p>>vec3u(8);
-    let h=hash(cell,19u+k);
+fn modelBounds(kind:i32)->vec2i {
+    // One radius and exclusive height per Highlands model at atlas end.
+    let info=plants[arrayLength(&plants)-12u+u32(kind)];
+    return vec2i(i32(info&255u),i32(info>>8u));
+}
+fn plantAt(p:vec3i,k:u32,sg:vec3i,code:u32,cell:vec3i) {
+    let h=siteSeed(cell,k);
     let root=rootXZ(h,k);
-    let local=p&vec3i(255);
+    let local=p-cell*256;
     let offset=local.xz-root;
     let rot=select(offset,offset.yx,(h&65536u)!=0u);
     let xz=rot*select(vec2i(1),vec2i(-1),(vec2u(h)&vec2u(131072u,262144u))!=vec2u(0u))+40;
     let lift=rootLift(h,code);
     let u=vec3i(xz.x,local.y-lift,xz.y);
-    let excess=max(-u,u-vec3i(79,223,79));
+    let kind=plantKind(h,cell);
+    var excess=max(-u,u-vec3i(79,223,79));
+    if HIGHLANDS {
+        let bounds=modelBounds(kind);
+        let sides=abs(rot)-bounds.x;
+        excess=max(excess,vec3i(sides.x,u.y+1-bounds.y,sides.y));
+    }
     let outside=max(excess.x,max(excess.y,excess.z));
     if outside>0 {
         // Only the most separated axis must stay outside the model.
@@ -301,7 +329,6 @@ fn plantAt(p:vec3i,k:u32,sg:vec3i,code:u32) {
         treeStep=select(vec3i(256),gap-1,gap==vec3i(outside));
         return;
     }
-    let kind=plantKind(h,cell,lift);
     let page=plants[22400*kind+dot(u>>vec3u(2),vec3i(1,400,20))];
     {
         // Include the remainder of the current empty page on each axis.
@@ -324,6 +351,14 @@ fn plantAt(p:vec3i,k:u32,sg:vec3i,code:u32) {
         treeStep=min(end,vec3i(i32((cellWord>>(2u*octant))&3u)));
     }
 }
+// The high bit in the terrain tag reserves empty air above a
+// potentially occupied brick. There is no rock allocation for this tile.
+const CROWN_AIR=32768u;
+fn siteMask(c:vec3i)->u32 {
+    let slot=bricks[index3(c>>vec3u(2))];
+    if slot<0 {return 0u;}
+    return treeMask(c,slot);
+}
 struct Proof {g:vec3i,budget:i32,reverse:vec3i,limit:i32}
 fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
 
@@ -335,20 +370,37 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
     var i=index3(p>>vec3u(10));
     if CACHE {
         let b=bricks[i];
-        if b<0 {return Proof(vec3i(0),-1,vec3i(0),0);}
         let offset=(p>>vec3u(8))&vec3i(3);
-        i=dot(offset,vec3i(1,25,5));
-        if TREES && p.y>= -1280 && p.y<3840 {
-            let mask=treeMask(p>>vec3u(8),b);
-            if mask!=0u {
+        if TREES && p.y>= -1280 && p.y<select(3840,4096,HIGHLANDS) {
+            let c=p>>vec3u(8);
+            var mask=0u;
+            if b>=0 {mask=treeMask(c,b);}
+            var lower=0u;
+            if HIGHLANDS {
+                let prior=c-vec3i(0,1,0);
+                let slot=select(b,bricks[i-50625],offset.y==0);
+                if slot>=0 {lower=treeMask(prior,slot);}
+            }
+            // Code 1 is rooted at zero and never crosses a layer.
+            if (mask|(lower&0xeeeeu))!=0u {
                 let k=quadrant(p);
-                let code=plantCode(mask,k);
-                if code!=0u {plantAt(p,k,sg,code);}
+                let code=plantCode(mask|lower,k);
+                if code!=0u {
+                    let base=c-vec3i(0,i32(plantCode(lower,k)!=0u),0);
+                    plantAt(p,k,sg,code,base);
+                }
                 let f=p.xz&vec2i(127);
                 let end=select(f,127-f,sg.xz>vec2i(0));
                 treeWall=vec3i(end.x,256,end.y);
             }
         }
+        if b<0 {
+            if HIGHLANDS && (grid[i]>>16u)==CROWN_AIR {
+                return Proof(vec3i(0),1024,vec3i(0),1023);
+            }
+            return Proof(vec3i(0),-1,vec3i(0),0);
+        }
+        i=dot(offset,vec3i(1,25,5));
         if PACKED {i+=2*strideWords()*b;} else {i+=COUNT+2+bricks[COUNT+1]+125*b;}
     }
     let z=225-220*i32(CACHE);
@@ -705,7 +757,7 @@ fn rootShade(p:vec3i)->f32 {
     let k=quadrant(p);
     let code=plantCode(treeMask(c,slot),k);
     if code==0u {return 1.;}
-    let h=hash(c,19u+k);
+    let h=siteSeed(c,k);
     let q=(p.xz&vec2i(255))-rootXZ(h,k);
     let y=(p.y&255)-rootLift(h,code);
     let span=select(38.,17.,((h>>8u)&15u)<3u);
@@ -719,19 +771,23 @@ fn canopy(p:vec3i,sun:vec3f)->f32 {
     for(var i=1;i<=6;i++){
         let v=p+vec3i(sun*f32(i*54));
         let c=v>>vec3u(8);
-        let b=bricks[index3(c>>vec3u(2))];
         let k=quadrant(v);
-        if b<0 {continue;}
-        let code=plantCode(treeMask(c,b),k);
+        var code=plantCode(siteMask(c),k);
+        var below=0;
+        if HIGHLANDS && code==0u && (v.y&255)<195 {
+            code=plantCode(siteMask(c-vec3i(0,1,0)),k);
+            below=1;
+        }
         if code==0u {continue;}
-        let h=hash(c,19u+k);
+        let h=siteSeed(c,k);
         let root=rootXZ(h,k);
         var down=182+i32((h>>14u)&63u)-(v.y&255);
         if HIGHLANDS {
             let lift=rootLift(h,code);
-            let kind=plantKind(h,c,lift);
-            var heights=array<i32,12>(205,219,209,187,194,158,156,119,114,75,33,21);
-            down=lift+heights[kind]-(v.y&255);
+            let kind=plantKind(h,c-vec3i(0,below,0));
+            let local=(v.y&255)+256*below-lift;
+            down=modelBounds(kind).y-local;
+            if down<=0 || local<0 {continue;}
         }
         let r=length(vec2f((v.xz&vec2i(255))-root));
         let size=clamp(.25*f32(down),0.,43.);
@@ -1024,28 +1080,71 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     }
     return mix(base*light,air,haze);
 }
+fn treeColumns(b:i32)->u32 {
+    if b<0 {return 0u;}
+    return u32(bricks[COUNT+2+bricks[COUNT+1]+strideWords()*b+62])>>16u;
+}
+fn canopyIntersects(c:vec3i,sites:u32,lo:vec3i,hi:vec3i)->bool {
+    let start=c*256;
+    for(var k=0u;k<4u;k++) {
+        let code=plantCode(sites,k);
+        if code==0u {continue;}
+        let h=siteSeed(c,k);
+        let xz=start.xz+rootXZ(h,k);
+        let lift=start.y+rootLift(h,code);
+        let bound=modelBounds(plantKind(h,c));
+        if any(xz+bound.x<lo.xz) || any(xz-bound.x>hi.xz) || lift>hi.y {continue;}
+        if lift+bound.y>lo.y {return true;}
+    }
+    return false;
+}
 // An affine upper envelope anchored at the nearest cube corner. Along
 // each oriented axis, every simplex derivative equals a parallel edge
 // difference. Maximize the envelope over the clipped slab's eight corners.
 fn planeAir(tile:vec3i,low:vec3i,high:vec3i)->bool {
     let j=index3(tile);
-    if (grid[j]>>16u)>0u {return true;}
-    // A crown can only reach the beam from the same 16 m cell.
-    // Expand to include possible root anchors only for occupied cells.
+    let tag=grid[j]>>16u;
+    if tag>0u && !(TREES && HIGHLANDS && tag==CROWN_AIR) {return true;}
+    // Highlands queries the layers containing the beam and the roots
+    // immediately below. Original Wild models fit their root cells.
     var pad=vec3i(0);
     if TREES && tile.y>= -2 && tile.y<4 {
         let slot=bricks[j];
-        if slot<0 {return false;}
+        if slot<0 && tag!=CROWN_AIR {return false;}
         let lower=max(low,tile*1024)>>vec3u(8);
         let upper=min(high,tile*1024+1023)>>vec3u(8);
-        for(var y=lower.y;y<=upper.y;y++){
-            for(var z=lower.z;z<=upper.z;z++){
-                for(var x=lower.x;x<=upper.x;x++){
-                    if treeMask(vec3i(x,y,z),slot)!=0u {pad=vec3i(40,256,40);}
+        var check=true;
+        if HIGHLANDS {
+            let l=vec2u(lower.xz&vec2i(3));
+            let h=vec2u(upper.xz&vec2i(3));
+            let cols=(15u<<l.x)&(15u>>(3u-h.x));
+            let rows=((0x1111u<<(4u*l.y))&(0x1111u>>(4u*(3u-h.y))));
+            let flags=cols*rows;
+            var trees=treeColumns(slot);
+            if (lower.y&3)==0 {trees|=treeColumns(bricks[j-50625]);}
+            check=(trees&flags)!=0u;
+        }
+        if check {
+            for(var y=lower.y;y<=upper.y;y++){
+                for(var z=lower.z;z<=upper.z;z++){
+                    for(var x=lower.x;x<=upper.x;x++){
+                        let cell=vec3i(x,y,z);
+                        if HIGHLANDS {
+                            let source=cell-vec3i(0,1,0);
+                            let mask=siteMask(source);
+                            if (mask&0xeeeeu)!=0u && canopyIntersects(source,mask,low,high) {return false;}
+                        }
+                        if slot>=0 && treeMask(cell,slot)!=0u {
+                            if HIGHLANDS {
+                                if canopyIntersects(cell,treeMask(cell,slot),low,high) {return false;}
+                            } else {pad=vec3i(40,256,40);}
+                        }
+                    }
                 }
             }
         }
     }
+    if tag==CROWN_AIR {return true;}
     let lo=max(low-tile*1024-pad,vec3i(0));
     let hi=min(high-tile*1024+pad*vec3i(1,0,1),vec3i(1023));
     let flip=lo+hi>vec3i(1024);
@@ -1257,7 +1356,10 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             depth=t*.0625;rgb=vec3f(.11);break;
         } else {
             let tag=grid[index3(p>>vec3u(10))]>>16u;
-            if tag>0u {
+            if tag==CROWN_AIR && (p.y&1023)>=224 {
+                let local=p&vec3i(1023);
+                edge+=select(local-vec3i(0,224,0),1023-local,sg>vec3i(0));
+            } else if tag>0u && tag!=CROWN_AIR {
                 let mask=(1i<<(9u+tag))-1;
                 let local=(p-(view.origin.xyz*1024))&vec3i(mask);
                 edge+=select(local,vec3i(mask)-local,sg>vec3i(0));
@@ -1362,7 +1464,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             let leaf=(plant&0x1000000)!=0;
             let exposed=(plant&0x2000000)!=0;
             let cell=p>>vec3u(8);
-            let ident=hash(cell,19u+quadrant(p));
+            let ident=hash(vec3i(cell.x,0,cell.z),19u+quadrant(p));
             let seed=f32((ident>>9u)&255u)/255.;
             let climate=weather(p);
             let cold=smoothstep(-.17,.46,(.5-climate.x)
@@ -1375,7 +1477,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 let copper=smoothstep(.55,.97,seed-.39*climate.y+.06*cold);
                 let pine=mix(vec3f(.61,.88,1.08),vec3f(1.42,1.13,.63),seed);
                 let gold=vec3f(.59,.265,.036)*(.54+.66*h);
-                material=mix(c*pine,gold,copper*select(.81,.18,cell.y>=8));
+                material=mix(c*pine,gold,copper*mix(.81,.18,smoothstep(96.,162.,f32(p.y)/16.)));
                 // Warm transmitted light through the backs of leaf voxels.
                 let toward=max(0.,dot(dir,sun));
                 scatter=vec3f(.42,.36,.115)*exposure*pow(toward,4.);
