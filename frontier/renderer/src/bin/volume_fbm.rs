@@ -79,7 +79,20 @@ fn grid_index(r: IVec3) -> Option<usize> {
         None
     }
 }
-fn fill_controls<T: Send>(origin: IVec3, data: &mut [T], value: impl Fn(IVec3) -> T + Sync) {
+fn fill_controls<T: Send>(
+    origin: IVec3,
+    data: &mut [T],
+    previous: Option<(IVec3, &Grid)>,
+    border: usize,
+    reuse: impl Fn(&mut [T], &Grid, usize) + Sync,
+    value: impl Fn(IVec3) -> T + Sync,
+) {
+    let overlap = previous.and_then(|(old, g)| {
+        let delta = origin - old;
+        let lo = (border as i32 - delta.x).max(0);
+        let hi = ((SIDE - border) as i32 - delta.x).min(SIDE as i32);
+        (lo < hi).then_some((old, g, lo as usize, hi as usize))
+    });
     // Interleave bands of complete rows. The expensive support searches
     // cluster at intermediate elevations, and a streaming shift can put
     // all new columns along a single side of the grid.
@@ -93,15 +106,31 @@ fn fill_controls<T: Send>(origin: IVec3, data: &mut [T], value: impl Fn(IVec3) -
     }
     std::thread::scope(|s| {
         let value = &value;
+        let reuse = &reuse;
         for parts in bands {
             s.spawn(move || {
                 for (base, part) in parts {
                     for (index, row) in part.chunks_mut(SIDE).enumerate() {
                         let j = base + index;
                         let start = origin + IVec3::new(0, (j / SIDE) as i32, (j % SIDE) as i32);
-                        for (x, v) in row.iter_mut().enumerate() {
-                            *v = value(start + IVec3::X * x as i32);
+                        let fill = |dst: &mut [T], x: usize| {
+                            let p = start + IVec3::X * x as i32;
+                            for (k, v) in dst.iter_mut().enumerate() {
+                                *v = value(p + IVec3::X * k as i32);
+                            }
+                        };
+                        if let Some((old, g, lo, hi)) = overlap {
+                            let q = start - old + IVec3::X * lo as i32;
+                            if (border as i32..(SIDE - border) as i32).contains(&q.z) {
+                                if let Some(i) = grid_index(q) {
+                                    fill(&mut row[..lo], 0);
+                                    reuse(&mut row[lo..hi], g, i);
+                                    fill(&mut row[hi..], hi);
+                                    continue;
+                                }
+                            }
                         }
+                        fill(row, 0);
                     }
                 }
             });
@@ -114,11 +143,11 @@ fn build(
     cached: bool,
     previous: Option<(IVec3, &Grid)>,
 ) -> Grid {
-    // Retain the stencil before connectivity filtering, so streaming shifts
-    // leave the field invariant even on the overlap boundary.
-    let reused = |q: IVec3| {
-        let (old, grid) = previous?;
-        grid_index(q - old).map(|i| (i, grid))
+    // Copy only the density. Acceleration tags depend on local alignment.
+    let copy_density = |dst: &mut [u32], g: &Grid, i: usize| {
+        for (v, old) in dst.iter_mut().zip(&g.density[i..]) {
+            *v = *old & 65535;
+        }
     };
     // Climate follows the density buffer on the GPU. Reserve both
     // upfront to avoid a full grid copy when appending the first sample.
@@ -135,21 +164,23 @@ fn build(
         v
     };
     let mut a = controls();
-    fill_controls(origin, &mut a, |q| {
-        if let Some((i, g)) = reused(q) {
+    // Only the one-cell border of the overlap feeds a new foundation
+    // stencil. Its interior stays zero in this temporary raw buffer.
+    fill_controls(
+        origin,
+        &mut a,
+        previous,
+        usize::from(recipe.highlands),
+        |dst, g, i| {
             if !recipe.highlands {
-                return g.density[i] & 65535;
+                copy_density(dst, g, i);
             }
-            // Only the one-cell border of the overlap feeds any new stencil.
-            let x = i % SIDE;
-            let z = (i / SIDE) % SIDE;
-            if x > 0 && x < SIDE - 1 && z > 0 && z < SIDE - 1 {
-                return 0;
-            }
-        }
-        let d = recipe.raw(q.to_array()) - field::TREND * q.y;
-        i16::try_from(d).unwrap() as u16 as u32
-    });
+        },
+        |q| {
+            let d = recipe.raw(q.to_array()) - field::TREND * q.y;
+            i16::try_from(d).unwrap() as u16 as u32
+        },
+    );
     let mut foundation = None;
     if recipe.highlands {
         let raw_at = |p: [i32; 3]| {
@@ -159,12 +190,16 @@ fn build(
             recipe.raw(p) - field::TREND * p[1]
         };
         let mut smooth = vec![0i16; a.len()];
-        fill_controls(origin, &mut smooth, |q| {
-            if let Some((i, g)) = reused(q) {
-                return g.foundation.as_ref().unwrap()[i];
-            }
-            field::foundation(q.to_array(), raw_at) as i16
-        });
+        fill_controls(
+            origin,
+            &mut smooth,
+            previous,
+            0,
+            |dst, g, i| {
+                dst.copy_from_slice(&g.foundation.as_ref().unwrap()[i..i + dst.len()]);
+            },
+            |q| field::foundation(q.to_array(), raw_at) as i16,
+        );
         let at = |p: [i32; 3]| {
             if let Some(i) = grid_index(IVec3::from_array(p) - origin) {
                 return i32::from(smooth[i]);
@@ -174,10 +209,7 @@ fn build(
             field::foundation(p, |v| recipe.raw(v) - field::TREND * v[1])
         };
         let mut result = controls();
-        fill_controls(origin, &mut result, |q| {
-            if let Some((i, g)) = reused(q) {
-                return g.density[i] & 65535;
-            }
+        fill_controls(origin, &mut result, previous, 0, copy_density, |q| {
             field::supported(q.to_array(), at) as u16 as u32
         });
         foundation = Some(smooth);
@@ -227,18 +259,24 @@ fn build(
         }
     }
     // Store the largest aligned, entirely empty ancestor on every leaf.
-    for level in 1..=4 {
+    for level in (1..=4).rev() {
         let n = 1usize << level;
         for y in (0..LAYERS - 1).step_by(n) {
             for z in (0..SIDE - 1).step_by(n) {
                 for x in (0..SIDE - 1).step_by(n) {
                     let i = x + z * SIDE + y * SIDE * SIDE;
+                    // Aligned descendants of a certified ancestor
+                    // are already tagged. A solid or crown first
+                    // child rules out this entire candidate.
+                    if a[i] >> 16 != 1 {
+                        continue;
+                    }
                     let rows = || {
                         (0..n).flat_map(move |dy| {
                             (0..n).map(move |dz| i + dy * SIDE * SIDE + dz * SIDE)
                         })
                     };
-                    if rows().all(|j| a[j..j + n].iter().all(|v| v >> 16 > 0 && v >> 31 == 0)) {
+                    if rows().all(|j| a[j..j + n].iter().all(|v| v >> 16 == 1)) {
                         for j in rows() {
                             for v in &mut a[j..j + n] {
                                 *v = (*v & 65535) | ((level + 1) << 16);

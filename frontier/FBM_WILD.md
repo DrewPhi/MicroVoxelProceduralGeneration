@@ -369,3 +369,9 @@ FBM_TOUR=crossings FBM_SIZE=1920x1080 FBM_FRAMES=360 tools/highlands_reel.sh out
 ```
 
 The export samples a fixed clock. Use the interactive viewer or benchmark for frame timing.
+
+### Terrain handoff
+
+The worker prepares immutable density and a private source buffer for the slot map. The render thread copies the map into the live cache only after accepting the matching grid. A discarded prediction cannot overwrite any active slots. Synchronous initial loads and teleports still pay the full preparation cost. A 2.4 km flight on seed 554 at 720p measured 0.03–0.09 ms of foreground preparation across four ordinary handoffs, down from 1.77–5.68 ms. This excludes the GPU copy, expansion and lighting. An experimental wrapping light volume reduced refresh work but gave no consistent frame-time improvement across six flights, so the full lighting pass remains.
+
+The worker copies overlapping runs of control values by row and regenerates alignment-dependent tags. Empty ancestors are tested largest first. A 16³ region certified empty is marked once and its aligned descendants can skip the test. On seed 554 the median for fifteen warm CPU builds fell from 30.19 to 27.25 ms. Density, foundation and slot-map digests agreed for 48 builds across four recipes/seeds, including single-column overlaps, diagonal shifts and teleports. The 1,960 m flight through three refreshes matched a fresh render in geometry, depth and color.
