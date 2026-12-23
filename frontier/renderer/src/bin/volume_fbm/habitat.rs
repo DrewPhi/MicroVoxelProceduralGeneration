@@ -8,6 +8,8 @@ use frontier_world::{
 use glam::IVec3;
 #[path = "coastal.rs"]
 mod coastal;
+#[path = "dripstone.rs"]
+mod dripstone;
 
 pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
     let weather = FbmTerrain::new(
@@ -36,7 +38,7 @@ pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
 const SIDE: usize = 20;
 const HEIGHT: usize = 56;
 const PAGES: usize = SIDE * SIDE * HEIGHT;
-const MODELS: [u8; 20] = [
+const MODELS: [u8; 24] = [
     living_flora::CONIFER,
     living_flora::CONIFER + 1,
     living_flora::ASPEN + 1,
@@ -57,6 +59,10 @@ const MODELS: [u8; 20] = [
     1,
     0,
     1,
+    0,
+    1,
+    0,
+    1,
 ];
 fn source(id: usize) -> Vec<PlantVoxel> {
     let variant = MODELS[id];
@@ -65,6 +71,7 @@ fn source(id: usize) -> Vec<PlantVoxel> {
         15 => Species::Edelweiss,
         16..=17 => return coastal::palm(variant != 0),
         18..=19 => return coastal::cactus(variant != 0),
+        20..=23 => return dripstone::mineral(id < 22, variant != 0),
         _ => Species::Rowan,
     };
     model_for(&PlantRecord {
@@ -235,7 +242,11 @@ pub fn models(highlands: bool) -> Vec<u32> {
             .map(|v| v.cell.x.abs().max(v.cell.z.abs()))
             .max()
             .unwrap();
-        let limit = if matches!(id, 9 | 11..=15) { 17 } else { 40 };
+        let limit = if matches!(id, 9 | 11..=15 | 22..=23) {
+            17
+        } else {
+            40
+        };
         assert!(radius <= limit);
         let height = cells.clone().map(|v| v.cell.y + 1).max().unwrap();
         assert!(height <= 224);
@@ -261,6 +272,14 @@ pub fn models(highlands: bool) -> Vec<u32> {
                 if top[x + 80 * z] - y as i64 <= 2 {
                     pigment |= 1 << 25;
                 }
+            }
+            // Reserve one auxiliary value for stone. A covered woody
+            // voxel with all nine probes open uses the adjacent level.
+            if highlands && pigment >> 24 == 28 {
+                pigment -= 1 << 26;
+            }
+            if id >= 20 {
+                pigment = (pigment & 0xffffff) | (28 << 24);
             }
             atlas[cell] = pigment;
         }
@@ -393,6 +412,38 @@ impl Audit<'_> {
             );
         let lower = sampler.partial(root.to_array(), 8);
         let upper = sampler.partial((root + IVec3::Y * 256).to_array(), 8);
+        let rainfall = |this: &Self| {
+            0.98 * (this.weather(root, 16) - 0.5)
+                + 0.83 * r.habitat_noise((root + IVec3::new(6713, 821, 3209)).to_array(), 14)
+                + 0.23 * r.habitat_noise(root.to_array(), 12)
+        };
+        // Orientation is fixed throughout the column, so opposite
+        // layers still cannot compete for the same storage byte.
+        let roll = (h >> 8) & 15;
+        if r.highlands && roll == 3 && h & 32 != 0 {
+            if lower > -3776 || upper <= 3776 || rainfall(self) < -0.15 {
+                return None;
+            }
+            let mut first = 14;
+            let mut low = -1;
+            while first - low > 1 {
+                let middle = (low + first) / 2;
+                let y = 99 + 12 * middle;
+                if sampler.partial((root + IVec3::Y * y).to_array(), super::field::LAST) > 0 {
+                    first = middle;
+                } else {
+                    low = middle;
+                }
+            }
+            if first == 0 || first == 14 {
+                return None;
+            }
+            return Some(Site {
+                h,
+                root: root + IVec3::Y * (12 * first),
+                kind: 20 + ((h >> 22) & 1) as usize,
+            });
+        }
         if lower <= 3776 || upper > -3776 {
             return None;
         }
@@ -402,11 +453,8 @@ impl Audit<'_> {
         if 128 * ((b + e - a - d).abs() + (d + e - a - b).abs()) > lower - upper {
             return None;
         }
-        let wet = 0.98 * (self.weather(root, 16) - 0.5)
-            + 0.83 * r.habitat_noise((root + IVec3::new(6713, 821, 3209)).to_array(), 14)
-            + 0.23 * r.habitat_noise(root.to_array(), 12);
+        let wet = rainfall(self);
         let mut family = 1;
-        let roll = (h >> 8) & 15;
         if r.highlands {
             let area = r.habitat_noise((root + IVec3::new(711, 1179, 5513)).to_array(), 11);
             let grove = r.habitat_noise((root + IVec3::new(853, 198, 738)).to_array(), 9);
@@ -450,6 +498,10 @@ impl Audit<'_> {
                         * (if i & 2 == 0 { 256 - z } else { z });
                 }
                 if density > -18 * 65536 {
+                    if roll < 3 && density > 48 * 65536 && wet > -0.15 {
+                        family = 107;
+                        break;
+                    }
                     return None;
                 }
             }
@@ -479,6 +531,8 @@ impl Audit<'_> {
 
         let kind = if !r.highlands {
             species
+        } else if family == 107 && roll < 3 {
+            22 + ((h >> 22) & 1) as usize
         } else if family != 1 {
             (if family == 86 { 16 } else { 18 }) + ((h >> 22) & 1) as usize
         } else {
@@ -528,6 +582,9 @@ pub struct Site {
     root: IVec3,
 }
 impl Site {
+    pub fn is_stone(&self) -> bool {
+        self.kind >= 20
+    }
     pub fn occupied(&self, p: IVec3, atlas: &[u32]) -> bool {
         let h = self.h;
         let IVec3 { mut x, y, mut z } = p - self.root;

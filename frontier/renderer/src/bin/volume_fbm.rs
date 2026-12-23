@@ -634,6 +634,7 @@ fn audit(
     let mut sampler = field::Sampler::new(recipe);
     let mut sea_hits = 0;
     let mut tree_hits = 0;
+    let mut stone_hits = 0;
     let mut overhangs = 0;
     let mut tile_overhangs = 0usize;
     let mut checked = 0;
@@ -685,8 +686,10 @@ fn audit(
                     .any(|tree| tree.occupied(p, audit.atlas))
             });
             if tree {
-                tree_hits += 1;
-                if sites[1].is_some() {
+                let stone = sites.iter().flatten().any(habitat::Site::is_stone);
+                stone_hits += usize::from(stone);
+                tree_hits += usize::from(!stone);
+                if !stone && sites[1].is_some() {
                     overhangs += 1;
                     tile_overhangs += usize::from(key.y & 3 == 0);
                 }
@@ -732,6 +735,7 @@ fn audit(
     if vegetation.is_some() {
         println!("plant intersections={tree_hits}");
         if recipe.highlands {
+            println!("mineral intersections={stone_hits}");
             println!("crowns crossing 16m={overhangs}, crossing 64m={tile_overhangs}");
         }
     }

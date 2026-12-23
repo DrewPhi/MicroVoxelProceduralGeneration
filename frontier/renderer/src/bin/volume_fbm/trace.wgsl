@@ -225,7 +225,9 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
                 if HIGHLANDS && any(max(lo,hi)>vec4i(-14)) {
                     atomicOr(&rockBits[j/32],1u<<u32(j%32));
                 }
-                if c.y>= -5 && c.y<15 && any(lo>vec4i(14)) && any(hi<vec4i(-14)) {
+                let floorSite=any(lo>vec4i(14)) && any(hi<vec4i(-14));
+                let ceilingSite=HIGHLANDS && any(hi>vec4i(14)) && any(lo<vec4i(-14));
+                if c.y>= -5 && c.y<15 && (floorSite || ceilingSite) {
                     var mask=0u;
                     for(var k=0u;k<4u;k++){
                         if HIGHLANDS {
@@ -264,21 +266,27 @@ var<private> treeStep:vec3i;
 var<private> treeWall:vec3i;
 var<private> plant:i32;
 
-// One jittered root per 8 x 16 x 8 m cell. The bottom simplex must prove
-// solid rock even with the maximum negative fine tail. The crown
-// fits completely inside the same cell, including all twig voxels.
+// One candidate per 8 x 16 x 8 m cell. Upright models need rock
+// at the base and air above it. Hanging deposits reverse this test.
+// Root columns have a fixed orientation across every vertical layer.
 fn habitat(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
     let h=siteSeed(cell,k);
     let root=rootXZ(h,k);
     let a=min(root.x,root.y);
     let b=max(root.x,root.y);
     let weights=vec4i(256-b,select(0,b-a,root.x>=root.y),select(0,b-a,root.y>root.x),a);
+    let seed=cell*256+vec3i(root.x,0,root.y);
+    // Half the wide shrub sites look up instead of down. The
+    // orientation stays fixed through the entire XZ column.
+    if HIGHLANDS && ((h>>8u)&15u)==3u && (h&32u)!=0u {
+        if dot(lo,weights)> -3776 || dot(hi,weights)<=3776 {return 0u;}
+        return select(0u,86u,rainfall(seed)>= -.15);
+    }
     if dot(lo,weights)<=3776 || dot(hi,weights)> -3776 {return 0u;}
     // Test the horizontal derivative against the vertical change.
     // This rejects sheer faces even when a column straddles solid rock.
     let slope=abs(lo.y+lo.w-lo.x-lo.z)+abs(lo.z+lo.w-lo.x-lo.y);
     if 128*slope>dot(lo-hi,weights) {return 0u;}
-    let seed=cell*256+vec3i(root.x,0,root.y);
     let wet=rainfall(seed);
     var family=1u;
     if HIGHLANDS {
@@ -314,7 +322,10 @@ fn habitat(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
         for(var y=((seed.y+256)>>10u)+1;y<=24;y++){
             let i=index3(vec3i(start.x,y,start.z));
             let row=vec4i(vertex(i),vertex(i+1),vertex(i+225),vertex(i+226));
-            if dot(row,planeWeights)> -18*65536 {return 0u;}
+            let roof=dot(row,planeWeights);
+            if roof> -18*65536 {
+                return select(0u,107u,((h>>8u)&15u)<3u && roof>48*65536 && wet> -.15);
+            }
         }
     } else {
         for(var i=1;i<=6;i++){
@@ -343,7 +354,10 @@ fn plantKind(h:u32,cell:vec3i,code:u32)->i32 {
     if !HIGHLANDS {return kind;}
     let roll=(h>>8u)&15u;
     let conifer=cell.y>=8 || kind<2;
-    if code>=86u {return select(16,18,code>=107u)+i32((h>>22u)&1u);}
+    if code>=86u {
+        let base=select(16,18,code>=107u)+select(0,4,roll<4u);
+        return base+i32((h>>22u)&1u);
+    }
     if roll==0u {
         if cell.y== -5 {return 13;}
         return select(12,14,cell.y>5 || (h&32u)!=0u);
@@ -356,19 +370,22 @@ fn plantKind(h:u32,cell:vec3i,code:u32)->i32 {
     if roll<10u {return select(3,4,conifer);}
     return kind;
 }
-// Search a bracket with a solid lower endpoint. A nonmonotone column
-// may have multiple surfaces. Every accepted root is still a solid cell.
+// Search a bracket with one solid endpoint. A nonmonotone column
+// may have multiple surfaces. Every attachment is still a solid cell.
 fn rootCode(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
     let family=habitat(cell,lo,hi,k);
     if family==0u {return 0u;}
     let h=siteSeed(cell,k);
     let r=rootXZ(h,k);
-    var low=family;
-    var high=family+select(85u,21u,family!=1u);
+    // Ceiling deposits end at y=99 above their local start.
+    // Bracket their last air and first solid samples in reverse.
+    let hanging=family==86u && ((h>>8u)&15u)==3u;
+    var low=select(family,85u,hanging);
+    var high=select(family+select(85u,21u,family!=1u),100u,hanging);
     for(var i=0;i<7;i++) {
         if high==low+1u {break;}
         let code=(low+high)/2u;
-        let y=rootLift(code);
+        let y=rootLift(code)+select(0,99,hanging);
         let mx=max(max(r.x,r.y),y);
         let mn=min(min(r.x,r.y),y);
         let md=r.x+r.y+y-mx-mn;
@@ -379,14 +396,15 @@ fn rootCode(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
             let p=cell*256+vec3i(r.x,y,r.y);
             d+=scalar(p,7u,16)+scalar(p,6u,16)+scalar(p,5u,16)+scalar(p,4u,8)+scalar(p,3u,8);
         }
-        if d>0 {low=code;}else{high=code;}
+        if (d>0)!=hanging {low=code;}else{high=code;}
     }
+    if hanging {return select(0u,high,high>86u && high<100u);}
     return low;
 }
 
 fn modelBounds(kind:i32)->vec2i {
     // One radius and exclusive height per Highlands model at atlas end.
-    let info=plants[arrayLength(&plants)-20u+u32(kind)];
+    let info=plants[arrayLength(&plants)-24u+u32(kind)];
     return vec2i(i32(info&255u),i32(info>>8u));
 }
 fn plantAt(p:vec3i,k:u32,sg:vec3i,code:u32,cell:vec3i) {
@@ -1661,7 +1679,13 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             if exposed {material=mix(material,vec3f(.68,.80,.97),ice);}
             let open=f32((plant>>26u)&7)/7.;
             let light=ambient*(.59+.56*open)+bright*(key*sunlight()*(.35+.74*open)+scatter);
-            rgb=atmosphere(material*light*(.72+.65*h),sky,p,t);
+            var lit=material*light*(.72+.65*h);
+            if (plant>>24u)==28 {
+                let diffuse=mix(vec3f(.058,.043,.038),vec3f(.185,.231,.28),glow.y);
+                let openingLight=diffuse*(.8+.25*face.y)+key*sunlight();
+                lit=c*openingLight*(.74+.48*h);
+            }
+            rgb=atmosphere(lit,sky,p,t);
         }
     }
     // Translucent sea over the terrain hit. Keep the rock depth available
