@@ -517,3 +517,11 @@ The four forest audits matched 860 sampled CPU rays including 233 plant hits. Of
 ### Broadleaf crowns
 
 Aspen, alder and shrub sprays follow a short stem out of an existing leaf, then fork into four connected fans at different heights. The atlas grows by 1,066,240 bytes across the whole scene. The original cells win overlapping writes. Changes in median frame time were within 0.22 ms on the snow line, ravine, forest and high flights on this machine.
+
+### Streaming on the Passage route
+
+During brick expansion the GPU collects up to 64 candidate planting cells in workgroup memory and assigns one invocation per quadrant. A group of 125 lanes strides over the list until every candidate has been processed. The existing root search and bit representation stay the same. Bitwise OR makes the output independent of append order.
+
+At every 16 m control point, the 16 m octave contributes a single vertex. For the 32 m octave each fractional coordinate is zero or one half. The simplex interpolation therefore has at most two nonzero weights, between the lower vertex and the vertex offset by the three parity bits. When all bits vanish the endpoints coincide. In 16 m density units the combined contribution is the sum of the three integer samples, including the repeated vertex.
+
+In a timestamped 480-frame run of Passage at 960×540 on the Radeon 760M, mean GPU expansion across 11 terrain refreshes fell from 2.456 ms to 1.743 ms with parallel roots and to 1.596 ms with both changes. These numbers cover the expansion kernel alone. The end image matched, as did hashes of the full cache at 12 Highlands and 8 Wild snapshots across four seeds. A separate experiment moving old lighting through the retired slot table cost more than rebuilding it and was discarded.

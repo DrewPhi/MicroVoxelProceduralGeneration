@@ -112,6 +112,8 @@ const COUNT=225*225*49;
 // Share one byte per pair, with a layer bit and seven elevation bits.
 // A 5³ brick leaves one unused halfword. Its 16 bits cover the 4×4
 // columns of root masks. The summary is independent of the active window.
+var<workgroup> sites:array<i32,64>;
+var<workgroup> siteCount:atomic<u32>;
 var<workgroup> coverBits:atomic<u32>;
 var<workgroup> rockBits:array<atomic<u32>,2>;
 var<workgroup> grove:array<atomic<u32>,32>;
@@ -196,6 +198,16 @@ fn sculpt(tile:vec3i,f:vec3i,lane:i32)->vec3i {
     return vec3i(clamp(corrected,start-CURVE,start+CURVE),8*max(0,hi)-14,cliff>>6u);
 }
 
+// A 16 m control lies at a lattice point of octave 8 and on
+// a vertex or edge midpoint of the octave 9 simplex subdivision.
+fn reliefAtControl(p:vec3i)->i32 {
+    let cell=p>>vec3u(8);
+    let base=cell>>vec3u(1);
+    let parity=cell&vec3i(1);
+    let a=simplexCorners(cell,8u,32,vec3i(0),vec3i(0));
+    let b=simplexCorners(base,9u,32,parity,vec3i(0));
+    return a.x+b.x+b.y;
+}
 var<workgroup> unfiltered:array<i32,125>;
 var<workgroup> knots:array<i32,126>;
 @compute @workgroup_size(125)
@@ -221,7 +233,7 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
         ceiling=shape.y;
         cliff=shape.z;
     }
-    var relief=(scalar(p,9u,32)+scalar(p,8u,32))>>8u;
+    var relief=reliefAtControl(p);
     if HIGHLANDS {
         let q=vec3i(p.x+(p.z>>1u),p.y>>3u,p.z-(p.x>>1u))+vec3i(3919,1163,671);
         let joint=scalar(q,9u,32)>>8u;
@@ -271,23 +283,38 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
                 let floorSite=any(lo>vec4i(14)) && any(hi<vec4i(-14));
                 let ceilingSite=HIGHLANDS && any(hi>vec4i(14)) && any(lo<vec4i(-14));
                 if c.y>=select(-5,-6,HIGHLANDS) && c.y<15 && (floorSite || ceilingSite) {
-                    var mask=0u;
-                    for(var k=0u;k<4u;k++){
-                        if HIGHLANDS {
-                            let code=rootCode(c,lo,hi,k);
-                            let layer=select(0u,128u,code!=0u && (j&16)!=0);
-                            mask|=(code|layer)<<(8u*k);
-                        }
-                        else if habitat(c,lo,hi,k)!=0u {mask|=1u<<k;}
-                    }
                     if HIGHLANDS {
-                        atomicOr(&grove[(j&15)+((j>>1)&16)],mask);
-                        if mask!=0u {atomicOr(&coverBits,1u<<u32(j%16));}
+                        sites[atomicAdd(&siteCount,1u)]=j;
+                    } else {
+                        var mask=0u;
+                        for(var k=0u;k<4u;k++){
+                            if habitat(c,lo,hi,k)!=0u {mask|=1u<<k;}
+                        }
+                        atomicOr(&grove[j/8],mask<<u32(4*(j%8)));
                     }
-                    else {atomicOr(&grove[j/8],mask<<u32(4*(j%8)));}
                 }
             }
             workgroupBarrier();
+            if HIGHLANDS {
+                // Run the four root searches in parallel. The common case
+                // has only a few planting cells among the 64 candidates.
+                let count=4u*atomicLoad(&siteCount);
+                for(var job=idx;job<count;job+=125u){
+                    let site=sites[job>>2u];
+                    let k=job&3u;
+                    let local=vec3i(site%4,site/16,site/4%4);
+                    let i=dot(local,vec3i(1,25,5));
+                    let lo=vec4i(knots[i],knots[i+1],knots[i+5],knots[i+6]);
+                    let hi=vec4i(knots[i+25],knots[i+26],knots[i+30],knots[i+31]);
+                    let code=rootCode(base*4+local,lo,hi,k);
+                    if code!=0u {
+                        let layer=select(0u,128u,(site&16)!=0);
+                        atomicOr(&grove[(site&15)+((site>>1)&16)],(code|layer)<<(8u*k));
+                        atomicOr(&coverBits,1u<<u32(site%16));
+                    }
+                }
+                workgroupBarrier();
+            }
             if HIGHLANDS && j<2 {bricks[addr+95+j]=i32(atomicLoad(&rockBits[j]));}
             if j<select(8,32,HIGHLANDS) {bricks[addr+63+j]=i32(atomicLoad(&grove[j]));}
         }
