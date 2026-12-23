@@ -51,6 +51,7 @@ struct Options {
     movie: Option<String>,
     fps: u32,
     route: Option<route::Route>,
+    scouted_atlas: Option<Vec<u32>>,
     mid_eye: Option<DVec3>,
     mid_aim: Option<DVec3>,
     end_eye: Option<DVec3>,
@@ -493,6 +494,7 @@ fn main() -> Result<()> {
         movie: None,
         fps: 60,
         route: None,
+        scouted_atlas: None,
         mid_eye: None,
         mid_aim: None,
         end_eye: None,
@@ -640,7 +642,8 @@ fn main() -> Result<()> {
         if !o.highlands || o.route.is_some() || explicit_pose {
             return Err("--find uses a Highlands camera without other pose flags".into());
         }
-        (o.eye, o.aim) = scout::find(&name, o.seed)?;
+        o.scouted_atlas = o.trees.then(|| habitat::models(true));
+        (o.eye, o.aim) = scout::find(&name, o.seed, o.scouted_atlas.as_deref())?;
         if fly_through {
             // Keep the horizontal plane fixed throughout the native-cell
             // clearance check and the flight, even on diagonal paths.
@@ -838,39 +841,25 @@ fn audit(
         };
         let start_wet = submerged(cell);
         let mut water = 0u32;
-        let mut key = IVec3::splat(i32::MAX);
-        let mut sites = [None, None];
+        let mut cursor = habitat::Cursor::default();
         let mut n = [1i64; 3];
         let a = d.map(|v| i64::from(v.abs()));
         let len2 = a.iter().map(|v| v * v).sum::<i64>();
         loop {
             visited += 1;
-            let tree = vegetation.as_ref().is_some_and(|audit| {
-                let p = IVec3::from_array(cell);
-                let next = IVec3::new(p.x >> 7, p.y >> 8, p.z >> 7);
-                if next != key {
-                    key = next;
-                    sites[0] = audit.site(key, &mut sampler);
-                    if recipe.highlands {
-                        sites[1] = audit.site(key - IVec3::Y, &mut sampler);
-                        assert!(sites[0].is_none() || sites[1].is_none());
-                    }
-                }
-                sites
-                    .iter()
-                    .flatten()
-                    .any(|tree| tree.occupied(p, audit.atlas))
-            });
-            if tree {
-                let stone = sites.iter().flatten().any(habitat::Site::is_stone);
+            let tree = vegetation
+                .as_ref()
+                .and_then(|v| v.lookup(IVec3::from_array(cell), &mut sampler, &mut cursor));
+            if let Some(site) = tree {
+                let stone = site.is_stone();
                 stone_hits += usize::from(stone);
                 tree_hits += usize::from(!stone);
-                if !stone && sites[1].is_some() {
+                if !stone && (site.root.y >> 8) < (cell[1] >> 8) {
                     overhangs += 1;
-                    tile_overhangs += usize::from(key.y & 3 == 0);
+                    tile_overhangs += usize::from((cell[1] >> 8) & 3 == 0);
                 }
             }
-            if tree || sampler.partial(cell, field::LAST) > 0 {
+            if tree.is_some() || sampler.partial(cell, field::LAST) > 0 {
                 assert_eq!(&h[..3], &cell.map(|v| v as u32), "ray {d:?}");
                 assert_ne!(h[3] & 1, 0);
                 break;
@@ -917,7 +906,7 @@ fn audit(
     }
     println!("native CPU ray matches {checked}, CPU cells {visited}, GPU iterations {steps}");
 }
-async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
+async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         ..Default::default()
@@ -1027,7 +1016,9 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
     let (y, r) = el.to_radians().sin_cos();
     let sun = glam::Vec3::new(x * r, y, z * r);
     let mut atlas = if o.trees {
-        habitat::models(o.highlands)
+        o.scouted_atlas
+            .take()
+            .unwrap_or_else(|| habitat::models(o.highlands))
     } else {
         vec![0]
     };

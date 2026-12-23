@@ -9,7 +9,7 @@ mkdir -p "$out"
 light=
 find=
 case "$scene" in
-    find-arch|find-cavern|find-summit|find-gorge)
+    find-arch|find-cavern|find-summit|find-gorge|find-desert|find-meadow|find-forest)
         seed=${FBM_SEED:-19}
         find=${scene#find-}
         light=-51,25
@@ -65,7 +65,7 @@ case "$scene" in
     fjord) seed=19; eye=-640,-64,576; aim=-740,-56,576 ;;
     high) seed=19; eye=-780,1200,-840; aim=0,520,100 ;;
     level) seed=19; eye=-780,720,-838; aim=-780,720,100 ;;
-    *) echo "Scenes: find-arch find-cavern find-summit find-gorge arch cavern ravine forest mesa spire fjord high level timberline glacier daybreak caldera bridge portal headland lagoon arroyo ochre grotto strand cove cenote vault dripstone archway dune agave yucca forestbridge snowgate seaarch outcrop marram sandbar flutes pinnacle monolith skybridge lupines poppies meadow swim surface shallows seaweed seagrass narrows spillway sandstone keyhole" >&2; exit 2 ;;
+    *) echo "Scenes: find-arch find-cavern find-summit find-gorge find-desert find-meadow find-forest arch cavern ravine forest mesa spire fjord high level timberline glacier daybreak caldera bridge portal headland lagoon arroyo ochre grotto strand cove cenote vault dripstone archway dune agave yucca forestbridge snowgate seaarch outcrop marram sandbar flutes pinnacle monolith skybridge lupines poppies meadow swim surface shallows seaweed seagrass narrows spillway sandstone keyhole" >&2; exit 2 ;;
 esac
 # The gallery locations were scouted in Highlands. Explicit recipe and
 # lighting settings always take precedence.
@@ -75,6 +75,11 @@ if [[ -n $light ]]; then
         : "${FBM_SUN:=$light}" "${FBM_WIND:=8,6}"
     fi
 fi
+speed=20
+case "$find" in
+    # Keep close-up benchmarks within the sight line to the plant.
+    meadow|desert|forest) speed=0.5 ;;
+esac
 case "$mode" in
     play) options=(--play --size 1280x720) ;;
     render) options=(--frames 1 --size 1920x1080 --speed 0) ;;
@@ -83,6 +88,7 @@ case "$mode" in
         # A straight flight along a downward gaze can enter solid ground
         # in a few frames. Keep water benchmarks on explicit tracks.
         case "$scene" in
+            find-meadow|find-forest|find-desert) options+=(--speed 0 --turn 24) ;;
             seaweed) options+=(--fps 30 --end-eye -7.4,-92.9,726 --end-aim -8,-93,733) ;;
             seagrass) options+=(--fps 30 --mid-eye 35,-91.2,-430 --mid-aim 39,-92.2,-427
                 --end-eye 39,-91.8,-429 --end-aim 42,-92,-423) ;;
@@ -95,7 +101,7 @@ case "$mode" in
             *) options+=(--speed 20) ;;
         esac
         ;;
-    audit) options=(--frames 3 --size 400x225 --speed 20 --audit 419 --stats) ;;
+    audit) options=(--frames 3 --size 400x225 --speed "$speed" --audit 419 --stats) ;;
     *) echo "Modes: play render bench audit" >&2; exit 2 ;;
 esac
 if [[ -n $find ]]; then

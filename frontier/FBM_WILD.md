@@ -9,10 +9,15 @@ FBM_SEED=8423 ./tools/fbm_wild.sh find-arch play
 FBM_SEED=3129 ./tools/fbm_wild.sh find-summit play
 FBM_SEED=8423 FBM_REFLECTIONS=1 ./tools/fbm_wild.sh find-cavern play
 FBM_SEED=19 ./tools/fbm_wild.sh find-gorge play
+FBM_SEED=19 ./tools/fbm_wild.sh find-forest play
+FBM_SEED=3129 ./tools/fbm_wild.sh find-desert play
+FBM_SEED=8423 ./tools/fbm_wild.sh find-meadow play
 FBM_TOUR=discovery FBM_FRAMES=300 FBM_SIZE=1920x1080 tools/highlands_reel.sh output/discovery
 ```
 
 Pass `--find arch`, `--find summit`, `--find cavern` or `--find gorge` with `--highlands --seed N` instead of eye and aim coordinates. The viewer prints the selected camera. The search ranks features within 96 control intervals of the world origin on each horizontal axis. It uses the actual supported 3D controls. The highest occupied control in each column is a search aid only. The camera is then checked against the full density field. A seed can lack a suitable opening. The search never carves or places geometry.
+
+Use `--find forest`, `--find desert` or `--find meadow` with `--highlands --trees` to look for a group of trees, desert plants or wildflowers. The search ranks candidate neighborhoods by rainfall, elevation and relief. In 48 of them it evaluates the actual planting rules, checks model heights and samples the approach to the subject at intervals of about one voxel. Camera selection takes place once before the GPU scene loads. The viewer reuses the same plant atlas for rendering. The close-up `bench` mode turns 24 degrees from a fixed point. A slow translation alone can give an optimistic timing because the viewer places the camera at the center of its current native cell. Sub-cell translations repeat the previous ray origin.
 
 The Discovery tour searches on launch. For a single automatic flight use
 
@@ -22,7 +27,7 @@ target/release/volume_fbm --highlands --trees --wind 4,5 --seed 3129 --find arch
     --movie output/my-arch.mp4 --out output/my-arch.png
 ```
 
-An arch needs two approaches, open sky beyond the roof, and a connected span across a vertical section. The camera follows a straight horizontal line and continues 160 metres past the opening. The search checks native rock cells along that line, including side neighbors at diagonal ties. Other views use sample points every four metres over the first 192 metres. These searches do not certify collision clearance for a player or vehicle.
+An arch needs two approaches, open sky beyond the roof, and a connected span across a vertical section. The camera follows a straight horizontal line and continues 160 metres past the opening. The search checks native rock cells and, with `--trees`, vegetation and mineral models along that line, including side neighbors at diagonal ties. Summit, gorge and cavern views use sample points every four metres over the first 192 metres. These searches do not certify collision clearance for a player or vehicle.
 
 ## Explore Highlands
 

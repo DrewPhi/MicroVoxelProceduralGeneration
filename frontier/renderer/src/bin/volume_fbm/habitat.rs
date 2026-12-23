@@ -490,7 +490,7 @@ pub fn models(highlands: bool) -> Vec<u32> {
     atlas
 }
 
-// Independent CPU site evaluation used only by the one-cell DDA audit.
+// Independent CPU site evaluation shared by the one-cell audit and camera search.
 use super::field::Recipe;
 pub struct Audit<'a> {
     pub atlas: &'a [u32],
@@ -498,7 +498,36 @@ pub struct Audit<'a> {
     pub origin: IVec3,
     pub recipe: Recipe,
 }
+// A native ray usually visits many cells inside one planting site.
+#[derive(Default)]
+pub struct Cursor {
+    key: Option<IVec3>,
+    sites: [Option<Site>; 2],
+}
+
 impl Audit<'_> {
+    pub fn lookup<'b>(
+        &self,
+        p: IVec3,
+        sampler: &mut super::field::Sampler,
+        cursor: &'b mut Cursor,
+    ) -> Option<&'b Site> {
+        let key = IVec3::new(p.x >> 7, p.y >> 8, p.z >> 7);
+        if cursor.key != Some(key) {
+            cursor.key = Some(key);
+            cursor.sites[0] = self.site(key, sampler);
+            if self.recipe.highlands {
+                cursor.sites[1] = self.site(key - IVec3::Y, sampler);
+                assert!(cursor.sites[0].is_none() || cursor.sites[1].is_none());
+            }
+        }
+        cursor
+            .sites
+            .iter()
+            .flatten()
+            .find(|tree| tree.occupied(p, self.atlas))
+    }
+
     fn weather(&self, p: IVec3, shift: u32) -> f32 {
         if !self.recipe.wild {
             return 0.5;
@@ -509,6 +538,14 @@ impl Audit<'_> {
         let x = (p.x & 8191) as f32 / 8192.;
         let z = (p.z & 8191) as f32 / 8192.;
         (f(i) * (1. - x) + f(i + 1) * x) * (1. - z) + (f(i + 30) * (1. - x) + f(i + 31) * x) * z
+    }
+    pub(super) fn rainfall(&self, root: IVec3) -> f32 {
+        0.98 * (self.weather(root, 16) - 0.5)
+            + 0.83
+                * self
+                    .recipe
+                    .habitat_noise((root + IVec3::new(6713, 821, 3209)).to_array(), 14)
+            + 0.23 * self.recipe.habitat_noise(root.to_array(), 12)
     }
     pub fn site(&self, key: IVec3, sampler: &mut super::field::Sampler) -> Option<Site> {
         let r = self.recipe;
@@ -535,16 +572,11 @@ impl Audit<'_> {
             );
         let lower = sampler.partial(root.to_array(), 8);
         let upper = sampler.partial((root + IVec3::Y * 256).to_array(), 8);
-        let rainfall = |this: &Self| {
-            0.98 * (this.weather(root, 16) - 0.5)
-                + 0.83 * r.habitat_noise((root + IVec3::new(6713, 821, 3209)).to_array(), 14)
-                + 0.23 * r.habitat_noise(root.to_array(), 12)
-        };
         // Orientation is fixed throughout the column, so opposite
         // layers still cannot compete for the same storage byte.
         let roll = (h >> 8) & 15;
         if r.highlands && roll == 3 && h & 32 != 0 {
-            if c.y == -6 || lower > -3776 || upper <= 3776 || rainfall(self) < -0.15 {
+            if c.y == -6 || lower > -3776 || upper <= 3776 || self.rainfall(root) < -0.15 {
                 return None;
             }
             let mut first = 14;
@@ -576,7 +608,7 @@ impl Audit<'_> {
         if 128 * ((b + e - a - d).abs() + (d + e - a - b).abs()) > lower - upper {
             return None;
         }
-        let wet = rainfall(self);
+        let wet = self.rainfall(root);
         let mut family = 1;
         if r.highlands {
             let area = r.habitat_noise((root + IVec3::new(711, 1179, 5513)).to_array(), 11);
@@ -733,9 +765,22 @@ impl Audit<'_> {
 pub struct Site {
     kind: usize,
     h: u32,
-    root: IVec3,
+    pub(super) root: IVec3,
 }
 impl Site {
+    /// Highlands stores native model dimensions at the end of the atlas.
+    pub(super) fn height_m(&self, atlas: &[u32]) -> f64 {
+        f64::from(atlas[atlas.len() - ATLAS_VARIANTS + self.kind] >> 8) / 16.
+    }
+    pub(super) fn is_tree(&self) -> bool {
+        matches!(self.kind,0..=8|39..=41)
+    }
+    pub(super) fn is_flower(&self) -> bool {
+        matches!(self.kind, 15 | 34..=36)
+    }
+    pub(super) fn is_desert(&self) -> bool {
+        matches!(self.kind,18..=19|24..=27)
+    }
     pub fn is_stone(&self) -> bool {
         matches!(self.kind,20..=23|28..=31)
     }
