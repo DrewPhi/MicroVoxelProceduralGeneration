@@ -1170,12 +1170,6 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             sunlight: sun.extend(cover).to_array(),
             drift: [0.; 4],
         };
-        // Only the immutable viewer can use pose equality as a complete
-        // geometry key. Terrain edits would require a scene revision.
-        let key = (view.eye, view.forward, view.right, view.up);
-        let reuse = o.temporal && previous == Some(key);
-        previous = Some(key);
-        view.origin[3] = i32::from(reuse);
         let capture = preview
             .as_ref()
             .map_or(frame + 1 == o.frames, Preview::capture);
@@ -1198,6 +1192,16 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             ocean.advance(eye, u64::from(o.seed), dt, |_| wind);
             queue.write_buffer(&waves, 0, bytemuck::bytes_of(&ocean.field));
         }
+        // Interactive and movie frames consume color only. Depth exports
+        // and diagnostics always trace the real bottom. A different wave
+        // envelope or a switch to full depth invalidates a clipped miss.
+        let opaque_limit =
+            (o.wind.is_some() && !capture && !o.stats && o.audit == 0).then(|| ocean.field.limit());
+        // Terrain edits would also require a scene revision.
+        let key = (view.eye, view.forward, view.right, view.up, opaque_limit);
+        let reuse = o.temporal && previous == Some(key);
+        previous = Some(key);
+        view.origin[3] = i32::from(reuse) | (i32::from(opaque_limit.is_some()) << 1);
         queue.write_buffer(&camera, 0, bytemuck::bytes_of(&view));
         let mut enc = device.create_command_encoder(&Default::default());
         if let Some(src) = slot_upload {

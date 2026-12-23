@@ -827,7 +827,13 @@ fn seaHit(eye:vec3i,sg:vec3i,d:vec3u,w:vec3i,stop:i32)->SeaHit {
         if steps>=stop || t>96000. {break;}
         let p=eye+sg*q;
         let v=p.y+1440;
-        if (v>=peak && sg.y>0) || (v< -peak && sg.y<0) {break;}
+        // At the final trough (or crest from beneath), the first
+        // changed cell can lie just OUTSIDE the oscillator slab.
+        // Its sign is known exactly, so emit that crossing before exit.
+        if v>=peak || v< -peak {
+            if (v< -peak)!=below {return SeaHit(p,t,u32(steps),below);}
+            break;
+        }
         let h=swellFixed(p.xz);
         let gap=v*1048576+524288-h;
         if (gap<=0)!=below {return SeaHit(p,t,u32(steps),below);}
@@ -1745,7 +1751,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     let sg=select(vec3i(-1),vec3i(1),ray>=vec3i(0));
     let eye=vec3i(view.eye.xyz);
     var q=vec3i(0);var t=0.;var face=vec3f(0.,1.,0.);
-    let reuse=TEMPORAL && view.origin.w!=0;
+    let reuse=TEMPORAL && (view.origin.w&1)!=0;
     var until=0;
     if WIDTH>0u && !reuse && (!RESUME || (AUTO_SPLIT && view.size.w>0u)) {
         let width=max(WIDTH,1u);
@@ -1798,6 +1804,14 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         t=depth*16.;
         if depth>=0. && p.y< -24064 {rgb=vec3f(.11);}
     }
+    // Every downward ray from above the crest envelope has crossed
+    // water by y = -1440 - peak - 1. Another 4320 cells of path give
+    // exp(-108), below half the smallest positive f32. Four extra Y
+    // cells cover both crossing ties and the Q22 direction rounding.
+    // The shader still finds the first wet voxel by exact traversal.
+    let peak=lattice_view.ocean_grid.z;
+    let clip=OCEAN && (view.origin.w&2)!=0 && eye.y>=peak-1440;
+    let deep=select(-30000,-1440-peak-4-i32(abs(dir.y)*4320.),clip);
     if RESUME {steps=splitAfter;}
     loop {
         if reuse || t>view.eye.w {break;}
@@ -1808,6 +1822,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         }
         steps++;
         p=eye+sg*q;
+        if p.y<deep {break;}
         var edge=q;
         var proof=Proof(vec3i(0),-1,vec3i(0),0);
         var wall=q;
@@ -1889,7 +1904,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         t=f32(numerator)/f32(dot(d,axis))*length(vec3f(d))*.5;
         depth=t*.0625;
     }
-    // Keep the actual underwater geometry for depth and diagnostics.
+    // Depth and diagnostics always keep the actual underwater geometry.
     // Material lighting is redundant only at exactly zero transmission.
     var water=100000.;
     if WILD && eye.y> -1440 && dir.y<0. {water=(-1440.-f32(eye.y))/dir.y;}

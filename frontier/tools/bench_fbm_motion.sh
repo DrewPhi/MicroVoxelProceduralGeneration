@@ -81,3 +81,13 @@ descent() {
 descent direct --beam 0 --split 100
 descent predicted --beam 4 --temporal --split auto
 cmp "$out/direct.digest" "$out/predicted.digest"
+
+# Pixel (43,25) first enters the ocean just below its minimum height
+# envelope. Stride 12068 includes this pixel in the native cell audit.
+target/release/volume_fbm --highlands --trees --size 481x271 --frames 18 --fps 30 \
+    --beam 4 --temporal --split auto --wind 29,17 --seed 19 \
+    --eye -640,30,576 --aim -740,-90,576 \
+    --end-eye -639.6136363636364,-21.772727272727273,576 \
+    --end-aim -740,-95.02272727272727,569.8181818181819 \
+    --audit 12068 --out "$out/trough.png" >"$out/trough.log" 2>&1
+grep 'native CPU ray matches' "$out/trough.log"
