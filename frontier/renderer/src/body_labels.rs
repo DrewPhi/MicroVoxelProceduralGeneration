@@ -14,6 +14,32 @@ pub(super) struct Labels {
     assigned: HashMap<u64, u64>,
 }
 impl Labels {
+    // Allocate in solver order. Skip the hash-set build on stable ticks.
+    pub fn assign_all(&mut self, bodies: &[FallingBody]) -> Result<()> {
+        if self.assigned.len() == bodies.len()
+            && bodies.iter().all(|b| self.assigned.contains_key(&b.id))
+        {
+            return Ok(());
+        }
+        let live: HashSet<_> = bodies.iter().map(|b| b.id).collect();
+        self.assigned.retain(|key, _| live.contains(key));
+        for b in bodies {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.assigned.entry(b.id) {
+                self.high = self
+                    .high
+                    .checked_add(1)
+                    .filter(|v| *v < u64::MAX)
+                    .ok_or("body label overflow")?;
+                entry.insert(self.high);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn lookup(&self, id: u64) -> Option<u64> {
+        self.assigned.get(&id).copied()
+    }
+
     pub fn inspect(&mut self, id: u64, bodies: &[FallingBody]) -> Option<u64> {
         if let Some(&number) = self.assigned.get(&id) {
             return Some(number);

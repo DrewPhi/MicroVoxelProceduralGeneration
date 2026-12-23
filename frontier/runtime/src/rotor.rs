@@ -98,6 +98,19 @@ impl Rotor {
     /// The axis passes through the pivot in native cell units. Integer pivots
     /// are at cell centers. Wind samples and poses use meters relative to the pivot.
     pub fn new(blueprint: &Blueprint, pivot_cells: DVec3, axis: DVec3) -> Result<Self, RotorError> {
+        Self::with_air_normals(blueprint, pivot_cells, axis, |_, inward| inward)
+    }
+
+    /// Supply effective pressure directions for a pitched or cupped vane.
+    /// Voxel surfaces continue to own mass, sheltering and lever positions.
+    /// The callback receives the face center relative to the axle in metres
+    /// and its native inward normal. The new direction must point inward.
+    pub fn with_air_normals(
+        blueprint: &Blueprint,
+        pivot_cells: DVec3,
+        axis: DVec3,
+        normal: impl Fn(DVec3, DVec3) -> DVec3,
+    ) -> Result<Self, RotorError> {
         let axis = axis.try_normalize().ok_or(RotorError::InvalidGeometry)?;
         let edge = voxel_size();
         let pivot = (pivot_cells + DVec3::splat(0.5)) * edge;
@@ -134,6 +147,13 @@ impl Rotor {
                     }
                     let inward = DVec3::AXES[dimension] * -(side as f64);
                     let point = arm - inward * edge * 0.5;
+                    let direction = normal(point, inward)
+                        .try_normalize()
+                        .ok_or(RotorError::InvalidGeometry)?;
+                    if !(direction.dot(inward) > 0.) {
+                        return Err(RotorError::InvalidGeometry);
+                    }
+                    let inward = direction;
                     let lever = axis.dot(point.cross(inward));
                     if lever != 0. {
                         faces.push(Face {

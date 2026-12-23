@@ -131,6 +131,8 @@ pub trait HeadlessHost: Host {
         Ok(())
     }
     fn rigid_digest(&self) -> Result<u64>;
+    /// Return save-local identities. Process-global allocator IDs can change
+    /// after a checkpoint omits bodies retired by earlier fractures.
     fn motion(&self) -> impl Iterator<Item = Motion>;
 }
 

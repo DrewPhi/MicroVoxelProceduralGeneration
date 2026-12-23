@@ -2679,7 +2679,7 @@ impl Viewer {
         let origin = self.camera.position.to_array();
         let direction = self.camera.direction().as_dvec3().to_array();
         let pending = self.pending_edit.is_some();
-        if self.world.is_highlands() {
+        if self.world.is_highlands() || self.world.is_empty_source() {
             return edit_target_in(&self.world, origin, direction, place, pending, |_| true);
         }
         if let Some(rolling) = self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref()) {
@@ -3455,7 +3455,7 @@ impl Viewer {
                         3.
                     }
                 };
-                if (self.visual_settings.walking || (swimming_beside_boat && !shared_world::enabled())) && self.world.fbm_terrain().is_some() {
+                if (self.visual_settings.walking || (swimming_beside_boat && !shared_world::enabled())) && (self.world.fbm_terrain().is_some() || self.world.is_empty_source()) {
                     let before = self.walking.physical_eye()
                         .map_or(self.camera.position, DVec3::from_array);
                     let sample = medium::character(&self.world, self.play_water.as_ref(), before);
@@ -3730,13 +3730,13 @@ impl Viewer {
                 self.camera.position = focus - self.camera.direction().as_dvec3() * 3.25;
             }
             record(3);
-            // A channel project owns the finite-fluid clock and volume ledger.
+            // Channels and tanks own the finite-fluid clock and volume ledger.
             // A second local-flow worker would redistribute the same water
             // after a breach, even while the project clock is paused.
             if !self
                 .project
                 .as_ref()
-                .is_some_and(|p| p.session.has_channel())
+                .is_some_and(|p| p.session.owns_water())
             {
                 water.flow(&mut self.world, self.camera.position, dt);
                 if self.world.highlands_spring.is_some() {
@@ -3746,7 +3746,7 @@ impl Viewer {
             water.waves.apply_edits(&self.world);
             water.waves.advance(dt);
             record(4);
-            let native = self.world.is_highlands() || self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref())
+            let native = self.world.is_highlands() || self.world.is_empty_source() || self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref())
                 .is_some_and(|rolling| rolling.lattice.is_some());
             let bed = water.rubble.update_frame(&self.world, self.mining.as_ref(), &water.voxels,
                 !self.fixed_replay && self.control_trace.is_none() && !shared_world::enabled()
@@ -4593,7 +4593,7 @@ impl ApplicationHandler for Viewer {
             if trace_startup {
                 eprintln!("Play startup window ready, initializing graphics");
             }
-            let initial = if self.rolling_terrain && !self.world.is_highlands() {
+            let initial = if self.rolling_terrain && !self.world.is_highlands() && !self.world.is_empty_source() {
                 native_lattice::start_initial_window(&self.world, self.camera, &self.visual_settings)
             } else {
                 None
@@ -4911,9 +4911,11 @@ fn capture_pose(
         camera.yaw = pose.yaw as f32;
         camera.pitch = pose.pitch as f32;
         camera.roll = pose.roll as f32;
-        camera.position.y = camera.position.y.max(
-            world.height_m(camera.position.x, camera.position.z) + if hybrid { 1.7 } else { 10. },
-        );
+        if !world.is_empty_source() {
+            camera.position.y = camera.position.y.max(
+                world.height_m(camera.position.x, camera.position.z) + if hybrid { 1.7 } else { 10. },
+            );
+        }
     }
 }
 
@@ -5020,7 +5022,7 @@ pub fn run() -> Result<()> {
     // Authored projects own their camera and generator, including headless.
     let highlands = spec.as_ref().map_or_else(
         || std::env::var("FRONTIER_HIGHLANDS").as_deref() == Ok("1"),
-        |project| project.is_highlands(),
+        |project| project.uses_volume_renderer(),
     );
     if highlands && (!rolling_terrain || !visual.native_lattice
         || voxel_size() != frontier_world::VOXEL_SIZE || seed > u64::from(u32::MAX)
@@ -5106,7 +5108,9 @@ pub fn run() -> Result<()> {
     } else {
         None
     };
-    let world = if highlands {
+    let world = if spec.as_ref().is_some_and(|p| p.is_empty_source()) {
+        World::empty(seed)
+    } else if highlands {
         if flight_parked || shared_world::enabled() {
             let site = aircraft::highlands_runway();
             let [x, z] = site.center_m();
@@ -5827,14 +5831,21 @@ pub fn run() -> Result<()> {
             });
         // --renderer selects a fixture backend and defaults to "mesh" even
         // when the active terrain pipeline is the native voxel lattice.
-        let renderer = if highlands {
+        let renderer = if world.is_empty_source() {
+            "volumetric-authored"
+        } else if highlands {
             "volumetric-highlands"
         } else if gpu.rolling.as_ref().is_some_and(|r| r.lattice.is_some()) {
             "native-lattice"
         } else {
             renderer.as_str()
         };
-        metadata.push_str(&format!(",\"seed\":{seed},\"scene\":{scene:?},\"renderer\":{renderer:?},\"source_version\":{source_version},\"edit_revision\":{}{bounds},\"terrain_recipe\":\"{:?}\",\"horizontal_scale_m\":{},\"amplitude_m\":{},\"octaves\":{},\"roughness\":{},\"appearance_version\":{},\"surface_layout\":{surface_layout:?},\"view_levels\":{view_levels}}}", world.revision(), params.recipe, params.horizontal_scale, params.amplitude, params.octaves, params.roughness, world.fbm_terrain().map_or(0, |source| source.appearance_version())));
+        if world.is_empty_source() || highlands {
+            let recipe = if world.is_empty_source() { "Empty" } else { "Highlands" };
+            metadata.push_str(&format!(",\"seed\":{seed},\"scene\":{scene:?},\"renderer\":{renderer:?},\"source_version\":{source_version},\"edit_revision\":{}{bounds},\"terrain_recipe\":\"{recipe}\",\"appearance_version\":{},\"surface_layout\":\"volume\",\"view_levels\":1}}", world.revision(), world.fbm_terrain().map_or(0, |source| source.appearance_version())));
+        } else {
+            metadata.push_str(&format!(",\"seed\":{seed},\"scene\":{scene:?},\"renderer\":{renderer:?},\"source_version\":{source_version},\"edit_revision\":{}{bounds},\"terrain_recipe\":\"{:?}\",\"horizontal_scale_m\":{},\"amplitude_m\":{},\"octaves\":{},\"roughness\":{},\"appearance_version\":{},\"surface_layout\":{surface_layout:?},\"view_levels\":{view_levels}}}", world.revision(), params.recipe, params.horizontal_scale, params.amplitude, params.octaves, params.roughness, world.fbm_terrain().map_or(0, |source| source.appearance_version())));
+        }
         metadata.pop();
         metadata.push_str(&format!(
             ",{}}}",
@@ -5927,7 +5938,8 @@ pub fn run() -> Result<()> {
     let now = Instant::now();
     let adaptive_route_started =
         adaptive_view.is_none() && !(rolling_terrain && adaptive_wait_quality);
-    let mut mining = mining_enabled.then(|| mining::Mining::new(red_pickaxe));
+    let mut mining = project.as_mut().and_then(|host| host.restored_mining.take())
+        .or_else(|| mining_enabled.then(|| mining::Mining::new(red_pickaxe)));
     if let Some(live) = &mut live_water {
         let saved = live.saved_bodies();
         if !saved.is_empty() {
@@ -6373,9 +6385,18 @@ pub fn run() -> Result<()> {
             ));
         }
         json.pop();
+        let number = |x: Option<f64>| x.map_or("null".into(), |v| v.to_string());
+        let volumetric = viewer.world.is_empty_source() || viewer.world.is_highlands();
+        let recipe = if viewer.world.is_empty_source() {
+            "Empty".to_owned()
+        } else if viewer.world.is_highlands() {
+            "Highlands".to_owned()
+        } else {
+            format!("{:?}", params.recipe)
+        };
         json.push_str(&format!(
-            ",\"terrain_recipe\":\"{:?}\",\"appearance_version\":{},{}}}",
-            params.recipe,
+            ",\"terrain_recipe\":\"{}\",\"appearance_version\":{},{}}}",
+            recipe,
             viewer
                 .world
                 .fbm_terrain()
@@ -6384,8 +6405,8 @@ pub fn run() -> Result<()> {
         ));
         json.pop();
         json.push_str(&format!(",\"source\":{{\"version\":{},\"native_voxel_m\":{},\"horizontal_scale_m\":{},\"amplitude_m\":{},\"octaves\":{},\"roughness\":{}}},\"representation\":{{\"name\":\"{}\",\"surface_only\":{},\"fixed_center\":{},\"half_extent_m\":{},\"finest_spacing_m\":{},\"levels\":{},\"triangles\":{},\"gpu_page_bytes\":{}}},\"route_height_policy\":\"FBM proxy routes clamp to canonical surface +10m; hybrid routes clamp +1.7m; freefly unconstrained\",\"route_step_seconds\":{},\"camera_start\":{{\"position\":[{},{},{}],\"yaw\":{},\"pitch\":{}}}}}",
-            viewer.world.fbm_terrain().map_or(frontier_world::SOURCE_VERSION, |source| source.source_version()),voxel_size(),params.horizontal_scale,params.amplitude,params.octaves,params.roughness,
-            if viewer.world.is_highlands() {"volumetric_highlands_native_3d_fbm"} else if viewer.visual_settings.native_detail {"multiscale_relief_exact_native_voxel_columns"} else if viewer.visual_settings.native_lattice {"fixed_lattice_exact_native_voxel_columns"} else if rolling_terrain {"rolling_meshless_heightfield_and_exact_voxel_columns"} else if scene.starts_with("pages") {"bounded_uniform_reusable_gpu_source_pages_with_native_collar"} else if scene.starts_with("adaptive") {"adaptive_pooled_canonical_clusters"} else if fbm {if viewer.surface_layout=="quadtree" {"bounded_adaptive_quadtree_probe"} else if terrain_static {"experimental_static_nested_surface_grids"} else {"experimental_moving_nested_surface_grids"}} else if scene.starts_with("hybrid") && scene!="hybrid-static" {"moving_chunked_native_64m_coherent_collar_gpu_proxy"} else if scene=="hybrid-static" {"fixed_native_64m_cpu_proxy_reference"} else if viewer.renderer!="mesh" {"exact_native_brick_rays"} else {"exact_native_greedy"},scene=="adaptive" || scene=="pages" || fbm || (scene.starts_with("hybrid") && scene!="hybrid-topology"),(fbm && terrain_static) || scene=="hybrid-static" || (scene=="hybrid" && terrain_static),if scene.starts_with("pages") {page_terrain::HALF_EXTENT_M*page_spacing as f64} else if scene.starts_with("adaptive") {viewer.camera.far as f64} else if fbm || scene.starts_with("hybrid") {terrain::half_extent(view_levels)} else if scene=="fbm-native" {4.} else {8.},if fbm {0.5} else {voxel_size()},if fbm || scene.starts_with("hybrid") {view_levels} else {1},viewer.gpu.as_ref().map_or(0,|g|g.adaptive.as_ref().map_or_else(||g.surface_probe.as_ref().map_or_else(||g.pages.as_ref().map_or_else(||g.terrain.as_ref().map_or(g.index_count,|t|t.index_count)/3,|_|(page_terrain::MAX_PAGES*page_terrain::SIDE*page_terrain::SIDE*2) as u32)+g.hybrid.as_ref().map_or(0,|h|h.triangles())+if g.volume_owner {g.index_count/3}else{0},|p|p.stats().triangles),|_|viewer.adaptive_view.as_ref().map_or(0,|v|v.stats.triangles as u32)+if g.volume_owner {g.index_count/3}else{0})),if scene.starts_with("pages") {page_terrain::GPU_BYTES} else if fbm || scene.starts_with("hybrid") {terrain::page_bytes(view_levels)} else {0},route_step,viewer.initial_camera.position.x,viewer.initial_camera.position.y,viewer.initial_camera.position.z,viewer.initial_camera.yaw,viewer.initial_camera.pitch));
+            viewer.world.fbm_terrain().map_or(frontier_world::SOURCE_VERSION, |source| source.source_version()),voxel_size(),number((!volumetric).then_some(params.horizontal_scale as f64)),number((!volumetric).then_some(params.amplitude as f64)),number((!volumetric).then_some(params.octaves as f64)),number((!volumetric).then_some(params.roughness as f64)),
+            if viewer.world.is_empty_source() {"volumetric_authored_native"} else if viewer.world.is_highlands() {"volumetric_highlands_native_3d_fbm"} else if viewer.visual_settings.native_detail {"multiscale_relief_exact_native_voxel_columns"} else if viewer.visual_settings.native_lattice {"fixed_lattice_exact_native_voxel_columns"} else if rolling_terrain {"rolling_meshless_heightfield_and_exact_voxel_columns"} else if scene.starts_with("pages") {"bounded_uniform_reusable_gpu_source_pages_with_native_collar"} else if scene.starts_with("adaptive") {"adaptive_pooled_canonical_clusters"} else if fbm {if viewer.surface_layout=="quadtree" {"bounded_adaptive_quadtree_probe"} else if terrain_static {"experimental_static_nested_surface_grids"} else {"experimental_moving_nested_surface_grids"}} else if scene.starts_with("hybrid") && scene!="hybrid-static" {"moving_chunked_native_64m_coherent_collar_gpu_proxy"} else if scene=="hybrid-static" {"fixed_native_64m_cpu_proxy_reference"} else if viewer.renderer!="mesh" {"exact_native_brick_rays"} else {"exact_native_greedy"},!volumetric && (scene=="adaptive" || scene=="pages" || fbm || (scene.starts_with("hybrid") && scene!="hybrid-topology")),(fbm && terrain_static) || scene=="hybrid-static" || (scene=="hybrid" && terrain_static),if scene.starts_with("pages") {page_terrain::HALF_EXTENT_M*page_spacing as f64} else if scene.starts_with("adaptive") {viewer.camera.far as f64} else if fbm || scene.starts_with("hybrid") {terrain::half_extent(view_levels)} else if scene=="fbm-native" {4.} else {8.},if fbm {0.5} else {voxel_size()},if fbm || scene.starts_with("hybrid") {view_levels} else {1},viewer.gpu.as_ref().map_or(0,|g|g.adaptive.as_ref().map_or_else(||g.surface_probe.as_ref().map_or_else(||g.pages.as_ref().map_or_else(||g.terrain.as_ref().map_or(g.index_count,|t|t.index_count)/3,|_|(page_terrain::MAX_PAGES*page_terrain::SIDE*page_terrain::SIDE*2) as u32)+g.hybrid.as_ref().map_or(0,|h|h.triangles())+if g.volume_owner {g.index_count/3}else{0},|p|p.stats().triangles),|_|viewer.adaptive_view.as_ref().map_or(0,|v|v.stats.triangles as u32)+if g.volume_owner {g.index_count/3}else{0})),if scene.starts_with("pages") {page_terrain::GPU_BYTES} else if fbm || scene.starts_with("hybrid") {terrain::page_bytes(view_levels)} else {0},route_step,viewer.initial_camera.position.x,viewer.initial_camera.position.y,viewer.initial_camera.position.z,viewer.initial_camera.yaw,viewer.initial_camera.pitch));
         if let Some(gpu) = &viewer.gpu {
             json.pop();
             json.push_str(&format!(",{}}}", gpu.vegetation_json()));
@@ -6557,7 +6578,11 @@ pub fn run() -> Result<()> {
         json.pop();
         let gpu_stats = viewer.gpu_probe.as_ref().map(|p| p.stats.summary());
         let number = |x: Option<f64>| x.map_or("null".into(), |v| v.to_string());
-        let backend = if viewer
+        let backend = if viewer.world.is_empty_source() {
+            "volumetric-authored"
+        } else if viewer.world.is_highlands() {
+            "volumetric-highlands"
+        } else if viewer
             .gpu
             .as_ref()
             .and_then(|g| g.rolling.as_ref())

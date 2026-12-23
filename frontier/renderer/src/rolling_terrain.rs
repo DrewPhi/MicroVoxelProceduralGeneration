@@ -1717,7 +1717,7 @@ impl RollingTerrain {
 
 impl Gpu {
     pub(super) fn init_rolling(&mut self, world: &World, camera: Camera) -> Result<()> {
-        let initial = if world.is_highlands() { None } else { native_lattice::start_initial_window(world, camera, self.visual_settings.as_ref().unwrap()) };
+        let initial = if world.is_highlands() || world.is_empty_source() { None } else { native_lattice::start_initial_window(world, camera, self.visual_settings.as_ref().unwrap()) };
         self.init_rolling_primed(world, camera, initial, [0, 0])
     }
 
@@ -1735,7 +1735,7 @@ impl Gpu {
             self.scene_format,
             self.sample_count,
         ));
-        if world.is_highlands() {
+        if world.is_highlands() || world.is_empty_source() {
             self.rolling = None;
             self.vegetation = None;
             self.mining_display = None;

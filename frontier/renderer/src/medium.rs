@@ -128,10 +128,18 @@ pub(crate) fn character(
     water: Option<&crate::play_water::Interactions>,
     eye: DVec3,
 ) -> FootWater {
+    let feet = eye.y - crate::walking::EYE_HEIGHT;
+    if world.is_empty_source() {
+        // Authored tanks have no analytic ocean or wake field. The moving
+        // player and debris use the same connected native water occupancy.
+        return FootWater {
+            surface: crate::play_water::surface(world, eye, feet),
+            ..Default::default()
+        };
+    }
     let Some(water) = water else {
         return FootWater::default();
     };
-    let feet = eye.y - crate::walking::EYE_HEIGHT;
     if water
         .motion
         .dry_hull
@@ -206,6 +214,17 @@ pub(crate) fn character(
 mod tests {
     use super::*;
     use frontier_world::Material;
+    #[test]
+    fn authored_water_needs_no_ocean_or_implicit_floor() {
+        let mut world = World::empty(66);
+        let eye = DVec3::new(0., crate::walking::EYE_HEIGHT - 1., 0.);
+        assert!(character(&world, None, eye).surface.is_none());
+        world.set_batch((-16..-4).map(|y| (Cell { x: 0, y, z: 0 }, Material::Water)));
+        assert_eq!(character(&world, None, eye).surface, Some(-0.25));
+        world.set(Cell { x: 0, y: -10, z: 0 }, Material::Stone);
+        assert_eq!(character(&world, None, eye).surface, Some(-0.625));
+    }
+
     #[test]
     fn separated_layers_and_solid_lid() {
         let mut world = World::new(3);

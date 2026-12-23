@@ -53,6 +53,13 @@ struct Span {
 }
 
 impl Span {
+    fn rooted(self, world: &World) -> bool {
+        self.bottom == i64::MIN || world.anchors.as_ref().is_some_and(|anchors| {
+            anchors.range((self.x, self.z, self.bottom)..=(self.x, self.z, self.top))
+                .next().is_some()
+        })
+    }
+
     // Authored spans often contain only overrides. Resolve a procedural
     // column lazily, once per span, only for missing materials. This uses
     // the same precedence as WorldColumn::material_without_fluid.
@@ -190,7 +197,7 @@ impl SupportSearch {
                 .filter(|_| world.volume_owned(Cell { x, y: 0, z }))
             {
                 edges.extend(i128::from(base) - 65..=i128::from(base) + 21);
-            } else if world.terrain.is_none()
+            } else if world.terrain.is_none() && !world.is_empty_source()
                 && (((-72..=-24).contains(&x) && (-192..256).contains(&z))
                     || ((32..112).contains(&x) && (-32..-16).contains(&z)))
             {
@@ -258,7 +265,7 @@ impl SupportSearch {
                         if next.top < span.bottom || next.bottom > span.top {
                             continue;
                         }
-                        if next.bottom == i64::MIN {
+                        if next.rooted(world) {
                             return true;
                         }
                         if seen.insert(next) {
@@ -279,7 +286,7 @@ impl SupportSearch {
                     .copied()
                     .find(|s| s.bottom <= p.y && p.y <= s.top);
                 if let Some(next) = found {
-                    if next.bottom == i64::MIN || self.supported.contains(&next) {
+                    if next.rooted(world) || self.supported.contains(&next) {
                         return true;
                     }
                     if seen.insert(next) {
@@ -306,7 +313,7 @@ impl SupportSearch {
         seen.insert(seed);
         frontier.push_back(seed);
         while let Some(span) = frontier.pop_front() {
-            if span.bottom == i64::MIN || self.supported.contains(&span) {
+            if span.rooted(world) || self.supported.contains(&span) {
                 return true;
             }
             for (x, z) in sides(span.x, span.z) {
@@ -314,7 +321,7 @@ impl SupportSearch {
                     if next.top < span.bottom || next.bottom > span.top {
                         continue;
                     }
-                    if next.bottom == i64::MIN {
+                    if next.rooted(world) {
                         return true;
                     }
                     if seen.insert(next) {
@@ -340,7 +347,7 @@ impl SupportSearch {
         else {
             return false;
         };
-        if seed.bottom == i64::MIN || self.supported.contains(&seed) {
+        if seed.rooted(world) || self.supported.contains(&seed) {
             return true;
         }
         if self.released.contains(&seed) {

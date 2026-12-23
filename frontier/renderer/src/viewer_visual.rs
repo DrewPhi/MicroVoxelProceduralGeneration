@@ -124,7 +124,7 @@ impl Viewer {
             self.keys.clear();
             self.grab(!now_open && !self.cockpit_cursor);
         }
-        if self.world.is_highlands() {
+        if self.world.is_highlands() || self.world.is_empty_source() {
             settings.constrain_highlands();
         } else if settings.day_night {
             settings.atmosphere = true;

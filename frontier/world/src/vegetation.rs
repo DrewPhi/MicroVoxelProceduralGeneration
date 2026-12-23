@@ -1506,11 +1506,11 @@ fn place_tile_region(
 }
 impl World {
     pub fn with_vegetation(mut self) -> Self {
-        if !self.is_highlands() { self.vegetation = Some(Arc::default()); }
+        if !self.is_highlands() && !self.is_empty_source() { self.vegetation = Some(Arc::default()); }
         self
     }
     pub fn with_vegetation_enabled(mut self, enabled: bool) -> Self {
-        self.vegetation = (enabled && !self.is_highlands()).then(|| self.vegetation.clone().unwrap_or_default());
+        self.vegetation = (enabled && !self.is_highlands() && !self.is_empty_source()).then(|| self.vegetation.clone().unwrap_or_default());
         self
     }
     pub fn with_module_flora(mut self, enabled: bool) -> Self {

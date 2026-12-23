@@ -12,8 +12,8 @@ include!("bin/volume_fbm/grid.rs");
 struct Frame {
     size: [u32; 2],
     pixels: wgpu::Buffer,
-    beams: wgpu::Buffer,
-    work: wgpu::Buffer,
+    beams: Option<wgpu::Buffer>,
+    work: Option<wgpu::Buffer>,
     display: wgpu::BindGroup,
 }
 struct Sky {
@@ -30,13 +30,17 @@ impl Sky {
         wind: glam::Vec2,
         sun: glam::Vec3,
         gpu: &Gpu,
-        plants: &wgpu::Buffer,
+        plants: Option<&wgpu::Buffer>,
     ) -> bool {
         let dt = time - self.clock.replace(time).unwrap_or(0.);
         if dt < 0. {
             self.drift = glam::Vec2::ZERO;
         }
         self.drift += wind * dt.max(0.) * 16.;
+        let Some(plants) = plants else {
+            self.light = sun;
+            return false;
+        };
         let mut refreshed = false;
         if self.job.as_ref().is_some_and(|job| job.is_finished()) {
             if let Ok((light, data)) = self.job.take().unwrap().join() {
@@ -114,14 +118,15 @@ struct CrownCache {
     tops: Tops,
     pending: Option<std::thread::JoinHandle<(World, Tops)>>,
     needed: bool,
-    source: Option<World>,
+    source: Option<frontier_world::SolidSnapshot>,
 }
 impl CrownCache {
     fn refresh(&mut self, world: &World, changed: bool) {
         if changed
-            && !self.source.as_ref().is_some_and(|old| {
-                world.shares_terrain_edits(old) && world.shares_source_lineage(old)
-            })
+            && !self
+                .source
+                .as_ref()
+                .is_some_and(|old| world.matches_solid_snapshot(old))
         {
             self.source = None;
             self.tops = [[0; 4]; 128];
@@ -131,7 +136,7 @@ impl CrownCache {
             if let Ok((source, tops)) = self.pending.take().unwrap().join() {
                 if world.shares_source_lineage(&source) && world.shares_terrain_edits(&source) {
                     self.tops = tops;
-                    self.source = Some(source);
+                    self.source = Some(source.solid_snapshot());
                     self.needed = false;
                 }
             }
@@ -165,24 +170,30 @@ struct State {
     frame: Option<Frame>,
     last: Option<([f32; 16], i32)>,
     recorded: bool,
+    projection_epoch: i32,
 }
 pub(super) struct Highlands {
     seed: u64,
     camera: wgpu::Buffer,
+    trace: wgpu::ComputePipeline,
+    landscape: Option<Landscape>,
+    display: wgpu::RenderPipeline,
+    state: RefCell<State>,
+}
+/// Only generated worlds allocate these resources. Authored scenes share
+/// the same edit journal, depth resolve, camera and sky.
+struct Landscape {
     waves: wgpu::Buffer,
     wake: wgpu::Buffer,
     regions: std::cell::Cell<u32>,
     peak: std::cell::Cell<i32>,
     plants: wgpu::Buffer,
-    trace: wgpu::ComputePipeline,
     resume: wgpu::ComputePipeline,
     water_tile: wgpu::ComputePipeline,
     beam: wgpu::ComputePipeline,
     expand: wgpu::ComputePipeline,
     roof: wgpu::ComputePipeline,
     light: wgpu::ComputePipeline,
-    display: wgpu::RenderPipeline,
-    state: RefCell<State>,
 }
 fn buffer(d: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
     d.create_buffer(&wgpu::BufferDescriptor {
@@ -195,7 +206,7 @@ fn buffer(d: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffe
 fn bind(
     d: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    buffers: &[&wgpu::Buffer],
+    buffers: &[Option<&wgpu::Buffer>],
 ) -> wgpu::BindGroup {
     d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Highlands"),
@@ -203,9 +214,11 @@ fn bind(
         entries: &buffers
             .iter()
             .enumerate()
-            .map(|(i, b)| wgpu::BindGroupEntry {
-                binding: i as u32,
-                resource: b.as_entire_binding(),
+            .filter_map(|(i, b)| {
+                b.map(|b| wgpu::BindGroupEntry {
+                    binding: i as u32,
+                    resource: b.as_entire_binding(),
+                })
             })
             .collect::<Vec<_>>(),
     })
@@ -220,30 +233,21 @@ impl Highlands {
         let origin = IVec3::new(base.x - 112, -24, base.z - 112);
         let device = d.clone();
         let recipe = highlands::recipe(world.seed());
-        let pending = std::thread::Builder::new()
-            .name("initial Highlands".into())
-            .spawn(move || {
-                let grid = build(origin, recipe, true, None);
-                let upload = grid.upload(&device);
-                (origin, grid, upload)
-            })
-            .ok();
+        let generated = !world.is_empty_source();
+        let pending = if !generated {
+            None
+        } else {
+            std::thread::Builder::new()
+                .name("initial Highlands".into())
+                .spawn(move || {
+                    let grid = build(origin, recipe, true, None);
+                    let upload = grid.upload(&device);
+                    (origin, grid, upload)
+                })
+                .ok()
+        };
         let uniform = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
         let camera = buffer(d, std::mem::size_of::<View>() as u64, uniform);
-        let waves = buffer(d, std::mem::size_of::<OceanField>() as u64, uniform);
-        let mut flora = atlas().to_vec();
-        habitat::shadow_maps(
-            &mut flora,
-            gpu.visual_settings
-                .as_ref()
-                .unwrap()
-                .terrain_light_direction(),
-        );
-        let plants = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Highlands plant atlas"),
-            contents: bytemuck::cast_slice(&flora),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
         let src = format!(
             "const ATLAS_VARIANTS:u32={}u;\n{}\n{}",
             habitat::ATLAS_VARIANTS,
@@ -286,7 +290,11 @@ impl Highlands {
                 cache: None,
             })
         };
-        let trace = make("trace", false, None);
+        let trace = make(
+            if generated { "trace" } else { "traceAuthored" },
+            false,
+            None,
+        );
         let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[&trace.get_bind_group_layout(0)],
@@ -329,23 +337,41 @@ impl Highlands {
         Self {
             seed: world.seed(),
             camera,
-            waves,
-            wake: buffer(
-                d,
-                64 + 4 * 128 * 128 + 4 * 512 * 512,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            ),
-            regions: std::cell::Cell::new(0),
-            peak: std::cell::Cell::new(0),
-            plants,
             trace,
             display,
-            resume: make("trace", true, Some(&layout)),
-            water_tile: make("waterTile", false, Some(&layout)),
-            beam: make("beam", false, Some(&layout)),
-            expand: make("expand", false, Some(&layout)),
-            roof: make("roofMap", false, Some(&layout)),
-            light: make("illuminate", false, Some(&layout)),
+            landscape: generated.then(|| {
+                let waves = buffer(d, std::mem::size_of::<OceanField>() as u64, uniform);
+                let mut flora = atlas().to_vec();
+                habitat::shadow_maps(
+                    &mut flora,
+                    gpu.visual_settings
+                        .as_ref()
+                        .unwrap()
+                        .terrain_light_direction(),
+                );
+                let plants = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Highlands plant atlas"),
+                    contents: bytemuck::cast_slice(&flora),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
+                Landscape {
+                    waves,
+                    wake: buffer(
+                        d,
+                        64 + 4 * 128 * 128 + 4 * 512 * 512,
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    ),
+                    regions: std::cell::Cell::new(0),
+                    peak: std::cell::Cell::new(0),
+                    plants,
+                    resume: make("trace", true, Some(&layout)),
+                    water_tile: make("waterTile", false, Some(&layout)),
+                    beam: make("beam", false, Some(&layout)),
+                    expand: make("expand", false, Some(&layout)),
+                    roof: make("roofMap", false, Some(&layout)),
+                    light: make("illuminate", false, Some(&layout)),
+                }
+            }),
             state: RefCell::new(State {
                 crowns: CrownCache {
                     tops: [[0; 4]; 128],
@@ -376,19 +402,25 @@ impl Highlands {
                 frame: None,
                 last: None,
                 recorded: false,
+                projection_epoch: 0,
             }),
         }
     }
     pub(super) fn update(&mut self, _d: &wgpu::Device, world: &World) {
         let state = self.state.get_mut();
         let changed = state.journal.update(world);
-        state.crowns.refresh(world, changed);
+        if self.landscape.is_some() {
+            state.crowns.refresh(world, changed);
+        }
         if changed {
             state.last = None;
             state.recorded = false;
         }
     }
     pub(super) fn ocean(&self, q: &wgpu::Queue, surface: Option<&crate::voxel_waves::Surface>) {
+        let Some(terrain) = &self.landscape else {
+            return;
+        };
         use crate::voxel_waves::{MAX_LIFT, REGIONS, SIDE};
         // Shader binding 6 stores the signed wake tiles instead of viewer history.
         const _: () = assert!(REGIONS == 4 && SIDE == 128 && MAX_LIFT == 8);
@@ -399,20 +431,20 @@ impl Highlands {
                 origins[count] = [bounds.origin[0] as i32, bounds.origin[1] as i32, 0, 0];
                 debug_assert_eq!(heights.len(), SIDE * SIDE);
                 q.write_buffer(
-                    &self.wake,
+                    &terrain.wake,
                     (64 + count * SIDE * SIDE) as u64,
                     bytemuck::cast_slice(heights),
                 );
                 count += 1;
             }
         }
-        self.regions.set(count as u32);
+        terrain.regions.set(count as u32);
         if count > 0 {
-            q.write_buffer(&self.wake, 0, bytemuck::cast_slice(&origins[..count]));
+            q.write_buffer(&terrain.wake, 0, bytemuck::cast_slice(&origins[..count]));
         }
         let field = surface.map_or_else(Default::default, |s| s.ocean.field);
-        self.peak.set(field.grid[2]);
-        q.write_buffer(&self.waves, 0, bytemuck::bytes_of(&field));
+        terrain.peak.set(field.grid[2]);
+        q.write_buffer(&terrain.waves, 0, bytemuck::bytes_of(&field));
     }
     pub(super) fn encode(
         &self,
@@ -431,23 +463,37 @@ impl Highlands {
         }
         let storage = wgpu::BufferUsages::STORAGE;
         let n = u64::from(width) * u64::from(height);
-        let history = n * 32 <= u64::from(d.limits().max_storage_buffer_binding_size);
+        let generated = self.landscape.is_some();
+        // Validate all requested frame buffers before allocation. A binding
+        // limit should produce an actionable error, never a device panic.
+        let limit = u64::from(d.limits().max_storage_buffer_binding_size).min(d.limits().max_buffer_size);
+        if n * 8 > limit || (generated && n * 16 + 16 > limit) {
+            return Err(format!("native volume frame {width}x{height} exceeds the device storage limit ({limit} bytes per binding)").into());
+        }
+        let history = generated && n * 32 <= limit;
         if s.frame.as_ref().is_none_or(|f| f.size != size) {
+            // A new buffer contains neither dry hits nor valid beam metadata.
+            s.last = None;
+            s.recorded = false;
+            s.projection_epoch = 0;
             let pixels = buffer(d, n * if history { 32 } else { 8 }, storage);
-            let work = buffer(d, 16 + n * 16, storage | wgpu::BufferUsages::COPY_DST);
+            let work =
+                generated.then(|| buffer(d, 16 + n * 16, storage | wgpu::BufferUsages::COPY_DST));
             s.frame = Some(Frame {
                 size,
                 display: bind(
                     d,
                     &self.display.get_bind_group_layout(0),
-                    &[&self.camera, &pixels],
+                    &[Some(&self.camera), Some(&pixels)],
                 ),
                 pixels,
-                beams: buffer(
-                    d,
-                    u64::from(width.div_ceil(4) * height.div_ceil(4)) * 48,
-                    storage,
-                ),
+                beams: generated.then(|| {
+                    buffer(
+                        d,
+                        u64::from(width.div_ceil(4) * height.div_ceil(4)) * 48,
+                        storage,
+                    )
+                }),
                 work,
             });
             s.bind = None;
@@ -455,25 +501,34 @@ impl Highlands {
         let cell = (camera.position * 16.).floor().as_ivec3() - IVec3::Y * highlands::DATUM;
         let origin = s.origin;
         let mut refresh = None;
-        if let Some((next, upload)) =
-            s.stream
-                .update(d, cell >> 10u32, origin, highlands::recipe(self.seed), true)?
-        {
-            let map = &s.stream.data.as_ref().unwrap().map;
-            let n = SIDE * SIDE * LAYERS;
-            let bytes = (n + 2 + 98 * map[n + 1] as usize + SIDE * SIDE * (LAYERS + 1)) as u64 * 4;
-            refresh = Some(map[n]);
-            if bytes > u64::from(d.limits().max_storage_buffer_binding_size) {
-                return Err("Highlands terrain cache exceeds GPU binding limit".into());
+        if generated {
+            if let Some((next, upload)) =
+                s.stream
+                    .update(d, cell >> 10u32, origin, highlands::recipe(self.seed), true)?
+            {
+                let map = &s.stream.data.as_ref().unwrap().map;
+                let n = SIDE * SIDE * LAYERS;
+                let bytes =
+                    (n + 2 + 98 * map[n + 1] as usize + SIDE * SIDE * (LAYERS + 1)) as u64 * 4;
+                refresh = Some(map[n]);
+                if bytes > u64::from(d.limits().max_storage_buffer_binding_size) {
+                    return Err("Highlands terrain cache exceeds GPU binding limit".into());
+                }
+                if s.cache.as_ref().is_none_or(|b| b.size() != bytes) {
+                    s.cache = Some(buffer(d, bytes, storage | wgpu::BufferUsages::COPY_DST));
+                }
+                let slots = upload.slots.unwrap();
+                encoder.copy_buffer_to_buffer(
+                    &slots,
+                    0,
+                    s.cache.as_ref().unwrap(),
+                    0,
+                    slots.size(),
+                );
+                s.grid = Some(upload.grid);
+                s.origin = next;
+                s.bind = None;
             }
-            if s.cache.as_ref().is_none_or(|b| b.size() != bytes) {
-                s.cache = Some(buffer(d, bytes, storage | wgpu::BufferUsages::COPY_DST));
-            }
-            let slots = upload.slots.unwrap();
-            encoder.copy_buffer_to_buffer(&slots, 0, s.cache.as_ref().unwrap(), 0, slots.size());
-            s.grid = Some(upload.grid);
-            s.origin = next;
-            s.bind = None;
         }
         if s.bind.is_none() {
             // Edits, a new stream window and viewport changes all invalidate hits.
@@ -484,16 +539,16 @@ impl Highlands {
                 d,
                 &self.trace.get_bind_group_layout(0),
                 &[
-                    &self.camera,
-                    s.grid.as_ref().unwrap(),
-                    &f.pixels,
-                    s.edits.as_ref().unwrap(),
-                    &f.beams,
-                    s.cache.as_ref().unwrap(),
-                    &self.wake,
-                    &f.work,
-                    &self.plants,
-                    &self.waves,
+                    Some(&self.camera),
+                    s.grid.as_ref(),
+                    Some(&f.pixels),
+                    s.edits.as_ref(),
+                    f.beams.as_ref(),
+                    s.cache.as_ref(),
+                    self.landscape.as_ref().map(|v| &v.wake),
+                    f.work.as_ref(),
+                    self.landscape.as_ref().map(|v| &v.plants),
+                    self.landscape.as_ref().map(|v| &v.waves),
                 ],
             ));
         }
@@ -533,7 +588,9 @@ impl Highlands {
             .map_or((1., 0.), |l| {
                 ((l.daylight + 0.26 * l.twilight).min(1.), l.moonlight)
             });
-        let relight = s.sky.advance(time, wind, sun, gpu, &self.plants);
+        let relight = s.sky.advance(
+            time, wind, sun, gpu, self.landscape.as_ref().map(|t| &t.plants),
+        );
         let mut view = View {
             eye: cell.as_vec3().extend(96000.).to_array(),
             forward: forward.extend(camera.far).to_array(),
@@ -541,7 +598,11 @@ impl Highlands {
                 .extend(0.)
                 .to_array(),
             up: (right.cross(forward) * half)
-                .extend(self.regions.get() as f32)
+                .extend(
+                    self.landscape
+                        .as_ref()
+                        .map_or(0., |v| v.regions.get() as f32),
+                )
                 .to_array(),
             size: [width, height, self.seed as u32, 0],
             origin: s.origin.extend(2).to_array(),
@@ -561,10 +622,19 @@ impl Highlands {
         };
         // Record only the second identical projection. Moving players pay
         // no extra history writes. No reprojection or color history.
-        let key = (
+        let key: ([f32; 16], i32) = (
             bytemuck::cast([view.eye, view.forward, view.right, view.up]),
-            self.peak.get(),
+            self.landscape.as_ref().map_or(0, |v| v.peak.get()),
         );
+        // Translation preserves every quantized ray direction. Tag beam
+        // proofs with their projection, even when the old slab still fits a
+        // rotated view. Saturation disables reuse until frame reallocation.
+        if s.last.is_none_or(|last| last.0[4..] != key.0[4..]) {
+            s.projection_epoch = (s.projection_epoch + 1).min(i32::MAX >> 3);
+        }
+        if s.projection_epoch < i32::MAX >> 3 {
+            view.origin[3] |= s.projection_epoch << 3;
+        }
         let same = history && s.last == Some(key);
         let reuse = same && s.recorded;
         if reuse {
@@ -577,37 +647,44 @@ impl Highlands {
         gpu.queue
             .write_buffer(&self.camera, 0, bytemuck::bytes_of(&view));
         let f = s.frame.as_ref().unwrap();
-        encoder.clear_buffer(&f.work, 0, Some(4));
+        if let Some(work) = &f.work {
+            encoder.clear_buffer(work, 0, Some(4));
+        }
         let mut p = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Highlands visibility"),
             timestamp_writes,
         });
         p.set_bind_group(0, s.bind.as_ref().unwrap(), &[]);
+        let Some(terrain) = &self.landscape else {
+            p.set_pipeline(&self.trace);
+            p.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+            return Ok(());
+        };
         if let Some(count) = refresh {
-            p.set_pipeline(&self.roof);
+            p.set_pipeline(&terrain.roof);
             p.dispatch_workgroups(29, 29, 1);
 
             if count > 0 {
-                p.set_pipeline(&self.expand);
+                p.set_pipeline(&terrain.expand);
                 p.dispatch_workgroups(256, count.div_ceil(256), 1);
             }
         }
         if refresh.is_some() || relight {
-            p.set_pipeline(&self.light);
+            p.set_pipeline(&terrain.light);
             p.dispatch_workgroups(29, 57, 13);
         }
         if (cell.y + highlands::DATUM).abs() <= 256 {
-            p.set_pipeline(&self.water_tile);
+            p.set_pipeline(&terrain.water_tile);
             p.dispatch_workgroups(16, 64, 1);
         }
         if !reuse {
-            p.set_pipeline(&self.beam);
+            p.set_pipeline(&terrain.beam);
             p.dispatch_workgroups(width.div_ceil(32), height.div_ceil(32), 1);
         }
         p.set_pipeline(&self.trace);
         p.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
         if !reuse {
-            p.set_pipeline(&self.resume);
+            p.set_pipeline(&terrain.resume);
             p.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
         }
         Ok(())

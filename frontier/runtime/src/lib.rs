@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 
 pub mod benchmark;
+pub mod editor;
 pub mod moments;
 pub mod occlusion;
 pub mod project;

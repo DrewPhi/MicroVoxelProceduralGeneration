@@ -15,6 +15,19 @@ const MAX_CONTROL: u64 = 2 << 20;
 const MAX_WORLD: u64 = 2 << 30;
 
 pub(super) fn save(path: &Path, project: &Session, world: &World, mining: &Mining) -> Result<()> {
+    let (header, scene) = encode(project, world, mining)?;
+    save_file::publish_with(path, |file| {
+        file.write_all(&header)?;
+        file.write_all(&scene)
+    })?;
+    Ok(())
+}
+
+pub(super) fn encode(
+    project: &Session,
+    world: &World,
+    mining: &Mining,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     if mining.pending() {
         return Err("finish project support and fracture work before saving".into());
     }
@@ -31,11 +44,7 @@ pub(super) fn save(path: &Path, project: &Session, world: &World, mining: &Minin
     header.extend(fingerprint(&scene).to_le_bytes());
     header.extend(control);
     header.extend(fingerprint(&header).to_le_bytes());
-    save_file::publish_with(path, |file| {
-        file.write_all(&header)?;
-        file.write_all(&scene)
-    })?;
-    Ok(())
+    Ok((header, scene))
 }
 
 pub(super) fn restore(
@@ -45,6 +54,15 @@ pub(super) fn restore(
     mining: &mut Mining,
 ) -> Result<()> {
     let bytes = save_file::read_bounded(path, MAX_WORLD + MAX_CONTROL + 32)?;
+    decode(&bytes, project, world, mining)
+}
+
+pub(super) fn decode(
+    bytes: &[u8],
+    project: &mut Session,
+    world: &mut World,
+    mining: &mut Mining,
+) -> Result<()> {
     let mut input = bytes
         .strip_prefix(MAGIC)
         .ok_or("unsupported project checkpoint")?;

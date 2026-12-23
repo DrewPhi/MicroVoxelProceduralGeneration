@@ -1,6 +1,6 @@
 //! Bounded scene inspection shared by headless hosts and editor clients.
 
-use super::{offset, Result, Session, Update};
+use super::{offset, BodyVoxels, Result, Session, Update};
 use frontier_world::{mechanics, raycast_solid, voxel_size, Cell, Material, World};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -217,23 +217,42 @@ impl Update {
     /// Handoff geometry is reported in its world cells at the time of release.
     /// Query the host's rigid body registry for its subsequent pose.
     pub fn status(&self) -> Value {
-        let bodies: Vec<_> = self
-            .bodies
-            .iter()
-            .take(64)
-            .map(|body| {
-                json!({
+        let mut bodies = Vec::with_capacity(self.bodies.len().min(64));
+        let mut released_kg = 0.;
+        let mut released_cells = 0usize;
+        let mut released_runs = 0usize;
+        for body in &self.bodies {
+            let mass = body.voxels.mass_kg();
+            let runs = match &body.voxels {
+                BodyVoxels::Detailed(_) => 0,
+                BodyVoxels::Terrain(piece) => piece.runs().len(),
+            };
+            released_kg += mass;
+            released_cells += body.voxels.len();
+            released_runs += runs;
+            if bodies.len() < 64 {
+                let world_bounds = match &body.voxels {
+                    BodyVoxels::Detailed(cells) => bounds(cells.iter().map(|v| axes(v.cell))),
+                    BodyVoxels::Terrain(piece) => bounds(piece.runs().iter().flat_map(|&(base,top,_)| {
+                        [axes(base), [base.x, top, base.z]]
+                    })),
+                };
+                bodies.push(json!({
                     "pivot_world_cell": axes(body.pivot),
                     "cells": body.voxels.len(),
-                    "world_bounds": bounds(body.voxels.iter().map(|v| axes(v.cell))),
-                })
-            })
-            .collect();
+                    "mass_kg": mass,
+                    "terrain_runs": runs,
+                    "world_bounds": world_bounds,
+                }));
+            }
+        }
         json!({
             "events": &self.events[..self.events.len().min(128)],
             "event_count": self.events.len(),
             "released_count": self.bodies.len(),
-            "released_cells": self.bodies.iter().map(|b| b.voxels.len()).sum::<usize>(),
+            "released_cells": released_cells,
+            "released_kg": released_kg,
+            "released_terrain_runs": released_runs,
             "released_sample": bodies,
         })
     }
@@ -256,6 +275,7 @@ mod tests {
         world.set(origin, Material::Wood);
         let blueprint = Blueprint::new(vec![(origin, Material::Wood)]).unwrap();
         let session = Session {
+            mechanisms: None,
             source: Vec::new(),
             origin,
             eye: [0.; 3],

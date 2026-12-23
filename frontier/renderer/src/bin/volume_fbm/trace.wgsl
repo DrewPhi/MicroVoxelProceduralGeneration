@@ -2040,14 +2040,22 @@ fn pixelDir(id:vec2u)->vec3f {
 fn prove(first:vec2u,width:u32,i:u32,initial:i32,child:bool) {
     let last=min(first+width,view.size.xy);
     var low=vec3i(5000000);var high=-low;
-    for(var y=first.y;y<last.y;y++){
-        for(var x=first.x;x<last.x;x++){
-            let r=vec3i(round(pixelDir(vec2u(x,y))*4194304.));
-            low=min(low,r);high=max(high,r);
+    // Reuse only the direction extrema on pure translations. The slab
+    // error check below still runs for every beam and every eye position.
+    let epoch=select(0,view.origin.w>>3u,GAME_EDITS && TEMPORAL && !child);
+    if epoch>0 && prefix[i].valid==epoch {
+        low=prefix[i].low;
+        high=prefix[i].high;
+    } else {
+        for(var y=first.y;y<last.y;y++){
+            for(var x=first.x;x<last.x;x++){
+                let r=vec3i(round(pixelDir(vec2u(x,y))*4194304.));
+                low=min(low,r);high=max(high,r);
+            }
         }
+        low=low>>vec3u(10);
+        high=(high+1023)>>vec3u(10);
     }
-    low=low>>vec3u(10);
-    high=(high+1023)>>vec3u(10);
     let eye=vec3i(view.eye.xyz);
     var pad=vec3i(0);
     // The validated slab and the stored origin must use the same
@@ -2125,7 +2133,7 @@ fn prove(first:vec2u,width:u32,i:u32,initial:i32,child:bool) {
         }
         start=end;
     }
-    prefix[i]=BeamState(centre,start,low,dot(pad,vec3i(1,256,65536)),high,1);
+    prefix[i]=BeamState(centre,start,low,dot(pad,vec3i(1,256,65536)),high,select(-1,epoch,epoch>0));
 }
 fn tileCount(w:u32)->vec2u {return (view.size.xy+w-1u)/w;}
 fn parentCount()->u32 {let n=tileCount(max(WIDTH,1u));return n.x*n.y;}
@@ -2290,32 +2298,34 @@ fn march(eye:vec3i,dir:vec3f,d:vec3u,sg:vec3i,start:vec3i,deep:i32,rangeLimit:f3
     }
     return March(p,depth,face,t,steps);
 }
+fn placedColor(material:u32,p:vec3i,face:vec3f,t:f32,sky:vec3f,coastal:bool)->vec3f {
+    var pigment=unpack4x8unorm(editWord(material)).rgb;
+    // Pigment is attached to native cells. Use a continuous mottled
+    // grain across page boundaries, independent of eye and distance.
+    let q=vec3f(p);
+    let fleck=f32(hash(p,93u)&255u)/255.-.5;
+    if material==3u {
+        let grain=cloudNoise((q.xz+q.y*vec2f(.42,-.76))*.067)-.5;
+        let seam=cloudNoise(vec2f(dot(q.xz,vec2f(.012,.014)),q.y*.18+grain))-.5;
+        let stain=select(0.,1.-smoothstep(-2.,12.,q.y+1440.+4.*grain),coastal);
+        pigment*=vec3f(.90,.88,.87)+vec3f(.32,.24,.16)*seam+.32*grain+.14*fleck;
+        pigment*=mix(vec3f(1.),vec3f(.46,.57,.54),stain);
+    } else if material==4u {
+        let grain=cloudNoise(vec2f(q.x+.38*q.z,.09*q.y))-.5;
+        pigment*=.88+.42*grain+.11*fleck;
+    } else if material==2u || material==8u {
+        pigment*=.94+.18*fleck+.18*(cloudNoise(q.xz*.1)-.5);
+    }
+    let key=max(0.,dot(face,view.sunlight.xyz));
+    let ambient=vec3f(.21,.28,.40)*(.76+.24*face.y);
+    let light=ambient+sunlight()*(.16+.84*key)*cloudShade(vec3f(p));
+    return atmosphere(pigment*light,sky,p,t);
+}
 fn shadeSurface(dir:vec3f,input:vec3f,p:vec3i,face:vec3f,t:f32,depth:f32,sky:vec3f,transmission:f32)->vec3f {
     var rgb=input;
     if depth>=0. && p.y>= -24064 && plant==0 && transmission>0. {rgb=color(p,face,t,sky);}
     if GAME_EDITS && plant<0 {
-        let material=u32(-plant);
-        var pigment=unpack4x8unorm(editWord(material)).rgb;
-        // Pigment is attached to native cells. Use a continuous mottled
-        // grain across page boundaries, independent of eye and distance.
-        let q=vec3f(p);
-        let fleck=f32(hash(p,93u)&255u)/255.-.5;
-        if material==3u {
-            let grain=cloudNoise((q.xz+q.y*vec2f(.42,-.76))*.067)-.5;
-            let seam=cloudNoise(vec2f(dot(q.xz,vec2f(.012,.014)),q.y*.18+grain))-.5;
-            let stain=1.-smoothstep(-2.,12.,q.y+1440.+4.*grain);
-            pigment*=vec3f(.90,.88,.87)+vec3f(.32,.24,.16)*seam+.32*grain+.14*fleck;
-            pigment*=mix(vec3f(1.),vec3f(.46,.57,.54),stain);
-        } else if material==4u {
-            let grain=cloudNoise(vec2f(q.x+.38*q.z,.09*q.y))-.5;
-            pigment*=.88+.42*grain+.11*fleck;
-        } else if material==2u || material==8u {
-            pigment*=.94+.18*fleck+.18*(cloudNoise(q.xz*.1)-.5);
-        }
-        let key=max(0.,dot(face,view.sunlight.xyz));
-        let ambient=vec3f(.21,.28,.40)*(.76+.24*face.y);
-        let light=ambient+sunlight()*(.16+.84*key)*cloudShade(vec3f(p));
-        return atmosphere(pigment*light,sky,p,t);
+        return placedColor(u32(-plant),p,face,t,sky,true);
     }
     if TREES && plant!=0 {
         let h=f32(hash(p>>vec3u(2),17u)&255u)/255.;
@@ -2761,4 +2771,54 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     if GAME_EDITS && wet && !sea.submerged {depth=water*.0625;}
     pixels[i]=vec2u(bitcast<u32>(depth),pack4x8unorm(vec4f(pow(max(rgb,vec3f(0.)),vec3f(.454545)),1.)));
     if !GAME_EDITS && view.size.w>0u && !REFLECTIONS {reports[i]=Report(p,u32(depth>=0.)|(u32(RESUME)<<1u)|(sea.steps<<2u),ray,steps);}
+}
+
+
+// Sparse authored scenes have an exact all-air base. One traversal of the
+// native edit BVH suffices, with no procedural grid or sea-plane queries.
+@compute @workgroup_size(8,8)
+fn traceAuthored(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=view.size.xy) {return;}
+    let dir=pixelDir(id.xy);
+    let sky=daylight(dir,view.eye.xyz);
+    let eye=vec3i(view.eye.xyz);
+    let ray=vec3i(round(dir*4194304.));
+    let d=vec3u(abs(ray));
+    let sg=select(vec3i(-1),vec3i(1),ray>=vec3i(0));
+    let immersed=(reports[EDIT_ROOT].hit&WET)!=0u && (editAt(eye)&WET)!=0u;
+    let hit=editRay(eye,sg,d,select(PLACED|WET,PLACED,immersed),200000);
+    var rgb=sky;
+    var depth=-1.;
+    if hit.t<=min(view.eye.w,view.forward.w*16.) {
+        let p=eye+sg*hit.delta;
+        let face=hitFace(hit.delta,d,sg);
+        let code=editAt(p);
+        depth=hit.t*.0625;
+        if (code&WET)!=0u {
+            let reflection=daylight(reflect(dir,face),vec3f(p));
+            let fresnel=.055+.92*pow(1.-abs(dot(dir,face)),5.);
+            let water=vec3f(.02,.165,.194)*(.74+.26*face.y);
+            rgb=atmosphere(mix(water,reflection,fresnel),sky,p,hit.t);
+        } else {
+            rgb=placedColor(code&15u,p,face,hit.t,sky,false);
+        }
+    }
+    if immersed {
+        // Stop attenuation exactly where this connected water layer ends.
+        // Empty worlds have no implicit global sea level. A ceiling, side
+        // wall, or a dry cell in a tank can terminate the same wet run.
+        var edge=vec3i(0);
+        var path=min(hit.t,view.forward.w*16.);
+        loop {
+            let crossing=advance(edge,d);
+            if crossing.t>=path {break;}
+            if (editAt(eye+sg*crossing.delta)&WET)==0u {
+                path=crossing.t;
+                break;
+            }
+            edge=crossing.delta;
+        }
+        rgb=mix(vec3f(.004,.075,.097),rgb,exp(-path*vec3f(.012,.004,.003)));
+    }
+    pixels[id.x+id.y*view.size.x]=vec2u(bitcast<u32>(depth),pack4x8unorm(vec4f(pow(max(rgb,vec3f(0.)),vec3f(.454545)),1.)));
 }

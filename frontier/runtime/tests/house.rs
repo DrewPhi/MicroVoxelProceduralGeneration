@@ -46,11 +46,19 @@ fn two_storeys_fail_in_sequence_and_every_piece_is_accounted_for() {
         // exceeded their remaining joint strengths. No scripted cuts there.
         assert!(frame.bodies.len() > 1);
         assert!(frame.bodies.iter().any(|b| b.voxels.len() > 10_000));
+        let status = frame.status();
+        assert!(status["released_terrain_runs"].as_u64().unwrap() > 0);
+        let previous = released.len();
         for v in frame.bodies.iter().flat_map(|b| &b.voxels) {
             assert_eq!(v.material, Material::Wood);
             assert!(released.insert(v.cell), "double release at {:?}", v.cell);
             assert_eq!(world.material(v.cell), Material::Air);
         }
+        let cells = released.len() - previous;
+        let kg = cells as f64 * frontier_world::mechanics::density(Material::Wood)
+            * frontier_world::voxel_size().powi(3);
+        assert_eq!(status["released_cells"], cells);
+        assert!((status["released_kg"].as_f64().unwrap() - kg).abs() < 1e-8);
         assert!(released.contains(&at(-38, bearing, -24)));
         assert!(released.contains(&at(-38, bearing, 24)));
         assert!(released.contains(&at(0, section, 0)));

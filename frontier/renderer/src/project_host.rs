@@ -1,7 +1,8 @@
 //! Shared native project adapter. Only the windowed path owns a GPU.
 use super::{mining::Mining, Camera, Result};
 use frontier_runtime::{
-    project::{Project, Session, Update},
+    editor::{Dynamics, Editor},
+    project::{BodyVoxels, Project, Session, Update},
     simulation,
 };
 use frontier_world::World;
@@ -33,8 +34,8 @@ pub(super) fn specification(playable: bool) -> Result<Option<Project>> {
         return Err("projects require an unsaved standalone native physics scene".into());
     }
     let project = Project::read(std::fs::File::open(path)?)?;
-    if project.is_highlands() && env::var_os("FRONTIER_ROWBOAT").is_some() {
-        return Err("Highlands projects require standalone play without a boat fixture".into());
+    if project.uses_volume_renderer() && env::var_os("FRONTIER_ROWBOAT").is_some() {
+        return Err("Volume projects require standalone play without a boat fixture".into());
     }
     Ok(Some(project))
 }
@@ -50,6 +51,38 @@ struct Adapter<'a, Scene> {
     scene: Scene,
 }
 
+/// Live worker and synchronous/headless hosts must launch identical debris.
+fn prepare_bodies(update: Update, seed: u64) -> Vec<crate::falling_body::FallingBody> {
+    use crate::falling_body::FallingBody;
+    use frontier_world::tree_felling::DetachedVoxelBody;
+    let mut impulses = update.impulses.into_iter();
+    let mut bodies: Vec<_> = update
+        .bodies
+        .into_iter()
+        .map(|piece| {
+            let mut body = match piece.voxels {
+                BodyVoxels::Detailed(voxels) => FallingBody::new(
+                    DetachedVoxelBody {
+                        pivot: piece.pivot,
+                        module: piece.module,
+                        voxels,
+                    },
+                    Vec3::ZERO,
+                    seed,
+                ),
+                BodyVoxels::Terrain(rock) => FallingBody::from_runs(rock, Vec3::ZERO),
+            };
+            if let Some((point, impulse)) = impulses.next().filter(|(_, j)| *j != [0.; 3]) {
+                let site = body.contact_site(glam::DVec3::from_array(point));
+                body.contact_reaction(site, glam::DVec3::from_array(impulse));
+            }
+            body
+        })
+        .collect();
+    FallingBody::share_payloads(&mut bodies);
+    bodies
+}
+
 impl<T> simulation::Host for Adapter<'_, T> {
     fn apply(&mut self, world: &World, update: Update) {
         if !update.events.is_empty() {
@@ -57,7 +90,7 @@ impl<T> simulation::Host for Adapter<'_, T> {
         }
         if !update.bodies.is_empty() {
             self.mining
-                .ingest_detached(update.bodies, Vec3::ZERO, world.seed());
+                .ingest_prepared(prepare_bodies(update, world.seed()));
         }
     }
 }
@@ -69,11 +102,7 @@ impl simulation::LiveHost for Adapter<'_, Option<&mut crate::native_lattice::Nat
         let builder = self.scene.as_deref().and_then(|l| l.edit_builder());
         move |world: &World, update: Update, changed: bool| {
             let status = update.status().to_string();
-            let bodies = update
-                .bodies
-                .into_iter()
-                .map(|b| crate::falling_body::FallingBody::new(b, Vec3::ZERO, world.seed()))
-                .collect();
+            let bodies = prepare_bodies(update, world.seed());
             let edit = builder.filter(|_| changed).map(|b| b.build(world));
             Prepared {
                 bodies,
@@ -105,7 +134,7 @@ impl simulation::HeadlessHost for Adapter<'_, Camera> {
         }
         self.scene
             .set_explicit_pose(Some(session.eye), Some(session.target));
-        Ok(())
+        self.mining.assign_project_labels()
     }
 
     fn dynamics(&mut self, world: &mut World, dt: f32) -> Result<()> {
@@ -113,7 +142,9 @@ impl simulation::HeadlessHost for Adapter<'_, Camera> {
         if self.mining.pending() {
             self.mining.finish_pending(world)?;
         }
-        Ok(())
+        // Record identities even if a later tick retires one of the bodies.
+        // A checkpoint can then resume without recycling its label.
+        self.mining.assign_project_labels()
     }
 
     fn finish(&mut self, session: &Session, world: &World) -> Result<()> {
@@ -130,12 +161,32 @@ impl simulation::HeadlessHost for Adapter<'_, Camera> {
     fn motion(&self) -> impl Iterator<Item = simulation::Motion> {
         self.mining.detached.iter().map(|b| {
             let (p, q) = b.world_pose();
-            (b.id, p.to_array(), q.to_array(), b.sleeping())
+            let id = self.mining.project_label(b.id)
+                .expect("project labels assigned before motion inspection");
+            (id, p.to_array(), q.to_array(), b.sleeping())
         })
     }
 }
 
+impl Dynamics for Adapter<'_, Camera> {
+    fn snapshot(&self, session: &Session, world: &World) -> Result<Vec<u8>> {
+        let (mut header, bytes) = checkpoint::encode(session, world, self.mining)?;
+        header.extend(bytes);
+        Ok(header)
+    }
+
+    fn restore(&mut self, data: &[u8], session: &mut Session, world: &mut World) -> Result<()> {
+        checkpoint::decode(data, session, world, self.mining)
+    }
+
+    fn assign_ids(&mut self) -> Result<()> {
+        self.mining.assign_project_labels()
+    }
+
+}
+
 pub(super) struct Host {
+    pub restored_mining: Option<Mining>,
     schedule: simulation::Schedule<Prepared>,
     pub session: Session,
 }
@@ -151,6 +202,7 @@ impl Host {
         Ok(Self {
             session,
             schedule: simulation::Schedule::new(until),
+            restored_mining: None,
         })
     }
 
@@ -178,7 +230,28 @@ impl Host {
     }
 
     pub fn run_headless(&mut self, world: &mut World) -> Result<bool> {
+        if let Some(path) = env::var_os("FRONTIER_PROJECT_COMMANDS") {
+            let mut mining = Mining::new(true);
+            let mut adapter = Adapter {
+                mining: &mut mining,
+                scene: Camera::fixture(),
+            };
+            let mut editor = Editor::new(&mut self.session, world, &mut adapter)?;
+            if path == "-" {
+                editor.run(std::io::stdin().lock(), std::io::stdout().lock())?;
+            } else {
+                let file = std::io::BufReader::new(std::fs::File::open(path)?);
+                editor.run(file, std::io::stdout().lock())?;
+            }
+            editor.finish()?;
+            return Ok(true);
+        }
         let Some(ticks) = env::var_os("FRONTIER_PROJECT_TICKS") else {
+            if let Some(path) = env::var_os("FRONTIER_PROJECT_RESTORE") {
+                let mut mining = Mining::new(true);
+                checkpoint::restore(Path::new(&path), &mut self.session, world, &mut mining)?;
+                self.restored_mining = Some(mining);
+            }
             return Ok(false);
         };
         let ticks = ticks.to_str().ok_or("invalid tick count")?.parse()?;
@@ -245,5 +318,67 @@ fn stale_post_removal_rechecks_player_edits_before_publication() -> Result<()> {
     );
     assert_eq!(host.session.describe()["tick"], 121);
     assert!(mining.detached.is_empty());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn command_history_restores_falling_ids_and_rejects_stale_writes() -> Result<()> {
+    use frontier_runtime::editor::{Command, Edit};
+    use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+    let project = Project::read(include_bytes!("../../examples/bridge.json").as_slice())?;
+    let terrain = FbmTerrain::new(
+        project.seed,
+        FbmParams {
+            recipe: FbmRecipe::Eroded,
+            ..Default::default()
+        },
+    )?;
+    let mut world =
+        World::from_fbm_terrain(terrain.with_native_detail().with_physical_waterfalls())
+            .with_vegetation()
+            .with_module_flora(true);
+    let mut session = project.mount(&mut world)?;
+    let mut mining = Mining::new(true);
+    let mut adapter = Adapter {
+        mining: &mut mining,
+        scene: Camera::fixture(),
+    };
+    let mut editor = Editor::new(&mut session, &mut world, &mut adapter)?;
+    let edit = |x, expect: &str| Edit {
+        at: [x, 48, 0],
+        size: [1, 1, 1],
+        expect: expect.into(),
+        material: "ice".into(),
+    };
+    assert!(editor
+        .execute(Command::Transaction {
+            edits: vec![edit(0, "wood"), edit(1, "stone")],
+            if_version: Some(0)
+        })
+        .is_err());
+    editor.execute(Command::AssertCell {
+        at: [0, 48, 0],
+        material: "wood".into(),
+    })?;
+    editor.execute(Command::Step { ticks: 181 })?;
+    let poses = editor.execute(Command::Motion { start: 0 })?;
+    assert!(!poses["result"].as_array().unwrap().is_empty());
+    editor.execute(Command::Undo)?;
+    assert!(editor
+        .execute(Command::Transaction {
+            edits: vec![edit(0, "wood")],
+            if_version: Some(0)
+        })
+        .is_err());
+    editor.execute(Command::Redo)?;
+    let restored = editor.execute(Command::Motion { start: 0 })?;
+    assert_eq!(poses["result"], restored["result"]);
+    editor.execute(Command::Undo)?;
+    editor.execute(Command::Transaction {
+        edits: vec![edit(0, "wood")],
+        if_version: Some(4),
+    })?;
+    assert!(editor.execute(Command::Redo).is_err());
     Ok(())
 }

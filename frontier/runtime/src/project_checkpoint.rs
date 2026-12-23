@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 const VERSION: &[u8; 8] = b"FVPROJ01";
 
-fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+pub(super) fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     let (value, rest) = input.split_at_checked(n).ok_or("truncated project state")?;
     *input = rest;
     Ok(value)
@@ -48,6 +48,9 @@ impl Session {
     /// step. Stage the same geometry update the next tick would perform,
     /// without advancing the solver or changing the live session.
     pub fn checkpoint_for_world(&self, world: &World) -> Result<Vec<u8>> {
+        if self.mechanisms.as_ref().is_some_and(|m| m.conflict(world)) {
+            return Err("mechanism edit pending a simulation tick".into());
+        }
         let mut channel = self.channel.clone();
         if let Some(dam) = &mut channel {
             dam.sync_published_geometry(world)?;
@@ -68,6 +71,9 @@ impl Session {
         for id in self.parts.keys() {
             out.push(id.len() as u8);
             out.extend(id.as_bytes());
+        }
+        if let Some(m) = &self.mechanisms {
+            m.save(&mut out);
         }
         if let Some(dam) = channel {
             out.extend(dam.snapshot());
@@ -127,6 +133,10 @@ impl Session {
             return Err("missing part without a removal command".into());
         }
 
+        let mut mechanisms = self.mechanisms.clone();
+        if let Some(m) = &mut mechanisms {
+            m.restore(&mut bytes, world)?;
+        }
         let channel = if let Some(initial) = &self.channel {
             let restored = Dam::restore(bytes)?;
             let sim = restored.simulation();
@@ -145,6 +155,7 @@ impl Session {
 
         self.tick = tick;
         self.channel = channel;
+        self.mechanisms = mechanisms;
         self.parts.retain(|id, _| present.contains(id.as_str()));
         self.actions.drain(..consumed);
         Ok(())

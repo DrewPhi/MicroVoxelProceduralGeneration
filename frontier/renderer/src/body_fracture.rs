@@ -36,7 +36,7 @@ pub(crate) fn coord(p: Cell) -> IVec3 {
 }
 
 impl FallingBody {
-    fn word(&self, p: IVec3) -> u32 {
+    pub(super) fn word(&self, p: IVec3) -> u32 {
         self.bricks
             .get(&(p >> 4))
             .map_or(0, |&i| self.grids.grid[i].sample(p, &self.grids.cells))
@@ -323,6 +323,57 @@ impl FallingBody {
     }
 }
 
+// Built lazily only for loose foliage islands. Preserve traversal order
+// as the tie breaker, including equal distances across the split plane.
+#[derive(Clone, Copy)]
+struct Limb {
+    position: IVec3,
+    order: usize,
+    label: u32,
+}
+
+impl Limb {
+    fn partition(points: &mut [Self], axis: usize) {
+        if points.len() <= 16 {
+            return;
+        }
+        let (left, _, right) = points.select_nth_unstable_by_key(points.len()/2, |p| p.position[axis]);
+        Self::partition(left, (axis+1)%3);
+        Self::partition(right, (axis+1)%3);
+    }
+
+    fn nearest(points: &[Self], p: IVec3, axis: usize, best: &mut (i64,usize,u32)) {
+        let cost = |q: &Self| ((q.position.as_i64vec3()-p.as_i64vec3()).length_squared(),q.order,q.label);
+        if points.len() <= 16 {
+            for q in points { *best = (*best).min(cost(q)); }
+            return;
+        }
+        let (left, tail) = points.split_at(points.len()/2);
+        let (split, right) = tail.split_first().unwrap();
+        *best = (*best).min(cost(split));
+        let d = i64::from(p[axis]) - i64::from(split.position[axis]);
+        let (near, far) = if d < 0 { (left,right) } else { (right,left) };
+        Self::nearest(near,p,(axis+1)%3,best);
+        if d*d <= best.0 { Self::nearest(far,p,(axis+1)%3,best); }
+    }
+}
+
+#[test]
+fn loose_foliage_preserves_exact_nearest_limb_and_ties() {
+    let limbs: Vec<_> = (0..513).map(|i| Limb {
+        position: IVec3::new((i*7%17) as i32, (i%13) as i32, (i%5) as i32)*2,
+        order:i, label:i as u32+1,
+    }).collect();
+    let mut partitioned = limbs.clone();
+    Limb::partition(&mut partitioned,0);
+    for i in -60..420 {
+        let p = IVec3::new(i%35,i%29,i%11);
+        let mut best = (i64::MAX,usize::MAX,0);
+        Limb::nearest(&partitioned,p,0,&mut best);
+        assert_eq!(best.2, limbs.iter().min_by_key(|l| (l.position-p).length_squared()).unwrap().label);
+    }
+}
+
 struct Source {
     stone: Option<Arc<[rock_runs::Span]>>,
     grids: Arc<Grids>,
@@ -385,6 +436,7 @@ impl Source {
         // across a severed limb. Unattached leaf clusters remain whole bodies.
         let mut propagated = VecDeque::new();
         let mut solid_components = 0;
+        let mut limbs = None;
         for solids in [true, false] {
             if !solids {
                 // A generated crown contains twigs touching only on edges or
@@ -458,12 +510,17 @@ impl Source {
                 // touching leaf face. Keep each such island on its nearest
                 // structural limb when that limb and the trunk separate.
                 let label = if !solids && solid_components > 0 {
-                    occupied
-                        .iter()
-                        .filter(|(_, j)| blocks(*j))
-                        .min_by_key(|(q, _)| (*q - p).as_i64vec3().length_squared())
-                        .map(|&(_, j)| labels[j])
-                        .unwrap()
+                    let points = limbs.get_or_insert_with(|| {
+                        let mut points: Vec<_> = occupied.iter().enumerate()
+                            .filter(|(_,(_,j))| blocks(*j))
+                            .map(|(order,&(position,j))| Limb {position, order, label:labels[j]})
+                            .collect();
+                        Limb::partition(&mut points,0);
+                        points
+                    });
+                    let mut best = (i64::MAX,usize::MAX,0);
+                    Limb::nearest(points,p,0,&mut best);
+                    best.2
                 } else {
                     components += 1;
                     components
@@ -471,6 +528,7 @@ impl Source {
                 labels[i] = label;
                 queue.push(p);
                 while let Some(p) = queue.pop() {
+                    let mut seed = false;
                     for (n, j) in self.edges(p) {
                         if labels[j] != 0 {
                             continue;
@@ -479,9 +537,10 @@ impl Source {
                             labels[j] = label;
                             queue.push(n);
                         } else if solids {
-                            propagated.push_back((p, label));
+                            seed = true;
                         }
                     }
+                    if seed { propagated.push_back((p,label)); }
                 }
             }
         }
@@ -491,14 +550,13 @@ impl Source {
         let mut voxels = vec![Vec::new(); components as usize];
         for (p, i) in occupied {
             let word = self.grids.cells[i];
-            let color = [word as u8, (word >> 8) as u8, (word >> 16) as u8].map(|n| {
-                let c = f32::from(n) / 255.;
-                if c <= 0.04045 {
-                    c / 12.92
-                } else {
-                    ((c + 0.055) / 1.055).powf(2.4)
-                }
-            });
+            static LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+            let table = LINEAR.get_or_init(|| std::array::from_fn(|n| {
+                let c = n as f32 / 255.;
+                if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            }));
+            let color = [word as u8, (word >> 8) as u8, (word >> 16) as u8]
+                .map(|n| table[n as usize]);
             voxels[labels[i] as usize - 1].push(PlantVoxel {
                 cell: cell(p),
                 material: Material::ALL[(word >> 24) as usize],

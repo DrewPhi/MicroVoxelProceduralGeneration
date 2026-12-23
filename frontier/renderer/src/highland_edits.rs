@@ -72,7 +72,37 @@ fn address(p: Point) -> (usize, usize) {
 struct Page {
     lo: Point,
     hi: Point,
-    cells: [u32; 128],
+    // One bit per complete vertical quarry run. Leave uniform interiors
+    // implicit from archive ingestion all the way to GPU publication.
+    columns: u64,
+    cells: Option<Box<[u32; 128]>>,
+}
+impl Page {
+    fn materialize(&mut self) -> &mut [u32; 128] {
+        let cells = self.cells.get_or_insert_with(|| Box::new([0; 128]));
+        let mut mask = std::mem::take(&mut self.columns);
+        if mask == u64::MAX {
+            cells.fill(DRY_WORD);
+        } else {
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let first = (bit / 8) * 16 + ((bit & 7) / 4);
+                let byte = u32::from(CUT | DRY) << ((bit & 3) * 8);
+                for y in 0..8 {
+                    cells[first + 2 * y] |= byte;
+                }
+            }
+        }
+        cells
+    }
+    fn full(&self) -> bool {
+        self.columns == u64::MAX
+            || self
+                .cells
+                .as_ref()
+                .is_some_and(|c| c.iter().all(|&v| v == DRY_WORD))
+    }
 }
 type Pages = HashMap<Point, Box<Page>>;
 
@@ -81,7 +111,8 @@ fn put(pages: &mut Pages, p: Point, update: impl FnOnce(u8) -> u8) {
         Box::new(Page {
             lo: p,
             hi: p,
-            cells: [0; 128],
+            columns: 0,
+            cells: None,
         })
     });
     for (i, v) in p.into_iter().enumerate() {
@@ -89,8 +120,9 @@ fn put(pages: &mut Pages, p: Point, update: impl FnOnce(u8) -> u8) {
         page.hi[i] = page.hi[i].max(v);
     }
     let (word, shift) = address(p);
-    let old = page.cells[word];
-    page.cells[word] = (old & !(255 << shift)) | (u32::from(update((old >> shift) as u8)) << shift);
+    let cells = page.materialize();
+    let old = cells[word];
+    cells[word] = (old & !(255 << shift)) | (u32::from(update((old >> shift) as u8)) << shift);
 }
 
 // The point journal stores only the endpoints of archived quarry runs.
@@ -115,7 +147,8 @@ fn cut_column(pages: &mut Pages, low: Cell, high: i64) {
             Box::new(Page {
                 lo: p,
                 hi: p,
-                cells: [0; 128],
+                columns: 0,
+                cells: None,
             })
         });
         for (k, v) in p.into_iter().enumerate() {
@@ -123,9 +156,15 @@ fn cut_column(pages: &mut Pages, low: Cell, high: i64) {
             page.hi[k] = page.hi[k].max(v);
         }
         page.hi[1] = page.hi[1].max(end);
+        if end - p[1] == 7 {
+            page.columns |= 1 << ((p[0] & 7) + 8 * (p[2] & 7));
+            p[1] += 8;
+            continue;
+        }
+        let cells = page.cells.get_or_insert_with(|| Box::new([0; 128]));
         while p[1] <= end {
             let (word, shift) = address(p);
-            page.cells[word] |= u32::from(CUT | DRY) << shift;
+            cells[word] |= u32::from(CUT | DRY) << shift;
             p[1] += 1;
         }
     }
@@ -180,10 +219,7 @@ impl Edits {
                 put(&mut pages, p, |old| fluid(old, wet, strip, c));
             }
         }
-        let full = pages
-            .values()
-            .filter(|p| p.cells.iter().all(|&v| v == DRY_WORD))
-            .count();
+        let full = pages.values().filter(|p| p.full()).count();
         let mut words = Vec::with_capacity(3 * WORDS + pages.len() * 18 * WORDS - full * 128);
         words.resize(3 * WORDS, 0);
         for m in Material::ALL {
@@ -226,11 +262,15 @@ impl Edits {
         self.words.push(0);
         let flags = if pages.len() == 1 {
             self.leaves.insert(lo.map(|v| v >> 3), start);
-            let flags = leaf_flags(&pages[0].cells);
+            let flags = if pages[0].full() {
+                DRY_PAGE
+            } else {
+                leaf_flags(pages[0].materialize())
+            };
             // The immutable base tree can omit the payload when all 512
             // cells agree. Mutable suffix trees always have fixed-size leaves.
             if self.roots.len() != 1 || flags != DRY_PAGE {
-                self.words.extend_from_slice(&pages[0].cells);
+                self.words.extend_from_slice(pages[0].materialize());
             }
             flags
         } else {
@@ -260,7 +300,15 @@ impl Edits {
                 let lo = std::array::from_fn(|k| self.words[i + k] as i32);
                 let hi = std::array::from_fn(|k| self.words[i + 4 + k] as i32);
                 let cells = self.words[i + WORDS..i + LEAF_WORDS].try_into().unwrap();
-                pages.insert(lo.map(|v| v >> 3), Box::new(Page { lo, hi, cells }));
+                pages.insert(
+                    lo.map(|v| v >> 3),
+                    Box::new(Page {
+                        lo,
+                        hi,
+                        columns: 0,
+                        cells: Some(Box::new(cells)),
+                    }),
+                );
                 i += LEAF_WORDS;
             }
             self.words.truncate(start);
@@ -352,7 +400,8 @@ impl Edits {
                     Box::new(Page {
                         lo: key.map(|v| v << 3),
                         hi: key.map(|v| (v << 3) + 7),
-                        cells: [DRY_WORD; 128],
+                        columns: u64::MAX,
+                        cells: None,
                     }),
                 );
                 put(&mut added, p, |_| code);
@@ -390,7 +439,7 @@ impl Edits {
         }
         self.empty += added
             .values()
-            .filter(|p| p.cells.iter().all(|&w| w == 0))
+            .filter(|p| p.cells.as_ref().is_some_and(|c| c.iter().all(|&w| w == 0)))
             .count();
         // Compact tombstones after substantial rollback or fluid migration.
         if self.empty > 64 && self.empty > self.leaves.len() / 4 {
@@ -616,4 +665,41 @@ fn highlands_archive_interiors_survive_point_refill_and_rollback() {
     );
     assert!(edits.update(&original));
     assert_eq!(read(&edits, -22991), 0);
+}
+
+#[test]
+fn highlands_archive_skips_full_page_allocations_and_expands_mixed_runs() {
+    let mut pages = Pages::new();
+    for x in -8..0 {
+        for z in 0..8 {
+            cut_column(
+                &mut pages,
+                Cell { x, y: -23, z },
+                if x == -1 { -5 } else { -1 },
+            );
+        }
+    }
+    let key = |y| point(Cell { x: -8, y, z: 0 }).unwrap().map(|v| v >> 3);
+    let middle = &pages[&key(-16)];
+    assert!(middle.full() && middle.cells.is_none());
+    let at = |x, y, z| point(Cell { x, y, z }).unwrap();
+    put(&mut pages, at(-5, -14, 2), |_| {
+        PLACED | Material::Wood as u8
+    });
+    for x in -8..0 {
+        for y in -24..0 {
+            for z in 0..8 {
+                let (i, shift) = address(at(x, y, z));
+                let got = (pages.get_mut(&key(y)).unwrap().materialize()[i] >> shift) as u8;
+                let expected = if (x, y, z) == (-5, -14, 2) {
+                    PLACED | Material::Wood as u8
+                } else if y == -24 || (x == -1 && y > -5) {
+                    0
+                } else {
+                    CUT | DRY
+                };
+                assert_eq!(got, expected);
+            }
+        }
+    }
 }

@@ -661,6 +661,15 @@ pub struct Mining {
 }
 
 impl Mining {
+    pub(crate) fn assign_project_labels(&mut self) -> crate::Result<()> {
+        self.labels.assign_all(&self.detached)
+    }
+
+    pub(crate) fn project_label(&self, id: u64) -> Option<u64> {
+        self.labels.lookup(id)
+    }
+
+
     pub fn new(red_pickaxe: bool) -> Self {
         Self {
             pick: red_pickaxe.then(Pick::reinforced),

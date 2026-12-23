@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "generator": "empty",
+  "seed": 66,
+  "site": [0, 0],
+  "anchors": [[0,-2,0], [-64,-2,64], [64,-2,64], [-64,-2,-64], [64,-2,-64]],
+  "eye": [4.4, 3.3, -6.85],
+  "target": [0, 2.1, 0],
+  "parts": [
+    {"id":"slab", "at":[-80,-2,-80], "size":[160,2,160], "material":"stone"},
+    {"id":"plinth", "at":[-11,0,-11], "size":[22,3,22], "material":"stone"},
+    {"id":"post", "at":[-4,3,-4], "size":[8,27,8], "material":"wood"},
+    {"id":"deck", "at":[-24,30,-19], "size":[48,3,38], "material":"wood"},
+    {"id":"front_left", "at":[-21,33,-16], "size":[4,27,4], "material":"wood"},
+    {"id":"front_right", "at":[17,33,-16], "size":[4,27,4], "material":"wood"},
+    {"id":"rear_left", "at":[-21,33,12], "size":[4,27,4], "material":"wood"},
+    {"id":"rear_right", "at":[17,33,12], "size":[4,27,4], "material":"wood"},
+    {"id":"left_rail", "at":[-21,45,-12], "size":[3,2,24], "material":"wood"},
+    {"id":"right_rail", "at":[18,45,-12], "size":[3,2,24], "material":"wood"},
+    {"id":"rear_rail", "at":[-17,45,12], "size":[34,2,3], "material":"wood"},
+    {"id":"roof", "at":[-25,60,-20], "size":[50,2,40], "material":"stone"},
+    {"id":"crown", "at":[-20,62,-15], "size":[40,2,30], "material":"stone"},
+    {"id":"ridge", "at":[-12,64,-5], "size":[24,3,10], "material":"stone"}
+  ],
+  "actions": [{"op":"blast","tick":120,"at":[0,14,0],"radius":7,"impulse_ns":650}]
+}

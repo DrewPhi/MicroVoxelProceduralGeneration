@@ -389,7 +389,7 @@ impl SettledBodies {
             if let Some(edits) = changed {
                 let columns = edits.iter().map(|c| [c.x, c.z]).collect();
                 self.collision_cells.invalidate_columns(&columns);
-                self.retain_remote_sleepers(bodies, &edits, Some(world.revision()));
+                self.retain_remote_sleepers(bodies, columns.iter().copied(), Some(world.revision()));
             } else {
                 self.collision_cells.invalidate();
                 // Different worlds may have the same numeric revision.
@@ -411,20 +411,31 @@ impl SettledBodies {
                 self.shields.next(step, substeps);
             }
             self.advance_one(bodies, world, dt / substeps as f32, eye, step, surface, air);
+            // With an empty ordered worklist, all bodies passed the sleep,
+            // wave and support checks. Those inputs are immutable during
+            // substeps. Preserve the trace cadence without another scan.
+            if !self.terrain_only && crate::physics::enabled() && bodies.len() > 1
+                && self.work.is_empty() && self.awake.is_empty() && self.lost_supports.is_empty()
+            {
+                for _ in step+1..substeps { self.trace.record(bodies, &[]); }
+                break;
+            }
         }
     }
 
     // Expand changed columns through the persistent index of sleeping
     // bodies. Include each whole stack before the bottom-up ordered sweep.
     // Never promote a stale slot, an unindexed body or a new body.
-    fn retain_remote_sleepers(&self, bodies: &mut [FallingBody], edits: &[Cell], next: Option<u64>) {
+    fn retain_remote_sleepers(&self, bodies: &mut [FallingBody], columns: impl Iterator<Item = [i64; 2]>, next: Option<u64>) {
         if self.terrain_only || self.ids.len() != bodies.len() || bodies.len() < 2
             || self.ids.iter().zip(bodies.iter()).any(|(id, b)| *id != b.id) { return; }
         let Some(prev) = self.revision else { return; };
         let mut regions = HashSet::new();
         let mut pending = Vec::new();
-        for p in edits {
-            let point = DVec3::from_array(p.center_m());
+        // The support index is two-dimensional. A deep cut visits each
+        // affected column once, regardless of its vertical extent.
+        for [x,z] in columns {
+            let point = DVec3::from_array(Cell { x, y: 0, z }.center_m());
             // Include a halo for contact skin and a supporting cell's face.
             for k in Self::buckets(point, 2.0 * voxel_size() as f32) {
                 if regions.insert(k) { pending.push(k); }
@@ -478,7 +489,7 @@ impl SettledBodies {
             self.epoch = self.epoch.wrapping_add(1);
         }
         if !self.lost_supports.is_empty() {
-            self.retain_remote_sleepers(bodies, &[], None);
+            self.retain_remote_sleepers(bodies, std::iter::empty(), None);
             self.lost_supports.clear();
         }
         for (i, b) in bodies.iter_mut().enumerate().skip(self.ids.len()) {
@@ -676,6 +687,9 @@ mod tests {
         for _ in 0..120 { scene.advance(&mut bodies, &world, STEP); }
         assert!(bodies.iter().all(|b| b.resting));
         let start = bodies[0].center;
+        scene.advance(&mut bodies, &world, 5.0 * STEP);
+        assert!(scene.work.is_empty() && scene.awake.is_empty());
+        assert_eq!(bodies[0].center, start);
         world.set(floor(0), Material::Air);
         for _ in 0..2 {
             scene.advance(&mut bodies, &world, STEP);

@@ -183,10 +183,13 @@ impl ChangeJournal {
     }
 }
 
+type Anchors = std::collections::BTreeSet<(i64, i64, i64)>;
+
 /// Lightweight cursor for consumers that can conservatively refresh on a
 /// journal miss. Keeping this cursor does not force copy-on-write on edits.
 #[derive(Clone, Debug)]
 pub struct EditCursor {
+    anchors: Option<std::sync::Weak<Anchors>>,
     cavities: std::sync::Weak<Vec<terrain_edits::Cavity>>,
     highlands_flora: Option<std::sync::Weak<dyn highlands::HighlandsFlora>>,
     vegetation: Option<std::sync::Weak<vegetation::TileCache>>,
@@ -198,12 +201,17 @@ pub struct EditCursor {
     token: u64,
 }
 
+pub struct SolidSnapshot(EditCursor, std::sync::Weak<terrain_edits::TerrainEdits>);
+
 /// Clones share an immutable edit map; the next mutation uses copy-on-write.
 /// Revision changes only for effective material changes and is unique among
 /// divergent clones of this source lineage. Independently constructed worlds
 /// need a separate runtime identity in cache keys. No save journal yet.
 #[derive(Clone, Debug)]
 pub struct World {
+    // An empty source has no implicit ground. Only occupied anchor locations
+    // transmit support to the fixed frame, keyed in column-major order.
+    anchors: Option<Arc<Anchors>>,
     highlands_flora: Option<Arc<dyn highlands::HighlandsFlora>>,
     /// World-space source, spill lip and receiving pool of a supplied channel.
     pub highlands_watershed: Option<Arc<highlands_water::Watershed>>,
@@ -377,6 +385,7 @@ impl World {
         Self {
             seed,
             terrain: None,
+            anchors: None,
             vegetation: None,
             highlands_flora: None,
             highlands_watershed: None,
@@ -394,6 +403,25 @@ impl World {
             counter: Arc::new(AtomicU64::new(0)),
         }
     }
+    /// Infinite air, without fixture geometry, flora, ocean or a hidden floor.
+    /// The height helpers return the coordinate datum. For occupancy use
+    /// material() or Volume, including below the datum.
+    pub fn empty(seed: u64) -> Self {
+        Self { anchors: Some(Arc::default()), ..Self::new(seed) }
+    }
+
+    pub fn is_empty_source(&self) -> bool {
+        self.anchors.is_some()
+    }
+
+    /// Pin occupied cells at fixed sites in an authored world. Excavating a
+    /// site breaks that connection until a solid occupies it again.
+    pub fn with_anchors(mut self, cells: impl IntoIterator<Item = Cell>) -> Result<Self, &'static str> {
+        let anchors = self.anchors.as_mut().ok_or("anchors require an empty source")?;
+        Arc::make_mut(anchors).extend(cells.into_iter().map(|c| (c.x, c.z, c.y)));
+        Ok(self)
+    }
+
     pub fn has_cell_override(&self, c: Cell) -> bool {
         self.edits.contains_key(&c) || self.fluid.contains_key(&c)
     }
@@ -567,6 +595,11 @@ impl World {
     /// Terrain and ground-cover caches exclude the independently owned woody models.
     pub fn shares_terrain_source_lineage(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.counter, &other.counter)
+            && match (&self.anchors, &other.anchors) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
             && match (&self.highlands_flora, &other.highlands_flora) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -599,6 +632,7 @@ impl World {
 
     pub fn edit_cursor(&self) -> EditCursor {
         EditCursor {
+            anchors: self.anchors.as_ref().map(Arc::downgrade),
             cavities: Arc::downgrade(&self.edits.cavities),
             vegetation: self.vegetation.as_ref().map(Arc::downgrade),
             highlands_flora: self.highlands_flora.as_ref().map(Arc::downgrade),
@@ -611,11 +645,26 @@ impl World {
         }
     }
 
+    /// A non-owning identity for caches derived from solid edits only.
+    /// Weak references cannot match a newly allocated map at a recycled address.
+    pub fn solid_snapshot(&self) -> SolidSnapshot {
+        SolidSnapshot(self.edit_cursor(), Arc::downgrade(&self.edits))
+    }
+
+    pub fn matches_solid_snapshot(&self, cursor: &SolidSnapshot) -> bool {
+        cursor.1.ptr_eq(&Arc::downgrade(&self.edits)) && self.matches_edit_source(&cursor.0)
+    }
+
     pub fn matches_edit_source(&self, cursor: &EditCursor) -> bool {
         cursor.cavities.ptr_eq(&Arc::downgrade(&self.edits.cavities))
             && cursor.journal.ptr_eq(&Arc::downgrade(&self.changes))
             && cursor.masks.ptr_eq(&Arc::downgrade(&self.tree_masks))
             && cursor.formation.ptr_eq(&Arc::downgrade(&self.rock_formations))
+            && match (&cursor.anchors, &self.anchors) {
+                (Some(a), Some(b)) => a.ptr_eq(&Arc::downgrade(b)),
+                (None, None) => true,
+                _ => false,
+            }
             && match (&cursor.highlands_flora, &self.highlands_flora) {
                 (Some(a), Some(b)) => a.ptr_eq(&Arc::downgrade(b)),
                 (None, None) => true,
@@ -1070,6 +1119,7 @@ impl World {
         if let Some(terrain) = &self.terrain {
             return terrain.height_cells(x, z);
         }
+        if self.is_empty_source() { return 0; }
         // Bounded quadratic mountain/ridge, with deterministic broad rolling hills.
         let dx = (x as i128 + 48).abs().min(128) as i64;
         let dz = (z as i128 - 32).abs().min(160) as i64;
@@ -1115,6 +1165,7 @@ impl World {
         column: Option<terrain::TerrainColumn>,
         natural_span: impl FnOnce() -> Option<(std::ops::Range<i64>, Material)>,
     ) -> Material {
+        if self.is_empty_source() { return Material::Air; }
         if self
             .rock_formations
             .iter()

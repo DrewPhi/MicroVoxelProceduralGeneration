@@ -2,6 +2,7 @@
 //! shared payload addresses, define the physical size of repeated stone.
 use super::*;
 use crate::physics::Mass;
+use frontier_world::{volume::Volume, volume_summary::CellBounds};
 
 struct Audit {
     counts: [u64; Material::ALL.len()],
@@ -33,9 +34,13 @@ impl FallingBody {
             low: IVec3::MAX,
             high: IVec3::MIN,
         };
+        self.local_boxes(&mut |lo, hi, m| report.add(lo, hi, m));
+        report
+    }
+    fn local_boxes(&self, add: &mut dyn FnMut(IVec3, IVec3, Material)) {
         if let Some(spans) = &self.stone {
             for s in spans.iter() {
-                report.add(
+                add(
                     IVec3::new(s.x, s.low, s.z),
                     IVec3::new(s.x, s.high, s.z),
                     s.material,
@@ -48,7 +53,7 @@ impl FallingBody {
                 let words = &self.grids.cells[offset as usize..][..n];
                 if n >= 64 && words.iter().all(|w| *w == words[0]) {
                     if words[0] != 0 {
-                        report.add(
+                        add(
                             lo,
                             lo + IVec3::new(sx as i32, sy as i32, sz as i32) - 1,
                             Material::ALL[(words[0] >> 24) as usize],
@@ -64,11 +69,10 @@ impl FallingBody {
                             (k / sx % sy) as i32,
                             (k / (sx * sy)) as i32,
                         );
-                    report.add(c, c, Material::ALL[(word >> 24) as usize]);
+                    add(c, c, Material::ALL[(word >> 24) as usize]);
                 }
             }
         }
-        report
     }
 
     pub(crate) fn inspect(&self) -> String {
@@ -91,11 +95,53 @@ impl FallingBody {
     }
 }
 
+// Keep the model in its local lattice. Pose changes never copy the payload.
+impl Volume for FallingBody {
+    fn sample(&self, c: Cell) -> Material {
+        let [Ok(x), Ok(y), Ok(z)] = [c.x, c.y, c.z].map(i32::try_from) else {
+            return Material::Air;
+        };
+        Material::ALL[(self.word(IVec3::new(x, y, z)) >> 24) as usize]
+    }
+    fn solids(&self, region: CellBounds, visit: &mut dyn FnMut(CellBounds, Material)) {
+        self.local_boxes(&mut |lo, hi, m| {
+            if !m.is_blocking() {
+                return;
+            }
+            let min = Cell {
+                x: region.min.x.max(lo.x.into()),
+                y: region.min.y.max(lo.y.into()),
+                z: region.min.z.max(lo.z.into()),
+            };
+            let max = Cell {
+                x: region.max.x.min(i64::from(hi.x) + 1),
+                y: region.max.y.min(i64::from(hi.y) + 1),
+                z: region.max.z.min(i64::from(hi.z) + 1),
+            };
+            if min.x < max.x && min.y < max.y && min.z < max.z {
+                visit(CellBounds { min, max }, m);
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn verify(body: &FallingBody) {
         let a = body.audit();
+        let cell = |v: IVec3| Cell {
+            x: v.x.into(),
+            y: v.y.into(),
+            z: v.z.into(),
+        };
+        let bounds = CellBounds {
+            min: cell(a.low),
+            max: cell(a.high + 1),
+        };
+        let folded =
+            frontier_runtime::moments::solid_mass(body, bounds, cell(IVec3::ZERO)).unwrap();
+        assert!((folded.kg - a.moments.kg).abs() < 1e-7 * a.moments.kg);
         assert_eq!(a.counts.iter().sum::<u64>(), body.native_cells() as u64);
         assert!((a.moments.kg - body.mass as f64).abs() <= 1e-6 * a.moments.kg);
         assert!(a

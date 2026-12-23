@@ -1,0 +1,11 @@
+{"op":"assert_cell","at":[0,8,0],"material":"wood"}
+{"op":"transaction","if_version":0,"edits":[{"at":[-1,7,-1],"size":[3,3,2],"expect":"wood","material":"ice"}]}
+{"op":"assert_cell","at":[0,8,0],"material":"ice"}
+{"op":"step","ticks":181}
+{"op":"assert_query","query":{"op":"part","id":"gate"},"pointer":"/matching_cells","equals":990}
+{"op":"undo"}
+{"op":"undo"}
+{"op":"assert_cell","at":[0,8,0],"material":"wood"}
+{"op":"redo"}
+{"op":"assert_cell","at":[0,8,0],"material":"ice"}
+{"op":"describe"}

@@ -1,0 +1,8 @@
+{"op":"drive","shaft":"impeller","speed_rad_s":0,"torque_nm":0,"power_w":0,"if_version":0}
+{"op":"wind","wind_m_s":[0,0,24],"if_version":1}
+{"op":"undo"}
+{"op":"assert_query","query":{"op":"scene"},"pointer":"/description/mechanisms/wind_m_s/2","equals":7.0}
+{"op":"redo"}
+{"op":"assert_query","query":{"op":"scene"},"pointer":"/description/mechanisms/wind_m_s/2","equals":24.0}
+{"op":"step","ticks":120}
+{"op":"describe"}

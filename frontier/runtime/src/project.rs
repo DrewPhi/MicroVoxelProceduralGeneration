@@ -12,11 +12,18 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
 use std::sync::Arc;
 
+#[path = "project_blast.rs"]
+mod blast;
 #[path = "project_checkpoint.rs"]
 mod checkpoint;
+#[path = "project_machines.rs"]
+mod machines;
 #[path = "project_queries.rs"]
 mod queries;
 pub use queries::Query;
+#[path = "project_release.rs"]
+mod release;
+pub use release::{BodyVoxels, ReleasedBody};
 
 type Result<T> = std::result::Result<T, String>;
 const MAX_PROJECT: usize = 1024 * 1024;
@@ -28,6 +35,7 @@ enum Generator {
     #[default]
     Eroded,
     Highlands,
+    Empty,
 }
 
 #[derive(Deserialize)]
@@ -43,8 +51,11 @@ pub struct Project {
     // it the datum is the first cell above the generated top envelope.
     site: [i64; 2],
     site_y: Option<i64>,
+    #[serde(default)]
+    anchors: Vec<[i64; 3]>,
     eye: [f64; 3],
     target: [f64; 3],
+    #[serde(default)]
     parts: Vec<Part>,
     #[serde(default)]
     terrain: Vec<Formation>,
@@ -52,6 +63,7 @@ pub struct Project {
     actions: VecDeque<Action>,
     #[serde(default)]
     channel: Option<[i64; 3]>,
+    mechanisms: Option<machines::Spec>,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +105,12 @@ enum Action {
         axis: String,
         newtons: f64,
     },
+    Blast {
+        tick: u32,
+        at: [i64; 3],
+        radius: u32,
+        impulse_ns: f64,
+    },
     Breach {
         tick: u32,
     },
@@ -100,12 +118,12 @@ enum Action {
 impl Action {
     fn tick(&self) -> u32 {
         match self {
-            Self::Remove { tick, .. } | Self::Load { tick, .. } | Self::Breach { tick } => *tick,
+            Self::Remove { tick, .. } | Self::Load { tick, .. } | Self::Breach { tick } | Self::Blast { tick, .. } => *tick,
         }
     }
 }
 
-fn offset(o: Cell, a: [i64; 3]) -> Result<Cell> {
+pub(crate) fn offset(o: Cell, a: [i64; 3]) -> Result<Cell> {
     if a.iter().any(|v| v.unsigned_abs() > 16384) {
         return Err("local cell outside project range".into());
     }
@@ -121,6 +139,14 @@ impl Project {
         self.generator == Generator::Highlands
     }
 
+    pub fn is_empty_source(&self) -> bool {
+        self.generator == Generator::Empty
+    }
+
+    pub fn uses_volume_renderer(&self) -> bool {
+        self.is_empty_source() || self.is_highlands()
+    }
+
     pub fn read(reader: impl Read) -> Result<Self> {
         let mut b = Vec::new();
         reader
@@ -132,17 +158,20 @@ impl Project {
         }
         let mut scene: Self = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
         scene.source = b;
-        if scene.is_highlands() {
+        if scene.anchors.len() > 4096 || !scene.anchors.is_empty() && !scene.is_empty_source() {
+            return Err("anchors require an empty generator and at most 4096 sites".into());
+        }
+        if scene.uses_volume_renderer() {
             // Native page addresses must fit the same signed coordinate
             // domain as the renderer, including all project-local offsets.
             if scene.seed > u64::from(u32::MAX)
                 || scene.site.iter().any(|v| v.unsigned_abs() > 8_000_000)
                 || scene.site_y.is_some_and(|v| v.unsigned_abs() > 8_000_000)
             {
-                return Err("Highlands requires a 32-bit seed and site within 500 km".into());
+                return Err("Native volumes require a 32-bit seed and site within 500 km".into());
             }
         } else if scene.site_y.is_some() {
-            return Err("site_y requires the highlands generator".into());
+            return Err("site_y requires the highlands or empty generator".into());
         }
         if scene.version != 1
             || scene.parts.len() > 1024
@@ -189,6 +218,10 @@ impl Project {
                         return Err("invalid beam axis or force".into());
                     }
                 }
+                Action::Blast { at, radius, impulse_ns, .. } => {
+                    offset(Cell::default(), *at)?;
+                    blast::validate(*radius, *impulse_ns)?;
+                }
                 Action::Remove { id, .. } if !ids.remove(id.as_str()) => {
                     return Err(format!("unknown or removed part {id}"))
                 }
@@ -206,12 +239,13 @@ impl Project {
         if world.seed() != self.seed {
             return Err("project seed mismatch".into());
         }
-        if world.is_highlands() != self.is_highlands() {
+        if world.is_highlands() != self.is_highlands() || world.is_empty_source() != self.is_empty_source() {
             return Err("project terrain generator mismatch".into());
         }
         let [x, z] = self.site;
         let y = match self.site_y {
             Some(y) => y,
+            None if self.is_empty_source() => 0,
             None => world
                 .column(x, z)
                 .terrain_column()
@@ -221,6 +255,10 @@ impl Project {
         let origin = Cell { x, y, z };
         let mut next = world.clone();
         let mut parts = BTreeMap::new();
+        if !self.anchors.is_empty() {
+            let sites = self.anchors.iter().map(|&a| offset(origin, a)).collect::<Result<Vec<_>>>()?;
+            next = next.with_anchors(sites)?;
+        }
         let mut budget = MAX_CELLS;
         // Terrain layers compose in manifest order, before authored parts.
         // Air carves. The ordinary world edit journal owns the final samples.
@@ -237,7 +275,7 @@ impl Project {
                 .into_iter()
                 .find(|m| {
                     format!("{m:?}").eq_ignore_ascii_case(&layer.material)
-                        && (*m == Material::Air || m.is_blocking())
+                        && (matches!(*m, Material::Air | Material::Water) || m.is_blocking())
                 })
                 .ok_or("invalid terrain material")?;
             let solid = Solid {
@@ -321,7 +359,7 @@ impl Project {
                     }
                     // Footings displace generated ground cover. Never erase a
                     // tree, player edit or a liquid to make the blueprint fit.
-                    if part.foundation && !next.is_highlands() {
+                    if part.foundation && !next.is_highlands() && !next.is_empty_source() {
                         let column = next.column(x, z);
                         let surface = column.terrain_column().ok_or("missing column")?.ground_top;
                         for y in low.max(surface)
@@ -383,6 +421,9 @@ impl Project {
         } else {
             None
         };
+        let mechanisms = self.mechanisms
+            .map(|spec| spec.mount(origin, &mut next, channel.as_ref(), &mut budget))
+            .transpose()?;
         *world = next;
         let pose = |v: [f64; 3]| std::array::from_fn(|i| origin.center_m()[i] + v[i]);
         Ok(Session {
@@ -393,6 +434,7 @@ impl Project {
             parts,
             actions: self.actions,
             channel,
+            mechanisms,
             tick: 0,
             placed,
         })
@@ -409,14 +451,29 @@ pub struct Session {
     parts: BTreeMap<String, Arc<Blueprint>>,
     actions: VecDeque<Action>,
     channel: Option<Dam>,
+    mechanisms: Option<machines::Machines>,
     tick: u32,
 }
 
 pub struct Update {
     pub events: Vec<Value>,
-    pub bodies: Vec<DetachedVoxelBody>,
+    pub bodies: Vec<ReleasedBody>,
+    /// Optional prefix of body-aligned world application points (m) and
+    /// momentum transfers (N·s). A missing entry carries zero impulse.
+    pub impulses: Vec<([f64; 3], [f64; 3])>,
 }
 impl Session {
+    /// Mutable native regions controlled by installed machinery.
+    pub fn reserved_mechanism(&self, cell: Cell) -> bool {
+        self.mechanisms.as_ref().is_some_and(|m| m.reserved(cell))
+    }
+
+    /// One finite-volume clock at a time. A local water worker must
+    /// not move authored reservoir cells out from under a running pump.
+    pub fn owns_water(&self) -> bool {
+        self.has_channel() || self.mechanisms.as_ref().is_some_and(machines::Machines::owns_water)
+    }
+
     pub fn has_channel(&self) -> bool {
         self.channel.is_some()
     }
@@ -440,7 +497,7 @@ impl Session {
         self.actions
             .iter()
             .take_while(|a| a.tick() == self.tick)
-            .any(|a| matches!(a, Action::Remove { .. } | Action::Load { .. }))
+            .any(|a| matches!(a, Action::Remove { .. } | Action::Load { .. } | Action::Blast { .. }))
     }
 
     /// Query batches are bounded separately from project content, so a tool
@@ -484,14 +541,19 @@ impl Session {
             let b=dam.balance();
             json!({"stored":b.stored,"supplied":b.supplied,"escaped":b.escaped,"downstream":b.downstream,"conserved":b.conserved()})
         });
-        json!({"tick":self.tick,"origin":[c.x,c.y,c.z],"placed":self.placed,"remaining_actions":self.actions.len(),"channel":channel,
-            "authored_parts":self.parts.keys().collect::<Vec<_>>()})
+        let mut info = json!({"tick":self.tick,"origin":[c.x,c.y,c.z],"placed":self.placed,"remaining_actions":self.actions.len(),"channel":channel,
+            "authored_parts":self.parts.keys().collect::<Vec<_>>()});
+        if let Some(m) = &self.mechanisms {
+            info["mechanisms"] = m.describe();
+        }
+        info
     }
     /// Advance one 60 Hz project tick. A changed world can invalidate an authored
     /// action. Report that conflict instead of destroying replacement material.
     pub fn step(&mut self, world: &mut World) -> Result<Update> {
         let mut bodies = Vec::new();
         let mut events = Vec::new();
+        let mut impulses = Vec::new();
         let tick = self.tick;
         while self.actions.front().is_some_and(|a| a.tick() == tick) {
             match self.actions.pop_front().unwrap() {
@@ -503,14 +565,10 @@ impl Session {
                             History::default()
                                 .apply(world, edit)
                                 .map_err(|e| e.to_string())?;
-                            let (rocks, mut freed) = world.excavate_loaded(&cut);
-                            freed.extend(rocks.into_iter().map(|r| DetachedVoxelBody {
-                                pivot: r.pivot(),
-                                voxels: r.cells().collect(),
-                                module: None,
-                            }));
-                            events.push(json!({"tick":tick,"removed":id,"cells":cut.len(),"released":freed.len()}));
-                            bodies.extend(freed);
+                            let (rocks, freed) = world.excavate_loaded(&cut);
+                            events.push(json!({"tick":tick,"removed":id,"cells":cut.len(),"released":freed.len()+rocks.len()}));
+                            bodies.extend(freed.into_iter().map(ReleasedBody::from));
+                            bodies.extend(rocks.into_iter().map(ReleasedBody::from));
                             self.parts.remove(&id);
                         }
                         Err(e) => {
@@ -532,18 +590,25 @@ impl Session {
                         let mut count = 0;
                         if let Some((_, rocks, plants)) = world.fracture_beam(cell, axis, &loads) {
                             count = rocks.len() + plants.len();
-                            bodies.extend(rocks.into_iter().map(|r| DetachedVoxelBody {
-                                pivot: r.pivot(),
-                                voxels: r.cells().collect(),
-                                module: None,
-                            }));
-                            bodies.extend(plants);
+                            bodies.extend(rocks.into_iter().map(ReleasedBody::from));
+                            bodies.extend(plants.into_iter().map(ReleasedBody::from));
                         }
                         events.push(json!({"tick":tick,"newtons":newtons,"mode":format!("{:?}",s.mode),"utilization":s.utilization,"failed":s.utilization>1.,"released":count,"section":[s.cell.x,s.cell.y,s.cell.z],"moment_nm":s.moment_nm,"shear_n":s.shear_n}));
                     } else {
                         events.push(
                             json!({"tick":tick,"error":"no supported rectangular beam","at":at}),
                         )
+                    }
+                }
+                Action::Blast { at, radius, impulse_ns, .. } => {
+                    match self.blast(world, at, radius, impulse_ns) {
+                        Ok(update) => {
+                            impulses.resize(bodies.len(), ([0.; 3], [0.; 3]));
+                            impulses.extend(update.impulses);
+                            events.extend(update.events);
+                            bodies.extend(update.bodies);
+                        }
+                        Err(e) => events.push(json!({"tick":tick,"conflict":"blast","error":e})),
                     }
                 }
                 Action::Breach { .. } => {
@@ -560,8 +625,13 @@ impl Session {
                 return Err("channel lost volume".into());
             }
         }
+        if let Some(m) = &mut self.mechanisms {
+            if m.step(world)? {
+                events.push(json!({"tick":tick,"mechanisms":"stopped after external edit"}));
+            }
+        }
         self.tick = self.tick.checked_add(1).ok_or("tick counter overflow")?;
-        Ok(Update { events, bodies })
+        Ok(Update { events, bodies, impulses })
     }
 }
 

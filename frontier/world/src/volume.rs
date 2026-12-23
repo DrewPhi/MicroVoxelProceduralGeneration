@@ -8,6 +8,16 @@ pub trait Volume {
         None
     }
 
+    /// Sparse bodies can skip empty interiors and stream spans or bricks
+    /// directly. As with boxes(), each blocking cell must occur exactly once.
+    fn solids(&self, region: CellBounds, visit: &mut dyn FnMut(CellBounds, Material)) {
+        self.boxes(region, &mut |b, material| {
+            if material.is_blocking() {
+                visit(b, material);
+            }
+        });
+    }
+
     /// Visit disjoint constant boxes, in stable order and without resampling
     /// interiors. Bounds belong to the caller, never to the camera.
     fn boxes(&self, region: CellBounds, visit: &mut dyn FnMut(CellBounds, Material)) {
@@ -85,25 +95,42 @@ impl Volume for World {
 
     fn uniform(&self, b: CellBounds) -> Option<Material> {
         let (lo, hi) = (b.min, b.max);
-        if !self.is_highlands() || lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z
-            || self.topology_base.is_some() || !self.rock_formations.is_empty()
+        if (!self.is_highlands() && !self.is_empty_source())
+            || lo.x >= hi.x
+            || lo.y >= hi.y
+            || lo.z >= hi.z
+            || self.topology_base.is_some()
+            || !self.rock_formations.is_empty()
             || self.edits.may_intersect(lo, hi)
             || self.fluid.range(lo..hi).next().is_some()
         {
             return None;
         }
+        if self.is_empty_source() {
+            return Some(Material::Air);
+        }
         if let Some(strip) = self.fbm_terrain()?.dirt_runway() {
             let ([x0, z0], [x1, z1]) = strip.native_bounds();
-            if lo.x < x1 && lo.z < z1 && hi.x > x0 && hi.z > z0 { return None; }
+            if lo.x < x1 && lo.z < z1 && hi.x > x0 && hi.z > z0 {
+                return None;
+            }
         }
         // Small unresolved boxes are cheaper to query directly.
-        let count = lo.x.abs_diff(hi.x).saturating_mul(lo.y.abs_diff(hi.y))
-            .saturating_mul(lo.z.abs_diff(hi.z));
-        if count < 32 { return None; }
+        let count =
+            lo.x.abs_diff(hi.x)
+                .saturating_mul(lo.y.abs_diff(hi.y))
+                .saturating_mul(lo.z.abs_diff(hi.z));
+        if count < 32 {
+            return None;
+        }
         let material = crate::highlands::uniform(self.seed, b)?;
-        if material != Material::Stone && (self.vegetation_enabled()
-            || self.module_flora_enabled()
-            || self.highlands_flora.as_ref().is_some_and(|f| f.may_intersect(b)))
+        if material != Material::Stone
+            && (self.vegetation_enabled()
+                || self.module_flora_enabled()
+                || self
+                    .highlands_flora
+                    .as_ref()
+                    .is_some_and(|f| f.may_intersect(b)))
         {
             return None;
         }
@@ -150,4 +177,88 @@ impl<V: Volume + ?Sized> Volume for Region<V> {
             None
         }
     }
+}
+
+/// A bounded replacement in world coordinates. Air in the patch carves
+/// through the base. Outside the patch, retain the base acceleration.
+pub struct Overlay<'a> {
+    pub base: &'a dyn Volume,
+    pub patch: &'a dyn Volume,
+    pub bounds: CellBounds,
+}
+impl Volume for Overlay<'_> {
+    fn sample(&self, c: Cell) -> Material {
+        if self.bounds.contains(c) {
+            self.patch.sample(c)
+        } else {
+            self.base.sample(c)
+        }
+    }
+
+    fn uniform(&self, b: CellBounds) -> Option<Material> {
+        let r = self.bounds;
+        if b.max.x <= r.min.x
+            || b.min.x >= r.max.x
+            || b.max.y <= r.min.y
+            || b.min.y >= r.max.y
+            || b.max.z <= r.min.z
+            || b.min.z >= r.max.z
+        {
+            return self.base.uniform(b);
+        }
+        if r.contains(b.min) && b.max.x <= r.max.x && b.max.y <= r.max.y && b.max.z <= r.max.z {
+            return self.patch.uniform(b);
+        }
+        let m = self.base.uniform(b)?;
+        (self.patch.uniform(b) == Some(m)).then_some(m)
+    }
+}
+
+#[test]
+fn overlay_carves_only_the_half_open_interval() {
+    struct Fill(Material);
+    impl Volume for Fill {
+        fn sample(&self, _: Cell) -> Material {
+            self.0
+        }
+        fn uniform(&self, _: CellBounds) -> Option<Material> {
+            Some(self.0)
+        }
+    }
+    let point = |y| Cell { x: -1, y, z: 0 };
+    let v = Overlay {
+        base: &Fill(Material::Stone),
+        patch: &Fill(Material::Air),
+        bounds: CellBounds {
+            min: point(-2),
+            max: Cell { x: 0, y: 4, z: 1 },
+        },
+    };
+    let mut runs = Vec::new();
+    v.intervals(-1, 0, -5..6, &mut |r, m| runs.push((r, m)));
+    assert_eq!(
+        runs,
+        [
+            (-5..-2, Material::Stone),
+            (-2..4, Material::Air),
+            (4..6, Material::Stone)
+        ]
+    );
+    assert_eq!(v.sample(Cell { x: 0, ..point(1) }), Material::Stone);
+}
+
+#[test]
+fn support_and_solid_cache_keys_track_independent_changes() {
+    let base = World::empty(5);
+    let cell = Cell::default();
+    let anchored = base.clone().with_anchors([cell]).unwrap();
+    assert!(!anchored.shares_source_lineage(&base));
+    assert!(!anchored.matches_edit_source(&base.edit_cursor()));
+    let mut edited = anchored.clone();
+    let id = anchored.solid_snapshot();
+    edited.set_fluid_occupancy([(cell, true)]);
+    assert!(edited.matches_solid_snapshot(&id));
+    edited.set(cell, Material::Stone);
+    assert!(!edited.matches_solid_snapshot(&id));
+    assert!(anchored.matches_solid_snapshot(&id));
 }

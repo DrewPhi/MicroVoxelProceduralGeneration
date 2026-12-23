@@ -29,6 +29,8 @@ pub(super) struct Pending {
     chips: SettledBodies,
     published: u64,
     discarded: u64,
+    stale_revision: bool,
+    recovered: u64,
     waits: u64,
     peak_elapsed: f32,
     skipped: f64,
@@ -40,10 +42,16 @@ impl Pending {
             concat!(
                 "{{\"in_flight\":{},\"published\":{},\"discarded\":{},",
                 "\"waiting_frames\":{},\"buffered_ms\":{},",
-                "\"peak_buffered_ms\":{},\"clipped_ms\":{}}}"
+                "\"peak_buffered_ms\":{},\"clipped_ms\":{},\"recovered\":{}}}"
             ),
-            self.step.is_some(), self.published, self.discarded,
-            self.waits, self.elapsed * 1000., self.peak_elapsed * 1000., self.skipped * 1000.
+            self.step.is_some(),
+            self.published,
+            self.discarded,
+            self.waits,
+            self.elapsed * 1000.,
+            self.peak_elapsed * 1000.,
+            self.skipped * 1000.,
+            self.recovered
         )
     }
 
@@ -100,6 +108,7 @@ impl Mining {
             self.worker.peak_elapsed = self.worker.peak_elapsed.max(self.worker.elapsed);
             self.worker.skipped += f64::from(requested - self.worker.elapsed);
         }
+        let mut recover_revision = false;
         if let Some(step) = &self.worker.step {
             // Never send the same water reaction twice while waiting.
             if !split {
@@ -115,6 +124,13 @@ impl Mining {
             } else {
                 let step = self.worker.step.take().unwrap();
                 let (next, mut contacts) = step.job.join().expect("detached contact worker");
+                // Repeated live edits (a pump, finite water, continuous fire)
+                // can invalidate every worker output. Keep the first retry
+                // asynchronous. On the second consecutive revision miss,
+                // integrate one fresh deadline without replaying stale work.
+                let stale = !self.worker.invalidated && step.revision != world.revision();
+                recover_revision = stale && self.worker.stale_revision;
+                self.worker.stale_revision = stale && !recover_revision;
                 if let Some(slots) = step.slots {
                     if !self.worker.invalidated
                         && step.revision == world.revision()
@@ -167,6 +183,19 @@ impl Mining {
                     .is_some())
         {
             let revision = world.revision();
+            if recover_revision && !split {
+                self.contacts.advance_in_air(
+                    &mut self.detached,
+                    world,
+                    elapsed.min(tick),
+                    Some(eye),
+                    surface,
+                    air,
+                );
+                self.worker.recovered += 1;
+                self.worker.skipped += f64::from((elapsed - tick).max(0.));
+                return;
+            }
             let motion = self.contacts.motion_revision;
             let (mut contacts, mut next, slots) = if split {
                 let mut contacts = std::mem::take(&mut self.worker.chips);
@@ -185,7 +214,25 @@ impl Mining {
                     self.worker.chips = contacts;
                     return;
                 }
-                let next = slots.iter().map(|&i| self.detached[i].clone()).collect();
+                let mut next: Vec<_> = slots.iter().map(|&i| self.detached[i].clone()).collect();
+                if recover_revision {
+                    // Trunks have already advanced above. Only step the
+                    // fresh chip subset and append its contact reactions.
+                    contacts.advance_in_air(
+                        &mut next,
+                        world,
+                        elapsed.min(tick),
+                        Some(eye),
+                        surface,
+                        air,
+                    );
+                    self.contacts
+                        .publish_chips(&mut self.detached, &slots, next, &mut contacts);
+                    self.worker.chips = contacts;
+                    self.worker.recovered += 1;
+                    self.worker.skipped += f64::from((elapsed - tick).max(0.));
+                    return;
+                }
                 (contacts, next, Some(slots))
             } else {
                 (self.contacts.fork_step(), self.detached.clone(), None)
@@ -243,7 +290,9 @@ mod tests {
 
     #[test]
     fn background_step_publishes_once_and_rejects_an_edited_world() {
-        background_step(128);
+        // The first chip lands during the publication check. Keep 128
+        // airborne for the subsequent repeated-stale worker scenario.
+        background_step(129);
     }
 
     #[test]
@@ -339,5 +388,33 @@ mod tests {
         }
         assert!(m.detached[1].world_pose().0.y < y);
         assert!(m.detached[0].world_pose().0.y > m.detached[1].world_pose().0.y);
+
+        // An unrelated authored installation changes revision on every
+        // frame. Reject both stale results but advance the falling body
+        // exactly one deadline. A split trunk still gets one per call.
+        let mut expected = m.detached[1].clone();
+        expected.advance(&world, dt);
+        let mut trunk = m.detached.last().unwrap().clone();
+        let remote = Cell {
+            x: -4096,
+            y: 4095,
+            z: 0,
+        };
+        m.step_contacts(&world, DVec3::ZERO, dt, None, None, false);
+        for material in [Material::Stone, Material::Air] {
+            wait(&m);
+            world.set(remote, material);
+            m.step_contacts(&world, DVec3::ZERO, dt, None, None, false);
+        }
+        assert_eq!(m.worker.discarded, 3);
+        assert_eq!(m.worker.recovered, 1);
+        assert!(m.worker.step.is_none());
+        assert_eq!(m.detached[1].world_pose(), expected.world_pose());
+        if split {
+            for _ in 0..3 {
+                trunk.advance(&world, dt);
+            }
+            assert_eq!(m.detached.last().unwrap().world_pose(), trunk.world_pose());
+        }
     }
 }

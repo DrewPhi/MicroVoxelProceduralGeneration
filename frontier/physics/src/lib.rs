@@ -6,6 +6,7 @@ pub mod contact;
 pub mod hinge;
 mod hold;
 pub mod liquid;
+pub mod machine;
 mod mass;
 mod presentation;
 pub use hold::Hold;

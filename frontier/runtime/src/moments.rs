@@ -6,7 +6,11 @@ use frontier_world::{
 use glam::DVec3;
 
 /// Mass of blocking cells. The origin is the centre of the datum cell.
-pub fn solid_mass(source: &impl Volume, bounds: CellBounds, datum: Cell) -> Option<Mass> {
+pub fn solid_mass(
+    source: &(impl Volume + ?Sized),
+    bounds: CellBounds,
+    datum: Cell,
+) -> Option<Mass> {
     let mut levels = Vec::<Option<Mass>>::new();
     let delta = |a: i64, b: i64| (a as i128 - b as i128) as f64;
     let local = |p: Cell| {
@@ -16,10 +20,7 @@ pub fn solid_mass(source: &impl Volume, bounds: CellBounds, datum: Cell) -> Opti
             delta(p.z, datum.z),
         )
     };
-    source.boxes(bounds, &mut |b, m| {
-        if !m.is_blocking() {
-            return;
-        }
+    source.solids(bounds, &mut |b, m| {
         let (lo, hi) = (local(b.min), local(b.max));
         let mut total = Mass::block(
             density(m),
