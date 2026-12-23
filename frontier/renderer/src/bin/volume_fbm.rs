@@ -36,6 +36,8 @@ struct Options {
     highlands: bool,
     sun: Option<(f32, f32)>,
     clouds: Option<f32>,
+    wind: Option<glam::Vec2>,
+    time: f32,
     trees: bool,
     split: u32,
 }
@@ -355,6 +357,8 @@ fn main() -> Result<()> {
         highlands: false,
         sun: None,
         clouds: None,
+        wind: None,
+        time: 0.,
         trees: false,
         split: 0,
     };
@@ -435,6 +439,17 @@ fn main() -> Result<()> {
                     .ok_or("use --sun AZIMUTH,ELEVATION in degrees")?;
                 o.sun = Some((az.parse()?, el.parse()?));
             }
+            "--wind" => {
+                let (x, z) = v
+                    .split_once(',')
+                    .ok_or("use --wind X,Z in metres per second")?;
+                let wind = glam::Vec2::new(x.parse()?, z.parse()?);
+                if !wind.is_finite() || wind.length() > 36. {
+                    return Err("wind speed must be at most 36 m/s".into());
+                }
+                o.wind = Some(wind);
+            }
+            "--time" => o.time = v.parse()?,
             "--clouds" => o.clouds = Some(v.parse()?),
             "--seed" => o.seed = v.parse()?,
             "--frames" => o.frames = v.parse()?,
@@ -443,6 +458,12 @@ fn main() -> Result<()> {
             "--audit" => o.audit = v.parse()?,
             _ => return Err(format!("unknown argument {k}").into()),
         }
+    }
+    if !(0.0..=86400.0).contains(&o.time) || (o.time != 0. && o.wind.is_none()) {
+        return Err("--time requires --wind and 0 to 86400 seconds".into());
+    }
+    if o.wind.is_some() && !o.highlands {
+        return Err("use --highlands for --wind".into());
     }
     if !o.highlands && (o.sun.is_some() || o.clouds.is_some()) {
         return Err("use --highlands for sun and cloud controls".into());
@@ -505,10 +526,12 @@ fn audit(
     survey: bool,
     recipe: field::Recipe,
     vegetation: Option<habitat::Audit>,
+    ocean: Option<&frontier_renderer::OceanField>,
 ) {
     let mut stats = certificates::Survey::default();
     // Independent, one-cell-at-a-time rational DDA. Ties cross all touched axes.
     let mut sampler = field::Sampler::new(recipe);
+    let mut sea_hits = 0;
     let mut tree_hits = 0;
     let mut checked = 0;
     let mut visited = 0u64;
@@ -521,10 +544,19 @@ fn audit(
                 IVec3::from_array(cell),
                 IVec3::from_array(d),
                 &mut sampler,
-                (h[3] != 0).then(|| IVec3::new(h[0] as i32, h[1] as i32, h[2] as i32)),
+                (h[3] & 1 != 0).then(|| IVec3::new(h[0] as i32, h[1] as i32, h[2] as i32)),
             );
             continue;
         }
+        let submerged = |p: [i32; 3]| {
+            ocean.is_some_and(|sea| {
+                let y = p[1] + 1440;
+                y < -sea.limit()
+                    || (y < sea.limit() && y < sea.delta(p[0] as i64, p[2] as i64, 4096))
+            })
+        };
+        let start_wet = submerged(cell);
+        let mut water = 0u32;
         let mut key = IVec3::splat(i32::MAX);
         let mut site = None;
         let mut n = [1i64; 3];
@@ -547,8 +579,12 @@ fn audit(
             }
             if tree || sampler.partial(cell, field::LAST) > 0 {
                 assert_eq!(&h[..3], &cell.map(|v| v as u32), "ray {d:?}");
-                assert_ne!(h[3], 0);
+                assert_ne!(h[3] & 1, 0);
                 break;
+            }
+            if water == 0 && ocean.is_some() && submerged(cell) != start_wet {
+                water = n.iter().map(|a| (a / 2) as u32).sum();
+                sea_hits += 1;
             }
             let mut m = 0;
             for j in 1..3 {
@@ -558,7 +594,7 @@ fn audit(
             }
             let (num, den) = (n[m], a[m]);
             if num as i128 * num as i128 * len2 as i128 > (192000i128 * den as i128).pow(2) {
-                assert_eq!(h[3], 0);
+                assert_eq!(h[3] & 1, 0);
                 break;
             }
             for j in 0..3 {
@@ -568,12 +604,16 @@ fn audit(
                 }
             }
         }
+        assert_eq!(h[3] >> 1, water, "water crossing for ray {d:?}");
         checked += 1;
         steps += u64::from(h[7]);
     }
     if survey {
         stats.report();
         return;
+    }
+    if ocean.is_some() {
+        println!("ocean crossings={sea_hits}");
     }
     if vegetation.is_some() {
         println!("plant intersections={tree_hits}");
@@ -603,6 +643,14 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
     let camera = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: std::mem::size_of::<View>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut ocean = frontier_renderer::Ocean::default();
+    let mut water_clock = Instant::now();
+    let waves = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("shared native wave field"),
+        size: std::mem::size_of::<frontier_renderer::OceanField>() as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -681,7 +729,11 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         usage: wgpu::BufferUsages::STORAGE,
         contents: bytemuck::cast_slice(&atlas),
     });
-    let src = include_str!("volume_fbm/trace.wgsl");
+    let src = format!(
+        "{}\n{}",
+        include_str!("volume_fbm/trace.wgsl"),
+        include_str!("../ocean_field.wgsl")
+    );
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -694,6 +746,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             entry_point: Some("trace"),
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: &[
+                    ("OCEAN".into(), f64::from(o.wind.is_some())),
                     ("EXACT".into(), f64::from(o.exact)),
                     ("WIDTH".into(), f64::from(o.beam)),
                     ("TREES".into(), f64::from(o.trees)),
@@ -839,7 +892,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     layout: &pipe.get_bind_group_layout(0),
                     entries: &[
                         &camera, &grid, &pixels, &records, &prefixes, buffer, &geometry, &work,
-                        &plants,
+                        &plants, &waves,
                     ]
                     .map(|b| b.as_entire_binding())
                     .into_iter()
@@ -884,6 +937,19 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             .as_ref()
             .map_or(frame + 1 == o.frames, Preview::capture);
         let t = if frame == 0 { Instant::now() } else { start };
+        if let Some(wind) = o.wind {
+            let now = Instant::now();
+            let dt = if frame == 0 {
+                o.time
+            } else if preview.is_some() {
+                (now - water_clock).as_secs_f32()
+            } else {
+                1. / 60.
+            };
+            water_clock = now;
+            ocean.advance(eye, u64::from(o.seed), dt, |_| wind);
+            queue.write_buffer(&waves, 0, bytemuck::bytes_of(&ocean.field));
+        }
         queue.write_buffer(&camera, 0, bytemuck::bytes_of(&view));
         let mut enc = device.create_command_encoder(&Default::default());
         if o.split > 0 {
@@ -976,8 +1042,8 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     }
                     for h in hits.chunks_exact(8) {
                         // Ignore miss endpoints and work counters, which can legitimately vary.
-                        digest.write_u32(h[3]);
-                        if h[3] != 0 {
+                        digest.write_u32(h[3] & 1);
+                        if h[3] & 1 != 0 {
                             digest.write(bytemuck::cast_slice(&h[..3]));
                         }
                     }
@@ -1019,6 +1085,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                             origin,
                             recipe,
                         }),
+                        o.wind.map(|_| &ocean.field),
                     );
                 }
                 if depths.iter().any(|&d| d < -1.) {

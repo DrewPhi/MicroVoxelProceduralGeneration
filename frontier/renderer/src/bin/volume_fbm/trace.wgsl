@@ -431,6 +431,79 @@ fn advance(edge:vec3i,d:vec3u)->Step {
 }
 // Select the latest crossed plane of the hit voxel. A zero count
 // contributes no face. Break simultaneous crossings in X,Y,Z order.
+override OCEAN:bool=false;
+struct OceanField {
+    ocean_grid:vec4i,
+    ocean_phase:array<vec4i,2>,
+    ocean_dx:array<vec4i,2>,
+    ocean_dz:array<vec4i,2>,
+    ocean_amp:array<vec4i,256>,
+}
+@group(0) @binding(9) var<uniform> lattice_view:OceanField;
+
+struct SeaHit {cell:vec3i, t:f32, steps:u32, submerged:bool}
+// --wind supplies one constant velocity over the whole field. Every
+// node therefore carries identical energy, including after recentering.
+fn swellFixed(q:vec2i)->i32 {
+    return ocean_sum(q,lattice_view.ocean_amp[0]);
+}
+fn wetAt(p:vec3i,peak:i32)->bool {
+    let y=p.y+1440;
+    if y>=peak {return false;}
+    if y< -peak {return true;}
+    return y<((swellFixed(p.xz)+524288)>>20u);
+}
+// March only inside the bounded crest slab. The same Q22 crossings as
+// terrain give an integer ordering even when a ray grazes two surfaces.
+fn seaHit(eye:vec3i,sg:vec3i,d:vec3u,w:vec3i,stop:i32)->SeaHit {
+    let peak=lattice_view.ocean_grid.z;
+    let below=wetAt(eye,peak);
+    let miss=SeaHit(eye,100000.,0u,below);
+    let y=eye.y+1440;
+    var q=vec3i(0);
+    var t=0.;
+    if y>=peak || y< -peak {
+        if d.y==0u || (below!=(sg.y>0)) {return miss;}
+        let gap=select(y-peak,-peak-1-y,below);
+        let entry=advance(vec3i(200000,gap,200000),d);
+        q=entry.delta;t=entry.t;
+    }
+    // For a phase displacement D, the Q12 oscillator changes by at
+    // most (abs(D)+15)/2+1, accounting for both integer shifts.
+    // Add the quarter-strength short band and round the combined
+    // remainder up to 12 per amplitude unit. No amplitude gradient
+    // is needed for spatially uniform wind.
+    let amp=lattice_view.ocean_amp[0];
+    let dx=lattice_view.ocean_dx;
+    let dz=lattice_view.ocean_dz;
+    let gx=(dot(amp,4*abs(dx[0])+abs(dx[1]))+127)>>7u;
+    let gz=(dot(amp,4*abs(dz[0])+abs(dz[1]))+127)>>7u;
+    let rounding=12*dot(amp,vec4i(1));
+    let closing=select(0,65536,below==(sg.y>0));
+    let horizontal=1+w.x*gx+w.z*gz;
+    let lip=horizontal+w.y*closing;
+    loop {
+        let steps=q.x+q.y+q.z;
+        if steps>=stop || t>96000. {break;}
+        let p=eye+sg*q;
+        let v=p.y+1440;
+        if (v>=peak && sg.y>0) || (v< -peak && sg.y<0) {break;}
+        let h=swellFixed(p.xz);
+        let gap=v*1048576+524288-h;
+        if (gap<=0)!=below {return SeaHit(p,t,u32(steps),below);}
+        let budget=max(0,(abs(gap)-1-rounding)>>4u);
+        // Whole vertical cells leave some slack. Spend the remainder
+        // on the horizontal interval within the last proven layer.
+        let up=extent(w,budget,lip).y;
+        let span=extent(w,budget-closing*up,horizontal);
+        let edge=q+vec3i(span.x,up,span.z);
+        let next=advance(edge,d);
+        q=next.delta;t=next.t;
+    }
+    return miss;
+}
+
+
 fn hitFace(q:vec3i,direction:vec3u,sg:vec3i)->vec3f {
     let d=max(direction,vec3u(1u));
     let num=vec3u(max(q*2-1,vec3i(0)));
@@ -957,10 +1030,17 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     // Material lighting is redundant only at exactly zero transmission.
     var water=100000.;
     if WILD && eye.y> -1440 && dir.y<0. {water=(-1440.-f32(eye.y))/dir.y;}
-    let wet=WILD && water<=96000. && (depth== -1. || water<t);
+    var wet=WILD && water<=96000. && (depth== -1. || water<t);
+    var sea=SeaHit(eye,100000.,0u,false);
+    if OCEAN {
+        let stop=select(200000,dot(abs(p-eye),vec3i(1)),depth>=0.);
+        sea=seaHit(eye,sg,d,vec3i(abs(dir)*127.)+1,stop);
+        water=sea.t;
+        wet=sea.steps!=0u;
+    }
     let basin=select(96000.,t-water,depth>=0.);
     var transmission=1.;
-    if wet {transmission=.48*exp(-basin*.025);}
+    if wet && !sea.submerged {transmission=.48*exp(-max(0.,basin)*.025);}
     if depth>=0. && p.y>= -24064 && plant==0 && transmission>0. {rgb=color(p,face,t,sky);}
     if TREES && plant!=0 {
         let h=f32(hash(p>>vec3u(2),17u)&255u)/255.;
@@ -1002,7 +1082,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     // Translucent sea over the terrain hit. Keep the rock depth available
     // to the native-cell audit, including through shallow turquoise water.
     if wet {
-        let surface=eye+vec3i(dir*water);
+        let surface=select(eye+vec3i(dir*water),sea.cell,OCEAN);
         let ripple=f32(scalar(surface,6u,64))/4096.;
         let shallow=exp(-basin*.0024);
         let teal=mix(vec3f(.008,.078,.126),vec3f(.018,.58,.47),shallow);
@@ -1011,26 +1091,76 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         let wave=f32(scalar(surface,4u,64))/1024.;
         let normal=normalize(vec3f(.125*ripple,1.,.084*wave));
         let spec=pow(max(0.,dot(reflect(dir,normal),normalize(vec3f(-.94,.55,.13)))),310.);
-        let sea=mix(teal,vec3f(.21,.44,.69),fresnel)*(.95+.16*ripple+.06*wave)+foam+vec3f(2.3,1.92,1.29)*spec;
-        rgb=mix(mix(sea,sky,1.-exp(-water*.000006)),rgb,transmission);
+        let flatSea=mix(teal,vec3f(.21,.44,.69),fresnel)*(.95+.16*ripple+.06*wave)+foam+vec3f(2.3,1.92,1.29)*spec;
+        if !OCEAN {rgb=mix(mix(flatSea,sky,1.-exp(-water*.000006)),rgb,transmission);}
         if HIGHLANDS {
             let sun=view.sunlight.xyz;
             let swell=f32(scalar(surface,9u,64))/32768.;
             let chop=f32(scalar(surface+vec3i(307,71,-62),8u,64))/16384.;
-            let facets=normalize(vec3f(.045*ripple+.058*swell,1.,.031*wave+.06*chop));
+            var facets=normalize(vec3f(.045*ripple+.058*swell,1.,.031*wave+.06*chop));
+            var whitecap=0.;
+            if OCEAN {
+                let q=surface.xz;
+                let a=vec2i(5,0);
+                let gradient=vec2f(vec2i(swellFixed(q+a)-swellFixed(q-a),swellFixed(q+a.yx)-swellFixed(q-a.yx)))/10485760.;
+                let side=hitFace(abs(sea.cell-eye),d,sg);
+                let crest=f32(surface.y+1440);
+                let wind=smoothstep(3.,22.,f32(lattice_view.ocean_grid.z));
+                let rippleSlope=vec2f(.05*ripple+.039*swell,.037*wave+.033*chop);
+                let slopes=gradient-rippleSlope*(.62+wind);
+                facets=normalize(vec3f(-slopes.x,1.,-slopes.y)+.015*side);
+                whitecap=wind*smoothstep(.24,.56,length(gradient)+.08*chop)
+                    *smoothstep(0.,9.,crest+2.*ripple)*(.58+.29*wave);
+
+            }
             let sunward=clamp(dot(reflect(dir,facets),sun),0.,1.);
             let glitter=pow(sunward,390.)*.93+.14*pow(sunward,48.);
-            let lit=cloudShade(vec3f(surface));
-            let reflection=mix(vec3f(.025,.143,.36),vec3f(.36,.16,.19),airMass());
+            var lit=cloudShade(vec3f(surface));
+            if OCEAN {
+                // Sample broad occlusion in world space. The distance
+                // guard is relative to the eye so window shifts are invisible.
+                for(var i=0;i<5;i++){
+                    let delta=512i<<u32(i);
+                    let test=surface+vec3i(sun*f32(delta));
+                    if any(abs(test-eye)>vec3i(97000)) {break;}
+                    let density=scalar(test,10u,64);
+                    let scale=28000.+32.*f32(delta);
+                    lit=min(lit,smoothstep(-scale,scale,-f32(density)));
+                }
+            }
+            var reflection=mix(vec3f(.025,.143,.36),vec3f(.36,.16,.19),airMass());
+            if OCEAN {
+                let ray=reflect(dir,facets);
+                let horizon=1.-smoothstep(-.06,.36,ray.y);
+                reflection=mix(reflection,mix(vec3f(.41,.61,.85),vec3f(.69,.34,.22),airMass()),horizon);
+            }
             let lagoon=mix(vec3f(.008,.059,.111),vec3f(.015,.39,.37),exp(-basin*.0037));
-            let clear=mix(lagoon*(.99+.06*ripple+.07*swell),reflection,.062+.66*pow(1.+dir.y,4.));
-            let waterColor=(clear+.73*foam)*(.27+.73*lit)*(1.-.39*airMass())+glitter*lit*sunlight();
+            let angle=select(1.+dir.y,clamp(1.+dot(dir,facets),0.,1.),OCEAN);
+            let clear=mix(lagoon*(.99+.06*ripple+.07*swell),reflection,.062+.66*pow(angle,4.));
+            var waterColor=(clear+.73*foam)*(.27+.73*lit)*(1.-.39*airMass())+glitter*lit*sunlight();
+            if OCEAN {
+                let sunlit=.39+.61*lit;
+                let fresnelColor=clear*(.86+.27*facets.x-.18*facets.z+.085*ripple);
+                let froth=clamp(whitecap+.76*foam,0.,1.);
+                waterColor=mix(fresnelColor,vec3f(.74,.89,.98),froth)
+                    *sunlit*(1.-.33*airMass())+glitter*lit*sunlight();
+                if sea.submerged {
+                    // Internal reflection at glancing angles. Terrain
+                    // remains available through the upward window.
+                    transmission=smoothstep(.59,.79,dot(dir,facets));
+                    waterColor=vec3f(.016,.135,.159)*(.78+.32*facets.z);
+                }
+            }
             rgb=mix(atmosphere(waterColor,sky,surface,water),rgb,transmission);
         }
+    }
+    if OCEAN && sea.submerged {
+        let path=select(select(96000.,t,depth>=0.),water,wet);
+        rgb=mix(vec3f(.004,.075,.097),rgb,exp(-max(0.,path)*vec3f(.012,.004,.003)));
     }
     if TEMPORAL && !reuse {
         geometry[i]=vec4i(p,(plant<<6u)+dot(vec3i(face)+1,vec3i(1,4,16)));
     }
     pixels[i]=vec2u(bitcast<u32>(depth),pack4x8unorm(vec4f(pow(max(rgb,vec3f(0.)),vec3f(.454545)),1.)));
-    if view.size.w>0u {reports[i]=Report(p,u32(depth>=0.),ray,steps);}
+    if view.size.w>0u {reports[i]=Report(p,u32(depth>=0.)|(sea.steps<<1u),ray,steps);}
 }

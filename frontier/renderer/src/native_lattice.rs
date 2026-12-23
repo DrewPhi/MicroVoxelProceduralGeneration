@@ -16,6 +16,7 @@ use wgpu::util::DeviceExt;
 
 pub(crate) const SHADER: &str = concat!(
     include_str!("native_lattice.wgsl"),
+    include_str!("ocean_field.wgsl"),
     include_str!("karst.wgsl"),
     include_str!("native_flow.wgsl"),
     include_str!("native_water.wgsl"),

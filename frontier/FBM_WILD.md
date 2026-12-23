@@ -150,3 +150,17 @@ With sun and sky enabled, release medians on the five 720p flights were 21.91, 1
 Highlands uses twelve native `living_flora` assets. At each suitable site the generator searches for a solid root among fifteen jittered elevations, then chooses a full shrub, sapling or tree that fits. Four bits per site store the result. Roots can be buried, especially under a second crossing of the column. Leaves keep their original pigment and two flags for leaf lighting and snow exposure. The asset occupancy and empty-page tests cover all twelve models.
 
 The 64 m cache stride with trees rises from 71 to 95 words in Highlands. The cavern used 88.3 MB for this buffer, up from 68.7 MB. The moving ravine check matched 215 CPU rays including eleven plant hits. Wild retains the original four assets, packing and colors.
+
+### Wind-driven water
+
+Set `--wind X,Z` in metres per second on Highlands to use the engine's analytic ocean. The viewer supplies a uniform vector. The phase, eight wave components, integer sampling and amplitude response are shared with the game. Headless runs start at `--time` seconds and advance at 60 steps per second. Interactive play uses elapsed time. Omit wind for the flat reference surface.
+
+```sh
+FBM_RECIPE=highlands FBM_SUN=172,9 FBM_WIND=12,15 FBM_TIME=9 ./tools/fbm_wild.sh fjord
+```
+
+The viewer finds the first water boundary with the same quantized direction and integer crossing order as rock. It skips only boxes certified clear by the phase increments and exact oscillator rounding allowance. The CPU audit checks the first change in water occupancy before rock, including rays that start submerged. The geometry digest remains the rock and vegetation result so wave motion can be compared independently of terrain.
+
+The 3D viewer uses the deep-water field clipped by terrain. It has no near-shore flow solver, run-up, boat wakes or fluid interactions yet. Air and water meet at a common world sea level of −90 m, so galleries below that level can appear flooded even without a path to the ocean. Water shading uses surface slopes and approximate terrain shadows.
+
+Wind (12,15) m/s on the five 720p flight tracks measured 23.61, 15.03, 25.84, 25.93 and 20.74 ms median respectively. At the fjord waterline, the short run measured 18.56 ms flat, 20.48 ms in light wind and 21.93 ms with (12,15) m/s wind. The five 321×181 audit tracks matched all 470 sampled CPU rays including 239 water transitions. The tracks cover upward, downward, level, storm and aerial rays. The original five Wild outputs still match their reference PNGs.

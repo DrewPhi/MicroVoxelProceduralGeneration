@@ -27,6 +27,7 @@ case "$mode" in
 esac
 if [[ -n ${FBM_SUN:-} ]]; then options+=(--sun "$FBM_SUN"); fi
 if [[ -n ${FBM_CLOUDS:-} ]]; then options+=(--clouds "$FBM_CLOUDS"); fi
+if [[ -n ${FBM_WIND:-} ]]; then options+=(--wind "$FBM_WIND" --time "${FBM_TIME:-0}"); fi
 binary=${FBM_BINARY:-target/release/volume_fbm}
 if [[ ! -x "$binary" && -z ${FBM_BINARY:-} ]]; then
     cargo build --release --locked -p frontier-renderer --bin volume_fbm

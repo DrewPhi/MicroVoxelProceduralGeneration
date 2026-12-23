@@ -58,6 +58,7 @@ mod water_voxels;
 mod spillway;
 mod voxel_waves;
 mod ocean;
+pub use ocean::{Field as OceanField, Ocean};
 mod collision_cache;
 mod rowboat;
 mod frigate;

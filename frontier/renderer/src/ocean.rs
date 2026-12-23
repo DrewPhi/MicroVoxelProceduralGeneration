@@ -13,7 +13,7 @@ const DZ: [i32; 8] = [17, 84, -13, -57, -88, 607, 229, -711];
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, PartialEq)]
-pub(crate) struct Field {
+pub struct Field {
     pub grid: [i32; 4], // lower left node x,z, maximum excursion, Q16 slope
     phase: [[i32; 4]; 2],
     dx: [[i32; 4]; 2],
@@ -83,7 +83,7 @@ impl Field {
 }
 
 #[derive(Zeroable)]
-pub(crate) struct Ocean {
+pub struct Ocean {
     pub field: Field,
     energy: [[f32; 4]; N * N],
     time: f64,
