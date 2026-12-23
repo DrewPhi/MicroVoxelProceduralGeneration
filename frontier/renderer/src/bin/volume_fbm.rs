@@ -33,7 +33,7 @@ const SIDE: usize = 225;
 const LAYERS: usize = 49;
 // At multiples of 1024 every coarse contribution is exactly divisible by
 // 1024. Dyadic subdivision preserves the affine interpolant on each simplex.
-fn build(origin: IVec3, seed: u32) -> Vec<u32> {
+fn build(origin: IVec3, seed: u32, previous: Option<(IVec3, &[u32])>) -> Vec<u32> {
     let mut a = vec![0u32; SIDE * SIDE * LAYERS];
     std::thread::scope(|s| {
         for (j, slab) in a.chunks_mut(SIDE * SIDE * 8).enumerate() {
@@ -45,11 +45,16 @@ fn build(origin: IVec3, seed: u32) -> Vec<u32> {
                             (j * 8 + i / (SIDE * SIDE)) as i32,
                             (i / SIDE % SIDE) as i32,
                         );
-                    let p = (q * 1024).to_array();
-                    let d = (10..=field::FIRST)
-                        .map(|k| field::octave(p, k, seed) / 1024)
-                        .sum::<i32>()
-                        - q.y * field::TREND;
+                    if let Some((old, grid)) = previous {
+                        let r = (q - old).as_uvec3();
+                        if r.x < SIDE as u32 && r.z < SIDE as u32 {
+                            // Reuse only density. Empty ancestors depend on the new origin.
+                            *v = grid[r.x as usize + SIDE * (r.z as usize + SIDE * r.y as usize)]
+                                & 65535;
+                            continue;
+                        }
+                    }
+                    let d = field::knot(q.to_array(), seed) - field::TREND * q.y;
                     *v = i16::try_from(d).unwrap() as u16 as u32;
                 }
             });
@@ -93,6 +98,56 @@ fn build(origin: IVec3, seed: u32) -> Vec<u32> {
         }
     }
     a
+}
+// Keep the active grid bound until its replacement covers both primary
+// rays and the sun probes. Only the entering slabs need new noise samples.
+#[derive(Default)]
+struct Stream {
+    data: Option<Vec<u32>>,
+    pending: Option<std::thread::JoinHandle<(IVec3, Vec<u32>)>>,
+}
+impl Stream {
+    fn update(&mut self, base: IVec3, origin: IVec3, seed: u32) -> Result<Option<IVec3>> {
+        let desired = IVec3::new(base.x - 112, -24, base.z - 112);
+        let shift = |from: IVec3| (desired - from).abs().max_element();
+        if let Some(job) = &self.pending {
+            if !job.is_finished() && shift(origin) <= 16 {
+                return Ok(None);
+            }
+            let (ready, grid) = self
+                .pending
+                .take()
+                .unwrap()
+                .join()
+                .map_err(|_| "terrain worker failed")?;
+            self.data = Some(grid);
+            if shift(ready) <= 16 {
+                return Ok(Some(ready));
+            }
+            // A teleport outran the worker. Refill synchronously at the new eye.
+            self.data = Some(build(
+                desired,
+                seed,
+                Some((ready, self.data.as_deref().unwrap())),
+            ));
+            return Ok(Some(desired));
+        }
+        if self.data.is_none() || shift(origin) > 16 {
+            self.data = Some(build(
+                desired,
+                seed,
+                self.data.as_deref().map(|v| (origin, v)),
+            ));
+            return Ok(Some(desired));
+        }
+        if shift(origin) >= 12 {
+            let grid = self.data.take().unwrap();
+            self.pending = Some(std::thread::spawn(move || {
+                (desired, build(desired, seed, Some((origin, &grid))))
+            }));
+        }
+        Ok(None)
+    }
 }
 fn position(s: &str) -> Result<DVec3> {
     let v = s
@@ -284,6 +339,8 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
     });
     let mut origin = IVec3::splat(i32::MAX / 4);
     let mut binding = None;
+    let mut stream = Stream::default();
+    assert_eq!(field::bound(10), 28352, "shader tail must match the field");
     let mut frame = 0;
     let mut times = vec![];
     loop {
@@ -307,17 +364,14 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             return Err("preview coordinate outside exact range".into());
         }
         let base = cell >> 10u32;
-        if binding.is_none()
-            || (base.x - origin.x - 112).abs() > 16
-            || (base.z - origin.z - 112).abs() > 16
-        {
-            origin = IVec3::new(base.x - 112, -24, base.z - 112);
-            let start = Instant::now();
-            let data = build(origin, o.seed);
+        let start = Instant::now();
+        if let Some(next) = stream.update(base, origin, o.seed)? {
+            origin = next;
+            let data = stream.data.as_deref().unwrap();
             let grid = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 usage: wgpu::BufferUsages::STORAGE,
-                contents: bytemuck::cast_slice(&data),
+                contents: bytemuck::cast_slice(data),
             });
             binding = Some(
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -335,7 +389,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                 }),
             );
             println!(
-                "resident_bytes={} prep_ms={:.2}",
+                "resident_bytes={} foreground_prep_ms={:.2} origin={origin}",
                 data.len() * 4,
                 start.elapsed().as_secs_f64() * 1000.
             );
@@ -355,7 +409,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         let capture = preview
             .as_ref()
             .map_or(frame + 1 == o.frames, Preview::capture);
-        let t = Instant::now();
+        let t = if frame == 0 { Instant::now() } else { start };
         queue.write_buffer(&camera, 0, bytemuck::bytes_of(&view));
         let mut enc = device.create_command_encoder(&Default::default());
         {

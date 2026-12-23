@@ -25,20 +25,20 @@ fn main() {
     let mut last = true;
     let mut layers = vec![];
     for y in -24576..=24576 {
-        let solid = density([-544 * 16, y, 0], seed) > 0;
+        let solid = density([416 * 16, y, 256 * 16], seed) > 0;
         if solid != last {
             layers.push((y as f64 / 16., solid));
             last = solid;
         }
     }
     assert!(layers.len() >= 3);
-    println!("native boundaries at x=-544 z=0 (metres, entering solid) {layers:?}");
+    println!("native boundaries at x=416 z=256 (metres, entering solid) {layers:?}");
     best.sort();
     println!(
         "multiple {multiple}/4096 {:?}",
         best.iter().rev().take(5).collect::<Vec<_>>()
     );
-    for k in (3..=14).rev() {
+    for k in (3..=10).rev() {
         let mut air = 0;
         let mut solid = 0;
         let mut checked = 0;

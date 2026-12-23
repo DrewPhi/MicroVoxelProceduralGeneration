@@ -41,26 +41,56 @@ fn upper(a:i32,b:i32,c:i32,d:i32,sg:i32)->i32 {
     return max(0,max(max(v.x,v.y),max(v.z,v.w)));
 }
 fn vertex(i:i32)->i32 {return (i32(grid[i])<<16u)>>16u;}
-fn classify(p:vec3i,sg:vec3i)->i32 {
-    var s=sample3(p,10u,64);
-    var tail=48000;
+// Caps keep products within i32. Check the rounded quotient before use.
+fn extent(w:vec3i,budget:i32,lip:i32)->vec3i {
+    let limit=w*max(0,budget);
+    let q=vec3i(min(vec3f(1023.),vec3f(limit)/f32(lip)));
+    return q-vec3i(q*lip>limit);
+}
+fn classify(p:vec3i,sg:vec3i,w:vec3i)->vec3i {
+
+    // Use integer weights w to stretch the proven box along the ray.
+    // With upper slopes L, dot(L, extent) cannot exceed the air budget.
+    var tail=28352;
     // Each axis derivative of a noise octave is bounded by the
     // difference of any two adjacent vertex values.
     let i=index3(p>>vec3u(10));
     let a0=vertex(i);let b0=vertex(i+1);let c0=vertex(i+225);let d0=vertex(i+226);
     let a1=vertex(i+50625);let b1=vertex(i+50626);let c1=vertex(i+50850);let d1=vertex(i+50851);
-    var lip=1+upper(b0-a0,d0-c0,b1-a1,d1-c1,sg.x)
-        +upper(a1-a0,b1-b0,c1-c0,d1-d0,sg.y)
-        +upper(c0-a0,d0-b0,c1-a1,d1-b1,sg.z);
-    for(var k=9i;k>=3;k--){
-        if s.w+tail<= -lip*4 {return (-s.w-tail)/lip;}
-        if s.w>tail {return -1;}
-        let a=128i>>u32((14-k)/3);
-        s+=sample3(p,u32(k),a);
-        tail-=a<<u32(k);
-        lip+=3*(2*a-1);
+    var lip=1+dot(w,vec3i(upper(b0-a0,d0-c0,b1-a1,d1-c1,sg.x)
+        ,upper(a1-a0,b1-b0,c1-c0,d1-d0,sg.y)
+        ,upper(c0-a0,d0-b0,c1-a1,d1-b1,sg.z)));
+    let scale=w.x+w.y+w.z;
+    let f=p&vec3i(1023);
+    let lo=min(f.x,min(f.y,f.z));
+    let hi=max(f.x,max(f.y,f.z));
+    let mid=f.x+f.y+f.z-hi-lo;
+    let first=select(select(c0,a1,hi==f.y),b0,hi==f.x);
+    let second=select(select(c1,d0,lo==f.y),b1,lo==f.z);
+    var density=a0*(1024-hi)+first*(hi-mid)+second*(mid-lo)+d1*lo;
+    // Resolve grouped octaves only while the sign is uncertain or the
+    // proven air interval is short. Neither test depends on camera distance.
+    if (density+tail)*4> -lip && density<=tail {
+        density+=sample3(p,9u,32).w;
+        tail-=16384; lip+=scale*63;
+        density+=sample3(p,8u,32).w;
+        tail-=8192; lip+=scale*63;
     }
-    return select((-s.w)/lip,-1,s.w>0);
+    if (density+tail)*4> -lip && density<=tail {
+        density+=sample3(p,7u,16).w;
+        tail-=2048; lip+=scale*31;
+        density+=sample3(p,6u,16).w;
+        tail-=1024; lip+=scale*31;
+    }
+    if (density+tail)*4> -lip && density<=tail {
+        density+=sample3(p,5u,16).w;
+        tail-=512; lip+=scale*31;
+        density+=sample3(p,4u,8).w;
+        tail-=128; lip+=scale*15;
+        density+=sample3(p,3u,8).w;
+        tail-=64; lip+=scale*15;
+    }
+    return select(extent(w,-density-tail,lip),vec3i(-1),density>tail);
 }
 // Cross the first face of a proven-empty box. Use floating point only
 // to predict a crossing. Exact integer residuals correct both round-off
@@ -69,38 +99,77 @@ struct Step {delta:vec3i,face:vec3f,t:f32}
 fn advance(edge:vec3i,d:vec3u,sign:vec3i)->Step {
     let num=vec3u(edge*2+1);
     let dt=vec3f(num)/vec3f(max(d,vec3u(1u)));
-    var i=select(select(2u,1u,dt.y<dt.z),0u,dt.x<=min(dt.y,dt.z));
-    if dt[i]>0.047 {return Step(vec3i(0),vec3f(0.),100000.);}
-    for(var j=0u;j<3u;j++){
-        if abs(f32(num[j])-dt[i]*f32(d[j]))<.25 && i32(num[j]*d[i]-num[i]*d[j])<0 {i=j;}
-    }
-    let n=num[i];let den=d[i];
+    let best=min(dt.x,min(dt.y,dt.z));
+    if best>0.047 {return Step(vec3i(0),vec3f(0.),100000.);}
+    // Compare x/y, y/z, z/x simultaneously. For close crossings the
+    // wrapped cross-product difference fits i32 and resolves the order.
+    let near=abs(vec3f(num)-dt.yzx*vec3f(d))<vec3f(.25);
+    let diff=vec3i(num*d.yzx-num.yzx*d);
+    let before=select(dt<dt.yzx,diff<vec3i(0),near);
+    let tied=near & (diff==vec3i(0));
+    let x=(before.x || tied.x) && !before.z;
+    let y=!x && (before.y || tied.y);
+    let axis=vec3u(vec3<bool>(x,y,!x && !y));
+    let n=dot(num,axis);let den=dot(d,axis);
     let ratio=f32(n)/f32(den);
     var q=vec3u(.5*(vec3f(d)*ratio+1.));
     let residual=vec3i(d*n-2u*q*den);
     q+=select(vec3u(0u),vec3u(1u),residual>=vec3i(i32(den)));
     q-=select(vec3u(0u),vec3u(1u),residual<vec3i(-i32(den)));
-    var face=vec3f(0.);face[i]=-f32(sign[i]);
+    // A ray may cross another cell face exactly as it exits the
+    // certified box. Choose X then Y then Z independently of box size.
+    let crossed=d*n==(2u*q-1u)*den;
+    let face=-vec3f(sign)*select(select(vec3f(0,0,1),vec3f(0,1,0),crossed.y),vec3f(1,0,0),crossed.x);
     return Step(vec3i(q),face,ratio*length(vec3f(d))*.5);
 }
-fn color(p:vec3i,face:vec3f,ray:vec3f,t:f32,sky:vec3f)->vec3f {
-    var grad=sample3(p,10u,64).xyz;
-    for(var k=9i;k>=5;k--){grad+=sample3(p,u32(k),128i>>u32((14-k)/3)).xyz;}
-    let normal=normalize(-vec3f(grad)+vec3f(0.,.01,0.));
-    let sun=normalize(vec3f(-.6,.65,-.48));
+// Fixed world-space material fields. Use both the native face and local
+// rock slope. The lighting probes never participate in visibility.
+fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
+    let coarse=sample3(p,10u,64);
+    var grad=coarse.xyz;
+    var vein=0.;
+    for(var k=9i;k>=3;k--){
+        let a=32i>>u32((10-k)/3);
+        let v=sample3(p,u32(k),a);
+        grad+=select(v.xyz,vec3i(0),k<5);
+        vein+=f32(k-2)*.115*f32(v.w)/f32(a<<u32(k));
+    }
+    // Centre differences across one knot spacing soften the material
+    // boundaries of the piecewise-linear field without moving any cell.
+    let dx=vec3i(512,0,0);
+    let smoothGrad=vec3f(vec3i(
+        sample3(p+dx,10u,64).w-sample3(p-dx,10u,64).w,
+        sample3(p+dx.zxy,10u,64).w-sample3(p-dx.zxy,10u,64).w,
+        sample3(p+dx.yzx,10u,64).w-sample3(p-dx.yzx,10u,64).w))/1024.;
+    let rockGrad=vec3f(grad-coarse.xyz)+mix(smoothGrad,vec3f(coarse.xyz),.23);
+    let broad=normalize(-smoothGrad+vec3f(0.,.01,0.));
+    let normal=normalize(-rockGrad+vec3f(0.,.01,0.)+face*26.);
+    let sun=normalize(vec3f(-.94,.55,.13));
     let y=f32(p.y)/16.;
     let h=f32(hash(p,0u)&255u)/255.;
-    let band=sin(dot(vec3f(p),vec3f(.0016,.016,-.002)));
-    let rock=mix(vec3f(.29,.235,.215),vec3f(.41,.315,.23),.5+.5*band);
-    let moss=mix(vec3f(.085,.192,.093),vec3f(.39,.37,.13),.5+.5*sin(y*.035+band*.4));
-    let green=smoothstep(.45,.84,normal.y)*(1.-smoothstep(170.,320.,y));
-    let snow=smoothstep(315.,410.,y+normal.y*80.+h*6.)*smoothstep(.08,.6,normal.y);
-    let base=mix(mix(rock,moss,green),vec3f(.96,.97,1.),snow)*(.86+.24*h);
-    let direct=max(0.,dot(normal,sun))*(.77+.23*dot(face,sun));
-    let ambient=vec3f(.22,.29,.39)*(.6+.4*normal.y)*(.85+.15*face.y);
-    let light=ambient+direct*vec3f(1.1,.94,.74);
-    let haze=1.-exp(-t*.000011);
-    return mix(base*light,sky,haze);
+    let slope=.35*normal.y+.65*broad.y;
+    let climate=f32(sample3(p+vec3i(-315,120,480),11u,64).w)/131072.;
+    let soil=smoothstep(-1.05,1.12,.57*vein+.08*h+.95*climate);
+    let rock=mix(vec3f(.129,.122,.113),vec3f(.34,.29,.258),soil);
+    let meadow=mix(vec3f(.018,.073,.041),vec3f(.245,.255,.074),soil);
+    let green=smoothstep(.45,.82,slope+.032*vein+.07*climate)*(1.-smoothstep(125.,305.,y-61.*climate));
+    let drift=y+99.*slope-18.*vein+7.*h-42.*climate;
+    let snow=smoothstep(340.,380.,drift)*smoothstep(.12,.51,slope);
+    let base=mix(mix(rock,meadow,green),vec3f(.78,.865,.96),snow)*(.87+.23*h);
+    var shade=1.;
+    for(var i=1;i<=6;i++){
+        let l=290+i*i*43;
+        let q=p+vec3i(sun*f32(l));
+        if q.y>=24576 {break;}
+        let b=sample3(q,10u,64).w-coarse.w;
+        shade=min(shade,smoothstep(-.15,.43,-f32(b)/(192.*f32(l))));
+    }
+    let direct=max(0.,dot(normal,sun))*(.88+.12*dot(face,sun))*shade;
+    let ambient=vec3f(.173,.255,.385)*(.53+.47*slope)*(.83+.17*face.y);
+    let light=ambient+direct*vec3f(1.52,1.22,.87);
+    let haze=1.-exp(-t*.0000062);
+    let air=mix(vec3f(.135,.277,.485),sky,smoothstep(8000.,100000.,t));
+    return mix(base*light,air,haze);
 }
 @compute @workgroup_size(8,8)
 fn trace(@builtin(global_invocation_id) id:vec3u){
@@ -113,7 +182,7 @@ fn trace(@builtin(global_invocation_id) id:vec3u){
     let sg=select(vec3i(-1),vec3i(1),ray>=vec3i(0));
     let eye=vec3i(view.eye.xyz);
     var q=vec3i(0);var t=0.;var face=vec3f(0.,1.,0.);
-    let sky=mix(vec3f(.60,.76,.89),vec3f(.13,.34,.66),smoothstep(-.05,.7,dir.y));
+    let sky=mix(vec3f(.84,.87,.94),vec3f(.045,.199,.52),1.-exp(-4.1*max(0.,dir.y+.025)));
     var rgb=sky;var depth=-1.;var p=eye;var steps=0u;
     loop {
         if t>view.eye.w {break;}
@@ -123,7 +192,7 @@ fn trace(@builtin(global_invocation_id) id:vec3u){
         if p.y>=24576 {
             if sg.y>0 || d.y==0u {break;}
             edge=vec3i(200000,q.y+p.y-24576,200000);
-        } else if p.y< -24576 {
+        } else if p.y< -24064 {
             depth=t*.0625;rgb=vec3f(.11);break;
         } else {
             let tag=grid[index3(p>>vec3u(10))]>>16u;
@@ -132,18 +201,19 @@ fn trace(@builtin(global_invocation_id) id:vec3u){
                 let local=(p-(view.origin.xyz*1024))&vec3i(mask);
                 edge+=select(local,vec3i(mask)-local,sg>vec3i(0));
             } else {
-                let sample=classify(p,sg);
-                if sample<0 {
-                    depth=t*.0625;rgb=color(p,face,dir,t,sky);break;
+                let sample=classify(p,sg,vec3i(abs(dir)*124.)+4);
+                if sample.x<0 {
+                    depth=t*.0625;break;
                 }
                 let f=p&vec3i(1023);
-                edge+=min(vec3i(sample),select(f,1023-f,sg>vec3i(0)));
+                edge+=min(sample,select(f,1023-f,sg>vec3i(0)));
             }
         }
         let next=advance(edge,d,sg);
         if next.t<=96000. && all(next.delta==q){depth=-2.;rgb=vec3f(1.,0.,1.);break;}
         t=next.t;q=next.delta;face=next.face;
     }
+    if depth>=0. && p.y>= -24064 {rgb=color(p,face,t,sky);}
     pixels[i]=vec2u(bitcast<u32>(depth),pack4x8unorm(vec4f(pow(max(rgb,vec3f(0.)),vec3f(.454545)),1.)));
     if view.size.w>0u {reports[i]=Report(p,u32(depth>=0.),ray,steps);}
 }
