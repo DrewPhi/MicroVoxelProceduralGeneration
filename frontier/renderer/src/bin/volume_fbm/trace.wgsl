@@ -963,7 +963,7 @@ fn cloudNoise(q:vec2f)->f32 {
 }
 fn cloudUV(p:vec3f,dir:vec3f)->vec2f {
     let plane=p.xz+dir.xz*((42500.-p.y)/max(.025,dir.y));
-    return (plane-view.drift.xy)*vec2f(.000046,.000062)+vec2f(42.8,-13.9);
+    return ((plane-view.drift.xy)*vec2f(.000046,.000062)+vec2f(42.8,-13.9))*.51;
 }
 fn airMass()->f32 {
     return 1.-smoothstep(.035,.51,view.sunlight.y);
@@ -979,9 +979,10 @@ fn cloudLayer(v:vec2f)->f32 {
     return .69*cloudNoise(v)+.31*cloudNoise(r*v+12.8);
 }
 fn cloudShade(p:vec3f)->f32 {
+    if view.sunlight.w<=0. {return 1.;}
     let q=cloudUV(p,view.sunlight.xyz);
     let field=cloudLayer(q);
-    return 1.-.67*smoothstep(.84,1.25,field+.79*view.sunlight.w);
+    return 1.-.67*smoothstep(.84,1.25,field+.79*view.sunlight.w)*smoothstep(0.,.18,view.sunlight.w);
 }
 fn daylight(dir:vec3f)->vec3f {
     let sun=view.sunlight.xyz;
@@ -995,17 +996,28 @@ fn daylight(dir:vec3f)->vec3f {
     var sky=blue+tint*(.16*pow(g,7.)+.27*pow(g,65.));
     var open=1.;
     if dir.y>.026 && view.sunlight.w>0. {
+        // Approximate depth by projecting the lit shoulder of a bank
+        // above its shaded base. The two surfaces share a wind field.
         let v=cloudUV(view.eye.xyz,dir);
         let rot=mat2x2f(vec2f(.72,.69),vec2f(-.69,.72));
         let base=cloudLayer(v);
-        let detail=.59*cloudNoise(rot*v*4.3)+.26*cloudNoise(v*9.6)+.15*cloudNoise(rot*v*21.);
-        let field=.72*base+.28*detail+.86*view.sunlight.w;
-        let alpha=smoothstep(.912,1.10,field)*smoothstep(.026,.21,dir.y);
-        let light=cloudLayer(v+.16*sun.xz);
-        let rim=clamp(.60+2.9*(base-light)-1.34*(field-1.),0.,1.);
-        let cloud=mix(mix(vec3f(.28,.37,.53),vec3f(.18,.13,.24),warm),mix(vec3f(1.17,1.12,1.),vec3f(1.34,.56,.32),warm),rim);
-        sky=mix(sky,cloud,alpha);
-        open=1.-.97*alpha;
+        let body=cloudNoise(rot*v*4.3);
+        let shoulder=v+dir.xz*vec2f(.112,.149)*(.52+.48*body)/max(.32,dir.y);
+        let top=cloudLayer(shoulder);
+        let detail=.52*body+.29*cloudNoise(v*9.6)+.14*cloudNoise(rot*v*21.)+.05*cloudNoise(v*48.);
+        let field=.66*base+.34*detail+.86*view.sunlight.w;
+        let edge=.63*top+.19*cloudNoise(rot*shoulder*4.7)+.18*detail+.86*view.sunlight.w;
+        let alpha=smoothstep(.928,1.079,field);
+        let upper=smoothstep(.958,1.13,edge)*(1.-alpha);
+        let extent=smoothstep(.026,.203,dir.y)*smoothstep(0.,.18,view.sunlight.w);
+        let light=cloudLayer(v+.17*sun.xz);
+        let rim=clamp(.39+3.8*(base-light)+.95*(body-detail)-1.96*(field-1.),0.,1.);
+        let shade=mix(vec3f(.237,.327,.50),vec3f(.186,.116,.209),warm);
+        let lit=mix(vec3f(1.32,1.227,1.076),vec3f(1.54,.656,.314),warm);
+        let cloud=mix(shade,lit,rim);
+        let fringe=mix(shade,lit,.72+.24*detail+.29*pow(g,25.));
+        sky+=extent*(alpha*(cloud-sky)+upper*(fringe-sky));
+        open=1.-.97*extent*(alpha+upper);
     }
     let storm=overcast();
     let cloudBase=vec3f(.092,.125,.173);
@@ -1836,7 +1848,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 let bank=reflectedShore(surface,ray);
                 let tint=mix(vec3f(.036,.058,.068),vec3f(.16,.082,.063),airMass());
                 let cloud=cloudLayer(cloudUV(vec3f(surface),ray));
-                let cover=smoothstep(.92,1.09,cloud+.86*view.sunlight.w)*smoothstep(.03,.28,ray.y);
+                let cover=smoothstep(.92,1.09,cloud+.86*view.sunlight.w)*smoothstep(.03,.28,ray.y)*smoothstep(0.,.18,view.sunlight.w);
                 reflection=mix(mix(reflection+.18*cover,vec3f(.18,.26,.33)+.07*cover,overcast()),tint,bank);
             }
             let shelf=select(exp(-basin*.0037),1.-smoothstep(0.,178.,gap),OCEAN);
