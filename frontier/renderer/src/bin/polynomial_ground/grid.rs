@@ -1,12 +1,13 @@
 use frontier_world::{FbmTerrain, Material};
 use glam::Vec3;
 
-const PALETTE: [[f32; 3]; 5] = [
+const PALETTE: [[f32; 3]; 6] = [
     [0.25, 0.25, 0.24],
     [0.15, 0.29, 0.079],
     [0.29, 0.19, 0.098],
     [0.47, 0.37, 0.21],
     [0.82, 0.88, 0.93],
+    [0.42, 0.62, 0.72],
 ];
 
 pub struct Lattice {
