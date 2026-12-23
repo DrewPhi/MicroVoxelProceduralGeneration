@@ -226,7 +226,7 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
                             let layer=select(0u,128u,code!=0u && (j&16)!=0);
                             mask|=(code|layer)<<(8u*k);
                         }
-                        else if canGrow(c,lo,hi,k) {mask|=1u<<k;}
+                        else if habitat(c,lo,hi,k)!=0u {mask|=1u<<k;}
                     }
                     if HIGHLANDS {
                         atomicOr(&grove[(j&15)+((j>>1)&16)],mask);
@@ -259,19 +259,20 @@ var<private> plant:i32;
 // One jittered root per 8 x 16 x 8 m cell. The bottom simplex must prove
 // solid rock even with the maximum negative fine tail. The crown
 // fits completely inside the same cell, including all twig voxels.
-fn canGrow(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->bool {
+fn habitat(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
     let h=siteSeed(cell,k);
     let root=rootXZ(h,k);
     let a=min(root.x,root.y);
     let b=max(root.x,root.y);
     let weights=vec4i(256-b,select(0,b-a,root.x>=root.y),select(0,b-a,root.y>root.x),a);
-    if dot(lo,weights)<=3776 || dot(hi,weights)> -3776 {return false;}
+    if dot(lo,weights)<=3776 || dot(hi,weights)> -3776 {return 0u;}
     // Test the horizontal derivative against the vertical change.
     // This rejects sheer faces even when a column straddles solid rock.
     let slope=abs(lo.y+lo.w-lo.x-lo.z)+abs(lo.z+lo.w-lo.x-lo.y);
-    if 128*slope>dot(lo-hi,weights) {return false;}
+    if 128*slope>dot(lo-hi,weights) {return 0u;}
     let seed=cell*256+vec3i(root.x,0,root.y);
     let wet=rainfall(seed);
+    var family=1u;
     if HIGHLANDS {
         // Two scales of shelter produce groves, open meadows, and a
         // broken treeline. Sample in three dimensions at the root.
@@ -280,28 +281,48 @@ fn canGrow(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->bool {
         let shelter=f32(area)/131072.+.65*f32(grove)/32768.;
         let alpine=max(0.,f32(cell.y-9))*36.;
         let chance=145.+206.*wet+234.*shelter-alpine;
-        if wet< -.20 || f32(h>>24u)>chance {return false;}
-    } else if wet< -.18 || f32(h>>24u)>168.+300.*wet {return false;}
-    // Reject sites with rock overhead. Evaluate only on brick creation.
-    for(var i=1;i<=6;i++){
-        if scalar(seed+vec3i(0,512*i,0),10u,64)>0 {return false;}
-    }
+        let roll=(h>>8u)&15u;
+        let draw=f32(h>>24u);
+        if wet< -.20 {
+            if roll<4u || cell.y>6 || draw>42.+47.*shelter {return 0u;}
+            family=107u;
+        } else {
+            if draw>chance && !(roll<2u && draw<201.+84.*wet) {return 0u;}
+            if cell.y<3 && roll>=4u {
+                let heat=(.5-weather(seed).x)+.76*f32(scalar(seed+vec3i(817,-3001,2000),15u,64))/2097152.;
+                let coast=f32(cell.y+5)*.039;
+                if heat+coast<.035+.24*wet+.12*shelter && (h&3u)!=0u {family=86u;}
+            }
+        }
+    } else if wet< -.18 || f32(h>>24u)>168.+300.*wet {return 0u;}
+    // Between successive grid planes the trilinear reference in a
+    // vertical column is affine. The upper face of this 16 m site
+    // is already known clear. Test the planes above it. Use 25 cm steps in XZ so the dot
+    // products fit in a signed word. Allow some clearance for detail.
     if HIGHLANDS {
-        for(var i=4;i<=14;i++){
-            let v=seed+vec3i(0,1024*i,0);
-            if v.y>=24576 {break;}
-            if scalar(v,10u,64)>0 {return false;}
+        let xz=(seed.xz&vec2i(1023))>>vec2u(2);
+        let planeWeights=vec4i(256-xz.x,xz.x,256-xz.x,xz.x)*vec4i(256-xz.y,256-xz.y,xz.y,xz.y);
+        let start=seed>>vec3u(10);
+        for(var y=((seed.y+256)>>10u)+1;y<=24;y++){
+            let i=index3(vec3i(start.x,y,start.z));
+            let row=vec4i(vertex(i),vertex(i+1),vertex(i+225),vertex(i+226));
+            if dot(row,planeWeights)> -18*65536 {return 0u;}
+        }
+    } else {
+        for(var i=1;i<=6;i++){
+            if scalar(seed+vec3i(0,512*i,0),10u,64)>0 {return 0u;}
         }
     }
-    return true;
+    return family;
 }
 @group(0) @binding(8) var<storage,read> plants:array<u32>;
 // Model orientation follows the seed. Empty atlas pages report how
 // far the native ray may travel before it could touch a populated page.
-// A zero byte denotes absence. Each candidate is a solid voxel
-// within three cells of a bracketed air voxel, even under an overhang.
+// Within a layer the 127 nonzero indices select both an elevation
+// and a plant family. Reserve the finest brackets for small plants.
 fn rootLift(code:u32)->i32 {
-    return 2*(i32(code)-1);
+    let start=select(86,107,code>=107u);
+    return select(3*(i32(code)-1),12*(i32(code)-start),code>=86u);
 }
 fn plantCode(mask:u32,k:u32)->u32 {
     if HIGHLANDS {return (mask>>(8u*k))&127u;}
@@ -309,12 +330,17 @@ fn plantCode(mask:u32,k:u32)->u32 {
 }
 // A model can span a second 16 m layer. Species and maturity are
 // independent of the remaining space above its root in this layer.
-fn plantKind(h:u32,cell:vec3i)->i32 {
+fn plantKind(h:u32,cell:vec3i,code:u32)->i32 {
     let kind=select(i32((h>>14u)&3u),i32((h>>14u)&1u),cell.y>=8);
     if !HIGHLANDS {return kind;}
     let roll=(h>>8u)&15u;
     let conifer=cell.y>=8 || kind<2;
-    if roll<2u {return 11;}
+    if code>=86u {return select(16,18,code>=107u)+i32((h>>22u)&1u);}
+    if roll==0u {
+        if cell.y== -5 {return 13;}
+        return select(12,14,cell.y>5 || (h&32u)!=0u);
+    }
+    if roll==1u {return select(11,15,(h&64u)!=0u);}
     if roll==2u {return 9;}
     if roll==3u {return 10;}
     if roll<6u {return select(7,8,conifer);}
@@ -325,12 +351,14 @@ fn plantKind(h:u32,cell:vec3i)->i32 {
 // Search a bracket with a solid lower endpoint. A nonmonotone column
 // may have multiple surfaces. Every accepted root is still a solid cell.
 fn rootCode(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
-    if !canGrow(cell,lo,hi,k) {return 0u;}
+    let family=habitat(cell,lo,hi,k);
+    if family==0u {return 0u;}
     let h=siteSeed(cell,k);
     let r=rootXZ(h,k);
-    var low=1u;
-    var high=128u;
+    var low=family;
+    var high=family+select(85u,21u,family!=1u);
     for(var i=0;i<7;i++) {
+        if high==low+1u {break;}
         let code=(low+high)/2u;
         let y=rootLift(code);
         let mx=max(max(r.x,r.y),y);
@@ -350,7 +378,7 @@ fn rootCode(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
 
 fn modelBounds(kind:i32)->vec2i {
     // One radius and exclusive height per Highlands model at atlas end.
-    let info=plants[arrayLength(&plants)-12u+u32(kind)];
+    let info=plants[arrayLength(&plants)-20u+u32(kind)];
     return vec2i(i32(info&255u),i32(info>>8u));
 }
 fn plantAt(p:vec3i,k:u32,sg:vec3i,code:u32,cell:vec3i) {
@@ -362,7 +390,7 @@ fn plantAt(p:vec3i,k:u32,sg:vec3i,code:u32,cell:vec3i) {
     let xz=rot*select(vec2i(1),vec2i(-1),(vec2u(h)&vec2u(131072u,262144u))!=vec2u(0u))+40;
     let lift=rootLift(code);
     let u=vec3i(xz.x,local.y-lift,xz.y);
-    let kind=plantKind(h,cell);
+    let kind=plantKind(h,cell,code);
     var excess=max(-u,u-vec3i(79,223,79));
     if HIGHLANDS {
         let bounds=modelBounds(kind);
@@ -807,7 +835,7 @@ fn rootShade(p:vec3i)->f32 {
     let h=siteSeed(c,k);
     let q=(p.xz&vec2i(255))-rootXZ(h,k);
     let y=(p.y&255)-rootLift(code);
-    let span=select(38.,17.,((h>>8u)&15u)<3u);
+    let span=f32(modelBounds(plantKind(h,c,code)).x)+1.;
     let r=length(vec2f(q));
     return 1.-.76*(1.-smoothstep(2.,span,r))*(1.-smoothstep(17.,59.,abs(f32(y))));
 }
@@ -831,7 +859,7 @@ fn canopy(p:vec3i,sun:vec3f)->f32 {
         var down=182+i32((h>>14u)&63u)-(v.y&255);
         if HIGHLANDS {
             let lift=rootLift(code);
-            let kind=plantKind(h,c-vec3i(0,below,0));
+            let kind=plantKind(h,c-vec3i(0,below,0),code);
             let local=(v.y&255)+256*below-lift;
             down=modelBounds(kind).y-local;
             if down<=0 || local<0 {continue;}
@@ -1139,7 +1167,7 @@ fn canopyIntersects(c:vec3i,sites:u32,lo:vec3i,hi:vec3i)->bool {
         let h=siteSeed(c,k);
         let xz=start.xz+rootXZ(h,k);
         let lift=start.y+rootLift(code);
-        let bound=modelBounds(plantKind(h,c));
+        let bound=modelBounds(plantKind(h,c,code));
         if any(xz+bound.x<lo.xz) || any(xz-bound.x>hi.xz) || lift>hi.y {continue;}
         if lift+bound.y>lo.y {return true;}
     }

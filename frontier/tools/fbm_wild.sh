@@ -8,6 +8,10 @@ out=${3:-output/wild}
 mkdir -p "$out"
 light=
 case "$scene" in
+    lagoon) seed=93; eye=-1291.38,-64.56,912.62; aim=-1295.38,-63.25,900.62; light=-41,24 ;;
+    arroyo) seed=44; eye=-1158.12,-21.81,-764.94; aim=-1146.12,-20.50,-768.94; light=-41,24 ;;
+    ochre) seed=44; eye=-1218,13.19,-877.38; aim=-1230,14.50,-873.38; light=-41,24 ;;
+    grotto) seed=44; eye=-1169.38,-72.06,-171.06; aim=-1181.38,-70.75,-167.06; light=-41,24 ;;
     timberline) seed=899; eye=-384,208,576; aim=-384,196,480; light=-52,30 ;;
     glacier) seed=567; eye=576,208,1152; aim=672,203,1152; light=38,30 ;;
     daybreak) seed=337; eye=-864,256,768; aim=-768,240,864; light=83,14 ;;
@@ -24,7 +28,7 @@ case "$scene" in
     fjord) seed=19; eye=-640,-64,576; aim=-740,-56,576 ;;
     high) seed=19; eye=-780,1200,-840; aim=0,520,100 ;;
     level) seed=19; eye=-780,720,-838; aim=-780,720,100 ;;
-    *) echo "Scenes: arch cavern ravine forest mesa spire fjord high level timberline glacier daybreak caldera bridge portal headland" >&2; exit 2 ;;
+    *) echo "Scenes: arch cavern ravine forest mesa spire fjord high level timberline glacier daybreak caldera bridge portal headland lagoon arroyo ochre grotto" >&2; exit 2 ;;
 esac
 # The gallery locations were scouted in Highlands. Explicit recipe and
 # lighting settings always take precedence.

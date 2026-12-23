@@ -1,10 +1,13 @@
 //! Native plant voxels and regional climate shared with the game.
 //! Sites and exposure come from the volumetric field, never a height map.
+use frontier_world::vegetation::PlantVoxel;
 use frontier_world::{
     vegetation::{living_flora, model_for, PlantRecord, Species},
     Cell, FbmParams, FbmRecipe, FbmTerrain,
 };
 use glam::IVec3;
+#[path = "coastal.rs"]
+mod coastal;
 
 pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
     let weather = FbmTerrain::new(
@@ -33,7 +36,7 @@ pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
 const SIDE: usize = 20;
 const HEIGHT: usize = 56;
 const PAGES: usize = SIDE * SIDE * HEIGHT;
-const MODELS: [u8; 12] = [
+const MODELS: [u8; 20] = [
     living_flora::CONIFER,
     living_flora::CONIFER + 1,
     living_flora::ASPEN + 1,
@@ -46,23 +49,46 @@ const MODELS: [u8; 12] = [
     living_flora::SAPLING,
     living_flora::SHRUB + 2,
     living_flora::SHRUB,
+    living_flora::FERN + 3,
+    living_flora::RUSH + 2,
+    living_flora::GRASS + 7,
+    living_flora::FLOWER,
+    0,
+    1,
+    0,
+    1,
 ];
-const HEIGHTS: [i64; 12] = [205, 219, 209, 187, 194, 158, 156, 119, 114, 75, 33, 21];
+fn source(id: usize) -> Vec<PlantVoxel> {
+    let variant = MODELS[id];
+    let species = match id {
+        12..=14 => Species::Grass,
+        15 => Species::Edelweiss,
+        16..=17 => return coastal::palm(variant != 0),
+        18..=19 => return coastal::cactus(variant != 0),
+        _ => Species::Rowan,
+    };
+    model_for(&PlantRecord {
+        species,
+        seed: 8586 + u64::from(variant),
+        variant,
+        rotation: 0,
+        root: Cell { x: 0, y: 0, z: 0 },
+    })
+    .voxels
+    .clone()
+}
 // Short downward sprays grow from actual leaf voxels on the engine's
 // spruce branches. Walk one axis at a time to keep six-connected twigs.
 // Original cells win collisions, including every trunk and branch cell.
-fn sprays(
-    model: &frontier_world::vegetation::PlantModel,
-    id: usize,
-) -> Vec<frontier_world::vegetation::PlantVoxel> {
+fn sprays(model: &[PlantVoxel], id: usize) -> Vec<frontier_world::vegetation::PlantVoxel> {
     use frontier_world::Material;
     let mut out = Vec::new();
     if !matches!(id, 0 | 1 | 4 | 6 | 8 | 9) {
         return out;
     }
-    let height = HEIGHTS[id];
+    let height = model.iter().map(|v| v.cell.y + 1).max().unwrap();
     let bound = if id == 9 { 17 } else { 39 };
-    for v in &model.voxels {
+    for v in model {
         let Cell { x, y, z } = v.cell;
         if v.material != Material::Leaf || y < 12 || x * x + z * z < 12 {
             continue;
@@ -117,22 +143,14 @@ pub fn models(highlands: bool) -> Vec<u32> {
     let variants = &MODELS[..if highlands { MODELS.len() } else { 4 }];
     let mut atlas = vec![0; PAGES * variants.len()];
     let mut bounds = Vec::with_capacity(variants.len());
-    for (id, variant) in variants.iter().copied().enumerate() {
-        let model = model_for(&PlantRecord {
-            species: Species::Rowan,
-            seed: 8586 + u64::from(variant),
-            variant,
-            rotation: 0,
-            root: Cell { x: 0, y: 0, z: 0 },
-        });
-
-        assert_eq!(model.max.y, HEIGHTS[id]);
+    for id in 0..variants.len() {
+        let model = source(id);
         let needles = if highlands {
             sprays(&model, id)
         } else {
             vec![]
         };
-        let cells = needles.iter().chain(&model.voxels);
+        let cells = needles.iter().chain(&model);
         // Keep two material flags with each original pigment. A leaf
         // can collect snow only where the vertical column is exposed.
         let mut top = [-1i64; 80 * 80];
@@ -150,9 +168,11 @@ pub fn models(highlands: bool) -> Vec<u32> {
             .map(|v| v.cell.x.abs().max(v.cell.z.abs()))
             .max()
             .unwrap();
-        let limit = if matches!(id, 9 | 11) { 17 } else { 40 };
+        let limit = if matches!(id, 9 | 11..=15) { 17 } else { 40 };
         assert!(radius <= limit);
-        bounds.push((radius as u32) | ((HEIGHTS[id] as u32) << 8));
+        let height = cells.clone().map(|v| v.cell.y + 1).max().unwrap();
+        assert!(height <= 224);
+        bounds.push((radius as u32) | ((height as u32) << 8));
         let index = |x, y, z| id * PAGES + x + SIDE * (z + SIDE * y);
         for voxel in cells {
             let Cell { x, y, z } = voxel.cell;
@@ -269,13 +289,13 @@ pub struct Audit<'a> {
     pub recipe: Recipe,
 }
 impl Audit<'_> {
-    fn moisture(&self, p: IVec3) -> f32 {
+    fn weather(&self, p: IVec3, shift: u32) -> f32 {
         if !self.recipe.wild {
             return 0.5;
         }
         let c = (p >> 13u32) - (self.origin >> 3u32);
         let i = (c.x + 30 * c.z) as usize;
-        let f = |n: usize| (self.climate[n] >> 16) as f32 / 65535.;
+        let f = |n: usize| ((self.climate[n] >> shift) & 65535) as f32 / 65535.;
         let x = (p.x & 8191) as f32 / 8192.;
         let z = (p.z & 8191) as f32 / 8192.;
         (f(i) * (1. - x) + f(i + 1) * x) * (1. - z) + (f(i + 30) * (1. - x) + f(i + 31) * x) * z
@@ -314,42 +334,70 @@ impl Audit<'_> {
         if 128 * ((b + e - a - d).abs() + (d + e - a - b).abs()) > lower - upper {
             return None;
         }
-        let wet = 0.98 * (self.moisture(root) - 0.5)
+        let wet = 0.98 * (self.weather(root, 16) - 0.5)
             + 0.83 * r.habitat_noise((root + IVec3::new(6713, 821, 3209)).to_array(), 14)
             + 0.23 * r.habitat_noise(root.to_array(), 12);
+        let mut family = 1;
+        let roll = (h >> 8) & 15;
         if r.highlands {
             let area = r.habitat_noise((root + IVec3::new(711, 1179, 5513)).to_array(), 11);
             let grove = r.habitat_noise((root + IVec3::new(853, 198, 738)).to_array(), 9);
             let shelter = area + 0.65 * grove;
             let alpine = (c.y - 9).max(0) as f32 * 36.;
             let chance = 145. + 206. * wet + 234. * shelter - alpine;
-            if wet < -0.20 || (h >> 24) as f32 > chance {
-                return None;
+            let draw = (h >> 24) as f32;
+            if wet < -0.20 {
+                if roll < 4 || c.y > 6 || draw > 42. + 47. * shelter {
+                    return None;
+                }
+                family = 107;
+            } else {
+                if draw > chance && !(roll < 2 && draw < 201. + 84. * wet) {
+                    return None;
+                }
+                if c.y < 3 && roll >= 4 {
+                    let heat = (0.5 - self.weather(root, 0))
+                        + 0.76
+                            * r.habitat_noise((root + IVec3::new(817, -3001, 2000)).to_array(), 15);
+                    let coast = (c.y + 5) as f32 * 0.039;
+                    if heat + coast < 0.035 + 0.24 * wet + 0.12 * shelter && h & 3 != 0 {
+                        family = 86;
+                    }
+                }
             }
         } else if wet < -0.18 || (h >> 24) as f32 > 168. + 300. * wet {
             return None;
         }
-        if (1..=6).any(|i| sampler.probe((root + IVec3::Y * (512 * i)).to_array()) > 0) {
-            return None;
-        }
-        if r.highlands
-            && (4..=14).any(|i| {
-                let v = root + IVec3::Y * (1024 * i);
-                v.y < 24576 && sampler.probe(v.to_array()) > 0
-            })
-        {
+        if r.highlands {
+            let x = (root.x & 1023) >> 2;
+            let z = (root.z & 1023) >> 2;
+            let q = root >> 10u32;
+            for y in ((root.y + 256) >> 10) + 1..=24 {
+                let mut density = 0;
+                for i in 0..4 {
+                    let v = [q.x + (i & 1), y, q.z + (i >> 1)];
+                    let d = sampler.control(v) - super::field::TREND * y;
+                    density += d
+                        * (if i & 1 == 0 { 256 - x } else { x })
+                        * (if i & 2 == 0 { 256 - z } else { z });
+                }
+                if density > -18 * 65536 {
+                    return None;
+                }
+            }
+        } else if (1..=6).any(|i| sampler.probe((root + IVec3::Y * (512 * i)).to_array()) > 0) {
             return None;
         }
         let mut lift = 0;
         if r.highlands {
             let mut low = 1;
-            let mut high = 128;
+            let mut high = if family == 1 { 86 } else { 22 };
             for _ in 0..7 {
                 let code = (low + high) / 2;
                 if code == low {
                     break;
                 }
-                let y = 2 * (code - 1);
+                let y = (if family == 1 { 3 } else { 12 }) * (code - 1);
                 if sampler.partial((root + IVec3::Y * y).to_array(), super::field::LAST) > 0 {
                     low = code;
                     lift = y;
@@ -360,12 +408,18 @@ impl Audit<'_> {
         }
         let species = (h >> 14) as usize & if c.y >= 8 { 1 } else { 3 };
         let conifer = c.y >= 8 || species < 2;
-        let roll = (h >> 8) & 15;
+
         let kind = if !r.highlands {
             species
+        } else if family != 1 {
+            (if family == 86 { 16 } else { 18 }) + ((h >> 22) & 1) as usize
         } else {
             match roll {
-                0..=1 => 11,
+                0 if c.y == -5 => 13,
+                0 if c.y > 5 || h & 32 != 0 => 14,
+                0 => 12,
+                1 if h & 64 != 0 => 15,
+                1 => 11,
                 2 => 9,
                 3 => 10,
                 4..=5 => {
@@ -392,7 +446,7 @@ impl Audit<'_> {
                 _ => species,
             }
         };
-        debug_assert!(HEIGHTS[kind] + i64::from(lift) <= 512);
+        debug_assert!(lift + 224 <= 512);
         Some(Site {
             h,
             root: root + IVec3::Y * lift,
@@ -432,20 +486,14 @@ impl Site {
 #[test]
 fn atlas_preserves_native_occupancy() {
     let atlas = models(true);
-    for (k, variant) in MODELS.into_iter().enumerate() {
-        let model = model_for(&PlantRecord {
-            species: Species::Rowan,
-            seed: 8586 + u64::from(variant),
-            variant,
-            rotation: 0,
-            root: Cell { x: 0, y: 0, z: 0 },
-        });
+    for k in 0..MODELS.len() {
+        let model = source(k);
         let site = Site {
             kind: k,
             h: 0,
             root: IVec3::ZERO,
         };
-        for v in &model.voxels {
+        for v in model {
             assert!(site.occupied(
                 IVec3::new(v.cell.x as i32, v.cell.y as i32, v.cell.z as i32),
                 &atlas
