@@ -19,7 +19,7 @@ Fly with WASD, rise with Space, descend with left Ctrl, accelerate with Shift, t
 | Arches | `skybridge`, `archway`, `forestbridge`, `snowgate`, `seaarch` |
 | Caves and stone formations | `cenote`, `vault`, `dripstone`, `grotto`, `portal` |
 | Coastlines | `outcrop`, `sandbar`, `marram`, `strand`, `cove`, `lagoon`, `headland` |
-| Underwater and looking up through waves | `swim`, `surface` |
+| Underwater and looking up through waves | `swim`, `surface`, `shallows` |
 | Flowering hillsides | `lupines`, `poppies`, `meadow` |
 | Arid landscapes | `dune`, `ochre`, `arroyo`, `agave`, `yucca` |
 | Long views | `caldera`, `bridge`, `daybreak` |
@@ -467,3 +467,7 @@ FBM_FRAMES=135 FBM_WIND=12,15 tools/fbm_wild.sh swim bench
 ```
 
 The 720p swim median on the Radeon 760M went from 28.96 to 25.55 ms in the shader comparison. The release binary measured 25.87 ms on this route and 16.81 ms looking up through the waves.
+
+### Seabed light
+
+Run `FBM_WIND=10,13 tools/fbm_wild.sh shallows play` to look down through shallow water. The shader back-projects the voxel toward the sun through a level interface with a relative index of 0.75. The determinant of a local footprint estimate controls how much direct light reaches the sand. The curvature estimate uses the four short wave phases and periodic harmonics for smaller ripples. This is an approximation to light focusing. Those harmonics only affect lighting, and the integer wave surface stays unchanged. Beach shell and gravel colors use existing material fields.

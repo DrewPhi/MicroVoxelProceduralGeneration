@@ -721,6 +721,34 @@ fn waveSlope(q:vec2i)->vec2f {
     }
     return result;
 }
+// Approximate the footprint of a sunbeam on a submerged voxel.
+// Back-project through a flat interface, then use the curvature of
+// the short waves to estimate how the footprint expands or contracts.
+fn seabedFlux(p:vec3i,depth:f32,sun:vec3f)->f32 {
+    let eta=.75;
+    let down=sqrt(1.-eta*eta*(1.-sun.y*sun.y));
+    let bend=1.-eta*sun.y/down;
+    let offset=depth*eta*sun.xz/down;
+    let dx=lattice_view.ocean_dx[1];
+    let dz=lattice_view.ocean_dz[1];
+    let phase=(p.x*dx+p.z*dz+lattice_view.ocean_phase[1])&vec4i(65535);
+    let kx=vec4f(dx)*.0000958738;
+    let kz=vec4f(dz)*.0000958738;
+    let theta=vec4f(phase)*.0000958738+kx*offset.x+kz*offset.y;
+    // Smooth periodic curvature avoids discontinuities at the joins
+    // of the piecewise parabolic oscillator. Heights stay unchanged.
+    let amplitude=vec4f(lattice_view.ocean_amp[0])/1024.;
+    // Higher integer harmonics of those same phases approximate
+    // capillary structure. Each join is periodic under phase wrap.
+    let detail=sin(vec4f(5.,4.,4.,3.)*theta+2.2*sin(theta.yzwx)+1.3*cos(2.*theta.zwxy)+vec4f(.6,1.4,3.2,2.1));
+    let c=(sin(theta)*amplitude+detail*min(vec4f(11.),vec4f(10.,4.7,7.1,4.8)*sqrt(amplitude)))*(bend*depth);
+    let xx=1.+dot(c,kx*kx);
+    let zz=1.+dot(c,kz*kz);
+    let xz=dot(c,kx*kz);
+    let area=abs(xx*zz-xz*xz);
+    let focus=clamp(.62/(.063+area),.38,4.2);
+    return mix(1.,focus,1.-smoothstep(121.,340.,depth));
+}
 fn packedDensity(start:i32,j:i32)->i32 {
     let word=bricks[start+(j>>1u)];
     return (word<<u32(16-16*(j&1)))>>16u;
@@ -1486,7 +1514,15 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
                 ice=mix(ice,max(ice*thin,.89*gather*crack*skyView),smoothstep(0.,.03,ice));
             }
         }
-        base=mix(mix(meadow,vec3f(.71,.53,.31),shore),frost,ice)*(.9+.19*h);
+        var beach=vec3f(.71,.53,.31);
+        if HIGHLANDS && shore>0. {
+            let streak=abs(vein+.65*moss+.14*fineSoil+.09*soil);
+            let gravel=smoothstep(.32,.59,streak+.14*fineSoil);
+            let shell=smoothstep(.60,.88,h+.24*fineSoil-.26*moss);
+            let quartz=mix(vec3f(.23,.137,.072),vec3f(.92,.819,.62),shell);
+            beach=mix(beach,quartz,.27*gravel+.04*shell);
+        }
+        base=mix(mix(meadow,beach,shore),frost,ice)*(.9+.19*h);
     }
     var shade=0.;
     if dot(normal,sun)>0. {
@@ -1535,15 +1571,25 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             diffuse*=mix(vec3f(1.),vec3f(.76,.52,.51),airMass())*(1.-.19*overcast());
         }
         let key=select(vec3f(1.71,1.36,1.02),sunlight(),HIGHLANDS);
-        var lit=base*(diffuse+direct*key);
-        if HIGHLANDS && TREES && p.y>= -1536 && p.y<3840 {lit*=rootShade(p);}
+        var sunbeam=direct;
+        var damp=0.;
         if OCEAN && p.y+1440<128 {
             let crest=f32(swellFixed(p.xz))/1048576.;
             let level=f32(p.y+1440);
+            let depth=crest-level-.5;
+            if depth>0. {
+                if depth<340. && direct>0. {
+                    let flux=seabedFlux(p,depth,sun);
+                    sunbeam*=mix(1.,flux,smoothstep(0.,8.,depth));
+                }
+                base*=exp(-depth*vec3f(.006,.0018,.0012));
+            }
             let reach=max(crest,2.+.28*f32(lattice_view.ocean_grid.z));
-            let damp=1.-smoothstep(0.,14.,level-reach+3.*vein);
-            lit*=mix(vec3f(1.),vec3f(.51,.59,.68),damp);
+            damp=1.-smoothstep(0.,14.,level-reach+3.*vein);
         }
+        var lit=base*(diffuse+sunbeam*key);
+        if HIGHLANDS && TREES && p.y>= -1536 && p.y<3840 {lit*=rootShade(p);}
+        if OCEAN {lit*=mix(vec3f(1.),vec3f(.51,.59,.68),damp);}
         let peak=max(lit.x,max(lit.y,lit.z));
         let toned=lit/(1.+.62*max(0.,peak-.5));
         if HIGHLANDS {return atmosphere(toned,sky,p,t);}

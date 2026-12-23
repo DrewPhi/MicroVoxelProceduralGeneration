@@ -8,6 +8,7 @@ out=${3:-output/wild}
 mkdir -p "$out"
 light=
 case "$scene" in
+    shallows) seed=93; eye=-1149,-93,548; aim=-1148,-101,566; light=-61,58 ;;
     swim) seed=93; eye=-1155,-94,551; aim=-1149,-94,550; light=-61,26 ;;
     surface) seed=93; eye=-1155,-95,551; aim=-1149,-87,550; light=-61,26 ;;
     lupines) seed=19; eye=-240.81,-58.38,46.94; aim=-234.81,-59.56,50.94; light=-132,29 ;;
@@ -52,7 +53,7 @@ case "$scene" in
     fjord) seed=19; eye=-640,-64,576; aim=-740,-56,576 ;;
     high) seed=19; eye=-780,1200,-840; aim=0,520,100 ;;
     level) seed=19; eye=-780,720,-838; aim=-780,720,100 ;;
-    *) echo "Scenes: arch cavern ravine forest mesa spire fjord high level timberline glacier daybreak caldera bridge portal headland lagoon arroyo ochre grotto strand cove cenote vault dripstone archway dune agave yucca forestbridge snowgate seaarch outcrop marram sandbar flutes pinnacle monolith skybridge lupines poppies meadow swim surface" >&2; exit 2 ;;
+    *) echo "Scenes: arch cavern ravine forest mesa spire fjord high level timberline glacier daybreak caldera bridge portal headland lagoon arroyo ochre grotto strand cove cenote vault dripstone archway dune agave yucca forestbridge snowgate seaarch outcrop marram sandbar flutes pinnacle monolith skybridge lupines poppies meadow swim surface shallows" >&2; exit 2 ;;
 esac
 # The gallery locations were scouted in Highlands. Explicit recipe and
 # lighting settings always take precedence.
@@ -70,6 +71,8 @@ case "$mode" in
         # A straight flight along a downward gaze can enter solid ground
         # in a few frames. Keep water benchmarks on explicit tracks.
         case "$scene" in
+            shallows) options+=(--fps 30 --mid-eye -1141,-95,553 --mid-aim -1136,-100,564
+                --end-eye -1132,-94,555 --end-aim -1120,-94,557) ;;
             swim) options+=(--fps 30 --end-eye -1135,-94,546 --end-aim -1128,-94,544) ;;
             surface) options+=(--fps 30 --end-eye -1135,-95,546 --end-aim -1128,-87,544) ;;
             outcrop) options+=(--fps 30 --end-eye -1138,-86,556 --end-aim -1118,-86,537) ;;
