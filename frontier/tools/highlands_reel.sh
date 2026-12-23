@@ -18,7 +18,7 @@ fi
 shot() {
     local name=$1
     shift
-    "$binary" --highlands --trees --beam 4 --temporal --split 100 --size "$width" \
+    "$binary" --highlands --trees --beam 4 --temporal --split "${FBM_SPLIT:-auto}" --size "$width" \
         --frames "$frames" --fps "$fps" --movie "$out/$name.mp4" --out "$out/$name.png" "$@"
     printf "file '%s.mp4'\n" "$name" >> "$out/shots.ffconcat"
 }

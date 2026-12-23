@@ -46,6 +46,7 @@ struct Options {
     end_aim: Option<DVec3>,
     trees: bool,
     split: u32,
+    auto_split: bool,
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -373,6 +374,7 @@ fn main() -> Result<()> {
         end_aim: None,
         trees: false,
         split: 0,
+        auto_split: false,
     };
     let mut args = std::env::args().skip(1);
     let mut play = false;
@@ -436,7 +438,10 @@ fn main() -> Result<()> {
         }
         let v = args.next().ok_or("missing value")?;
         match k.as_str() {
-            "--split" => o.split = v.parse()?,
+            "--split" => {
+                o.auto_split = v == "auto";
+                o.split = if o.auto_split { 100 } else { v.parse()? };
+            }
             "--beam" => o.beam = v.parse()?,
             "--size" => {
                 let (w, h) = v.split_once('x').ok_or("use WxH")?;
@@ -501,7 +506,7 @@ fn main() -> Result<()> {
     if o.packed {
         o.cache = true;
     }
-    if (o.adaptive || o.temporal) && o.beam == 0 {
+    if (o.adaptive || o.temporal || o.auto_split) && o.beam == 0 {
         o.beam = 8;
     }
     if ![0, 2, 4, 8, 16].contains(&o.beam) {
@@ -578,11 +583,7 @@ fn save_frame(o: &Options, words: &[u32], hits: &[u32]) -> Result<()> {
         let mut steps: Vec<_> = hits.chunks_exact(8).map(|h| h[7]).collect();
         steps.sort_unstable();
         let percentile = |p: usize| steps[(steps.len() - 1) * p / 100];
-        let resumed = if o.split == 0 {
-            0
-        } else {
-            steps.len() - steps.partition_point(|n| *n <= o.split)
-        };
+        let resumed = hits.chunks_exact(8).filter(|h| h[3] & 2 != 0).count();
         println!(
             "steps_p50={} p95={} p99={} max={} resumed_pixels={}",
             percentile(50),
@@ -682,7 +683,7 @@ fn audit(
                 }
             }
         }
-        assert_eq!(h[3] >> 1, water, "water crossing for ray {d:?}");
+        assert_eq!(h[3] >> 2, water, "water crossing for ray {d:?}");
         checked += 1;
         steps += u64::from(h[7]);
     }
@@ -834,6 +835,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     ("ADAPTIVE".into(), f64::from(o.adaptive)),
                     ("PREDICT".into(), f64::from(o.predict)),
                     ("SPLIT".into(), f64::from(o.split)),
+                    ("AUTO_SPLIT".into(), f64::from(o.auto_split)),
                     ("RESUME".into(), f64::from(resume)),
                     ("TEMPORAL".into(), f64::from(o.temporal)),
                     ("WILD".into(), f64::from(o.wild)),

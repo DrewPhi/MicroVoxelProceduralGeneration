@@ -5,11 +5,14 @@ struct View {
     size:vec4u,origin:vec4i,sunlight:vec4f,drift:vec4f,
 }
 override SPLIT:u32=0u;
+override AUTO_SPLIT:bool=false;
 override RESUME:bool=false;
 struct Work {q:vec3i,pixel:u32}
 struct Queue {count:atomic<u32>,jobs:array<Work>}
 @group(0) @binding(6) var<storage,read_write> geometry:array<vec4i>;
 @group(0) @binding(7) var<storage,read_write> work:Queue;
+// Low bit records a solid hit, the next bit a queue continuation.
+// Higher bits hold the water crossing count for the native audit.
 struct Report {cell:vec3i,hit:u32,ray:vec3i,steps:u32}
 @group(0) @binding(0) var<uniform> view:View;
 @group(0) @binding(1) var<storage,read> grid:array<u32>;
@@ -1186,24 +1189,28 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     let eye=vec3i(view.eye.xyz);
     var q=vec3i(0);var t=0.;var face=vec3f(0.,1.,0.);
     let reuse=TEMPORAL && view.origin.w!=0;
-    if RESUME {
-        // Only in-range cursors enter the queue. The final hit cell
-        // determines depth and face even on the first resumed iteration.
-        q=work.jobs[job].q;
-    } else if WIDTH>0u && !reuse {
+    var until=0;
+    if WIDTH>0u && !reuse && (!RESUME || (AUTO_SPLIT && view.size.w>0u)) {
         let width=max(WIDTH,1u);
-        var until=prefix[id.x/width+(id.y/width)*tileCount(width).x].until;
+        until=prefix[id.x/width+(id.y/width)*tileCount(width).x].until;
         if ADAPTIVE {
             let child=max(width/2u,1u);
             until=prefix[parentCount()+id.x/child+(id.y/child)*tileCount(child).x].until;
         }
-        if until>0 {
-            // Cross a face no later than the certified end. Re-enter
-            // the normal traversal at the exact native cell and face.
-            let edge=max(vec3i(0),(vec3i(d>>vec3u(10))*until-2048)>>vec3u(12));
-            let next=advance(edge,d);
-            q=next.delta;t=next.t;
-        }
+    }
+    // Broad bundles in open views tend to have a sparse long tail.
+    // Only scheduling changes. A resumed ray starts at its exact cursor.
+    let splitAfter=select(SPLIT,32u,AUTO_SPLIT && until>=8192);
+    if RESUME {
+        // Only in-range cursors enter the queue. The final hit cell
+        // determines depth and face even on the first resumed iteration.
+        q=work.jobs[job].q;
+    } else if until>0 {
+        // Cross a face no later than the certified end. Re-enter
+        // the normal traversal at the exact native cell and face.
+        let edge=max(vec3i(0),(vec3i(d>>vec3u(10))*until-2048)>>vec3u(12));
+        let next=advance(edge,d);
+        q=next.delta;t=next.t;
     }
     var sky=mix(vec3f(.84,.87,.94),vec3f(.045,.199,.52),1.-exp(-4.1*max(0.,dir.y+.025)));
     if ALPINE && !HIGHLANDS {
@@ -1229,10 +1236,10 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         t=depth*16.;
         if depth>=0. && p.y< -24064 {rgb=vec3f(.11);}
     }
-    if RESUME {steps=SPLIT;}
+    if RESUME {steps=splitAfter;}
     loop {
         if reuse || t>view.eye.w {break;}
-        if !RESUME && SPLIT>0u && steps==SPLIT {
+        if !RESUME && SPLIT>0u && steps==splitAfter {
             let slot=atomicAdd(&work.count,1u);
             work.jobs[slot]=Work(q,i);
             return;
@@ -1478,5 +1485,5 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         geometry[i]=vec4i(p,(plant<<6u)+dot(vec3i(face)+1,vec3i(1,4,16)));
     }
     pixels[i]=vec2u(bitcast<u32>(depth),pack4x8unorm(vec4f(pow(max(rgb,vec3f(0.)),vec3f(.454545)),1.)));
-    if view.size.w>0u {reports[i]=Report(p,u32(depth>=0.)|(sea.steps<<1u),ray,steps);}
+    if view.size.w>0u {reports[i]=Report(p,u32(depth>=0.)|(u32(RESUME)<<1u)|(sea.steps<<2u),ray,steps);}
 }

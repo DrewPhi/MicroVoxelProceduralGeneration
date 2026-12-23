@@ -42,7 +42,7 @@ def compare(folder, name, eye, aim):
         subprocess.run([
             "target/release/volume_fbm", "--size", "1280x720", "--frames", "92",
             "--fps", "30", "--seed", "19", "--highlands", "--trees",
-            "--wind", "12,15", "--beam", "4", "--temporal", "--split", "100",
+            "--wind", "12,15", "--beam", "4", "--temporal", "--split", "auto",
             "--eye", at(eye, 6), "--aim", at(aim, 6),
             "--end-eye", at(eye, 97), "--end-aim", at(aim, 97),
             "--out", volume.with_suffix(".png"),

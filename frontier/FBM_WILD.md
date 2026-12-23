@@ -241,3 +241,9 @@ The first Radeon 760M run after adding moving clouds used trees, clouds and wind
 Inside a packed 16 m cell, sort the native offsets as h ≥ m ≥ l. A box extending at most floor(min(h − m, m − l) / 2) cells along each axis cannot invert this ordering. Even when two coordinates coincide at the boundary, the linear pieces agree. Over this box, the three edge differences in sorted order give the exact coarse gradient. The solver adds the same bounds as before for every resolved finer octave and the same density allowance for every unresolved octave. It falls back to the whole-cell bound when the local box is too short. The selection heuristic only affects cost.
 
 The high-view comparison used 13.81 steps per pixel in the last frame versus 14.62 with the whole-cell bound. The five moving Highlands captures and the five original Wild reference captures matched their respective pre-change images. CPU enumeration agreed on 860 sampled rays across high flight, the ravine, timberline and portal, including 96 vegetation hits and 88 ocean crossings.
+
+### Adaptive long-ray scheduling
+
+`--split auto` uses the beam's proven empty prefix to decide when to move an unfinished ray to the continuation queue. The cursor, material evaluation and native voxel field are identical. Early regrouping helps open views while deferring it helps dense foliage. Numeric thresholds and `--split 0` still select fixed scheduling and single-pass traversal. The launchers use auto by default and accept `FBM_SPLIT` for comparisons.
+
+After the local gradient and scheduling changes the moving track comparison measured 12.02/15.72 ms median/p95 in level flight, versus 16.77/17.89 ms in polynomial ground. The high view still cost 20.26/23.39 ms versus 16.32/17.40 ms. A 401×229 test with adaptive beams, wind and trees matched all 88 CPU samples and the full color and geometry digests with auto, fixed 100 and single-pass scheduling.
