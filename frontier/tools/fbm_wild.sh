@@ -8,6 +8,9 @@ out=${3:-output/wild}
 mkdir -p "$out"
 light=
 case "$scene" in
+    outcrop) seed=93; eye=-1152.81,-88.75,563.62; aim=-1146.81,-89.81,562.62; light=-61,26 ;;
+    marram) seed=19; eye=-239.50,-84.06,-156.81; aim=-233.50,-85.62,-157.81; light=-61,26 ;;
+    sandbar) seed=19; eye=39.94,-85.75,-380.50; aim=33.94,-87.31,-379.50; light=-61,26 ;;
     forestbridge) seed=554; eye=1504,128,-448; aim=1404,131,-448; light=-42,22 ;;
     snowgate) seed=89; eye=992,148,1152; aim=892,164,952; light=-42,22 ;;
     seaarch) seed=321; eye=1024,32,448; aim=1124,39,248; light=140,24 ;;
@@ -40,7 +43,7 @@ case "$scene" in
     fjord) seed=19; eye=-640,-64,576; aim=-740,-56,576 ;;
     high) seed=19; eye=-780,1200,-840; aim=0,520,100 ;;
     level) seed=19; eye=-780,720,-838; aim=-780,720,100 ;;
-    *) echo "Scenes: arch cavern ravine forest mesa spire fjord high level timberline glacier daybreak caldera bridge portal headland lagoon arroyo ochre grotto strand cove cenote vault dripstone archway dune agave yucca forestbridge snowgate seaarch" >&2; exit 2 ;;
+    *) echo "Scenes: arch cavern ravine forest mesa spire fjord high level timberline glacier daybreak caldera bridge portal headland lagoon arroyo ochre grotto strand cove cenote vault dripstone archway dune agave yucca forestbridge snowgate seaarch outcrop marram sandbar" >&2; exit 2 ;;
 esac
 # The gallery locations were scouted in Highlands. Explicit recipe and
 # lighting settings always take precedence.

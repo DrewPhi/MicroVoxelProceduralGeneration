@@ -39,7 +39,7 @@ pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
 const SIDE: usize = 20;
 const HEIGHT: usize = 56;
 const PAGES: usize = SIDE * SIDE * HEIGHT;
-const MODELS: [u8; 28] = [
+const MODELS: [u8; 34] = [
     living_flora::CONIFER,
     living_flora::CONIFER + 1,
     living_flora::ASPEN + 1,
@@ -68,6 +68,12 @@ const MODELS: [u8; 28] = [
     1,
     0,
     1,
+    0,
+    1,
+    0,
+    1,
+    0,
+    1,
 ];
 pub const ATLAS_VARIANTS: usize = MODELS.len();
 fn source(id: usize) -> Vec<PlantVoxel> {
@@ -80,6 +86,8 @@ fn source(id: usize) -> Vec<PlantVoxel> {
         20..=23 => return dripstone::mineral(id < 22, variant != 0),
         24..=25 => return coastal::agave(variant != 0),
         26..=27 => return coastal::yucca(variant != 0),
+        28..=31 => return coastal::outcrop(id >= 30, variant != 0),
+        32..=33 => return coastal::beach_grass(variant != 0),
         _ => Species::Rowan,
     };
     model_for(&PlantRecord {
@@ -273,13 +281,45 @@ pub fn shadow_maps(atlas: &mut Vec<u32>, sun: glam::Vec3) {
     atlas.extend(bounds);
 }
 
+// Manhattan distance in native cells, used only by wave foam. The
+// model origins are at (44,10,44) in the padded volume. Two raster
+// sweeps suffice: a shortest path can take its positive steps first.
+fn surf_distances(model: &[PlantVoxel]) -> Vec<u8> {
+    const N: usize = 88;
+    const PLANE: usize = N * N;
+    let mut dist = vec![10u8; PLANE * 48];
+    for v in model {
+        let Cell { x, y, z } = v.cell;
+        assert!(x.abs() <= 34 && z.abs() <= 34 && (0..=28).contains(&y));
+        let i = (x + 44) as usize + N * (z + 44) as usize + PLANE * (y + 10) as usize;
+        dist[i] = 0;
+    }
+    // No wrap can reduce a capped distance. Reaching a horizontal
+    // edge costs at least nine steps and crossing it costs one more.
+    for i in PLANE..dist.len() {
+        dist[i] = dist[i].min(1 + dist[i - 1].min(dist[i - N]).min(dist[i - PLANE]));
+    }
+    for i in (0..dist.len() - PLANE).rev() {
+        dist[i] = dist[i].min(1 + dist[i + 1].min(dist[i + N]).min(dist[i + PLANE]));
+    }
+    dist
+}
 pub fn models(highlands: bool) -> Vec<u32> {
     let variants = &MODELS[..if highlands { MODELS.len() } else { 4 }];
     let mut atlas = vec![0; PAGES * variants.len()];
     let mut bounds = Vec::with_capacity(variants.len());
+    let mut surf = Vec::<u32>::new();
     let mut occupied = vec![false; if highlands { 80 * 80 * 224 } else { 0 }];
     for id in 0..variants.len() {
         let model = source(id);
+        if (28..=31).contains(&id) {
+            let distances = surf_distances(&model);
+            surf.extend(
+                distances
+                    .chunks_exact(4)
+                    .map(|v| u32::from_le_bytes(v.try_into().unwrap())),
+            );
+        }
         let shoots = if highlands {
             sprays(&model, id)
         } else {
@@ -305,7 +345,7 @@ pub fn models(highlands: bool) -> Vec<u32> {
             .map(|v| v.cell.x.abs().max(v.cell.z.abs()))
             .max()
             .unwrap();
-        let limit = if matches!(id, 9 | 11..=15 | 22..=25) {
+        let limit = if matches!(id, 9 | 11..=15 | 22..=25 | 28..=29) {
             17
         } else {
             40
@@ -341,7 +381,7 @@ pub fn models(highlands: bool) -> Vec<u32> {
             if highlands && pigment >> 24 == 28 {
                 pigment -= 1 << 26;
             }
-            if (20..=23).contains(&id) {
+            if matches!(id,20..=23|28..=31) {
                 pigment = (pigment & 0xffffff) | (28 << 24);
             }
             atlas[cell] = pigment;
@@ -425,6 +465,7 @@ pub fn models(highlands: bool) -> Vec<u32> {
         }
     }
     if highlands {
+        atlas.extend(surf);
         atlas.extend(bounds);
     }
     atlas
@@ -453,7 +494,7 @@ impl Audit<'_> {
     pub fn site(&self, key: IVec3, sampler: &mut super::field::Sampler) -> Option<Site> {
         let r = self.recipe;
         let c = IVec3::new(key.x >> 1, key.y, key.z >> 1);
-        if !(-5..15).contains(&c.y) {
+        if !(-6..15).contains(&c.y) || (!r.highlands && c.y == -6) {
             return None;
         }
         let k = (key.x & 1) + 2 * (key.z & 1);
@@ -484,7 +525,7 @@ impl Audit<'_> {
         // layers still cannot compete for the same storage byte.
         let roll = (h >> 8) & 15;
         if r.highlands && roll == 3 && h & 32 != 0 {
-            if lower > -3776 || upper <= 3776 || rainfall(self) < -0.15 {
+            if c.y == -6 || lower > -3776 || upper <= 3776 || rainfall(self) < -0.15 {
                 return None;
             }
             let mut first = 14;
@@ -525,7 +566,11 @@ impl Audit<'_> {
             let alpine = (c.y - 9).max(0) as f32 * 36.;
             let chance = 145. + 206. * wet + 234. * shelter - alpine;
             let draw = (h >> 24) as f32;
-            if wet < -0.20 {
+            if c.y == -6 {
+                if draw > 176. + 96. * shelter {
+                    return None;
+                }
+            } else if wet < -0.20 {
                 let small = roll < 3;
                 let density = if small { 107. } else { 42. };
                 if roll == 3 || c.y > 6 || draw > density + 47. * shelter {
@@ -563,7 +608,7 @@ impl Audit<'_> {
                         * (if i & 2 == 0 { 256 - z } else { z });
                 }
                 if density > -18 * 65536 {
-                    if roll < 3 && density > 48 * 65536 && wet > -0.15 {
+                    if c.y != -6 && roll < 3 && density > 48 * 65536 && wet > -0.15 {
                         family = 107;
                         break;
                     }
@@ -596,6 +641,24 @@ impl Audit<'_> {
 
         let kind = if !r.highlands {
             species
+        } else if c.y == -6 {
+            if lift < 63 {
+                return None;
+            }
+            let base = if roll < 3 {
+                28
+            } else if lift >= 126 && roll >= 9 {
+                32
+            } else {
+                30
+            };
+            // Match the stone embed depth in rootCode.
+            lift -= match base {
+                28 => 3,
+                30 => 9,
+                _ => 0,
+            };
+            base + ((h >> 22) & 1) as usize
         } else if family == 107 && roll < 3 {
             22 + ((h >> 22) & 1) as usize
         } else if family == 86 && roll < 3 {
@@ -652,7 +715,7 @@ pub struct Site {
 }
 impl Site {
     pub fn is_stone(&self) -> bool {
-        (20..=23).contains(&self.kind)
+        matches!(self.kind,20..=23|28..=31)
     }
     pub fn occupied(&self, p: IVec3, atlas: &[u32]) -> bool {
         let h = self.h;
@@ -674,6 +737,53 @@ impl Site {
         let page = atlas[kind * PAGES + x / 4 + SIDE * (z / 4 + SIDE * (y / 4))] as usize;
         page >> 31 != 0
             && atlas[(page & 0x7fffffff) + x % 4 + 4 * (z % 4 + 4 * (y % 4))] < (1 << 31)
+    }
+}
+
+#[test]
+fn outcrops_attach_and_surf_follows_voxels() {
+    use std::collections::{HashSet, VecDeque};
+    for kind in 28..34 {
+        let model = source(kind);
+        let mut cells: HashSet<_> = model
+            .iter()
+            .map(|v| IVec3::new(v.cell.x as i32, v.cell.y as i32, v.cell.z as i32))
+            .collect();
+        let attachment = IVec3::Y
+            * match kind {
+                28 | 29 => 3,
+                30 | 31 => 9,
+                _ => 0,
+            };
+        assert!(cells.remove(&attachment));
+        let mut queue = VecDeque::from([attachment]);
+        while let Some(p) = queue.pop_front() {
+            for d in [IVec3::X, IVec3::Y, IVec3::Z] {
+                for q in [p - d, p + d] {
+                    if cells.remove(&q) {
+                        queue.push_back(q);
+                    }
+                }
+            }
+        }
+        assert!(cells.is_empty(), "disconnected model {kind}");
+        if kind >= 32 {
+            continue;
+        }
+        let dist = surf_distances(&model);
+        // Check representative points against a direct nearest-cell search.
+        for i in (0..dist.len()).step_by(7919) {
+            let x = (i % 88) as i64 - 44;
+            let z = (i / 88 % 88) as i64 - 44;
+            let y = (i / (88 * 88)) as i64 - 10;
+            let expected = model
+                .iter()
+                .map(|v| (v.cell.x - x).abs() + (v.cell.y - y).abs() + (v.cell.z - z).abs())
+                .min()
+                .unwrap()
+                .min(10);
+            assert_eq!(i64::from(dist[i]), expected);
+        }
     }
 }
 

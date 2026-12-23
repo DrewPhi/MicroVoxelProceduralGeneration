@@ -253,7 +253,7 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
                 }
                 let floorSite=any(lo>vec4i(14)) && any(hi<vec4i(-14));
                 let ceilingSite=HIGHLANDS && any(hi>vec4i(14)) && any(lo<vec4i(-14));
-                if c.y>= -5 && c.y<15 && (floorSite || ceilingSite) {
+                if c.y>=select(-5,-6,HIGHLANDS) && c.y<15 && (floorSite || ceilingSite) {
                     var mask=0u;
                     for(var k=0u;k<4u;k++){
                         if HIGHLANDS {
@@ -305,7 +305,7 @@ fn habitat(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
     // Half the wide shrub sites look up instead of down. The
     // orientation stays fixed through the entire XZ column.
     if HIGHLANDS && ((h>>8u)&15u)==3u && (h&32u)!=0u {
-        if dot(lo,weights)> -3776 || dot(hi,weights)<=3776 {return 0u;}
+        if cell.y== -6 || dot(lo,weights)> -3776 || dot(hi,weights)<=3776 {return 0u;}
         return select(0u,86u,rainfall(seed)>= -.15);
     }
     if dot(lo,weights)<=3776 || dot(hi,weights)> -3776 {return 0u;}
@@ -325,7 +325,9 @@ fn habitat(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
         let chance=145.+206.*wet+234.*shelter-alpine;
         let roll=(h>>8u)&15u;
         let draw=f32(h>>24u);
-        if wet< -.20 {
+        if cell.y== -6 {
+            if draw>176.+96.*shelter {return 0u;}
+        } else if wet< -.20 {
             let small=roll<3u;
             let density=select(42.,107.,small);
             if roll==3u || cell.y>6 || draw>density+47.*shelter {return 0u;}
@@ -352,7 +354,7 @@ fn habitat(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
             let row=vec4i(vertex(i),vertex(i+1),vertex(i+225),vertex(i+226));
             let roof=dot(row,planeWeights);
             if roof> -18*65536 {
-                return select(0u,107u,((h>>8u)&15u)<3u && roof>48*65536 && wet> -.15);
+                return select(0u,107u,cell.y!= -6 && ((h>>8u)&15u)<3u && roof>48*65536 && wet> -.15);
             }
         }
     } else {
@@ -381,6 +383,12 @@ fn plantKind(h:u32,cell:vec3i,code:u32)->i32 {
     let kind=select(i32((h>>14u)&3u),i32((h>>14u)&1u),cell.y>=8);
     if !HIGHLANDS {return kind;}
     let roll=(h>>8u)&15u;
+    // The low shore occupies [-96,-80) m. Grass starts above
+    // the ordinary swash line, while rocks extend into the surf.
+    if cell.y== -6 {
+        let base=select(select(30,32,rootLift(code)>=126 && roll>=9u),28,roll<3u);
+        return base+i32((h>>22u)&1u);
+    }
     let conifer=cell.y>=8 || kind<2;
     if code>=86u {
         var base=select(16,18,code>=107u)+select(0,4,roll<4u);
@@ -427,6 +435,13 @@ fn rootCode(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
             d+=scalar(p,7u,16)+scalar(p,6u,16)+scalar(p,5u,16)+scalar(p,4u,8)+scalar(p,3u,8);
         }
         if (d>0)!=hanging {low=code;}else{high=code;}
+    }
+    if cell.y== -6 {
+        if rootLift(low)<63 {return 0u;}
+        let roll=(h>>8u)&15u;
+        // Bury the lower part of an outcrop. Its centre still
+        // contains the tested solid cell. Grass keeps its root.
+        if roll<9u || rootLift(low)<126 {low-=select(3u,1u,roll<3u);}
     }
     if hanging {return select(0u,high,high>86u && high<100u);}
     return low;
@@ -502,7 +517,7 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
     if CACHE {
         let b=bricks[i];
         let offset=(p>>vec3u(8))&vec3i(3);
-        if TREES && p.y>= -1280 && p.y<select(3840,4096,HIGHLANDS) {
+        if TREES && p.y>=select(-1280,-1536,HIGHLANDS) && p.y<select(3840,4096,HIGHLANDS) {
             let c=p>>vec3u(8);
             var mask=0u;
             if b>=0 {mask=treeMask(c,b);}
@@ -689,6 +704,34 @@ fn packedDensity(start:i32,j:i32)->i32 {
     let word=bricks[start+(j>>1u)];
     return (word<<u32(16-16*(j&1)))>>16u;
 }
+// Native distances around each shore rock precede the shadow maps.
+// Run only in occupied shore tiles. Foam follows water in world space.
+fn shadowStart()->u32 {
+    return arrayLength(&plants)-ATLAS_VARIANTS*(1u+8u*8192u);
+}
+fn surfContact(p:vec3i,slot:i32)->f32 {
+    let cell=p>>vec3u(8);
+    if cell.y!= -6 {return 0.;}
+    let k=quadrant(p);
+    let code=plantCode(treeMask(cell,slot),k);
+    if code==0u {return 0.;}
+    let h=siteSeed(cell,k);
+    let rock=plantKind(h,cell,code)-28;
+    if rock>=4 {return 0.;}
+    let v=p-cell*256;
+    let delta=v.xz-rootXZ(h,k);
+    let rot=select(delta,delta.yx,(h&65536u)!=0u);
+    let xz=rot*select(vec2i(1),vec2i(-1),(vec2u(h)&vec2u(131072u,262144u))!=vec2u(0u))+44;
+    let q=vec3i(xz.x,v.y-rootLift(code)+10,xz.y);
+    if any(vec3u(q)>=vec3u(88,48,88)) {return 0.;}
+    let base=shadowStart()-88u*88u*48u;
+    let i=u32(dot(q,vec3i(1,88*88,88))+rock*88*88*48);
+    let gap=f32((plants[base+(i>>2u)]>>((i&3u)*8u))&255u);
+    let local=v.xz&vec2i(127);
+    let edge=min(local,127-local);
+    return (1.-smoothstep(1.,10.,gap))*smoothstep(0.,4.,f32(min(edge.x,edge.y)));
+}
+var<private> contact:f32;
 // Use the rock density at the first wet cell for the surf zone.
 // Read the four ordered simplex corners from the same native brick.
 fn shoreGap(p:vec3i)->f32 {
@@ -701,6 +744,7 @@ fn shoreGap(p:vec3i)->f32 {
     let broad=mix(col.x,col.y,frac.z)*1024.;
     let slot=bricks[tile];
     if slot<0 {return max(0.,-broad/208.);}
+    if TREES {contact=surfContact(p,slot);}
     // Positive support vanishes on a certified air face. Taking the
     // positive part before interpolation preserves narrow banks where
     // a strong rock corner and a deep water corner cancel.
@@ -946,7 +990,7 @@ fn shadowTest(p:vec3i,root:vec3i,h:u32,kind:i32,sun:vec3f,axis:vec3f)->f32 {
     if any(uv<vec2f(0.)) || any(uv>=vec2f(127.,255.)) {return 0.;}
     let index=vec2u(uv);
     let orientation=(h>>16u)&7u;
-    let base=arrayLength(&plants)-ATLAS_VARIANTS-ATLAS_VARIANTS*8u*8192u;
+    let base=shadowStart();
     let address=base+(8u*u32(kind)+orientation)*8192u+index.y*32u+(index.x>>2u);
     let shift=(index.x&3u)*8u;
     let other=address+select(0u,1u,shift==24u);
@@ -1422,7 +1466,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         }
         let key=select(vec3f(1.71,1.36,1.02),sunlight(),HIGHLANDS);
         var lit=base*(diffuse+direct*key);
-        if HIGHLANDS && TREES && p.y>= -1280 && p.y<3840 {lit*=rootShade(p);}
+        if HIGHLANDS && TREES && p.y>= -1536 && p.y<3840 {lit*=rootShade(p);}
         if OCEAN && p.y+1440<128 {
             let crest=f32(swellFixed(p.xz))/1048576.;
             let level=f32(p.y+1440);
@@ -1893,6 +1937,13 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 let diffuse=mix(vec3f(.058,.043,.038),vec3f(.185,.231,.28),glow.y);
                 let openingLight=diffuse*(.8+.25*face.y)+key*sunlight();
                 lit=c*openingLight*(.74+.48*h);
+                if OCEAN && p.y< -1280 {
+                    let crest=f32(swellFixed(p.xz))/1048576.;
+                    let reach=max(crest,2.+.28*f32(lattice_view.ocean_grid.z));
+                    let wetness=1.-smoothstep(0.,10.,f32(p.y+1440)-reach+3.*h);
+                    let dry=c*(ambient+key*sunlight())*(.84+.53*h);
+                    lit=dry*mix(vec3f(1.),vec3f(.55,.68,.77),wetness);
+                }
             }
             rgb=atmosphere(lit,sky,p,t);
         }
@@ -1940,6 +1991,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 let lace=smoothstep(-.14,.2,pattern.x+.39*wave+.17*ripple);
                 let edge=1.-smoothstep(.5,9.,abs(wash-4.-8.*froth));
                 whitecap+=swash*(.08+.23*lace)+edge*(.20+.34*wind)*(.29+lace);
+                whitecap+=contact*(.24+.72*lace)*(.55+.67*wind);
                 whitecap+=swash*wind*smoothstep(-5.,6.,crest)*(.27+.59*froth);
 
             }

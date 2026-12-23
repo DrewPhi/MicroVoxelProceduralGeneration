@@ -263,3 +263,107 @@ pub fn yucca(forked: bool) -> Vec<PlantVoxel> {
     }
     plant.0
 }
+
+// Beach stones are unions of overlapping rounded blocks. Keep the bottom
+// at the tested attachment cell and taper the underside above the sand.
+pub fn outcrop(wide: bool, split: bool) -> Vec<PlantVoxel> {
+    let mut out = Vec::new();
+    let blocks = match (wide, split) {
+        (true, true) => [
+            (0, 0, 17, 13, 22),
+            (-18, 5, 13, 10, 13),
+            (14, -9, 13, 15, 9),
+        ],
+        (true, false) => [(0, 0, 23, 18, 13), (18, 6, 16, 16, 8), (-15, -10, 13, 9, 7)],
+        (false, true) => [(0, 0, 9, 11, 11), (-8, 4, 8, 7, 5), (7, -6, 6, 8, 4)],
+        (false, false) => [(0, 0, 13, 8, 6), (9, 3, 8, 6, 4), (-5, -6, 7, 8, 3)],
+    };
+    for (dx, dz, rx, rz, height) in blocks {
+        for z in -rz..=rz {
+            for x in -rx..=rx {
+                let u = x as f32 / rx as f32;
+                let v = z as f32 / rz as f32;
+                let a = u + 0.17 * v;
+                let b = v - 0.12 * u;
+                let edge = a.abs().powi(3) + b.abs().powi(3);
+                if edge > 1. {
+                    continue;
+                }
+                let bottom = (0.36 * height as f32 * edge).round() as i32;
+                let top = (height as f32 * (1. - 0.56 * edge + 0.16 * u - 0.07 * v)).round() as i32;
+                for y in bottom..=top {
+                    let (x, z) = (x + dx, z + dz);
+                    let seam = (y * 5 + x + 2 * z + x * z / 16).rem_euclid(43);
+                    let tint = if seam < 3 {
+                        1.56
+                    } else if seam < 14 {
+                        0.8
+                    } else {
+                        1.
+                    };
+                    let tone = if split {
+                        [0.20, 0.185, 0.167]
+                    } else {
+                        [0.26, 0.225, 0.175]
+                    };
+                    out.push(PlantVoxel {
+                        cell: Cell {
+                            x: x.into(),
+                            y: y.into(),
+                            z: z.into(),
+                        },
+                        material: Material::Stone,
+                        color: tone.map(|v| v * tint),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn beach_grass(tall: bool) -> Vec<PlantVoxel> {
+    let mut clump = Plant::default();
+    // Connected rhizomes carry several tufts. Long outer blades arch
+    // back toward the sand while the flower stems stand above them.
+    let offsets = if tall {
+        [(0, 0), (-9, 1), (4, 7), (2, -5)]
+    } else {
+        [(0, 0), (7, 3), (-4, 8), (-7, -5)]
+    };
+    for (idx, (x, z)) in offsets.into_iter().enumerate() {
+        let root = IVec3::new(x, 0, z);
+        clump.stroke(IVec3::ZERO, root, 0, Material::Leaf, [0.21, 0.145, 0.054]);
+        for j in 0..23 {
+            let angle = (j + idx as i32 * 3) as f32 * 2.39996;
+            let axis = glam::Vec3::new(angle.cos(), 0., angle.sin());
+            let radius = 3. + (7 * j % 11) as f32;
+            let height = (if tall { 21. } else { 16. }) - 0.53 * radius - idx as f32 * 1.3;
+            let position =
+                |r: f32, y: f32| root + (axis * r + glam::Vec3::Y * y).round().as_ivec3();
+            let knee = position(radius * 0.34, height * 0.71);
+            let bend = position(radius * 0.7, height);
+            let tip = position(radius, height - 0.32 * radius);
+            let green = match j % 4 {
+                0 => [0.45, 0.33, 0.106],
+                1 => [0.18, 0.285, 0.08],
+                _ => [0.27, 0.295, 0.06],
+            };
+            clump.stroke(root, knee, 0, Material::Leaf, green.map(|v| v * 0.56));
+            clump.stroke(knee, bend, 0, Material::Leaf, green);
+            clump.stroke(bend, tip, 0, Material::Leaf, green.map(|v| v * 1.24));
+            if j == 3 || j == 16 || (j == 9 && idx == 0) {
+                let end = position(radius * 0.62, height + 6. + (j % 5) as f32);
+                clump.stroke(knee, end, 0, Material::Leaf, green);
+                clump.stroke(
+                    end,
+                    end + IVec3::new(1, 3, 0),
+                    0,
+                    Material::Leaf,
+                    [0.74, 0.51, 0.19],
+                );
+            }
+        }
+    }
+    clump.0
+}
