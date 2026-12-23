@@ -289,3 +289,11 @@ In a GPU timestamp diagnostic with 40 measured moving frames, high-flight p95 fe
 For an exit parameter n/d, count the crossings on an axis of magnitude v as floor(v × n / (2d) + 1/2). At this range the predicted half-product is below 99,000 cells. Bias the prediction by 1/4 instead of 1/2 before truncating. An error less than 1/4 in the half-product leaves only two possibilities, the correct count or one below it. The wrapped residual v × n − 2 × count × d is small and signed. If it is at least d, add one. This keeps ties inclusive and removes the downward correction.
 
 A four-million-case CPU stress run perturbed each predicted minimum by up to three binary32 steps and compared the result with 64-bit rational arithmetic for in-range exits. Maximum measured prediction error was 0.0312 cell rounded up. The five ocean views matched 470 CPU rays with 239 water crossings. All five moving Highlands final images matched the previous shader.
+
+### Surf and wet rock
+
+Try `tools/fbm_wild.sh cove play` or `tools/fbm_wild.sh strand play`. The wave surface uses the shared integer ocean field. The color of shallow water and the swash now use a proxy for rock proximity evaluated at the first wet cell. Using the length of the viewing ray below the surface for this previously drew a diagonal seam across shallow coves. That length still controls attenuation along the optical path.
+
+The proxy samples the local 3D density, with fine octaves contributing close to contact. For blocks certified as air it uses the trilinear reference. The weight on local detail vanishes at a shared air face because each contributing corner there is at most −28. All weights are independent of camera distance. Wet sand responds to the crest and the wave amplitude bound. These terms affect shading only. The field does not simulate wave refraction, breaking or deposition.
+
+A seven-second camera pass with 210 frames over the sandstone cove had the same endpoint hit and depth digest before and after. The 40-frame GPU diagnostic measured 16.96 ms for the main ray pass on the fjord, previously 16.99 ms, and 23.37 ms at the headland, previously 23.24 ms. Those numbers exclude the other compute passes and host work.

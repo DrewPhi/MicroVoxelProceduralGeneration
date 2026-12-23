@@ -637,6 +637,47 @@ fn waveSlope(q:vec2i)->vec2f {
     }
     return result;
 }
+fn packedDensity(start:i32,j:i32)->i32 {
+    let word=bricks[start+(j>>1u)];
+    return (word<<u32(16-16*(j&1)))>>16u;
+}
+// Use the rock density at the first wet cell for the surf zone.
+// Read the four ordered simplex corners from the same native brick.
+fn shoreGap(p:vec3i)->f32 {
+    let tile=index3(p>>vec3u(10));
+    let frac=vec3f(p&vec3i(1023))/1024.;
+    let a0=vec4f(f32(vertex(tile)),f32(vertex(tile+1)),f32(vertex(tile+225)),f32(vertex(tile+226)));
+    let a1=vec4f(f32(vertex(tile+50625)),f32(vertex(tile+50626)),f32(vertex(tile+50850)),f32(vertex(tile+50851)));
+    let row=mix(a0,a1,frac.y);
+    let col=mix(row.xz,row.yw,frac.x);
+    let broad=mix(col.x,col.y,frac.z)*1024.;
+    let slot=bricks[tile];
+    if slot<0 {return max(0.,-broad/208.);}
+    // Positive support vanishes on a certified air face. Taking the
+    // positive part before interpolation preserves narrow banks where
+    // a strong rock corner and a deep water corner cancel.
+    let support=mix(max(vec4f(0.),a0+28.),max(vec4f(0.),a1+28.),frac.y);
+    let pair=mix(support.xz,support.yw,frac.x);
+    let influence=smoothstep(0.,12.,mix(pair.x,pair.y,frac.z));
+    let start=COUNT+2+bricks[COUNT+1]+strideWords()*slot;
+    let stride=vec3i(1,25,5);
+    let i=dot((p>>vec3u(8))&vec3i(3),stride);
+    let f=p&vec3i(255);
+    let hi=max(f.x,max(f.y,f.z));
+    let lo=min(f.x,min(f.y,f.z));
+    let mid=f.x+f.y+f.z-hi-lo;
+    let a=packedDensity(start,i);
+    let b=packedDensity(start,i+dot(vec3i(f==vec3i(hi)),stride));
+    let c=packedDensity(start,i+dot(vec3i(f>vec3i(lo)),stride));
+    let e=packedDensity(start,i+31);
+    let rho=a*(256-hi)+b*(hi-mid)+c*(mid-lo)+e*lo;
+    var local=f32(rho);
+    if rho> -14500 {
+        let extra=scalar(p,7u,16)+scalar(p,6u,16)+scalar(p,5u,16)+scalar(p,4u,8)+scalar(p,3u,8);
+        local+=smoothstep(-14500.,-9500.,local)*f32(extra);
+    }
+    return max(0.,-mix(broad,local,influence)/208.);
+}
 fn wetAt(p:vec3i,peak:i32)->bool {
     let y=p.y+1440;
     if y>=peak {return false;}
@@ -1158,6 +1199,13 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         let key=select(vec3f(1.71,1.36,1.02),sunlight(),HIGHLANDS);
         var lit=base*(diffuse+direct*key);
         if HIGHLANDS && TREES && p.y>= -1280 && p.y<3840 {lit*=rootShade(p);}
+        if OCEAN && p.y+1440<128 {
+            let crest=f32(swellFixed(p.xz))/1048576.;
+            let level=f32(p.y+1440);
+            let reach=max(crest,2.+.28*f32(lattice_view.ocean_grid.z));
+            let damp=1.-smoothstep(0.,14.,level-reach+3.*vein);
+            lit*=mix(vec3f(1.),vec3f(.51,.59,.68),damp);
+        }
         let peak=max(lit.x,max(lit.y,lit.z));
         let toned=lit/(1.+.62*max(0.,peak-.5));
         if HIGHLANDS {return atmosphere(toned,sky,p,t);}
@@ -1636,7 +1684,9 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             let chop=f32(scalar(surface+vec3i(307,71,-62),8u,64))/16384.;
             var facets=normalize(vec3f(.045*ripple+.058*swell,1.,.031*wave+.06*chop));
             var whitecap=0.;
+            var gap=basin;
             if OCEAN {
+                gap=shoreGap(surface);
                 let q=surface.xz;
                 let gradient=waveSlope(q);
                 let side=hitFace(abs(sea.cell-eye),d,sg);
@@ -1652,7 +1702,11 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 let breaker=smoothstep(.18,.43,length(gradient)+.09*chop+.067*pattern.x);
                 let froth=smoothstep(.03,.59,pattern.y+.46*gust+.32*wave);
                 whitecap=wind*breaker*smoothstep(.5,8.,crest+2.*ripple)*(.25+.69*froth);
-                let swash=1.-smoothstep(2.,43.,basin+12.*chop+8.*ripple);
+                let wash=gap+7.*chop+4.*ripple;
+                let swash=1.-smoothstep(2.,39.,wash);
+                let lace=smoothstep(-.14,.2,pattern.x+.39*wave+.17*ripple);
+                let edge=1.-smoothstep(.5,9.,abs(wash-4.-8.*froth));
+                whitecap+=swash*(.08+.23*lace)+edge*(.20+.34*wind)*(.29+lace);
                 whitecap+=swash*wind*smoothstep(-5.,6.,crest)*(.27+.59*froth);
 
             }
@@ -1684,7 +1738,8 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 let cover=smoothstep(.92,1.09,cloud+.86*view.sunlight.w)*smoothstep(.03,.28,ray.y);
                 reflection=mix(mix(reflection+.18*cover,vec3f(.18,.26,.33)+.07*cover,overcast()),tint,bank);
             }
-            let lagoon=mix(vec3f(.008,.059,.111),vec3f(.015,.39,.37),exp(-basin*.0037));
+            let shelf=select(exp(-basin*.0037),1.-smoothstep(0.,178.,gap),OCEAN);
+            let lagoon=mix(vec3f(.008,.059,.111),vec3f(.015,.39,.37),shelf);
             let angle=select(1.+dir.y,clamp(1.+dot(dir,facets),0.,1.),OCEAN);
             let clear=mix(lagoon*(.99+.06*ripple+.07*swell),reflection,.062+.66*pow(angle,4.));
             var waterColor=(clear+.73*foam)*(.27+.73*lit)*(1.-.39*airMass())+glitter*lit*sunlight();
@@ -1692,7 +1747,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 let indirect=smoothstep(.08,.67,access.x+.46*access.y);
                 let sunlit=.11+.28*indirect+.61*lit;
                 let fresnelColor=clear*(.86+.27*facets.x-.18*facets.z+.085*ripple);
-                let froth=clamp(whitecap+.53*foam,0.,1.);
+                let froth=clamp(whitecap,0.,1.);
                 waterColor=mix(fresnelColor,vec3f(.74,.89,.98),froth)
                     *sunlit*(1.-.33*airMass())+glitter*lit*sunlight();
                 if sea.submerged {
