@@ -1139,9 +1139,12 @@ fn cloudNoise(q:vec2f)->f32 {
     let row=mix(a.xz,a.yw,f.x);
     return mix(row.x,row.y,f.y);
 }
+const CLOUD_Y=42500.;
+const CLOUD_SCALE=vec2f(.000046,.000062);
+const CLOUD_OFFSET=vec2f(42.8,-13.9);
 fn cloudUV(p:vec3f,dir:vec3f)->vec2f {
-    let plane=p.xz+dir.xz*((42500.-p.y)/max(.025,dir.y));
-    return ((plane-view.drift.xy)*vec2f(.000046,.000062)+vec2f(42.8,-13.9))*.51;
+    let plane=p.xz+dir.xz*((CLOUD_Y-p.y)/max(.025,dir.y));
+    return ((plane-view.drift.xy)*CLOUD_SCALE+CLOUD_OFFSET)*.51;
 }
 fn airMass()->f32 {
     return 1.-smoothstep(.035,.51,view.sunlight.y);
@@ -1152,14 +1155,50 @@ fn overcast()->f32 {return smoothstep(.57,.98,view.sunlight.w);}
 fn sunlight()->vec3f {
     return mix(vec3f(1.68,1.48,1.20),vec3f(2.10,.71,.31),airMass())*(1.-.78*overcast());
 }
+// The same phase field drives cloud banks and the rain below them.
+// The shear displaces falling water relative to the advecting cloud.
+fn rainRate(q:vec2f)->vec2f {
+    return mat2x2f(vec2f(.000135,-.000084),vec2f(.000208,.000072))*q;
+}
+fn rainPhase(q:vec2f)->vec2f {
+    return rainRate(q)+vec2f(vec2u(view.size.z,view.size.z>>8u)&vec2u(255u))*.0245436926;
+}
+fn squall(rgb:vec3f,dir:vec3f,stop:f32,amount:f32)->vec3f {
+    let top=CLOUD_Y;
+    let extent=min(stop,max(0.,top-view.eye.y)/max(dir.y,.000001));
+    let halfPath=.5*extent;
+    let shear=view.drift.zw*.014;
+    let start=view.eye.xz-view.drift.xy+(top-view.eye.y)*shear;
+    let step=dir.xz-dir.y*shear;
+    let origin=rainPhase(start);
+    let delta=rainRate(step*halfPath);
+    let centre=origin+delta;
+    // Exact integral of (1+cos u)(1+cos v)/4 on the clipped interval.
+    let f=vec4f(centre,centre.x+centre.y,centre.x-centre.y);
+    let d=vec4f(delta,delta.x+delta.y,delta.x-delta.y);
+    let near=abs(d)<vec4f(.01);
+    let sinc=select(sin(d)/select(d,vec4f(1.),near),1.-d*d/6.,near);
+    let mass=max(0.,.25+dot(cos(f)*sinc,vec4f(.25,.25,.125,.125)));
+    let alpha=1.-exp(-.000053*extent*mass*amount);
+    let shine=pow(max(0.,dot(dir,view.sunlight.xyz)),6.);
+    let light=vec3f(.031,.064,.126)+sunlight()*(.018+.28*shine);
+    return mix(rgb,light,alpha);
+}
 fn cloudLayer(v:vec2f)->f32 {
     let r=mat2x2f(vec2f(1.64,1.23),vec2f(-1.23,1.64));
     return .69*cloudNoise(v)+.31*cloudNoise(r*v+12.8);
 }
+fn cloudBank(uv:vec2f,elevation:f32)->f32 {
+    let cloud=cloudLayer(uv);
+    if overcast()<=0. {return cloud;}
+    let q=(uv/.51-CLOUD_OFFSET)/CLOUD_SCALE;
+    let c=.5+.5*cos(rainPhase(q));
+    return cloud+.51*overcast()*c.x*c.y*smoothstep(.11,.38,elevation);
+}
 fn cloudShade(p:vec3f)->f32 {
     if view.sunlight.w<=0. {return 1.;}
     let q=cloudUV(p,view.sunlight.xyz);
-    let field=cloudLayer(q);
+    let field=cloudBank(q,view.sunlight.y);
     return 1.-.67*smoothstep(.84,1.25,field+.79*view.sunlight.w)*smoothstep(0.,.18,view.sunlight.w);
 }
 fn daylight(dir:vec3f)->vec3f {
@@ -1178,7 +1217,7 @@ fn daylight(dir:vec3f)->vec3f {
         // above its shaded base. The two surfaces share a wind field.
         let v=cloudUV(view.eye.xyz,dir);
         let rot=mat2x2f(vec2f(.72,.69),vec2f(-.69,.72));
-        let base=cloudLayer(v);
+        let base=cloudBank(v,dir.y);
         let body=cloudNoise(rot*v*4.3);
         let shoulder=v+dir.xz*vec2f(.112,.149)*(.52+.48*body)/max(.32,dir.y);
         let top=cloudLayer(shoulder);
@@ -1192,7 +1231,7 @@ fn daylight(dir:vec3f)->vec3f {
         let rim=clamp(.39+3.8*(base-light)+.95*(body-detail)-1.96*(field-1.),0.,1.);
         let shade=mix(vec3f(.237,.327,.50),vec3f(.186,.116,.209),warm);
         let lit=mix(vec3f(1.32,1.227,1.076),vec3f(1.54,.656,.314),warm);
-        let cloud=mix(shade,lit,rim);
+        let cloud=mix(shade,lit,rim)*(1.-.80*overcast());
         let fringe=mix(shade,lit,.72+.24*detail+.29*pow(g,25.));
         sky+=extent*(alpha*(cloud-sky)+upper*(fringe-sky));
         open=1.-.97*extent*(alpha+upper);
@@ -2185,7 +2224,8 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 reflection=mix(reflection,mix(vec3f(.41,.61,.85),vec3f(.69,.34,.22),airMass()),horizon);
                 let bank=reflectedShore(surface,ray);
                 let tint=mix(vec3f(.036,.058,.068),vec3f(.16,.082,.063),airMass());
-                let cloud=cloudLayer(cloudUV(vec3f(surface),ray));
+                let uv=cloudUV(vec3f(surface),ray);
+                let cloud=cloudBank(uv,ray.y);
                 let cover=smoothstep(.92,1.09,cloud+.86*view.sunlight.w)*smoothstep(.03,.28,ray.y)*smoothstep(0.,.18,view.sunlight.w);
                 reflection=mix(mix(reflection+.18*cover,vec3f(.18,.26,.33)+.07*cover,overcast()),tint,bank);
             }
@@ -2251,6 +2291,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         if mist>0. {
             let stop=min(select(96000.,t,depth>=0.),select(96000.,water,wet));
             rgb=valleyMist(rgb,dir,stop,mist*(1.-shelter));
+            if overcast()>0. {rgb=squall(rgb,dir,stop,overcast()*(1.-shelter));}
         }
     }
     if TEMPORAL && !reuse {

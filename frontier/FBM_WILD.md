@@ -486,3 +486,13 @@ During three 80-frame turns at 720p, mean GPU time in this pass fell from 4.52 t
 ### Crossing seas
 
 In `FBM_WIND=20,26 FBM_CLOUDS=.77 tools/fbm_wild.sh bridge play`, the old foam mask traced a white lattice across the inlet. Turning off the deep-water breaker contribution alone removed it. The new mask uses the signed forward slope along the wind, crest height and local gust structure. The separate swash and rock contact terms stay intact. Three wind settings matched 645 sampled native rays, including 71 ocean crossings.
+
+### Wind-sheared storm bands
+
+```sh
+FBM_TIME=7 FBM_WIND=20,26 FBM_CLOUDS=.83 tools/fbm_wild.sh flutes play
+```
+
+Above 57% cover, the shader progressively adds dark banks to clouds, sunlight occlusion and reflections. Two moving phases u and v define a density (1 + cos u)(1 + cos v)/4. A vertical shear inclines the rain bands with the wind. Each phase is affine along a camera ray. The four oscillatory terms integrate to cos(midpoint phase) times sinc(half the phase change), with the small-angle limit near zero. The path ends at the first visible surface, the cloud plane or the view limit. This models atmospheric light attenuation and scattering only.
+
+A float32 check against 96-point quadrature on 65,536 paths found a maximum mean-density error below 0.00000155. At 720p, the change in median frame time on the bridge, skybridge and outcrop at 83% cover was +0.45, +0.32 and −0.08 ms. The high and level tracks at 45% cover reproduced their reference frames.
