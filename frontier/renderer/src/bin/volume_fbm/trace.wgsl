@@ -586,19 +586,22 @@ fn advance(edge:vec3i,d:vec3u)->Step {
     // wrapped cross-product difference fits i32 and resolves the order.
     let near=abs(vec3f(num)-dt.yzx*vec3f(d))<vec3f(.25);
     let diff=vec3i(num*d.yzx-num.yzx*d);
-    let before=select(dt<dt.yzx,diff<vec3i(0),near);
-    let tied=near & (diff==vec3i(0));
-    let x=(before.x || tied.x) && !before.z;
-    let y=!x && (before.y || tied.y);
+    // Include equality for X before Y and Y before Z. Z must be
+    // strictly earlier than X to win the cyclic comparison.
+    let before=select(dt<dt.yzx,diff<vec3i(1,1,0),near);
+    let x=before.x && !before.z;
+    let y=!x && before.y;
     let n=select(select(num.z,num.y,y),num.x,x);
     let den=select(select(d.z,d.y,y),d.x,x);
     let ratio=select(select(dt.z,dt.y,y),dt.x,x);
-    // Begin the count from the approximate minimum while selecting
-    // the exact crossing. Its integer residual fixes rounding and ties.
-    var q=vec3u(.5*(vec3f(d)*best+1.));
+    // Bias the prediction down by a quarter cell. The maximum
+    // half-product is .047 * 2^21 < 99000. At that magnitude the
+    // division and product rounding together cost under .05 cell,
+    // so the predicted count is exact or one low. The residual
+    // restores the missing crossing, including exact half-cell ties.
+    var q=vec3u(.5*(vec3f(d)*best+.5));
     let residual=vec3i(d*n-2u*q*den);
     q+=select(vec3u(0u),vec3u(1u),residual>=vec3i(i32(den)));
-    q-=select(vec3u(0u),vec3u(1u),residual<vec3i(-i32(den)));
     return Step(vec3i(q),ratio*length(vec3f(d))*.5);
 }
 // Select the latest crossed plane of the hit voxel. A zero count

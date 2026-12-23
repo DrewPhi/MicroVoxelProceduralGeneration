@@ -283,3 +283,9 @@ Broadleaf sprays extend from real leaf cells. The plant atlas samples nine upwar
 The initial beam pass staggers its padding across three vertical regions. Subsequent passes bias the proof volume along measured travel. Each axis stores its own margin. A turn can discard that prediction, and every reuse checks the absolute displacement plus angular spread over the full saved prefix against each margin. Only the amount of empty space proved in advance can change. There is no image interpolation.
 
 In a GPU timestamp diagnostic with 40 measured moving frames, high-flight p95 fell from 24.43 to 22.62 ms and level-flight p95 from 16.29 to 15.03 ms. The average beam pass fell from 0.94 to 0.55 ms and 0.94 to 0.53 ms respectively. Two 123-frame turning tracks at 641×361 matched fresh renders in geometry, depth and color, including the flight across streaming boundaries.
+
+### One-sided crossing count
+
+For an exit parameter n/d, count the crossings on an axis of magnitude v as floor(v × n / (2d) + 1/2). At this range the predicted half-product is below 99,000 cells. Bias the prediction by 1/4 instead of 1/2 before truncating. An error less than 1/4 in the half-product leaves only two possibilities, the correct count or one below it. The wrapped residual v × n − 2 × count × d is small and signed. If it is at least d, add one. This keeps ties inclusive and removes the downward correction.
+
+A four-million-case CPU stress run perturbed each predicted minimum by up to three binary32 steps and compared the result with 64-bit rational arithmetic for in-range exits. Maximum measured prediction error was 0.0312 cell rounded up. The five ocean views matched 470 CPU rays with 239 water crossings. All five moving Highlands final images matched the previous shader.
