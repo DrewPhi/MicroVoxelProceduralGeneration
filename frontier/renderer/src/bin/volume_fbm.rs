@@ -868,11 +868,19 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         mapped_at_creation: false,
     });
     let geometry = storage(geometry_bytes);
-    let atlas = if o.trees {
+    let (az, el) = o.sun.unwrap_or((172., 28.));
+    let cover = o.clouds.unwrap_or(0.45);
+    let (z, x) = az.to_radians().sin_cos();
+    let (y, r) = el.to_radians().sin_cos();
+    let sun = glam::Vec3::new(x * r, y, z * r);
+    let mut atlas = if o.trees {
         habitat::models(o.highlands)
     } else {
         vec![0]
     };
+    if o.trees && o.highlands {
+        habitat::shadow_maps(&mut atlas, sun);
+    }
     let plants = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("native flora"),
         usage: wgpu::BufferUsages::STORAGE,
@@ -1094,10 +1102,6 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             );
         }
         let f = 1. / 3f64.sqrt();
-        let (az, el) = o.sun.unwrap_or((172., 28.));
-        let cover = o.clouds.unwrap_or(0.45);
-        let (z, x) = az.to_radians().sin_cos();
-        let (y, r) = el.to_radians().sin_cos();
         let mut view = View {
             eye: cell.as_vec3().extend(96000.).to_array(),
             forward: dir.as_vec3().extend(0.).to_array(),
@@ -1108,7 +1112,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             up: (up * f).as_vec3().extend(0.).to_array(),
             size: [o.width, o.height, o.seed, u32::from(o.audit > 0 || o.stats)],
             origin: origin.extend(0).to_array(),
-            sunlight: [x * r, y, z * r, cover],
+            sunlight: sun.extend(cover).to_array(),
             drift: [0.; 4],
         };
         // Only the immutable viewer can use pose equality as a complete

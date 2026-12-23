@@ -343,3 +343,9 @@ The cloud shader projects a brighter upper surface over the advected base. Cloud
 Try `tools/fbm_wild.sh agave play` for flowering rosettes or `tools/fbm_wild.sh yucca play` for branching desert trees. Two forms of each share the existing dry-site selection and root slots. Agaves occupy narrow sites that previously stayed empty. Wide sites split between saguaro and yucca. All four use connected strokes of native cells, including the flower stalks. Only models 20 through 23 use the stone pigment marker and count as minerals in the native ray audit.
 
 The eight sampled desert views matched 768 independent CPU rays including 74 plant hits.
+
+### Tree and understory shadows
+
+The viewer projects all occupied model cells into a 128 × 256 orthographic depth map for each of eight site orientations, once at the chosen sun angle. At one byte per texel, 28 variants add 7 MiB. The canopy lighting lookup walks planting cells toward the sun for up to 28 m from each shaded surface, at every viewing distance. Terrain and foliage use four adjacent light-map depth comparisons. This estimates direct illumination. The ray hit, pigment and voxel coordinates still use the native occupancy atlas. Changing sun direction at runtime would require refreshing the maps.
+
+All 215 audited overhead-sun rays at timberline matched, including 77 vegetation hits. The 1,960 m stress flight matched a fresh render. A 90-frame moving comparison at 720p on the Radeon 760M measured median/p95 of 12.28/15.25 ms for level Highlands versus 16.92/18.07 ms in polynomial ground, and 19.89/23.13 versus 16.63/17.72 ms looking down. The high view remains slower. These viewers share camera tracks and render different worlds.

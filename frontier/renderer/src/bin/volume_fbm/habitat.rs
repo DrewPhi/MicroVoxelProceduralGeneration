@@ -218,6 +218,61 @@ fn openness(occupied: &[bool], x: usize, y: usize, z: usize) -> u32 {
     (7 * open + 4) / 9
 }
 
+// Orthographic depth in native cell units for each model orientation.
+// All occupied centres lie within sqrt(40² + 112² + 40²) < 126 of
+// the atlas centre. Zero is empty. Positive bytes encode depth + 128.
+pub fn shadow_maps(atlas: &mut Vec<u32>, sun: glam::Vec3) {
+    let axis = glam::Vec3::new(-sun.z, 0., sun.x);
+    let axis = if axis.length_squared() < 1.0e-12 {
+        glam::Vec3::X
+    } else {
+        axis.normalize()
+    };
+    let up = axis.cross(sun);
+    let bounds = atlas.split_off(atlas.len() - ATLAS_VARIANTS);
+    let mut depths = vec![0u8; ATLAS_VARIANTS * 8 * 128 * 256];
+    for (id, pages) in atlas[..ATLAS_VARIANTS * PAGES]
+        .chunks_exact(PAGES)
+        .enumerate()
+    {
+        for (index, &page) in pages.iter().enumerate() {
+            if page >> 31 == 0 {
+                continue;
+            }
+            let base = (page & 0x7fff_ffff) as usize;
+            for (i, &cell) in atlas[base..base + 64].iter().enumerate() {
+                if cell >> 31 != 0 {
+                    continue;
+                }
+                let x = (4 * (index % SIDE) + i % 4) as f32 - 40.;
+                let z = (4 * (index / SIDE % SIDE) + i / 4 % 4) as f32 - 40.;
+                let y = (4 * (index / (SIDE * SIDE)) + i / 16) as f32 - 112.;
+                for orientation in 0..8 {
+                    let a = if orientation & 2 == 0 { x } else { -x };
+                    let b = if orientation & 4 == 0 { z } else { -z };
+                    let p = if orientation & 1 == 0 {
+                        glam::Vec3::new(a, y, b)
+                    } else {
+                        glam::Vec3::new(b, y, a)
+                    };
+                    let u = (p.dot(axis) + 64.5) as usize;
+                    let v = (p.dot(up) + 128.5) as usize;
+                    let d = (p.dot(sun) + 128.5) as u8;
+                    let pixel = &mut depths[((8 * id + orientation) * 256 + v) * 128 + u];
+                    *pixel = (*pixel).max(d);
+                }
+            }
+        }
+    }
+    atlas.reserve(depths.len() / 4 + bounds.len());
+    atlas.extend(
+        depths
+            .chunks_exact(4)
+            .map(|s| u32::from_le_bytes(s.try_into().unwrap())),
+    );
+    atlas.extend(bounds);
+}
+
 pub fn models(highlands: bool) -> Vec<u32> {
     let variants = &MODELS[..if highlands { MODELS.len() } else { 4 }];
     let mut atlas = vec![0; PAGES * variants.len()];
@@ -624,7 +679,12 @@ impl Site {
 
 #[test]
 fn atlas_preserves_native_occupancy() {
-    let atlas = models(true);
+    let mut atlas = models(true);
+    let shadows = atlas.len() - ATLAS_VARIANTS;
+    let original = atlas[shadows..].to_vec();
+    shadow_maps(&mut atlas, glam::Vec3::Y);
+    assert_eq!(&atlas[atlas.len() - ATLAS_VARIANTS..], original);
+    let maps = &atlas[shadows..];
     for k in 0..MODELS.len() {
         let model = source(k);
         let site = Site {
@@ -633,6 +693,12 @@ fn atlas_preserves_native_occupancy() {
             root: IVec3::ZERO,
         };
         for v in model {
+            // With overhead light the unrotated map must cover every
+            // original cell at its own height or a higher occupied cell.
+            let index =
+                ((8 * k) * 256 + (128 + v.cell.z) as usize) * 128 + (64 + v.cell.x) as usize;
+            let depth = maps[index / 4].to_le_bytes()[index % 4];
+            assert!(i64::from(depth) >= v.cell.y + 16);
             assert!(site.occupied(
                 IVec3::new(v.cell.x as i32, v.cell.y as i32, v.cell.z as i32),
                 &atlas

@@ -920,30 +920,78 @@ fn rootShade(p:vec3i)->f32 {
     return 1.-.76*(1.-smoothstep(2.,span,r))*(1.-smoothstep(17.,59.,abs(f32(y))));
 }
 
+fn shadowTest(p:vec3i,root:vec3i,h:u32,kind:i32,sun:vec3f,axis:vec3f)->f32 {
+    let offset=vec3f(p-root-vec3i(0,112,0));
+    let uv=vec2f(dot(offset,axis),dot(offset,cross(axis,sun)))+vec2f(64.,128.);
+    if any(uv<vec2f(0.)) || any(uv>=vec2f(127.,255.)) {return 0.;}
+    let index=vec2u(uv);
+    let orientation=(h>>16u)&7u;
+    let base=arrayLength(&plants)-ATLAS_VARIANTS-ATLAS_VARIANTS*8u*8192u;
+    let address=base+(8u*u32(kind)+orientation)*8192u+index.y*32u+(index.x>>2u);
+    let shift=(index.x&3u)*8u;
+    let other=address+select(0u,1u,shift==24u);
+    let shifts=vec4u(shift,(shift+8u)&31u,shift,(shift+8u)&31u);
+    let words=vec4u(plants[address],plants[other],plants[address+32u],plants[other+32u]);
+    let depths=(words>>shifts)&vec4u(255u);
+    let distance=vec4f(depths)-(dot(offset,sun)+129.);
+    let covered=select(vec4f(0.),1.-smoothstep(vec4f(332.),vec4f(441.),distance),
+        (depths!=vec4u(0u))&(distance>vec4f(0.)));
+    let f=fract(uv);
+    let row=mix(covered.xz,covered.yw,f.x);
+    return mix(row.x,row.y,f.y);
+}
+// Walk every 8 x 16 x 8 m site crossed on a path toward the sun.
+// Up to floor(448 * length(1/128,1/256,1/128)) + 3 crossings.
+fn plantShadow(p:vec3i,sun:vec3f)->f32 {
+    let axis=normalize(select(vec3f(-sun.z,0.,sun.x),vec3f(1.,0.,0.),dot(sun.xz,sun.xz)<1.e-12));
+    let sign=select(vec3i(-1),vec3i(1),sun>=vec3f(0.));
+    let edge=vec3i(128,256,128);
+    let inv=1./max(abs(sun),vec3f(.0000001));
+    let stride=vec3f(edge)*inv;
+    let local=p&(edge-1);
+    var next=(vec3f(select(local,edge-1-local,sign>vec3i(0)))+.5)*inv;
+    var site=p>>vec3u(7,8,7);
+    var shade=0.;
+    for(var i=0;i<9;i++){
+        let c=site>>vec3u(1,0,1);
+        let k=u32((site.x&1)+2*(site.z&1));
+        var code=plantCode(siteMask(c),k);
+        var below=0;
+        if code==0u {
+            code=plantCode(siteMask(c-vec3i(0,1,0)),k);
+            below=1;
+        }
+        if code!=0u {
+            let h=siteSeed(c,k);
+            let r=rootXZ(h,k);
+            let cell=c-vec3i(0,below,0);
+            let root=cell*256+vec3i(r.x,rootLift(code),r.y);
+            let kind=plantKind(h,cell,code);
+            shade=max(shade,shadowTest(p,root,h,kind,sun,axis));
+            if shade>=1. {break;}
+        }
+        let t=min(next.x,min(next.y,next.z));
+        if t>448. {break;}
+        let crossAxis=next==vec3f(t);
+        next+=select(vec3f(0.),stride,crossAxis);
+        site+=select(vec3i(0),sign,crossAxis);
+    }
+    return 1.-.88*shade;
+}
+
 // Probe the same root masks used by traversal for soft canopy shadows.
 fn canopy(p:vec3i,sun:vec3f)->f32 {
+    if HIGHLANDS {return plantShadow(p,sun);}
     var occlusion=0.;
     for(var i=1;i<=6;i++){
         let v=p+vec3i(sun*f32(i*54));
         let c=v>>vec3u(8);
         let k=quadrant(v);
-        var code=plantCode(siteMask(c),k);
-        var below=0;
-        if HIGHLANDS && code==0u && (v.y&255)<224 {
-            code=plantCode(siteMask(c-vec3i(0,1,0)),k);
-            below=1;
-        }
+        let code=plantCode(siteMask(c),k);
         if code==0u {continue;}
         let h=siteSeed(c,k);
         let root=rootXZ(h,k);
-        var down=182+i32((h>>14u)&63u)-(v.y&255);
-        if HIGHLANDS {
-            let lift=rootLift(code);
-            let kind=plantKind(h,c-vec3i(0,below,0),code);
-            let local=(v.y&255)+256*below-lift;
-            down=modelBounds(kind).y-local;
-            if down<=0 || local<0 {continue;}
-        }
+        let down=182+i32((h>>14u)&63u)-(v.y&255);
         let r=length(vec2f((v.xz&vec2i(255))-root));
         let size=clamp(.25*f32(down),0.,43.);
         occlusion=max(occlusion,1.-smoothstep(size-16.,size+16.,r));
@@ -1271,7 +1319,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             let b=scalar(q,10u,64)-coarse.w;
             shade=min(shade,smoothstep(-.15,.43,-f32(b)/(192.*f32(l))));
         }
-        if TREES && p.y>= -1536 && p.y<3840 {shade*=canopy(p,sun);}
+        if TREES && p.y>= -1536 && p.y<select(3840,4096,HIGHLANDS) {shade*=canopy(p,sun);}
         if HIGHLANDS {shade*=cloudShade(vec3f(p))*min(illumination.z,ridgeLight(p,sun));}
     }
     let direct=max(0.,dot(normal,sun))*(.88+.12*dot(face,sun))*shade;
@@ -1746,7 +1794,8 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         if HIGHLANDS {
             let glow=lightAt(p);
             let exposure=smoothstep(-44000.,175000.,-f32(opening))*min(glow.z,ridgeLight(p,sun));
-            let key=exposure*cloudShade(vec3f(p))*(.17+.73*max(0.,dot(face,sun)));
+            var key=exposure*cloudShade(vec3f(p))*(.17+.73*max(0.,dot(face,sun)));
+            if key>0. {key*=plantShadow(p,sun);}
             let ambient=vec3f(.19,.25,.39)*(.72+.28*face.y)*(1.-.40*airMass());
             let leaf=(plant&0x1000000)!=0;
             let exposed=(plant&0x2000000)!=0;
