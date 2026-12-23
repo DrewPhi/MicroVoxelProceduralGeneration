@@ -321,7 +321,7 @@ fn plantAt(p:vec3i,k:u32,sg:vec3i,code:u32) {
         treeStep=min(end,vec3i(i32((cellWord>>(2u*octant))&3u)));
     }
 }
-struct Proof {g:vec3i,budget:i32,reverse:vec3i}
+struct Proof {g:vec3i,budget:i32,reverse:vec3i,limit:i32}
 fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
 
     // Use integer weights w to stretch the proven box along the ray.
@@ -332,7 +332,7 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
     var i=index3(p>>vec3u(10));
     if CACHE {
         let b=bricks[i];
-        if b<0 {return Proof(vec3i(0),-1,vec3i(0));}
+        if b<0 {return Proof(vec3i(0),-1,vec3i(0),0);}
         let offset=(p>>vec3u(8))&vec3i(3);
         i=dot(offset,vec3i(1,25,5));
         if TREES && p.y>= -1280 && p.y<3840 {
@@ -376,7 +376,7 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
         a1=control(i+y);b1=control(i+y+1);c1=control(i+y+z);d1=control(i+y+z+1);
     }
     let mx=max(vec4i(a0,b0,c0,d0),vec4i(a1,b1,c1,d1));
-    if max(max(mx.x,mx.y),max(mx.z,mx.w))*side<=shift-tail {return Proof(vec3i(0),1024,vec3i(0));}
+    if max(max(mx.x,mx.y),max(mx.z,mx.w))*side<=shift-tail {return Proof(vec3i(0),1024,vec3i(0),1023);}
     let slopes=vec3i(upper(b0-a0,d0-c0,b1-a1,d1-c1,sg.x)
         ,upper(a1-a0,b1-b0,c1-c0,d1-d0,sg.y)
         ,upper(c0-a0,d0-b0,c1-a1,d1-b1,sg.z));
@@ -420,7 +420,20 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
     }
     // A negative coarse slope can offset the unresolved fine slope.
     // Clamp only after adding them, when constructing a monotone box.
-    return Proof(max(vec3i(0),slopes+fine),select(shift-density-tail,-1,density>tail),max(vec3i(0),reverse));
+    var g=slopes;
+    var radius=1023;
+    if CACHE && !PREDICT && !EXACT {
+        // When each coordinate moves at most half the smallest sorted
+        // gap, their order cannot change. Inside this closed simplex
+        // the three edge differences give the exact affine gradient.
+        // The rate comparison only selects between two safe proofs.
+        let room=min(hi-mid,mid-lo)>>1u;
+        let useLocal=room*lip>(shift-tail-density)*128;
+        let gradient=select(select(vec3i(second-first),vec3i(first-a0),f==vec3i(hi)),vec3i(d1-second),f==vec3i(lo));
+        g=select(g,gradient*sg,useLocal);
+        radius=select(radius,room,useLocal);
+    }
+    return Proof(max(vec3i(0),g+fine),select(shift-density-tail,-1,density>tail),max(vec3i(0),reverse),radius);
 }
 // Cross the first face of a proven-empty box. Use floating point only
 // to predict a crossing. Exact integer residuals correct both round-off
@@ -1227,7 +1240,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         steps++;
         p=eye+sg*q;
         var edge=q;
-        var proof=Proof(vec3i(0),-1,vec3i(0));
+        var proof=Proof(vec3i(0),-1,vec3i(0),0);
         var wall=q;
         let w=vec3i(abs(dir)*127.)+1;
         if p.y>=24576 {
@@ -1267,6 +1280,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 // The rounded box leaves a nonnegative remainder. Spend
                 // it in whole cells, charging each axis before trying the
                 // next one. Zero-cost directions can reach the wall.
+                if CACHE && !PREDICT && !EXACT {wall=min(wall,q+proof.limit);}
                 let g=proof.g;
                 let span=extent(w,proof.budget,1+dot(w,g));
                 let loose=proof.budget-dot(span,g);
