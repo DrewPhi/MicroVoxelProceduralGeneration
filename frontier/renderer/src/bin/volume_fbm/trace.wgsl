@@ -697,12 +697,12 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
 // Cross the first face of a proven-empty box. Use floating point only
 // to predict a crossing. Exact integer residuals correct both round-off
 // and ties. Products wrap mod 2^32, but their small differences fit i32.
-struct Step {delta:vec3i,t:f32}
+struct Step {delta:vec3i,t:f32,axis:u32}
 fn advance(edge:vec3i,d:vec3u)->Step {
     let num=vec3u(edge*2+1);
     let dt=vec3f(num)/vec3f(max(d,vec3u(1u)));
     let best=min(dt.x,min(dt.y,dt.z));
-    if best>0.047 {return Step(vec3i(0),100000.);}
+    if best>0.047 {return Step(vec3i(0),100000.,0u);}
     // Compare x/y, y/z, z/x simultaneously. For close crossings the
     // wrapped cross-product difference fits i32 and resolves the order.
     let near=abs(vec3f(num)-dt.yzx*vec3f(d))<vec3f(.25);
@@ -723,7 +723,7 @@ fn advance(edge:vec3i,d:vec3u)->Step {
     var q=vec3u(.5*(vec3f(d)*best+.5));
     let residual=vec3i(d*n-2u*q*den);
     q+=select(vec3u(0u),vec3u(1u),residual>=vec3i(i32(den)));
-    return Step(vec3i(q),ratio*length(vec3f(d))*.5);
+    return Step(vec3i(q),ratio*length(vec3f(d))*.5,select(select(3u,2u,y),1u,x));
 }
 // Select the latest crossed plane of the hit voxel. A zero count
 // contributes no face. Break simultaneous crossings in X,Y,Z order.
@@ -737,7 +737,7 @@ struct OceanField {
 }
 @group(0) @binding(9) var<uniform> lattice_view:OceanField;
 
-struct SeaHit {cell:vec3i, t:f32, steps:u32, submerged:bool}
+struct SeaHit {cell:vec3i, t:f32, steps:u32, submerged:bool, axis:u32}
 // --wind supplies one constant velocity over the whole field. Every
 // node therefore carries identical energy, including after recentering.
 fn swellFixed(q:vec2i)->i32 {
@@ -867,7 +867,8 @@ fn wetAt(p:vec3i,peak:i32)->bool {
 fn seaHit(eye:vec3i,sg:vec3i,d:vec3u,w:vec3i,stop:i32)->SeaHit {
     let peak=lattice_view.ocean_grid.z;
     let below=wetAt(eye,peak);
-    let miss=SeaHit(eye,100000.,0u,below);
+    let miss=SeaHit(eye,100000.,0u,below,0u);
+    var axis=0u;
     let y=eye.y+1440;
     var q=vec3i(0);
     var t=0.;
@@ -875,7 +876,7 @@ fn seaHit(eye:vec3i,sg:vec3i,d:vec3u,w:vec3i,stop:i32)->SeaHit {
         if d.y==0u || (below!=(sg.y>0)) {return miss;}
         let gap=select(y-peak,-peak-1-y,below);
         let entry=advance(vec3i(200000,gap,200000),d);
-        q=entry.delta;t=entry.t;
+        q=entry.delta;t=entry.t;axis=entry.axis;
     }
     // For a phase displacement D, the Q12 oscillator changes by at
     // most (abs(D)+15)/2+1, accounting for both integer shifts.
@@ -900,12 +901,12 @@ fn seaHit(eye:vec3i,sg:vec3i,d:vec3u,w:vec3i,stop:i32)->SeaHit {
         // changed cell can lie just OUTSIDE the oscillator slab.
         // Its sign is known exactly, so emit that crossing before exit.
         if v>=peak || v< -peak {
-            if (v< -peak)!=below {return SeaHit(p,t,u32(steps),below);}
+            if (v< -peak)!=below {return SeaHit(p,t,u32(steps),below,axis);}
             break;
         }
         let h=swellFixed(p.xz);
         let gap=v*1048576+524288-h;
-        if (gap<=0)!=below {return SeaHit(p,t,u32(steps),below);}
+        if (gap<=0)!=below {return SeaHit(p,t,u32(steps),below,axis);}
         let budget=max(0,(abs(gap)-1-rounding)>>4u);
         // Whole vertical cells leave some slack. Spend the remainder
         // on the horizontal interval within the last proven layer.
@@ -913,7 +914,7 @@ fn seaHit(eye:vec3i,sg:vec3i,d:vec3u,w:vec3i,stop:i32)->SeaHit {
         let span=extent(w,budget-closing*up,horizontal);
         let edge=q+vec3i(span.x,up,span.z);
         let next=advance(edge,d);
-        q=next.delta;t=next.t;
+        q=next.delta;t=next.t;axis=next.axis;
     }
     return miss;
 }
@@ -1235,7 +1236,7 @@ fn cloudShade(p:vec3f)->f32 {
     let field=cloudBank(q,view.sunlight.y);
     return 1.-.67*smoothstep(.84,1.25,field+.79*view.sunlight.w)*smoothstep(0.,.18,view.sunlight.w);
 }
-fn daylight(dir:vec3f)->vec3f {
+fn daylight(dir:vec3f,origin:vec3f)->vec3f {
     let sun=view.sunlight.xyz;
     let g=clamp(dot(dir,sun),0.,1.);
     let warm=airMass();
@@ -1249,7 +1250,7 @@ fn daylight(dir:vec3f)->vec3f {
     if dir.y>.026 && view.sunlight.w>0. {
         // Approximate depth by projecting the lit shoulder of a bank
         // above its shaded base. The two surfaces share a wind field.
-        let v=cloudUV(view.eye.xyz,dir);
+        let v=cloudUV(origin,dir);
         let rot=mat2x2f(vec2f(.72,.69),vec2f(-.69,.72));
         let base=cloudBank(v,dir.y);
         let body=cloudNoise(rot*v*4.3);
@@ -1277,7 +1278,7 @@ fn daylight(dir:vec3f)->vec3f {
     open*=1.-.95*storm;
     // For a view down through the atmosphere, the far radiance comes
     // from the ocean. A sky-colored lower hemisphere made a bright ring.
-    if dir.y<0. && view.eye.y> -1440. {
+    if dir.y<0. && origin.y> -1440. {
         let distant=mix(vec3f(.036,.145,.241),vec3f(.123,.077,.132),warm);
         sky=mix(sky,distant,1.-exp(9.*dir.y));
     }
@@ -1914,98 +1915,24 @@ fn refine(@builtin(global_invocation_id) id:vec3u) {
     prove(first,width,i,parent.until,true);
 }
 
-@compute @workgroup_size(8,8)
-fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_index) lane:u32, @builtin(workgroup_id) group:vec3u){
-    var id=gid;
-    // Neighboring slots came from lanes that stalled together. Consume
-    // adjacent jobs in one group, including on non-multiple dimensions.
-    let job=64u*(group.x+group.y*((view.size.x+7u)/8u))+lane;
-    if RESUME {
-        if job>=atomicLoad(&work.count){return;}
-        let index=work.jobs[job].pixel;
-        id=vec3u(index%view.size.x,index/view.size.x,0u);
-    }
-    if any(id.xy>=view.size.xy){return;}
-    let i=id.x+id.y*view.size.x;
-    let dir=pixelDir(id.xy);
-    let ray=vec3i(round(dir*4194304.));
-    let d=vec3u(abs(ray));
-    let sg=select(vec3i(-1),vec3i(1),ray>=vec3i(0));
-    let eye=vec3i(view.eye.xyz);
-    var q=vec3i(0);var t=0.;var face=vec3f(0.,1.,0.);
-    let reuse=TEMPORAL && (view.origin.w&1)!=0;
-    var until=0;
-    if WIDTH>0u && !reuse && (!RESUME || (AUTO_SPLIT && view.size.w>0u)) {
-        let width=max(WIDTH,1u);
-        until=prefix[id.x/width+(id.y/width)*tileCount(width).x].until;
-        if ADAPTIVE {
-            let child=max(width/2u,1u);
-            until=prefix[parentCount()+id.x/child+(id.y/child)*tileCount(child).x].until;
-        }
-    }
-    // Broad bundles in open views tend to have a sparse long tail.
-    // Only scheduling changes. A resumed ray starts at its exact cursor.
-    let splitAfter=select(SPLIT,32u,AUTO_SPLIT && until>=8192);
-    if RESUME {
-        // Only in-range cursors enter the queue. The final hit cell
-        // determines depth and face even on the first resumed iteration.
-        q=work.jobs[job].q;
-    } else if until>0 {
-        // Every crossing up to this Q22 parameter is covered by the
-        // beam, including ties. Count crossings directly, with the
-        // residual of the high product folded into the low product.
-        // This visits the native cell at the endpoint. A hit recovers
-        // its canonical face and physical depth after the loop.
-        let u=vec3u(u32(until));
-        let high=(d>>vec3u(10))*u;
-        let low=((high&vec3u(4095))<<vec3u(10))+(d&vec3u(1023))*u;
-        q=vec3i((high>>vec3u(12))+((low+vec3u(2097152))>>vec3u(22)));
-    }
-    var sky=mix(vec3f(.84,.87,.94),vec3f(.045,.199,.52),1.-exp(-4.1*max(0.,dir.y+.025)));
-    if ALPINE && !HIGHLANDS {
-        let v=vec3i(dir*vec3f(3400.,14800.,3400.));
-        let cloud=f32(scalar(v,11u,64))/131072.+.43*f32(scalar(v,9u,64))/32768.+.17*f32(scalar(v,7u,64))/8192.;
-        let blue=mix(vec3f(.80,.842,.91),vec3f(.018,.115,.355),1.-exp(-5.8*max(0.,dir.y+.035)));
-        sky=mix(blue,vec3f(1.,.955,.91),.64*smoothstep(.12,.74,cloud));
-    }
-    if WILD && !HIGHLANDS {
-        let v=vec3i(dir*vec3f(6800.,21000.,6800.));
-        let vapor=f32(scalar(v,11u,64))/131072.+.5*f32(scalar(v,9u,64))/32768.;
-        sky=mix(sky,vec3f(.94,.811,.73),.42*smoothstep(.18,.75,vapor));
-        let glow=max(0.,dot(dir,normalize(vec3f(-.94,.55,.13))));
-        sky+=vec3f(1.,.7,.36)*(.30*pow(glow,12.)+.55*pow(glow,90.)+3.*pow(glow,12000.));
-    }
-    if HIGHLANDS {sky=vec3f(0.);}
+override DEFER_WATER:bool=false;
+override REFLECTIONS:bool=false;
+var<private> reflectionFailed:bool;
+struct March {p:vec3i,depth:f32,face:vec3f,t:f32,steps:u32}
+// Share all native occupancy tests and canonical face selection. Secondary
+// rays run to completion here and never enqueue or write camera history.
+fn march(eye:vec3i,dir:vec3f,d:vec3u,sg:vec3i,start:vec3i,deep:i32,rangeLimit:f32,
+         primary:bool,i:u32,splitAfter:u32)->March {
+    var p=eye;var t=0.;var q=start;var depth=-1.;var face=vec3f(0.,1.,0.);
     var forecast=vec3i(0);
-    var rgb=sky;var depth=-1.;var p=eye;var steps=0u;
-    if reuse {
-        let g=geometry[i];p=g.xyz;plant=i32(u32(g.w)>>3u);
-        depth=bitcast<f32>(pixels[i].x);
-        let axis=vec3i(1,2,3)==vec3i(g.w&3);
-        face=vec3f(axis)*select(1.,-1.,(g.w&4)!=0);
-        t=depth*16.;
-        if depth>=0. && p.y< -24064 {rgb=vec3f(.11);}
-    }
-    // Every downward ray from above the crest envelope has crossed
-    // water by y = -1440 - peak - 1. Another 4320 cells of path give
-    // exp(-108), below half the smallest positive f32. Four extra Y
-    // cells cover both crossing ties and the Q22 direction rounding.
-    // The shader still finds the first wet voxel by exact traversal.
-    let peak=lattice_view.ocean_grid.z;
-    let clip=OCEAN && (view.origin.w&2)!=0 && eye.y>=peak-1440;
-    let deep=select(-30000,-1440-peak-4-i32(abs(dir.y)*4320.),clip);
-    // Below the lowest trough for the first 512 m, extinction
-    // reduces even a sunlit background to less than half an ULP.
-    let immersed=OCEAN && (view.origin.w&2)!=0 &&
-        eye.y+1440+4+i32(max(dir.y,0.)*8192.)< -peak;
-    let rangeLimit=select(view.eye.w,8200.,immersed);
-    if RESUME {steps=splitAfter;}
+    var steps=select(0u,splitAfter,primary && RESUME);
+
     loop {
-        if reuse || t>rangeLimit {break;}
-        if !RESUME && SPLIT>0u && steps==splitAfter {
+        if t>rangeLimit {break;}
+        if primary && !RESUME && SPLIT>0u && steps==splitAfter {
             let slot=atomicAdd(&work.count,1u);
             work.jobs[slot]=Work(q,i);
-            return;
+            return March(p,-3.,face,t,steps);
         }
         steps++;
         p=eye+sg*q;
@@ -2018,7 +1945,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             if sg.y>0 || d.y==0u {break;}
             edge=vec3i(200000,q.y+p.y-24576,200000);
         } else if p.y< -24064 {
-            depth=t*.0625;rgb=vec3f(.11);break;
+            depth=t*.0625;break;
         } else {
             let tag=grid[index3(p>>vec3u(10))]>>16u;
             if tag==CROWN_AIR && (p.y&1023)>=224 {
@@ -2078,41 +2005,23 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 next=advance(min(wall,next.delta+extra),d);
             }
         }
-        if next.t<=96000. && all(next.delta==q){depth=-2.;rgb=vec3f(1.,0.,1.);break;}
+        if next.t<=96000. && all(next.delta==q){depth=-2.;break;}
         t=next.t;q=next.delta;
     }
     // At a simultaneous crossing, different empty boxes can exit on
     // different axes. Evaluate the final rational depth on the canonical
     // face once, so equivalent fractions have the same float rounding.
-    if depth>=0. && !reuse && any(p!=eye) {
+    if depth>=0. && any(p!=eye) {
         face=hitFace(abs(p-eye),d,sg);
         let axis=vec3u(abs(face));
         let numerator=dot(vec3u(abs(p-eye)),axis)*2u-1u;
         t=f32(numerator)/f32(dot(d,axis))*length(vec3f(d))*.5;
         depth=t*.0625;
     }
-    // Depth and diagnostics always keep the actual underwater geometry.
-    // Material lighting is redundant only at exactly zero transmission.
-    var water=100000.;
-    if WILD && eye.y> -1440 && dir.y<0. {water=(-1440.-f32(eye.y))/dir.y;}
-    var wet=WILD && water<=96000. && (depth== -1. || water<t);
-    var sea=SeaHit(eye,100000.,0u,false);
-    if OCEAN {
-        let stop=select(200000,dot(abs(p-eye),vec3i(1)),depth>=0.);
-        sea=seaHit(eye,sg,d,vec3i(abs(dir)*127.)+1,stop);
-        water=sea.t;
-        wet=sea.steps!=0u;
-    }
-    // A hit closer than the onset of far haze has zero background
-    // weight. Any visible water is closer still. Sky misses also need
-    // daylight for the underwater transmission window.
-    if HIGHLANDS && (depth<0. || t>9000.) {
-        sky=daylight(dir);
-        if depth== -1. {rgb=sky;}
-    }
-    let basin=select(96000.,t-water,depth>=0.);
-    var transmission=1.;
-    if wet && !sea.submerged {transmission=.48*exp(-max(0.,basin)*.025);}
+    return March(p,depth,face,t,steps);
+}
+fn shadeSurface(dir:vec3f,input:vec3f,p:vec3i,face:vec3f,t:f32,depth:f32,sky:vec3f,transmission:f32)->vec3f {
+    var rgb=input;
     if depth>=0. && p.y>= -24064 && plant==0 && transmission>0. {rgb=color(p,face,t,sky);}
     if TREES && plant!=0 {
         let h=f32(hash(p>>vec3u(2),17u)&255u)/255.;
@@ -2182,6 +2091,182 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             rgb=atmosphere(lit/(1.+.62*max(0.,peakLight-.5)),sky,p,t);
         }
     }
+    return rgb;
+}
+fn reflectedLight(surface:vec3i,water:f32,ray:vec3f)->vec3f {
+    // The first wet cell precedes the primary rock hit. Starting there
+    // keeps the reflected walk on the same native integer lattice.
+    // Limit the combined path to the resident six-kilometre radius.
+    let r=vec3i(round(ray*4194304.));
+    let d=vec3u(abs(r));
+    let sg=select(vec3i(-1),vec3i(1),r>=vec3i(0));
+    let saved=plant;
+    plant=0;
+    let m=march(surface,ray,d,sg,vec3i(0),-30000,96000.-water,false,0u,0u);
+    reflectionFailed=reflectionFailed || m.depth== -2.;
+    var incoming=vec3f(0.);
+    if m.depth<0. || m.t>9000. || m.t+water>86000. {
+        incoming=daylight(ray,vec3f(surface));
+    }
+    var result=incoming;
+    if m.depth>=0. {
+        let lit=shadeSurface(ray,incoming,m.p,m.face,m.t,m.depth,incoming,1.);
+        result=mix(lit,incoming,smoothstep(86000.,96000.,m.t+water));
+    }
+    plant=saved;
+    return result;
+}
+
+@compute @workgroup_size(8,8)
+fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_index) lane:u32, @builtin(workgroup_id) group:vec3u){
+    var id=gid;
+    // Neighboring slots came from lanes that stalled together. Consume
+    // adjacent jobs in one group, including on non-multiple dimensions.
+    let job=64u*(group.x+group.y*((view.size.x+7u)/8u))+lane;
+    if RESUME {
+        if job>=atomicLoad(&work.count){return;}
+        let index=work.jobs[job].pixel;
+        id=vec3u(index%view.size.x,index/view.size.x,0u);
+    }
+    if any(id.xy>=view.size.xy){return;}
+    let i=id.x+id.y*view.size.x;
+    if REFLECTIONS && (pixels[i].y>>31u)!=0u {return;}
+    let dir=pixelDir(id.xy);
+    let ray=vec3i(round(dir*4194304.));
+    let d=vec3u(abs(ray));
+    let sg=select(vec3i(-1),vec3i(1),ray>=vec3i(0));
+    let eye=vec3i(view.eye.xyz);
+    var q=vec3i(0);var t=0.;var face=vec3f(0.,1.,0.);
+    let reuse=REFLECTIONS || (TEMPORAL && (view.origin.w&1)!=0);
+    var until=0;
+    if WIDTH>0u && !reuse && (!RESUME || (AUTO_SPLIT && view.size.w>0u)) {
+        let width=max(WIDTH,1u);
+        until=prefix[id.x/width+(id.y/width)*tileCount(width).x].until;
+        if ADAPTIVE {
+            let child=max(width/2u,1u);
+            until=prefix[parentCount()+id.x/child+(id.y/child)*tileCount(child).x].until;
+        }
+    }
+    // Broad bundles in open views tend to have a sparse long tail.
+    // Only scheduling changes. A resumed ray starts at its exact cursor.
+    let splitAfter=select(SPLIT,32u,AUTO_SPLIT && until>=8192);
+    if RESUME {
+        // Only in-range cursors enter the queue. The final hit cell
+        // determines depth and face even on the first resumed iteration.
+        q=work.jobs[job].q;
+    } else if until>0 {
+        // Every crossing up to this Q22 parameter is covered by the
+        // beam, including ties. Count crossings directly, with the
+        // residual of the high product folded into the low product.
+        // This visits the native cell at the endpoint. A hit recovers
+        // its canonical face and physical depth after the loop.
+        let u=vec3u(u32(until));
+        let high=(d>>vec3u(10))*u;
+        let low=((high&vec3u(4095))<<vec3u(10))+(d&vec3u(1023))*u;
+        q=vec3i((high>>vec3u(12))+((low+vec3u(2097152))>>vec3u(22)));
+    }
+    var sky=mix(vec3f(.84,.87,.94),vec3f(.045,.199,.52),1.-exp(-4.1*max(0.,dir.y+.025)));
+    if ALPINE && !HIGHLANDS {
+        let v=vec3i(dir*vec3f(3400.,14800.,3400.));
+        let cloud=f32(scalar(v,11u,64))/131072.+.43*f32(scalar(v,9u,64))/32768.+.17*f32(scalar(v,7u,64))/8192.;
+        let blue=mix(vec3f(.80,.842,.91),vec3f(.018,.115,.355),1.-exp(-5.8*max(0.,dir.y+.035)));
+        sky=mix(blue,vec3f(1.,.955,.91),.64*smoothstep(.12,.74,cloud));
+    }
+    if WILD && !HIGHLANDS {
+        let v=vec3i(dir*vec3f(6800.,21000.,6800.));
+        let vapor=f32(scalar(v,11u,64))/131072.+.5*f32(scalar(v,9u,64))/32768.;
+        sky=mix(sky,vec3f(.94,.811,.73),.42*smoothstep(.18,.75,vapor));
+        let glow=max(0.,dot(dir,normalize(vec3f(-.94,.55,.13))));
+        sky+=vec3f(1.,.7,.36)*(.30*pow(glow,12.)+.55*pow(glow,90.)+3.*pow(glow,12000.));
+    }
+    if HIGHLANDS {sky=vec3f(0.);}
+
+    var rgb=sky;var depth=-1.;var p=eye;var steps=0u;
+    if reuse {
+        let g=geometry[i];p=g.xyz;plant=i32(u32(g.w)>>3u);
+        depth=bitcast<f32>(pixels[i].x);
+        let axis=vec3i(1,2,3)==vec3i(g.w&3);
+        face=vec3f(axis)*select(1.,-1.,(g.w&4)!=0);
+        t=depth*16.;
+        if depth>=0. && p.y< -24064 {rgb=vec3f(.11);}
+    }
+    // Every downward ray from above the crest envelope has crossed
+    // water by y = -1440 - peak - 1. Another 4320 cells of path give
+    // exp(-108), below half the smallest positive f32. Four extra Y
+    // cells cover both crossing ties and the Q22 direction rounding.
+    // The shader still finds the first wet voxel by exact traversal.
+    let peak=lattice_view.ocean_grid.z;
+    let clip=OCEAN && (view.origin.w&2)!=0 && eye.y>=peak-1440;
+    let deep=select(-30000,-1440-peak-4-i32(abs(dir.y)*4320.),clip);
+    // Below the lowest trough for the first 512 m, extinction
+    // reduces even a sunlit background to less than half an ULP.
+    let immersed=OCEAN && (view.origin.w&2)!=0 &&
+        eye.y+1440+4+i32(max(dir.y,0.)*8192.)< -peak;
+    let rangeLimit=select(view.eye.w,8200.,immersed);
+    if !reuse {
+        let m=march(eye,dir,d,sg,q,deep,rangeLimit,true,i,splitAfter);
+        if m.depth== -3. {return;}
+        p=m.p;t=m.t;face=m.face;steps=m.steps;depth=m.depth;
+        if depth== -2. {rgb=vec3f(1.,0.,1.);}
+        if depth>=0. && p.y< -24064 {rgb=vec3f(.11);}
+    }
+    // Depth and diagnostics always keep the actual underwater geometry.
+    // Material lighting is redundant only at exactly zero transmission.
+    var water=100000.;
+    if WILD && eye.y> -1440 && dir.y<0. {water=(-1440.-f32(eye.y))/dir.y;}
+    var wet=WILD && water<=96000. && (depth== -1. || water<t);
+    var sea=SeaHit(eye,100000.,0u,false,0u);
+    if OCEAN {
+        let stop=select(200000,dot(abs(p-eye),vec3i(1)),depth>=0.);
+        if REFLECTIONS {
+            // Reconstruct the exact Q22 crossing, including simultaneous
+            // plane crossings, without walking the wave field again.
+            let token=pixels[i].y;
+            let axis=vec3u(token&3u)==vec3u(1,2,3);
+            let edge=select(vec3i(200000),vec3i(i32(token>>2u)-1),axis);
+            let hit=advance(edge,d);
+            sea=SeaHit(eye+sg*hit.delta,hit.t,u32(dot(hit.delta,vec3i(1))),false,hit.axis);
+            if view.size.w>0u {
+                // In diagnostic runs compare every reconstructed crossing
+                // with an independent traversal of the wave surface.
+                let actual=seaHit(eye,sg,d,vec3i(abs(dir)*127.)+1,stop);
+                reflectionFailed=any(actual.cell!=sea.cell) || actual.steps!=sea.steps || actual.t!=sea.t;
+            }
+        } else {
+            sea=seaHit(eye,sg,d,vec3i(abs(dir)*127.)+1,stop);
+        }
+        water=sea.t;
+        wet=sea.steps!=0u;
+    }
+    if (TEMPORAL || DEFER_WATER) && !reuse {
+        // Six axis-aligned faces need just three bits. Keep all
+        // 29 bits of native pigment, exposure and local sky access.
+        let axis=dot(vec3i(abs(face)),vec3i(1,2,3));
+        let signBit=select(0,4,any(face<vec3f(0.)));
+        geometry[i]=vec4i(p,(plant<<3u)|axis|signBit);
+    }
+    if DEFER_WATER && wet && !sea.submerged {
+        // Final pixels have opaque alpha. An unfinished water pixel
+        // uses the spare color word for a face axis and crossing count.
+        let delta=abs(sea.cell-eye);
+        // Store the actual exit axis. Other faces of the same tied
+        // crossing can round the floating-point distance differently.
+        let token=(u32(delta[sea.axis-1u])<<2u)|sea.axis;
+        pixels[i]=vec2u(bitcast<u32>(depth),token);
+        if view.size.w>0u {reports[i]=Report(p,u32(depth>=0.)|(u32(RESUME)<<1u)|(sea.steps<<2u),ray,steps);}
+        return;
+    }
+    // A hit closer than the onset of far haze has zero background
+    // weight. Any visible water is closer still. Sky misses also need
+    // daylight for the underwater transmission window.
+    if HIGHLANDS && (depth<0. || t>9000.) {
+        sky=daylight(dir,view.eye.xyz);
+        if depth== -1. {rgb=sky;}
+    }
+    let basin=select(96000.,t-water,depth>=0.);
+    var transmission=1.;
+    if wet && !sea.submerged {transmission=.48*exp(-max(0.,basin)*.025);}
+    rgb=shadeSurface(dir,rgb,p,face,t,depth,sky,transmission);
     // Translucent sea over the terrain hit. Keep the rock depth available
     // to the native-cell audit, including through shallow turquoise water.
     if wet {
@@ -2254,19 +2339,31 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             var reflection=mix(vec3f(.025,.143,.36),vec3f(.36,.16,.19),airMass());
             if OCEAN {
                 let ray=reflect(dir,facets);
-                let horizon=1.-smoothstep(-.06,.36,ray.y);
-                reflection=mix(reflection,mix(vec3f(.41,.61,.85),vec3f(.69,.34,.22),airMass()),horizon);
-                let bank=reflectedShore(surface,ray);
-                let tint=mix(vec3f(.036,.058,.068),vec3f(.16,.082,.063),airMass());
-                let uv=cloudUV(vec3f(surface),ray);
-                let cloud=cloudBank(uv,ray.y);
-                let cover=smoothstep(.92,1.09,cloud+.86*view.sunlight.w)*smoothstep(.03,.28,ray.y)*smoothstep(0.,.18,view.sunlight.w);
-                reflection=mix(mix(reflection+.18*cover,vec3f(.18,.26,.33)+.07*cover,overcast()),tint,bank);
+                if REFLECTIONS {
+                    // At a grazing facet the neighboring waves mask the
+                    // horizon. Approximate their radiance without recursion.
+                    reflection=vec3f(.012,.050,.073)*(.22+.78*lit);
+                    if !sea.submerged && ray.y>0. {
+                        let visibility=smoothstep(0.,.055,ray.y);
+                        reflection=mix(reflection,reflectedLight(surface,water,ray),visibility);
+                    }
+                } else {
+                    let horizon=1.-smoothstep(-.06,.36,ray.y);
+                    reflection=mix(reflection,mix(vec3f(.41,.61,.85),vec3f(.69,.34,.22),airMass()),horizon);
+                    let bank=reflectedShore(surface,ray);
+                    let tint=mix(vec3f(.036,.058,.068),vec3f(.16,.082,.063),airMass());
+                    let uv=cloudUV(vec3f(surface),ray);
+                    let cloud=cloudBank(uv,ray.y);
+                    let cover=smoothstep(.92,1.09,cloud+.86*view.sunlight.w)*smoothstep(.03,.28,ray.y)*smoothstep(0.,.18,view.sunlight.w);
+                    reflection=mix(mix(reflection+.18*cover,vec3f(.18,.26,.33)+.07*cover,overcast()),tint,bank);
+                }
             }
             let shelf=select(exp(-basin*.0037),1.-smoothstep(0.,178.,gap),OCEAN);
             let lagoon=mix(vec3f(.008,.059,.111),vec3f(.015,.39,.37),shelf);
             let angle=select(1.+dir.y,clamp(1.+dot(dir,facets),0.,1.),OCEAN);
-            let clear=mix(lagoon*(.99+.06*ripple+.07*swell),reflection,.062+.66*pow(angle,4.));
+            let reflectance=.062+.66*pow(angle,4.);
+            let scatter=lagoon*(.99+.06*ripple+.07*swell);
+            let clear=mix(scatter,reflection,reflectance);
             var waterColor=(clear+.73*foam)*(.27+.73*lit)*(1.-.39*airMass())+glitter*lit*sunlight();
             if OCEAN {
                 let indirect=smoothstep(.08,.67,access.x+.46*access.y);
@@ -2275,6 +2372,14 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 let froth=clamp(whitecap,0.,1.);
                 waterColor=mix(fresnelColor,vec3f(.74,.89,.98),froth)
                     *sunlit*(1.-.33*airMass())+glitter*lit*sunlight();
+                if REFLECTIONS && !sea.submerged {
+                    // Reflected cliffs have already been shaded at their
+                    // own hit point, even if the water is in shadow.
+                    let local=sunlit*(1.-.33*airMass());
+                    let body=scatter*(.86+.27*facets.x-.18*facets.z+.085*ripple);
+                    let surfaceColor=mix(body*local,reflection,reflectance);
+                    waterColor=mix(surfaceColor,vec3f(.74,.89,.98)*local,froth);
+                }
                 if sea.submerged {
                     // Internal reflection at glancing angles. Terrain
                     // remains available through the upward window.
@@ -2328,13 +2433,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             if overcast()>0. {rgb=squall(rgb,dir,stop,overcast()*(1.-shelter));}
         }
     }
-    if TEMPORAL && !reuse {
-        // Six axis-aligned faces need just three bits. Keep all
-        // 29 bits of native pigment, exposure and local sky access.
-        let axis=dot(vec3i(abs(face)),vec3i(1,2,3));
-        let signBit=select(0,4,any(face<vec3f(0.)));
-        geometry[i]=vec4i(p,(plant<<3u)|axis|signBit);
-    }
+    if REFLECTIONS && reflectionFailed {depth=-2.;}
     pixels[i]=vec2u(bitcast<u32>(depth),pack4x8unorm(vec4f(pow(max(rgb,vec3f(0.)),vec3f(.454545)),1.)));
-    if view.size.w>0u {reports[i]=Report(p,u32(depth>=0.)|(u32(RESUME)<<1u)|(sea.steps<<2u),ray,steps);}
+    if view.size.w>0u && !REFLECTIONS {reports[i]=Report(p,u32(depth>=0.)|(u32(RESUME)<<1u)|(sea.steps<<2u),ray,steps);}
 }

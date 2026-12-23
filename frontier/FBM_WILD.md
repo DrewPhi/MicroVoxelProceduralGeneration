@@ -18,6 +18,7 @@ Fly with WASD, rise with Space, descend with left Ctrl, accelerate with Shift, t
 | Alpine peaks and pine forests | `pinnacle`, `monolith`, `flutes`, `timberline`, `glacier` |
 | Arches | `skybridge`, `archway`, `forestbridge`, `snowgate`, `seaarch` |
 | Caves and stone formations | `cenote`, `vault`, `dripstone`, `grotto`, `portal` |
+| Flooded gorges and sea caves | `sandstone`, `narrows`, `keyhole`, `spillway` |
 | Coastlines | `outcrop`, `sandbar`, `marram`, `strand`, `cove`, `lagoon`, `headland` |
 | Underwater and looking up through waves | `swim`, `surface`, `shallows`, `seaweed`, `seagrass` |
 | Flowering hillsides | `lupines`, `poppies`, `meadow` |
@@ -29,6 +30,8 @@ Each listed scene selects Highlands and a sun angle automatically. Earlier scene
 ```sh
 FBM_RECIPE=highlands FBM_WIND=12,15 ./tools/fbm_wild.sh high bench
 FBM_WIND=20,26 FBM_CLOUDS=.92 ./tools/fbm_wild.sh outcrop play
+FBM_REFLECTIONS=1 FBM_WIND=2,1 ./tools/fbm_wild.sh sandstone play
+FBM_REFLECTIONS=1 FBM_TOUR=channels FBM_SIZE=1280x720 FBM_FRAMES=150 tools/highlands_reel.sh output/channels
 FBM_TOUR=passage FBM_SIZE=1920x1080 FBM_FRAMES=2400 tools/highlands_reel.sh output/highlands-passage
 FBM_TOUR=summits FBM_SIZE=1920x1080 FBM_FRAMES=300 tools/highlands_reel.sh output/highlands-summits
 FBM_TOUR=habitats FBM_SIZE=1920x1080 FBM_FRAMES=180 tools/highlands_reel.sh output/highlands-habitats
@@ -538,3 +541,23 @@ First four-track run on the Radeon 760M, 720p, 90 measured frames each. Differen
 | High | 16.48 / 17.44 | 16.94 / 18.96 |
 | Bank | 14.14 / 17.00 | 14.87 / 16.05 |
 | High sweep | 17.89 / 20.94 | 21.57 / 23.05 |
+
+### One-bounce reflections
+
+Use `--reflections` with `--highlands --wind X,Z`, or set `FBM_REFLECTIONS=1` in either launcher. This is optional. Channels follows the sandstone bridge, narrow gorge, cove, keyhole, flooded cavern and headland. Set the flag to zero for the same tour with the usual sky and shore lighting.
+
+The primary pass leaves a token in each unfinished water pixel. The token stores the wave crossing's axis and its exact integer count on that axis. The second pass uses the same integer crossing rule to reconstruct the full cell. Saving the original axis also preserves floating-point distance at ties. In diagnostic runs the shader repeats the surface walk to check the cell, crossing count and distance. An unresolved reflected ray or a failed check marks the pixel unresolved.
+
+The second ray starts at that first wet cell. It follows the wave normal through the same rock, plants and shading as a primary ray. Its path plus the camera-to-water distance stays inside the 6 km coverage radius. At the limit the reflected light approaches sky radiance through haze. Facets angled into the water use a local color estimate for adjacent waves. There is no recursive wave reflection or second atmospheric mist integration. Underwater views keep their original transmission and internal reflection model.
+
+On Radeon 760M with wind (4, 6) and 60 moving frames per track at 720p, the separate water pass saved 1.8–3.9 ms median against the first implementation. Reflections still have a substantial cost.
+
+| View | Standard median / p95 ms | Reflections median / p95 ms |
+| --- | --- | --- |
+| Sandstone | 19.59 / 21.20 | 25.41 / 26.34 |
+| Narrows | 17.28 / 19.23 | 22.23 / 23.55 |
+| Headland | 23.03 / 24.34 | 33.83 / 35.39 |
+| Level | 11.45 / 14.51 | 16.83 / 18.37 |
+| High | 16.62 / 20.36 | 21.43 / 23.76 |
+
+Six native first-hit checks matched 1,290 CPU rays including 451 water crossings. The CPU check covers primary rays. GPU diagnostic comparisons cover the deferred water entry. A separate 641×361 sandstone check compared the final color and geometry digests across single-pass, fixed-split and temporal automatic scheduling.

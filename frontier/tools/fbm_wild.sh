@@ -8,6 +8,10 @@ out=${3:-output/wild}
 mkdir -p "$out"
 light=
 case "$scene" in
+    narrows) seed=1122; eye=1536,-65,256; aim=1536,-47,384; light=-51,38 ;;
+    spillway) seed=1036; eye=2112,-65,-128; aim=2112,-47,0; light=-57,23 ;;
+    sandstone) seed=1213; eye=-1984,-65,-2432; aim=-1984,-47,-2304; light=-51,38 ;;
+    keyhole) seed=1059; eye=-1408,-65,1664; aim=-1280,-47,1664; light=-51,38 ;;
     seaweed) seed=93; eye=-10.94,-93.12,721.31; aim=-9.94,-93.94,726.31; light=-61,58 ;;
     seagrass) seed=19; eye=32.88,-91.25,-426.75; aim=37.88,-92.06,-427.75; light=-61,58 ;;
     shallows) seed=93; eye=-1149,-93,548; aim=-1148,-101,566; light=-61,58 ;;
@@ -55,7 +59,7 @@ case "$scene" in
     fjord) seed=19; eye=-640,-64,576; aim=-740,-56,576 ;;
     high) seed=19; eye=-780,1200,-840; aim=0,520,100 ;;
     level) seed=19; eye=-780,720,-838; aim=-780,720,100 ;;
-    *) echo "Scenes: arch cavern ravine forest mesa spire fjord high level timberline glacier daybreak caldera bridge portal headland lagoon arroyo ochre grotto strand cove cenote vault dripstone archway dune agave yucca forestbridge snowgate seaarch outcrop marram sandbar flutes pinnacle monolith skybridge lupines poppies meadow swim surface shallows seaweed seagrass" >&2; exit 2 ;;
+    *) echo "Scenes: arch cavern ravine forest mesa spire fjord high level timberline glacier daybreak caldera bridge portal headland lagoon arroyo ochre grotto strand cove cenote vault dripstone archway dune agave yucca forestbridge snowgate seaarch outcrop marram sandbar flutes pinnacle monolith skybridge lupines poppies meadow swim surface shallows seaweed seagrass narrows spillway sandstone keyhole" >&2; exit 2 ;;
 esac
 # The gallery locations were scouted in Highlands. Explicit recipe and
 # lighting settings always take precedence.
@@ -91,6 +95,7 @@ esac
 if [[ -n ${FBM_SUN:-} ]]; then options+=(--sun "$FBM_SUN"); fi
 if [[ -n ${FBM_CLOUDS:-} ]]; then options+=(--clouds "$FBM_CLOUDS"); fi
 if [[ -n ${FBM_WIND:-} ]]; then options+=(--wind "$FBM_WIND" --time "${FBM_TIME:-0}"); fi
+if [[ ${FBM_REFLECTIONS:-0} == 1 ]]; then options+=(--reflections); fi
 binary=${FBM_BINARY:-target/release/volume_fbm}
 if [[ ! -x "$binary" && -z ${FBM_BINARY:-} ]]; then
     cargo build --release --locked -p frontier-renderer --bin volume_fbm

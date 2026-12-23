@@ -32,6 +32,7 @@ struct Options {
     exact: bool,
     beam: u32,
     stats: bool,
+    reflections: bool,
     cache: bool,
     packed: bool,
     temporal: bool,
@@ -473,6 +474,7 @@ fn main() -> Result<()> {
         exact: false,
         beam: 0,
         stats: false,
+        reflections: false,
         cache: false,
         packed: false,
         temporal: false,
@@ -540,6 +542,10 @@ fn main() -> Result<()> {
         }
         if k == "--cache" {
             o.cache = true;
+            continue;
+        }
+        if k == "--reflections" {
+            o.reflections = true;
             continue;
         }
         if k == "--stats" {
@@ -638,6 +644,9 @@ fn main() -> Result<()> {
     }
     if !(0.0..=86400.0).contains(&o.time) || (o.time != 0. && o.wind.is_none()) {
         return Err("--time requires --wind and 0 to 86400 seconds".into());
+    }
+    if o.reflections && o.wind.is_none() {
+        return Err("--reflections requires --highlands with --wind".into());
     }
     if o.wind.is_some() && !o.highlands {
         return Err("use --highlands for --wind".into());
@@ -955,7 +964,11 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         _ => None,
     };
     let queue_bytes = if o.split > 0 { 16 + count * 16 } else { 32 };
-    let geometry_bytes = if o.temporal { count * 16 } else { 16 };
+    let geometry_bytes = if o.temporal || o.reflections {
+        count * 16
+    } else {
+        16
+    };
     if geometry_bytes > u64::from(device.limits().max_storage_buffer_binding_size) {
         return Err("geometry history exceeds binding limit".into());
     }
@@ -997,7 +1010,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         label: None,
         source: wgpu::ShaderSource::Wgsl(src.into()),
     });
-    let make_pipe = |resume: bool, layout: Option<&wgpu::PipelineLayout>| {
+    let make_pipe = |resume: bool, bounce: bool, layout: Option<&wgpu::PipelineLayout>| {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: None,
             layout,
@@ -1005,6 +1018,8 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             entry_point: Some("trace"),
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: &[
+                    ("REFLECTIONS".into(), f64::from(bounce)),
+                    ("DEFER_WATER".into(), f64::from(o.reflections && !bounce)),
                     ("OCEAN".into(), f64::from(o.wind.is_some())),
                     ("EXACT".into(), f64::from(o.exact)),
                     ("WIDTH".into(), f64::from(o.beam)),
@@ -1028,7 +1043,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             cache: None,
         })
     };
-    let pipe = make_pipe(false, None);
+    let pipe = make_pipe(false, false, None);
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
         bind_group_layouts: &[&pipe.get_bind_group_layout(0)],
@@ -1056,7 +1071,8 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             cache: None,
         })
     };
-    let resume = (o.split > 0).then(|| make_pipe(true, Some(&layout)));
+    let resume = (o.split > 0).then(|| make_pipe(true, false, Some(&layout)));
+    let reflections = o.reflections.then(|| make_pipe(false, true, Some(&layout)));
     let prepass = (o.beam > 0).then(|| auxiliary("beam"));
     let refine = o.adaptive.then(|| auxiliary("refine"));
     let lighting = o
@@ -1314,6 +1330,10 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     pass.set_pipeline(tail);
                     pass.dispatch_workgroups(o.width.div_ceil(8), o.height.div_ceil(8), 1);
                 }
+            }
+            if let Some(pipe) = &reflections {
+                pass.set_pipeline(pipe);
+                pass.dispatch_workgroups(o.width.div_ceil(8), o.height.div_ceil(8), 1);
             }
         }
         let present = if let Some(d) = display.as_mut() {

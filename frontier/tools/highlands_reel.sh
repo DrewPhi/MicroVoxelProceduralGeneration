@@ -15,14 +15,36 @@ if [[ -e "$out/highlands.mp4" ]]; then
     exit 1
 fi
 : > "$out/shots.ffconcat"
+extra=()
+if [[ ${FBM_REFLECTIONS:-0} == 1 ]]; then extra+=(--reflections); fi
 shot() {
     local name=$1
     shift
-    "$binary" --highlands --trees --beam 4 --temporal --split "${FBM_SPLIT:-auto}" --size "$width" \
+    "$binary" "${extra[@]}" --highlands --trees --beam 4 --temporal --split "${FBM_SPLIT:-auto}" --size "$width" \
         --frames "$frames" --fps "$fps" --movie "$out/$name.mp4" --out "$out/$name.png" "$@"
     printf "file '%s.mp4'\n" "$name" >> "$out/shots.ffconcat"
 }
 case "${FBM_TOUR:-highlands}" in
+channels)
+    shot sandstone --seed 1213 --sun -51,38 --clouds .41 --wind 2,1 \
+        --eye -1984,-68,-2448 --aim -1984,-61,-2318 --mid-eye -1999,-75,-2404 --mid-aim -2015,-65,-2274 \
+        --end-eye -2013,-78,-2360 --end-aim -2012,-62,-2230
+    shot narrows --seed 1122 --sun -51,38 --clouds .41 --wind 1,3 \
+        --eye 1536,-73,255 --aim 1536,-62,383 --mid-eye 1534,-80,315 --mid-aim 1530,-71,443 \
+        --end-eye 1533,-83,375 --end-aim 1532,-73,503
+    shot cove --seed 44 --sun -61,26 --clouds .31 --wind 1,1 \
+        --eye 411,-86,963 --aim 417,-87,978 --mid-eye 412,-87,968 --mid-aim 416,-87,983 \
+        --end-eye 413,-88,973 --end-aim 417,-86,988
+    shot keyhole --seed 1059 --sun -51,38 --clouds .41 --wind 3,4 \
+        --eye -1428,-72,1664 --aim -1300,-60,1664 --mid-eye -1390,-77,1664 --mid-aim -1262,-67,1658 \
+        --end-eye -1352,-79,1659 --end-aim -1224,-71,1649
+    shot spillway --seed 1036 --sun -57,23 --clouds .41 --wind 2,3 \
+        --eye 2112,-71,-154 --aim 2112,-58,-26 --mid-eye 2112,-78,-100 --mid-aim 2110,-63,28 \
+        --end-eye 2116,-82,-46 --end-aim 2122,-61,82
+    shot headland --seed 44 --sun -7,12 --clouds .49 --wind 3,2 \
+        --eye 372,-81,492 --aim 469,-76,397 --mid-eye 384,-86,480 --mid-aim 480,-83,384 \
+        --end-eye 398,-87,470 --end-aim 495,-81,379
+    ;;
 passage)
     shot highlands --seed 554 --sun -69,12 --clouds .56 --wind 7,9 --route tools/highlands_passage.txt
     echo "Saved $out/highlands.mp4"
@@ -133,7 +155,7 @@ biomes)
     shot islands --seed 93 --sun 176,11 --clouds .54 --wind 9,7 \
         --eye 526.25,29.19,-573.19 --aim 514.25,30.5,-569.19 --end-eye 490,47,-568 --end-aim 392,14,-570
     ;;
-*) echo "Choose FBM_TOUR=highlands, passage, coast, archway, crossings, summits, habitats, submerged or biomes" >&2; exit 2 ;;
+*) echo "Choose FBM_TOUR=highlands, passage, channels, coast, archway, crossings, summits, habitats, submerged or biomes" >&2; exit 2 ;;
 esac
 ffmpeg -loglevel error -nostdin -n -f concat -safe 1 -i "$out/shots.ffconcat" \
     -c copy -movflags +faststart "$out/highlands.mp4"
