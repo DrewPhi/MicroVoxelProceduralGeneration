@@ -476,3 +476,9 @@ Run `FBM_WIND=10,13 tools/fbm_wild.sh shallows play` to look down through shallo
 ### Seagrass
 
 Two submerged plant forms grow from the same face-connected root system. The survey uses a solid native cell in the open coastal layer, from 96 m below datum to just over 92 m below datum. Mean sea level is 90 m below datum. The deepest model placement cannot conflict with an embedded rock because rock origins start at cell 54 in this layer, and these roots stop at cell 51. The geometry stays fixed while underwater light moves over it. An eight-view sample matched all 600 native CPU rays, including 81 plant hits. The Submerged tour dives from above the bay, crosses a pair of plant beds and rises back into sunlight.
+
+### Empty-space checks while turning
+
+The beam pass only accepts slabs spanning at most two 64 m tiles on each axis. It reads the eight possible air tags together, repeating a valid tile along axes without a split. The high bit denoting potential crowns cannot prove empty space. If any tag needs a closer check, one bit per split dimension enumerates each distinct tile in X, Z, Y order. The original rock and canopy tests still decide the result.
+
+During three 80-frame turns at 720p, mean GPU time in this pass fell from 4.52 to 2.94 ms above seed 19, 3.33 to 2.18 ms at the skybridge and 3.91 to 2.61 ms in the forest. The final images matched. A 641×361 flight with three terrain refreshes also matched the fresh endpoint in geometry, depth and color. All five archived Wild frames matched, plus 860 sampled native rays across four Highlands views.

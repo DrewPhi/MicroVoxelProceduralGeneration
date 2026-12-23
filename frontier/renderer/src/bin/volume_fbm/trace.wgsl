@@ -1787,11 +1787,24 @@ fn prove(first:vec2u,width:u32,i:u32,initial:i32,child:bool) {
             continue;
         }
         var clear=true;
-        for(var y=a.y;y<=min(23,b.y);y++){
-            for(var z=a.z;z<=b.z;z++){
-                for(var x=a.x;x<=b.x;x++){
-                    clear=clear && planeAir(vec3i(x,y,z),lo,hi);
-                }
+        // At most two tiles along each axis. Use one bit for
+        // each split dimension to enumerate the clipped slab.
+        if a.y<24 {
+            let span3=min(b,vec3i(b.x,23,b.z))-a;
+            let j=index3(a);
+            let dx=span3.x;let dy=50625*span3.y;let dz=225*span3.z;
+            let near=vec4u(grid[j],grid[j+dx],grid[j+dz],grid[j+dx+dz]);
+            let far=vec4u(grid[j+dy],grid[j+dy+dx],grid[j+dy+dz],grid[j+dy+dx+dz]);
+            // Ignore the low control value and the crown-only air flag.
+            // With no split, both loads refer to the same valid tile.
+            let tags=vec4u(0x7fff0000u);
+            let flags=min(near&tags,far&tags);
+            if all(flags>vec4u(0u)) {start=end;continue;}
+            let shift=vec3u(vec3i(0,span3.x+span3.z,span3.x));
+            let count=1i<<u32(span3.x+span3.y+span3.z);
+            for(var n=0;n<count;n++){
+                let tile=a+((vec3i(n)>>shift)&span3);
+                if !planeAir(tile,lo,hi) {clear=false;break;}
             }
         }
         if !clear {
