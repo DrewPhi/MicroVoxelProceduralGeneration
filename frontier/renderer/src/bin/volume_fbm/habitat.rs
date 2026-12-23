@@ -43,7 +43,7 @@ pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
 const SIDE: usize = 20;
 const HEIGHT: usize = 56;
 const PAGES: usize = SIDE * SIDE * HEIGHT;
-const MODELS: [u8; 42] = [
+const MODELS: [u8; 45] = [
     living_flora::CONIFER,
     living_flora::CONIFER + 1,
     living_flora::ASPEN + 1,
@@ -86,6 +86,9 @@ const MODELS: [u8; 42] = [
     0,
     1,
     2,
+    living_flora::SHRUB + 1,
+    living_flora::SHRUB + 4,
+    living_flora::SHRUB + 6,
 ];
 pub const ATLAS_VARIANTS: usize = MODELS.len();
 fn source(id: usize) -> Vec<PlantVoxel> {
@@ -629,7 +632,17 @@ impl Audit<'_> {
                 }
                 family = if small { 86 } else { 107 };
             } else {
-                if draw > chance && !(roll < 2 && draw < 201. + 84. * wet) {
+                // Use the non-palm quarter of broad sites at sheltered
+                // meadow edges. These can share the palm height encoding.
+                if roll >= 4
+                    && h & 3 == 0
+                    && (-4..=9).contains(&c.y)
+                    && wet < 0.32
+                    && shelter < 0.06
+                    && draw < 204. + 60. * shelter
+                {
+                    family = 86;
+                } else if draw > chance && !(roll < 2 && draw < 201. + 84. * wet) {
                     return None;
                 }
                 if c.y < 3 && roll >= 4 {
@@ -715,6 +728,8 @@ impl Audit<'_> {
             22 + ((h >> 22) & 1) as usize
         } else if family == 86 && roll < 3 {
             24 + ((h >> 22) & 1) as usize
+        } else if family == 86 && h & 3 == 0 {
+            42 + (roll as usize - 4) / 4
         } else if family == 107 && roll < 9 {
             26 + ((h >> 22) & 1) as usize
         } else if family != 1 {
@@ -777,6 +792,9 @@ impl Site {
     }
     pub(super) fn is_flower(&self) -> bool {
         matches!(self.kind, 15 | 34..=36)
+    }
+    pub(super) fn is_heath(&self) -> bool {
+        matches!(self.kind, 42..=44)
     }
     pub(super) fn is_desert(&self) -> bool {
         matches!(self.kind,18..=19|24..=27)

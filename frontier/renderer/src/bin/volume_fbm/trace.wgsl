@@ -119,15 +119,22 @@ var<workgroup> rockBits:array<atomic<u32>,2>;
 var<workgroup> grove:array<atomic<u32>,32>;
 fn strideWords()->i32 {return select(63,select(71,97,HIGHLANDS),TREES);}
 fn treeIndex(c:vec3i)->i32 {return dot(c&vec3i(3),vec3i(1,16,4));}
-fn treeMask(c:vec3i,slot:i32)->u32 {
+// Two vertically adjacent planting sites occupy each byte. An odd layer
+// and its lower neighbor share a word. Read it once for native traversal
+// and sunlight. An even layer may straddle two 64 m allocations.
+fn pairWord(c:vec3i,slot:i32)->u32 {
     let i=treeIndex(c);
     let addr=COUNT+2+bricks[COUNT+1]+strideWords()*slot+63;
-    if HIGHLANDS {
-        let pair=(i&15)+((i>>1)&16);
-        let sites=u32(bricks[addr+pair]);
-        let other=((sites^select(0u,0x80808080u,(i&16)!=0))>>7u)&0x01010101u;
-        return sites&0x7f7f7f7fu&~(other*127u);
-    }
+    return u32(bricks[addr+(i&15)+((i>>1)&16)]);
+}
+fn layerMask(sites:u32,odd:bool)->u32 {
+    let other=((sites^select(0u,0x80808080u,odd))>>7u)&0x01010101u;
+    return sites&0x7f7f7f7fu&~(other*127u);
+}
+fn treeMask(c:vec3i,slot:i32)->u32 {
+    if HIGHLANDS {return layerMask(pairWord(c,slot),(c.y&1)!=0);}
+    let i=treeIndex(c);
+    let addr=COUNT+2+bricks[COUNT+1]+strideWords()*slot+63;
     let word=bricks[addr+i/8];
     return (u32(word)>>u32(4*(i%8)))&15u;
 }
@@ -377,7 +384,12 @@ fn habitat(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
             if roll==3u || cell.y>6 || draw>density+47.*shelter {return 0u;}
             family=select(107u,86u,small);
         } else {
-            if draw>chance && !(roll<2u && draw<201.+84.*wet) {return 0u;}
+            // Palms exclude h&3 == 0. Reuse those broad, non-palm sites
+            // for flowering shrubs along the dry edges of the groves.
+            if roll>=4u && (h&3u)==0u && cell.y>= -4 && cell.y<=9 &&
+                wet<.32 && shelter<.06 && draw<204.+60.*shelter {
+                family=86u;
+            } else if draw>chance && !(roll<2u && draw<201.+84.*wet) {return 0u;}
             if cell.y<3 && roll>=4u {
                 let heat=(.5-weather(seed).x)+.76*f32(scalar(seed+vec3i(817,-3001,2000),15u,64))/2097152.;
                 let coast=f32(cell.y+5)*.039;
@@ -438,6 +450,7 @@ fn plantKind(h:u32,cell:vec3i,code:u32)->i32 {
     if code>=86u {
         var base=select(16,18,code>=107u)+select(0,4,roll<4u);
         if code<107u && roll<3u {base=24;}
+        if code<107u && roll>=4u && (h&3u)==0u {return 42+((i32(roll)-4)>>2u);}
         if code>=107u && roll>=4u && roll<9u {base=26;}
         return base+i32((h>>22u)&1u);
     }
@@ -563,6 +576,18 @@ fn siteMask(c:vec3i)->u32 {
     if slot<0 {return 0u;}
     return treeMask(c,slot);
 }
+fn rootLayers(c:vec3i,i:i32,b:i32)->vec2u {
+    let odd=(c.y&1)!=0;
+    var upper=0u;
+    if b>=0 {upper=pairWord(c,b);}
+    var lower=upper;
+    if !odd {
+        let slot=select(b,bricks[i-50625],(c.y&3)==0);
+        lower=0u;
+        if slot>=0 {lower=pairWord(c-vec3i(0,1,0),slot);}
+    }
+    return vec2u(layerMask(upper,odd),layerMask(lower,!odd));
+}
 struct Proof {g:vec3i,budget:i32,reverse:vec3i,limit:i32}
 fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
 
@@ -578,13 +603,12 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
         if TREES && p.y>=select(-1280,-1536,HIGHLANDS) && p.y<select(3840,4096,HIGHLANDS) {
             let c=p>>vec3u(8);
             var mask=0u;
-            if b>=0 {mask=treeMask(c,b);}
             var lower=0u;
             if HIGHLANDS {
-                let prior=c-vec3i(0,1,0);
-                let slot=select(b,bricks[i-50625],offset.y==0);
-                if slot>=0 {lower=treeMask(prior,slot);}
-            }
+                let layers=rootLayers(c,i,b);
+                mask=layers.x;
+                lower=layers.y;
+            } else if b>=0 {mask=treeMask(c,b);}
             // Code 1 is rooted at zero and never crosses a layer.
             if (mask|(lower&0x7e7e7e7eu))!=0u {
                 let k=quadrant(p);
@@ -1116,12 +1140,10 @@ fn plantShadow(p:vec3i,sun:vec3f)->f32 {
     for(var i=0;i<9;i++){
         let c=site>>vec3u(1,0,1);
         let k=u32((site.x&1)+2*(site.z&1));
-        var code=plantCode(siteMask(c),k);
-        var below=0;
-        if code==0u {
-            code=plantCode(siteMask(c-vec3i(0,1,0)),k);
-            below=1;
-        }
+        let index=index3(c>>vec3u(2));
+        let layers=rootLayers(c,index,bricks[index]);
+        let code=plantCode(layers.x|layers.y,k);
+        let below=i32(plantCode(layers.y,k)!=0u);
         if code!=0u {
             let h=siteSeed(c,k);
             let r=rootXZ(h,k);

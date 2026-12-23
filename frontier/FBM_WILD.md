@@ -2,6 +2,19 @@
 
 Highlands is the current experimental landscape. It traces native 6.25 cm cells out to 6 km. The rock comes from a three-dimensional density function, including caves, overhangs and the first surface. Weather, illumination and vegetation have their own fields. The viewer supports free flight, screenshots, deterministic movies and native ray checks. The main game still uses its own terrain and physics.
 
+## Quick start
+
+From the `frontier` directory, rebuild the viewer after pulling changes. The launchers only build when the executable is missing.
+
+```sh
+cargo build --release --locked -p frontier-renderer --bin volume_fbm
+FBM_SEED=44 ./tools/fbm_wild.sh find-meadow play
+```
+
+Fly with WASD, rise with Space, descend with left Ctrl, accelerate with Shift, turn with the arrows and save a frame with F12. The free camera can pass through rock.
+
+See [other starting views](#explore-highlands), [the continuous flight](#continuous-flight) and [current measurements](#meadow-and-woodland-survey). The earlier studies below record experiments on older versions.
+
 ## Search a new seed
 
 ```sh
@@ -17,7 +30,15 @@ FBM_TOUR=discovery FBM_FRAMES=300 FBM_SIZE=1920x1080 tools/highlands_reel.sh out
 
 Pass `--find arch`, `--find summit`, `--find cavern` or `--find gorge` with `--highlands --seed N` instead of eye and aim coordinates. The viewer prints the selected camera. The search ranks features within 96 control intervals of the world origin on each horizontal axis. It uses the actual supported 3D controls. The highest occupied control in each column is a search aid only. The camera is then checked against the full density field. A seed can lack a suitable opening. The search never carves or places geometry.
 
-Use `--find forest`, `--find desert` or `--find meadow` with `--highlands --trees` to look for a group of trees, desert plants or wildflowers. The search ranks candidate neighborhoods by rainfall, elevation and relief. In 48 of them it evaluates the actual planting rules, checks model heights and samples the approach to the subject at intervals of about one voxel. Camera selection takes place once before the GPU scene loads. The viewer reuses the same plant atlas for rendering. The close-up `bench` mode turns 24 degrees from a fixed point. A slow translation alone can give an optimistic timing because the viewer places the camera at the center of its current native cell. Sub-cell translations repeat the previous ray origin.
+Use `--find forest`, `--find desert` or `--find meadow` with `--highlands --trees` to look for a group of trees, desert plants or wildflowers. The search ranks candidate neighborhoods by rainfall, elevation and relief. In up to 48 of them it evaluates the actual planting rules, checks model heights and samples the approach to the subject at intervals of about one voxel. Camera selection takes place once before the GPU scene loads. The viewer reuses the same plant atlas for rendering. The close-up `bench` mode turns 24 degrees from a fixed point. A slow translation alone can give an optimistic timing because the viewer places the camera at the center of its current native cell. Sub-cell translations repeat the previous ray origin.
+
+To film all seven searches, use Survey. It finds a summit, woodland, meadow, desert, cavern, gorge and stone arch. This example uses the optional water reflections. The export advances at a fixed 30 frames per simulated second.
+
+```sh
+FBM_REFLECTIONS=1 FBM_TOUR=survey FBM_FRAMES=150 FBM_SIZE=1920x1080 tools/highlands_reel.sh output/my-survey
+```
+
+Use `--pan 36` for a stationary 36-degree horizontal sweep with slow starts and stops. The camera points along the chosen aim halfway through. Negative angles reverse the movement. The vertical viewing angle stays fixed. Use two or more headless frames, with no additional camera path or speed.
 
 The Discovery tour searches on launch. For a single automatic flight use
 
@@ -27,18 +48,11 @@ target/release/volume_fbm --highlands --trees --wind 4,5 --seed 3129 --find arch
     --movie output/my-arch.mp4 --out output/my-arch.png
 ```
 
-An arch needs two approaches, open sky beyond the roof, and a connected span across a vertical section. The camera follows a straight horizontal line and continues 160 metres past the opening. The search checks native rock cells and, with `--trees`, vegetation and mineral models along that line, including side neighbors at diagonal ties. Summit, gorge and cavern views use sample points every four metres over the first 192 metres. These searches do not certify collision clearance for a player or vehicle.
+An arch needs two approaches, open sky beyond the roof, and a connected span across a vertical section. With `--fly-through`, the camera follows a straight horizontal line and continues 160 metres past the opening. The search checks native rock cells and, with `--trees`, vegetation and mineral models along that line, including side neighbors at diagonal ties. Summit, gorge and cavern views use sample points every four metres over the first 192 metres. These searches do not certify collision clearance for a player or vehicle.
 
 ## Explore Highlands
 
-Build and run from the frontier directory.
-
-```sh
-cargo build --locked --release -p frontier-renderer --bin volume_fbm
-./tools/fbm_wild.sh skybridge play
-```
-
-Fly with WASD, rise with Space, descend with left Ctrl, accelerate with Shift, turn with the arrows and save a frame with F12. The free camera can pass through rock.
+Use a named starting view in place of a seed search, for example `./tools/fbm_wild.sh skybridge play`.
 
 | Region | Starting views |
 | --- | --- |
@@ -64,6 +78,8 @@ FBM_TOUR=summits FBM_SIZE=1920x1080 FBM_FRAMES=300 tools/highlands_reel.sh outpu
 FBM_TOUR=habitats FBM_SIZE=1920x1080 FBM_FRAMES=180 tools/highlands_reel.sh output/highlands-habitats
 FBM_TOUR=submerged FBM_SIZE=1920x1080 FBM_FRAMES=180 tools/highlands_reel.sh output/highlands-submerged
 ```
+
+### Continuous flight
 
 Passage follows a single 6.79 km flight on seed 554. It starts above the peaks and flies beneath two natural arches, with a turn along the coast between them. To measure the same motion without encoding a movie, run
 
@@ -588,3 +604,22 @@ On Radeon 760M with wind (4, 6) and 60 moving frames per track at 720p, the sepa
 | High | 16.62 / 20.36 | 21.43 / 23.76 |
 
 Six native first-hit checks matched 1,290 CPU rays including 451 water crossings. The CPU check covers primary rays. GPU diagnostic comparisons cover the deferred water entry. A separate 641×361 sandstone check compared the final color and geometry digests across single-pass, fixed-split and temporal automatic scheduling.
+
+### Meadow and woodland survey
+
+Highlands now uses 45 native models. Individual flower patches combine the game's grass and wildflower recipes, varying stem heights and adding a second species. Three flowering shrub recipes occupy a subset of wide sites on moderately dry, open slopes. The plant code shares a height range with the palm family. A disjoint site hash selects between them. The CPU ray check uses the same rule. Both direct visibility and sun occlusion can read the root and the layer below from one packed word when the current layer is odd.
+
+With wind, clouds, trees and no secondary reflections, the 720p comparison used eight warmup frames and 90 measured frames on each track. These are wall times on one Radeon 760M. The cameras match across the two viewers, but the worlds, features and readback paths differ. The percentages compare median time per frame.
+
+| Track | Column median / p95 ms | Volume median / p95 ms | Change |
+| --- | --- | --- | --- |
+| Level | 16.74 / 17.92 | 11.62 / 13.85 | −30.6% |
+| High | 16.51 / 17.44 | 16.88 / 19.01 | +2.2% |
+| Bank | 14.22 / 16.51 | 14.73 / 16.11 | +3.7% |
+| High sweep | 17.76 / 20.94 | 21.59 / 23.09 | +21.5% |
+
+Heavy foliage and sweeping views still cost more than the straight level track. In separate 54-frame 720p turns, the forest and hillside near a meadow took 25.96 and 28.91 ms median. A slower translation can repeat camera cells and make the median look much faster, which is why close-up benchmarks rotate. Broader predicted ray bundles, immediate exits from fully shaded probes and a camera-wide empty cube produced mixed or negative timing changes and were left out.
+
+Across the 2,400-frame Passage route at 720p on the same laptop, excluding the first two frames, the median was 20.56 ms, p95 was 28.72 ms and the slowest frame took 36.72 ms. The flight crossed 11 grid replacements. Foreground preparation at those handoffs took 0.06 to 5.24 ms. The film export uses a fixed simulation clock and is separate from these measurements.
+
+With the new atlas and paired reads, all 2,795 sampled first hits matched the CPU reference across seven land scenes and six scenes with reflections. The CPU check covers the primary rays. The five older Wild reference images still matched byte for byte. A 1,960 m flight with three grid replacements matched a fresh render at the same endpoint in geometry, depth and color.

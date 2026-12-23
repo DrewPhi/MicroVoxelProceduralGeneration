@@ -387,10 +387,29 @@ pub fn beach_grass(tall: bool) -> Vec<PlantVoxel> {
 pub fn meadow(variant: u8) -> Vec<PlantVoxel> {
     use frontier_world::vegetation::{generate_edelweiss, generate_grass, living_flora};
     let mut tuft = Plant::default();
-    for (i, (x, z)) in [(0, 0), (7, 3), (-5, 5), (-2, -7), (6, -6)]
-        .into_iter()
-        .enumerate()
-    {
+    // Uneven clumps along creeping stems. An occasional secondary flower
+    // and tall grasses break up the outline of the dominant species.
+    let form = (variant - living_flora::FLOWER) / 4;
+    let companion = [3, 0, 1, 2][form as usize];
+    let offsets = [
+        (0, 0),
+        (7, 3),
+        (-5, 5),
+        (-2, -7),
+        (6, -6),
+        (-9, -3),
+        (1, 9),
+        (10, -1),
+        (-7, 0),
+        (4, 6),
+        (-9, 7),
+        (4, -10),
+        (-3, 9),
+        (-6, -8),
+        (10, 6),
+        (1, -3),
+    ];
+    for (i, (x, z)) in offsets.into_iter().enumerate() {
         let seed = 8586 + u64::from(variant) + i as u64 * 3107;
         let origin = IVec3::new(x, 0, z);
         tuft.stroke(
@@ -400,9 +419,34 @@ pub fn meadow(variant: u8) -> Vec<PlantVoxel> {
             Material::Leaf,
             [0.086, 0.105, 0.026],
         );
-        let grass = generate_grass(seed, living_flora::GRASS + ((i + 1) % 4) as u8);
-        let bloom = generate_edelweiss(seed, variant + (i % 4) as u8);
-        for mut voxel in grass.voxels.into_iter().chain(bloom.voxels) {
+        let stalk = if i >= 9 {
+            3 + (i % 4) as u8
+        } else {
+            ((i + 1) % 4) as u8
+        };
+        let grass = generate_grass(seed, living_flora::GRASS + stalk);
+        let mut growth = grass.voxels;
+        if i < 9 {
+            let flower = if i == 5 || i == 6 {
+                living_flora::FLOWER + 4 * companion
+            } else {
+                variant
+            };
+            let lift = ((i + form as usize) % 3) as i32 * 2;
+            tuft.stroke(
+                origin,
+                origin + IVec3::Y * lift,
+                0,
+                Material::Leaf,
+                [0.078, 0.144, 0.042],
+            );
+            let bloom = generate_edelweiss(seed, flower + (i % 4) as u8);
+            growth.extend(bloom.voxels.into_iter().map(|mut v| {
+                v.cell.y += i64::from(lift);
+                v
+            }));
+        }
+        for mut voxel in growth {
             voxel.cell.x += i64::from(x);
             voxel.cell.z += i64::from(z);
             tuft.0.push(voxel);

@@ -28,6 +28,7 @@ struct Options {
     frames: u32,
     speed: f64,
     turn: Option<f64>,
+    pan: Option<f64>,
     out: String,
     audit: usize,
     survey: bool,
@@ -471,6 +472,7 @@ fn main() -> Result<()> {
         frames: 1,
         speed: 20.,
         turn: None,
+        pan: None,
         out: "output/fbm.png".into(),
         audit: 0,
         survey: false,
@@ -622,11 +624,26 @@ fn main() -> Result<()> {
             "--clouds" => o.clouds = Some(v.parse()?),
             "--seed" => o.seed = v.parse()?,
             "--frames" => o.frames = v.parse()?,
+            "--pan" => o.pan = Some(v.parse()?),
             "--turn" => o.turn = Some(v.parse()?),
             "--speed" => o.speed = v.parse()?,
             "--out" => o.out = v,
             "--audit" => o.audit = v.parse()?,
             _ => return Err(format!("unknown argument {k}").into()),
+        }
+    }
+    if let Some(pan) = o.pan {
+        if play
+            || fly_through
+            || explicit_speed
+            || o.frames < 2
+            || o.turn.is_some()
+            || o.route.is_some()
+            || o.end_eye.is_some()
+            || o.end_aim.is_some()
+            || !(-360.0..=360.).contains(&pan)
+        {
+            return Err("--pan requires a stationary headless camera, at least two frames and -360 to 360 degrees".into());
         }
     }
     if fly_through
@@ -1158,6 +1175,13 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
                 let u = frame as f64 / o.frames.saturating_sub(1).max(1) as f64;
                 let (eye, target) = route.pose(u);
                 (eye, (target - eye).normalize())
+            } else if let Some(pan) = o.pan {
+                // Rotate around the vertical axis. Keep the subject centered
+                // at the midpoint and ease to rest at the two ends.
+                let u = f64::from(frame) / f64::from(o.frames - 1);
+                let angle = pan.to_radians() * (u * u * (3. - 2. * u) - 0.5);
+                let dir = glam::DQuat::from_rotation_y(angle) * (o.aim - o.eye).normalize();
+                (o.eye, dir)
             } else if o.end_eye.is_some() || o.end_aim.is_some() {
                 let u = frame as f64 / o.frames.saturating_sub(1).max(1) as f64;
                 // The middle point is a position on the path at half time,

@@ -242,7 +242,7 @@ fn plant_view(map: &Survey, v: &habitat::Audit, f: Feature) -> Option<(DVec3, DV
         for s in patch.iter().filter(wanted) {
             let mut score = 16 * count - (s.root - p).abs().element_sum() / 64;
             if f == Feature::Meadow {
-                score -= trees * 2;
+                score += 7 * patch.iter().filter(|s| s.is_heath()).count() as i32 - trees * 2;
             }
             shots.push((score, s.root, s.height_m(v.atlas)));
         }

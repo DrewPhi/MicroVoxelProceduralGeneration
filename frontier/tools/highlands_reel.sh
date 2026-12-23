@@ -25,6 +25,17 @@ shot() {
     printf "file '%s.mp4'\n" "$name" >> "$out/shots.ffconcat"
 }
 case "${FBM_TOUR:-highlands}" in
+survey)
+    # One untouched location from every search mode. Pan from a fixed
+    # native cell so even a slow movement has a distinct ray per frame.
+    shot summit --seed 8423 --sun -51,25 --clouds .45 --wind 7,9 --find summit --pan 38
+    shot forest --seed 19 --sun -51,25 --clouds .45 --wind 4,5 --find forest --pan -34
+    shot meadow --seed 44 --sun -51,25 --clouds .45 --wind 4,5 --find meadow --pan -26
+    shot desert --seed 3129 --sun -51,25 --clouds .35 --wind 4,5 --find desert --pan 35
+    shot cavern --seed 8423 --sun -51,25 --clouds .45 --wind 1,2 --find cavern --pan 34
+    shot gorge --seed 3129 --sun -51,25 --clouds .48 --wind 6,4 --find gorge --pan -39
+    shot arch --seed 554 --sun 145,18 --clouds .45 --wind 4,5 --find arch --pan -36
+    ;;
 discovery)
     # Search the generated field each time. No eye or target coordinates.
     shot arch-8423 --seed 8423 --sun 61,38 --clouds .45 --wind 4,5 --find arch --fly-through
@@ -162,9 +173,8 @@ biomes)
     shot islands --seed 93 --sun 176,11 --clouds .54 --wind 9,7 \
         --eye 526.25,29.19,-573.19 --aim 514.25,30.5,-569.19 --end-eye 490,47,-568 --end-aim 392,14,-570
     ;;
-*) echo "Choose FBM_TOUR=highlands, passage, channels, discovery, coast, archway, crossings, summits, habitats, submerged or biomes" >&2; exit 2 ;;
+*) echo "Choose FBM_TOUR=highlands, passage, channels, survey, discovery, coast, archway, crossings, summits, habitats, submerged or biomes" >&2; exit 2 ;;
 esac
 ffmpeg -loglevel error -nostdin -n -f concat -safe 1 -i "$out/shots.ffconcat" \
     -c copy -movflags +faststart "$out/highlands.mp4"
 echo "Saved $out/highlands.mp4"
-
