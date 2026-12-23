@@ -1007,7 +1007,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     + 2
                     + (if o.trees {
                         if o.highlands {
-                            96
+                            98
                         } else {
                             72
                         }

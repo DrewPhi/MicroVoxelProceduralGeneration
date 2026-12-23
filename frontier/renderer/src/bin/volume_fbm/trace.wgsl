@@ -113,8 +113,9 @@ const COUNT=225*225*49;
 // A 5³ brick leaves one unused halfword. Its 16 bits cover the 4×4
 // columns of root masks. The summary is independent of the active window.
 var<workgroup> coverBits:atomic<u32>;
+var<workgroup> rockBits:array<atomic<u32>,2>;
 var<workgroup> grove:array<atomic<u32>,32>;
-fn strideWords()->i32 {return select(63,select(71,95,HIGHLANDS),TREES);}
+fn strideWords()->i32 {return select(63,select(71,97,HIGHLANDS),TREES);}
 fn treeIndex(c:vec3i)->i32 {return dot(c&vec3i(3),vec3i(1,16,4));}
 fn treeMask(c:vec3i,slot:i32)->u32 {
     let i=treeIndex(c);
@@ -218,6 +219,12 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
                 let i=dot(local,vec3i(1,25,5));
                 let lo=vec4i(knots[i],knots[i+1],knots[i+5],knots[i+6]);
                 let hi=vec4i(knots[i+25],knots[i+26],knots[i+30],knots[i+31]);
+                // All eight values <= -14 prove the entire simplex
+                // cell clear of rock even with the fine octaves
+                // (-14*256 + 3776 - 248 <= 0). Flora is separate.
+                if HIGHLANDS && any(max(lo,hi)>vec4i(-14)) {
+                    atomicOr(&rockBits[j/32],1u<<u32(j%32));
+                }
                 if c.y>= -5 && c.y<15 && any(lo>vec4i(14)) && any(hi<vec4i(-14)) {
                     var mask=0u;
                     for(var k=0u;k<4u;k++){
@@ -236,6 +243,7 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
                 }
             }
             workgroupBarrier();
+            if HIGHLANDS && j<2 {bricks[addr+95+j]=i32(atomicLoad(&rockBits[j]));}
             if j<select(8,32,HIGHLANDS) {bricks[addr+63+j]=i32(atomicLoad(&grove[j]));}
         }
         if j<63 {
@@ -1155,6 +1163,11 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     }
     return mix(base*light,air,haze);
 }
+fn columnMask(l:vec2u,h:vec2u)->u32 {
+    let cols=(15u<<l.x)&(15u>>(3u-h.x));
+    let rows=(0x1111u<<(4u*l.y))&(0x1111u>>(4u*(3u-h.y)));
+    return cols*rows;
+}
 fn treeColumns(b:i32)->u32 {
     if b<0 {return 0u;}
     return u32(bricks[COUNT+2+bricks[COUNT+1]+strideWords()*b+62])>>16u;
@@ -1192,9 +1205,7 @@ fn planeAir(tile:vec3i,low:vec3i,high:vec3i)->bool {
         if HIGHLANDS {
             let l=vec2u(lower.xz&vec2i(3));
             let h=vec2u(upper.xz&vec2i(3));
-            let cols=(15u<<l.x)&(15u>>(3u-h.x));
-            let rows=((0x1111u<<(4u*l.y))&(0x1111u>>(4u*(3u-h.y))));
-            let flags=cols*rows;
+            let flags=columnMask(l,h);
             var trees=treeColumns(slot);
             if (lower.y&3)==0 {trees|=treeColumns(bricks[j-50625]);}
             check=(trees&flags)!=0u;
@@ -1222,6 +1233,19 @@ fn planeAir(tile:vec3i,low:vec3i,high:vec3i)->bool {
     if tag==CROWN_AIR {return true;}
     let lo=max(low-tile*1024-pad,vec3i(0));
     let hi=min(high-tile*1024+pad*vec3i(1,0,1),vec3i(1023));
+    if HIGHLANDS && TREES && bricks[j]>=0 {
+        let addr=COUNT+2+bricks[COUNT+1]+strideWords()*bricks[j]+95;
+        let rock=vec2u(vec2i(bricks[addr],bricks[addr+1]));
+        let l=vec3u(lo)>>vec3u(8);
+        let h=vec3u(hi)>>vec3u(8);
+        let columns=columnMask(l.xz,h.xz);
+        // Bits x + 4z + 16y. Broadcast the XZ rectangle to every
+        // layer and keep just the inclusive range of selected rows.
+        let layers=vec4u(0,1,2,3);
+        let levels=select(vec4u(0u),vec4u(columns),(layers>=vec4u(l.y)) & (layers<=vec4u(h.y)));
+        let slabs=levels.xz|(levels.yw<<vec2u(16));
+        if all((rock&slabs)==vec2u(0u)){return true;}
+    }
     let flip=lo+hi>vec3i(1024);
     let stride=vec3i(1,50625,225);
     let i=j+dot(vec3i(flip),stride);
@@ -1381,11 +1405,15 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         // determines depth and face even on the first resumed iteration.
         q=work.jobs[job].q;
     } else if until>0 {
-        // Cross a face no later than the certified end. Re-enter
-        // the normal traversal at the exact native cell and face.
-        let edge=max(vec3i(0),(vec3i(d>>vec3u(10))*until-2048)>>vec3u(12));
-        let next=advance(edge,d);
-        q=next.delta;t=next.t;
+        // Every crossing up to this Q22 parameter is covered by the
+        // beam, including ties. Count crossings directly, with the
+        // residual of the high product folded into the low product.
+        // This visits the native cell at the endpoint. A hit recovers
+        // its canonical face and physical depth after the loop.
+        let u=vec3u(u32(until));
+        let high=(d>>vec3u(10))*u;
+        let low=((high&vec3u(4095))<<vec3u(10))+(d&vec3u(1023))*u;
+        q=vec3i((high>>vec3u(12))+((low+vec3u(2097152))>>vec3u(22)));
     }
     var sky=mix(vec3f(.84,.87,.94),vec3f(.045,.199,.52),1.-exp(-4.1*max(0.,dir.y+.025)));
     if ALPINE && !HIGHLANDS {
