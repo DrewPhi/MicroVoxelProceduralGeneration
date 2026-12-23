@@ -200,6 +200,61 @@ impl Rotor {
         self.step_hinge(dt, control, None, wind)
     }
 
+    /// Drive a shaft against an immovable obstacle supplied by the host.
+    /// Query the swept pose at most a quarter cell apart at the outermost
+    /// corner. On contact the installation holds the original pose and
+    /// dissipates the incoming kinetic energy. No work can be banked by
+    /// repeatedly driving into the obstacle.
+    pub fn step_obstructed(
+        &mut self,
+        dt: f64,
+        control: RotorControl,
+        travel: Option<Travel>,
+        wind: impl FnMut(DVec3) -> Option<air::Sample>,
+        mut blocked: impl FnMut(DQuat) -> bool,
+    ) -> Result<RotorStep, RotorError> {
+        let (start, speed) = (self.angle, self.speed);
+        let mut step = self.step_hinge(dt, control, travel, wind)?;
+        let arc = if let Some(t) = travel {
+            let offset =
+                |a: f64| (a - t.rest.rem_euclid(TAU) + TAU / 2.).rem_euclid(TAU) - TAU / 2.;
+            offset(step.angle) - offset(start)
+        } else {
+            step.speed * dt
+        };
+        let radius = (self.bounds[0] - self.pivot)
+            .abs()
+            .max((self.bounds[1] - self.pivot).abs())
+            .length();
+        let samples = (arc.abs() * radius * 4. / self.cell_size).ceil() as usize;
+        if samples > 4096 || !arc.is_finite() {
+            self.restore(start, speed)?;
+            return Err(RotorError::InvalidStep);
+        }
+        for i in 1..=samples {
+            let pose = if i == samples {
+                self.rotation()
+            } else {
+                DQuat::from_axis_angle(self.axis, start + arc * (i as f64 / samples as f64))
+            };
+            if blocked(pose) {
+                self.restore(start, 0.)?;
+                step.speed = 0.;
+                step.angle = start;
+                step.stop_loss = 0.5 * self.inertia * speed * speed;
+                step.motor_work = 0.;
+                step.brake_loss = 0.;
+                step.passive_loss = 0.;
+                if let Some(t) = travel {
+                    let x = (start - t.rest.rem_euclid(TAU) + TAU / 2.).rem_euclid(TAU) - TAU / 2.;
+                    step.spring_energy = 0.5 * t.stiffness * x * x;
+                }
+                break;
+            }
+        }
+        Ok(step)
+    }
+
     /// Resolve gravity, drag and the drive before applying the passive
     /// hinge. An invalid installation leaves the prior pose unchanged.
     pub fn step_hinge(
@@ -465,6 +520,47 @@ mod tests {
                 .unwrap();
         }
         assert!(rotor.angle() > 0.025 && rotor.angle() < TAU / 2.);
+    }
+
+    #[test]
+    fn obstructed_hinge_sweeps_between_endpoints_and_does_not_bank_motion() {
+        let geometry = Blueprint::new(vec![(Cell::default(), Material::Stone)]).unwrap();
+        let mut rotor = Rotor::new(&geometry, DVec3::X * 8., DVec3::Y).unwrap();
+        rotor.restore(0., 10.).unwrap();
+        let dt = 1. / 60.;
+        let control = RotorControl {
+            motor_speed: 10.,
+            motor_torque: 1.,
+            motor_power: 2.,
+            brake_torque: 0.,
+        };
+        let hit = rotor
+            .step_obstructed(
+                dt,
+                control,
+                None,
+                |_| None,
+                |pose| (0.04..0.12).contains(&pose.to_scaled_axis().y),
+            )
+            .unwrap();
+        assert!((hit.stop_loss - 50. * rotor.inertia()).abs() < 1e-10);
+        assert_eq!((rotor.angle(), rotor.speed()), (0., 0.));
+        for _ in 0..8 {
+            let stall = rotor
+                .step_obstructed(dt, control, None, |_| None, |_| true)
+                .unwrap();
+            assert_eq!(
+                (stall.motor_work, stall.speed, stall.stop_loss),
+                (0., 0., 0.)
+            );
+        }
+        assert!(
+            rotor
+                .step_obstructed(dt, control, None, |_| None, |_| false)
+                .unwrap()
+                .speed
+                > 0.
+        );
     }
 
     #[test]

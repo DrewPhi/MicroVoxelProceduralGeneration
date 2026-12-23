@@ -515,6 +515,9 @@ impl WaterVoxels {
                         if !changed.iter().any(|&c| old.index(c).is_some()) {
                             continue;
                         }
+                        if source.spillway.as_mut().unwrap().repair_bed(world) {
+                            continue;
+                        }
                         let Some(mut next) = anchored_sources(world, &[anchor])
                             .pop()
                             .filter(|s| s.key == source.key)

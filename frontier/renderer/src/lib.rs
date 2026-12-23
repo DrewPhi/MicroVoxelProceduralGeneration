@@ -2272,6 +2272,7 @@ struct Viewer {
     last_frame: Instant,
     scene_time: physics::SceneTime,
     scene_cost: [f64; 8],
+    peak_scene_cost: [f64; 8],
     measure_scene: bool,
     input_wait: playability::InputWait,
     presentation: physics::Presentation,
@@ -3656,7 +3657,9 @@ impl Viewer {
                     .standing_load(&self.world, &self.walking, dt, mining.carried_kg());
             }
             mining.grove_trial(&mut self.world);
-            mining.rotor_trial(&self.world, dt, air)?;
+            mining.rotor_trial(&self.world, dt, air, if self.visual_settings.walking {
+                self.walking.occupied_bounds()
+            } else { None })?;
             mining.interactive_contacts = physics::enabled() && !shared_world::enabled()
                 && !self.fixed_replay && self.control_trace.is_none() && !self.pick_replay;
             mining.track_wreckage(!self.destruction.bodies.is_empty() || self.parked_aircraft.is_some());
@@ -3928,9 +3931,18 @@ impl Viewer {
             );
         }
         self.update_resource_throughput(interval.as_secs_f64() * 1000.)?;
+        let previous_cost = self.scene_cost;
         for step in 0..steps {
             let last = step + 1 == steps;
             self.advance_scene(dt, now, weather_frame.as_deref(), weather_fraction, last)?;
+        }
+        if self.measure_scene {
+            // Keep the component breakdown of one actual frame, including
+            // all catch-up slices, rather than adding unrelated maxima.
+            let frame = std::array::from_fn(|i| self.scene_cost[i] - previous_cost[i]);
+            if frame.iter().sum::<f64>() > self.peak_scene_cost.iter().sum::<f64>() {
+                self.peak_scene_cost = frame;
+            }
         }
         if let (Some(voyage), Some(ui)) = (&self.voyage, &mut self.settings_ui) {
             ui.sailing = Some(voyage.instruments());
@@ -4518,6 +4530,10 @@ impl ApplicationHandler for Viewer {
                         .with_inner_size(winit::dpi::PhysicalSize::new(self.width, self.height)),
                 )?,
             );
+            let trace_startup = std::env::var_os("FRONTIER_WORLD_SAVE").is_some();
+            if trace_startup {
+                eprintln!("Play startup window ready, initializing graphics");
+            }
             let initial = if self.rolling_terrain {
                 native_lattice::start_initial_window(&self.world, self.camera, &self.visual_settings)
             } else {
@@ -4536,6 +4552,9 @@ impl ApplicationHandler for Viewer {
                     || self.world.fbm_terrain()
                         .is_some_and(|s| s.params().recipe == frontier_world::FbmRecipe::Alpine),
             ))?;
+            if trace_startup {
+                eprintln!("Play startup graphics ready");
+            }
             gpu.init_summary_contention(&self.world)?;
             if let Some(snapshot) = self.brick_initial.take() {
                 gpu.install_bricks(&snapshot, brick_skip_mode(&self.renderer))?;
@@ -5798,7 +5817,14 @@ pub fn run() -> Result<()> {
     // Initialize the platform input connection on the main thread before
     // restoring play sessions or starting persistent waterfall work. Keep
     // windowless captures above this point independent of X11.
+    let play_path = std::env::var_os("FRONTIER_WORLD_SAVE").map(std::path::PathBuf::from);
+    if play_path.is_some() {
+        eprintln!("Play startup pid={} opening platform input", std::process::id());
+    }
     let event_loop = EventLoop::new()?;
+    if play_path.is_some() {
+        eprintln!("Play startup platform input ready");
+    }
     let now = Instant::now();
     let adaptive_route_started =
         adaptive_view.is_none() && !(rolling_terrain && adaptive_wait_quality);
@@ -5948,6 +5974,7 @@ pub fn run() -> Result<()> {
         last_frame: now,
         scene_time: Default::default(),
         scene_cost: [0.; 8],
+        peak_scene_cost: [0.; 8],
         measure_scene: report_path.is_some(),
         input_wait: Default::default(),
         presentation: Default::default(),
@@ -5966,7 +5993,6 @@ pub fn run() -> Result<()> {
         pending_edit: None,
     };
     let water_path = std::env::var_os("FRONTIER_WATER_SAVE").map(std::path::PathBuf::from);
-    let play_path = std::env::var_os("FRONTIER_WORLD_SAVE").map(std::path::PathBuf::from);
     // Reproduce holding the repeat button, with no synthetic edits, impulses
     // or hidden tool replacements. Keep input replays isolated from player saves.
     if std::env::var("FRONTIER_PICK_REPLAY").as_deref() == Ok("1") {
@@ -6280,10 +6306,12 @@ pub fn run() -> Result<()> {
             json.push_str(&format!(
                 r#","weather_time":{{"outstanding_s":{},"peak_debt_s":{},"cancelled_on_pause_s":{}}}}}"#,
                 w.credit,w.peak_credit,w.cancelled));
-            let [ocean, controls, solids, mining, flow, wakes, falls, boat] = viewer.scene_cost;
-            json.pop();
-            json.push_str(&format!(
-                r#","scene_cpu_ms":{{"ocean":{ocean},"controls":{controls},"solids":{solids},"mining":{mining},"flow":{flow},"wakes":{wakes},"falls":{falls},"boat":{boat}}}}}"#));
+            for (name, values) in [("scene_cpu_ms", viewer.scene_cost), ("peak_scene_frame_cpu_ms", viewer.peak_scene_cost)] {
+                let [ocean, controls, solids, mining, flow, wakes, falls, boat] = values;
+                json.pop();
+                json.push_str(&format!(
+                    r#","{name}":{{"ocean":{ocean},"controls":{controls},"solids":{solids},"mining":{mining},"flow":{flow},"wakes":{wakes},"falls":{falls},"boat":{boat}}}}}"#));
+            }
             json.pop();
             json.push_str(&format!(r#","input_to_present":{}}}"#, viewer.input_wait.json(viewer.control_trace.is_some())));
             let p=&viewer.presentation;

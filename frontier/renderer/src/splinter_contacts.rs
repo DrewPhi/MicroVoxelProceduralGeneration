@@ -154,7 +154,7 @@ impl Scene {
             }
             let to = moving::State::from_body(b);
             let from = self.previous.get(&b.id).copied().unwrap_or(to);
-            if !b.resting && from != to {
+            if from != to {
                 self.motion.push((i, from.pose(), to.pose()));
             }
             let bounds = b.swept_bounds(from.pose(), to.pose());
@@ -204,7 +204,12 @@ impl Scene {
 
     pub(super) fn support(&self, i: usize) -> Option<SolidBody<'_>> {
         let b = &self.targets[i];
-        b.resting.then(|| SolidBody::new(i, b))
+        // A trunk can finish falling between two worker publications.
+        // Until that last motion has been swept, its final pose cannot
+        // serve as a static support for the entire interval.
+        let stationary = self.previous.get(&b.id)
+            .is_none_or(|from| *from == moving::State::from_body(b));
+        (b.resting && stationary).then(|| SolidBody::new(i, b))
     }
 
     pub(super) fn moving(&self, i: usize) -> Option<(&FallingBody, moving::State)> {
@@ -214,7 +219,7 @@ impl Scene {
             .get(&b.id)
             .copied()
             .unwrap_or_else(|| moving::State::from_body(b));
-        (!b.resting).then_some((b, from))
+        (!b.resting || from != moving::State::from_body(b)).then_some((b, from))
     }
 }
 
@@ -237,6 +242,24 @@ mod tests {
             Vec3::ZERO,
             7,
         )
+    }
+
+    #[test]
+    fn last_sweep_before_sleep_still_carries_a_splinter() {
+        let world = World::new(7);
+        let mut support = block(1000, Material::Stone);
+        let mut chips = [block(1000, Material::Wood)];
+        let mut solver = SettledBodies::default();
+        support.center.x -= 3. * voxel_size();
+        solver.chip_targets(std::slice::from_ref(&support));
+        support.center.x += 6. * voxel_size();
+        support.resting = true;
+        solver.chip_targets(std::slice::from_ref(&support));
+        solver.advance(&mut chips, &world, STEP * 2.);
+        assert!(chips[0].center.x > support.center.x);
+        assert_eq!(chips[0].velocity.x, 0.);
+        solver.chip_targets(&[support]);
+        assert!(solver.shields.support(0).is_some());
     }
 
     #[test]

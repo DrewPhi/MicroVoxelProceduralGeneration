@@ -933,6 +933,15 @@ impl FallingBody {
         }
     }
 
+    fn settle_on_supports(&mut self) {
+        self.resting = true;
+        self.refresh_axes();
+        self.velocity = Vec3::ZERO;
+        self.angular = Vec3::ZERO;
+        self.timeline = Default::default();
+        self.clock = 0.;
+    }
+
     fn tick(
         &mut self,
         world: &World,
@@ -945,6 +954,9 @@ impl FallingBody {
         let pinned_energy =
             (!self.anchors.is_empty() && crate::physics::enabled()).then(|| self.kinetic_energy());
         let (next_rotation, next_center) = self.predict_for(dt);
+        if self.resting {
+            return;
+        }
         let pinned_energy = pinned_energy.filter(|_| !self.anchors.is_empty());
         let before = Pose {
             orientation: rotation,
@@ -1125,7 +1137,6 @@ impl FallingBody {
                 self.angular = n * (twist * retained);
                 self.anchors.clear();
             } else {
-                self.resting = true;
                 if self.grids.cells.len() > 20_000
                     && std::env::var("FRONTIER_CONTACT_TRACE").is_ok_and(|v| v == "1")
                 {
@@ -1137,11 +1148,7 @@ impl FallingBody {
                     }).collect::<Vec<_>>();
                     eprintln!("support_sleep id={} center={:?} bearings={bearings:?}", self.id, self.center);
                 }
-                self.refresh_axes();
-                self.velocity = Vec3::ZERO;
-                self.angular = Vec3::ZERO;
-                self.timeline = Default::default();
-                self.clock = 0.;
+                self.settle_on_supports();
             }
         } else {
             self.pin();
@@ -1264,7 +1271,7 @@ impl FallingBody {
         }
     }
 
-    fn collider(&self) -> BodyCollider<'_> {
+    pub(crate) fn collider(&self) -> BodyCollider<'_> {
         BodyCollider {
             tree: self,
             axes: self

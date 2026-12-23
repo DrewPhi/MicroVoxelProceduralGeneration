@@ -739,6 +739,7 @@ impl Mining {
                 "{{\"impacts\":{},\"detached_voxels\":{},\"loose_pieces\":{},",
                 "\"active_loose_pieces\":{},\"terrain_cracks\":{},",
                 "\"rigid_bodies\":{},\"sleeping_bodies\":{},",
+                "\"contact_worker\":{},\"split_timber\":{},",
                 "\"body_words\":{},\"body_upload_words\":{},\"session_work\":{}}}"
             ),
             self.impacts,
@@ -748,6 +749,8 @@ impl Mining {
             self.broken_faces.len(),
             self.detached.len(),
             sleeping,
+            self.worker.report(),
+            self.contacts.split_timber,
             cpu_words,
             gpu_words,
             self.ledger.report(&self.body_fractures.ledger)

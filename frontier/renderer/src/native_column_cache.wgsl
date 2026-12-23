@@ -1,5 +1,7 @@
 // Exact local native columns. Refresh wet tiles before tracing so each
 // displaced height is computed once. Edits and falls use the general path.
+override LOCAL_SPARSE:bool=true;
+override LOCAL_STAY:bool=true;
 override LOCAL_WET:bool=true;
 @group(0) @binding(50) var<storage,read> local_columns:array<u32>;
 @group(0) @binding(51) var<storage,read_write> build_columns:array<u32>;
@@ -39,8 +41,16 @@ fn local_build(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation
         let tags=vec4i(a.y,b.y,c.y,d.y);
         let roof=lattice_roofs[(side*side-1)/3+tile.x+side*tile.y];
         let wet=((tags.x|tags.y|tags.z|tags.w)&(1<<30))!=0;
-        if (roof&(1<<30))==0 && (!wet || (LOCAL_WET && (roof&FALL_ROOF)==0)) {
-            let q=position&vec2i(127);
+        let q=position&vec2i(127);
+        var edited=(roof&(1<<30))!=0;
+        if LOCAL_SPARSE && edited && !wet && (roof&FALL_ROOF)==0 {
+            // Keep the original run solver for every explicitly owned column,
+            // including empty overrides. Its neighbours still use their exact
+            // generated heights, materials and blades.
+            let section=lattice_find_edit(tile.x+tile.y*side,1,lattice_edits[0].x);
+            edited=section.y==0 || lattice_edit_column(section,q.x+q.y*128).y>0;
+        }
+        if !edited && (!wet || (LOCAL_WET && (roof&FALL_ROOF)==0)) {
             let world=position+lattice_view.origin.xy;
             let materials=vec4u((tags>>vec4u(22))&vec4i(15));
             let corner=lattice_material_corner(q,world,materials);
@@ -153,26 +163,30 @@ fn local_trace(dir:vec3f,start:f32,far:f32)->LatticeHit {
     for(var i=0;i<2*LOCAL_SIDE+2;i++) {
         if any(cell<vec2i(0)) || any(cell>=vec2i(LOCAL_SIDE)) || t>=far {break;}
         let q=lattice_real_cell(ray,cell);
-        let block_edge=((cell>>vec2u(mip))+1)<<vec2u(mip);
-        let block_sides=lattice_crossings(ray,block_edge);
-        let end=min(far,min(block_sides.x,block_sides.y));
-        var index=local_roof_index(q>>vec2u(3));
-        if LOCAL_HIERARCHY && mip>3u {index=local_parent_index(q>>vec2u(mip),mip);}
-        let max_y=bitcast<i32>(local_columns[index]);
-        if fma(select(t,end,dir.y<0.),dir.y,lattice_view.eye.y)>f32(max_y)*.0625+.003 {
-            t=end;
-            let next=lattice_advance(ray,block_edge,block_sides,t);
-            if LOCAL_HIERARCHY {
-                let changed=u32((next.x^cell.x)|(next.y^cell.y));
-                mip=select(select(3u,5u,changed>=32u),7u,changed>=128u);
+        // Zero means a column step inside the same 8x8 block whose roof
+        // we just tested. Always test the exact native column in this case.
+        if !LOCAL_STAY || mip!=0u {
+            let block_edge=((cell>>vec2u(mip))+1)<<vec2u(mip);
+            let block_sides=lattice_crossings(ray,block_edge);
+            let end=min(far,min(block_sides.x,block_sides.y));
+            var index=local_roof_index(q>>vec2u(3));
+            if LOCAL_HIERARCHY && mip>3u {index=local_parent_index(q>>vec2u(mip),mip);}
+            let max_y=bitcast<i32>(local_columns[index]);
+            if fma(select(t,end,dir.y<0.),dir.y,lattice_view.eye.y)>f32(max_y)*.0625+.003 {
+                t=end;
+                let next=lattice_advance(ray,block_edge,block_sides,t);
+                if LOCAL_HIERARCHY {
+                    let changed=u32((next.x^cell.x)|(next.y^cell.y));
+                    mip=select(select(3u,5u,changed>=32u),7u,changed>=128u);
+                }
+                cell=next;
+                face=lattice_face_at(ray,block_sides);
+                continue;
             }
-            cell=next;
-            face=lattice_face_at(ray,block_sides);
-            continue;
-        }
-        if LOCAL_HIERARCHY && mip>3u {
-            mip-=2u;
-            continue;
+            if LOCAL_HIERARCHY && mip>3u {
+                mip-=2u;
+                continue;
+            }
         }
         let col=local_columns[local_index(q)];
         if col==0xffffffffu {break;}
@@ -217,6 +231,10 @@ fn local_trace(dir:vec3f,start:f32,far:f32)->LatticeHit {
         if LOCAL_HIERARCHY {
             let changed=u32((next.x^cell.x)|(next.y^cell.y));
             mip=select(select(3u,5u,changed>=32u),7u,changed>=128u);
+        }
+        if LOCAL_STAY {
+            let same=all((next>>vec2u(3))==(cell>>vec2u(3)));
+            mip=select(max(3u,mip),0u,same);
         }
         cell=next;
         face=lattice_face_at(ray,sides);

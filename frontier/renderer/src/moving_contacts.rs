@@ -384,7 +384,11 @@ pub(super) fn chip_sweep<'a>(
         ..Site::FIXED
     };
     let result = shared::exchange(site, fixed, hit.normal);
-    if result.impulse != DVec3::ZERO {
+    // A support that stopped during this batch has zero final velocity.
+    // Its last sweep can still displace a chip. Preserve that displacement
+    // without inferring a launch velocity from an asynchronous snapshot.
+    let swept_to_rest = target.resting && carried.dot(hit.normal.as_dvec3()) > 0.;
+    if result.impulse != DVec3::ZERO || swept_to_rest {
         chip.rotation = pose.orientation;
         chip.center = pose.center + carried + hit.normal.as_dvec3() * 0.0005;
         motion.receive(site, result.impulse).apply(chip);
@@ -673,6 +677,113 @@ pub(super) fn collide(
     batch.publish(events);
 }
 
+// A blocking ground contact can still admit rotation. Over the unspent
+// interval only, project a compact group onto common motion about the
+// support. This keeps relative poses fixed. No permanent joint, second
+// gravity kick or fracture impulse is introduced by the continuation.
+fn pivot_island(
+    bodies: &mut [FallingBody],
+    active: &[Travel],
+    members: &[usize],
+    begin: f64,
+    pivot: DVec3,
+    world: &World,
+    cells: &mut destruction::CollisionCells,
+) -> bool {
+    use crate::physics::parallel_axis;
+    let mut tensor = glam::DMat3::ZERO;
+    let mut angular = DVec3::ZERO;
+    let mut linear = DVec3::ZERO;
+    let mut energy = 0.;
+    let mut reach = 0f64;
+    let mut max_spin = 0f64;
+    for &i in members {
+        let b = &bodies[i];
+        let m = f64::from(b.mass);
+        let r = b.center - pivot;
+        let v = b.velocity.as_dvec3();
+        let w = b.angular.as_dvec3();
+        let inertia = b.inertia.world(b.rotation);
+        tensor += (inertia + parallel_axis(r)) * m;
+        angular += (inertia * w + r.cross(v)) * m;
+        linear += v * m;
+        energy += (v.length_squared() + w.dot(inertia * w)) * m;
+        reach = reach.max(r.length() + f64::from(b.radius));
+        max_spin = max_spin.max(w.length());
+    }
+    let spin = tensor.inverse() * angular;
+    let speed = spin.length();
+    if !speed.is_finite() || speed <= 1e-6 || max_spin <= 1e-6 {
+        return false;
+    }
+    // Never move a tip more than half a cell or rotate faster than the
+    // incoming fastest member. Limit chord deviation on long pivot arms.
+    let angle = ((1. - begin) * f64::from(STEP) * speed.min(max_spin))
+        .min(0.5 * voxel_size() / reach)
+        .min(0.025);
+    let turn = glam::DQuat::from_scaled_axis(spin * (angle / speed));
+    let mut next = Vec::with_capacity(members.len());
+    let mut final_tensor = glam::DMat3::ZERO;
+    let mut arm_sum = DVec3::ZERO;
+    let mut rise = 0.;
+    for &i in members {
+        let b = &bodies[i];
+        let start = State::from_body(b);
+        let arm = turn * (start.center - pivot);
+        let end = State {
+            center: pivot + arm,
+            rotation: (turn.as_quat() * start.rotation).normalize(),
+        };
+        let m = f64::from(b.mass);
+        final_tensor += (b.inertia.world(end.rotation) + parallel_axis(arm)) * m;
+        arm_sum += arm * m;
+        rise += (end.center.y - start.center.y) * m;
+        next.push(end);
+    }
+    // Preserve angular momentum about the support. A unilateral floor
+    // cannot pull down or supply an arbitrary horizontal impulse.
+    let omega = final_tensor.inverse() * angular;
+    let reaction = omega.cross(arm_sum) - linear;
+    if rise > 0. || !omega.is_finite() || omega.dot(angular) > energy * (1. + 1e-9)
+        || reaction.y < 0. || reaction.x.hypot(reaction.z) > 0.65 * reaction.y
+    {
+        return false;
+    }
+    for (&i, &end) in members.iter().zip(&next) {
+        let b = &bodies[i];
+        let start = State::from_body(b);
+        let probes = b.probes.iter().copied().enumerate().filter(|&(n, _)| !b.overlapping[n]);
+        if sampled_sweep::<true>(start.pose(), end.pose(), 1, probes, |cell| {
+            cells.blocking_with(cell, |c| world.blocking_material(c))
+        }).is_some() {
+            return false;
+        }
+        let (lo, hi) = b.swept_bounds(start.pose(), end.pose());
+        for (j, other) in bodies.iter().enumerate() {
+            if members.contains(&j) { continue; }
+            let latest = State::from_body(other);
+            let before = active.iter().find(|t| t.index == j).map_or(latest, |t| t.before);
+            let pose = rigid_rotation::interpolate(before.pose(), latest.pose(), begin as f32);
+            let prior = State { center: pose.center, rotation: pose.orientation };
+            let (a, z) = other.swept_bounds(prior.pose(), latest.pose());
+            if lo.cmpgt(z).any() || hi.cmplt(a).any() { continue; }
+            if sweep_to(b, start, end, other, prior, latest).is_some()
+                || sweep_to(other, prior, latest, b, start, end).is_some()
+            {
+                return false;
+            }
+        }
+    }
+    for (&i, end) in members.iter().zip(next) {
+        let b = &mut bodies[i];
+        b.center = end.center;
+        b.rotation = end.rotation;
+        b.angular = omega.as_vec3();
+        b.velocity = omega.cross(end.center - pivot).as_vec3();
+    }
+    true
+}
+
 const MAX_CARRY_EVENTS: usize = 128;
 const EARLY_CONTACT: f64 = 0.25;
 
@@ -769,6 +880,13 @@ pub(super) fn carry_islands(
                 cells.blocking_with(cell, |c| world.blocking_material(c))
             }) {
                 limit = (limit * h.fraction - 0.00025).max(0.);
+                // Use the landing skin of the primary terrain solver. The
+                // continuation rechecks every member before committing.
+                if limit <= 0.001 && h.normal.y > 0.99 && h.hit.normal != [0; 3]
+                    && pivot_island(bodies, active, &members, begin, h.point, world, cells)
+                {
+                    limit = 0.;
+                }
             }
             if limit <= 1e-6 { break; }
         }
@@ -1092,6 +1210,38 @@ mod tests {
         assert!(bodies[2].center.x - bodies[1].center.x > clearance);
         let (c, p, k) = totals(&bodies);
         assert!(c.distance(centre) < 1e-10 && p.distance(momentum) < 1e-5 && k <= energy);
+    }
+
+    #[test]
+    fn interrupted_pair_can_tip_but_cannot_turn_through_a_floor() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let c = Cell { x: 1, y: 1900, z: 1 };
+        let far = Cell { x: 17, ..c };
+        for barrier in [false, true] {
+            let mut world = World::new(7);
+            let mut pair = [block(c, Material::Stone), block(far, Material::Stone)];
+            let pivot = pair[0].center;
+            let tip = pair[1].center;
+            for b in &mut pair {
+                b.angular = -Vec3::Z;
+                b.velocity = -Vec3::Y;
+            }
+            if barrier {
+                world.set(Cell { y: far.y - 1, ..far }, Material::Stone);
+            }
+            let energy = pair.iter().map(FallingBody::kinetic_energy).sum::<f32>();
+            let moved = pivot_island(
+                &mut pair, &[], &[0, 1], 0., pivot, &world,
+                &mut destruction::CollisionCells::default(),
+            );
+            assert_eq!(moved, !barrier);
+            assert_eq!(pair[0].center, pivot);
+            assert_eq!(pair[1].center.y < tip.y, moved);
+            assert!((pair[1].center.distance(pivot) - tip.distance(pivot)).abs() < 1e-10);
+            assert!(pair.iter().map(FallingBody::kinetic_energy).sum::<f32>() <= energy);
+        }
     }
 
     #[test]

@@ -374,16 +374,23 @@ impl WindowOverlay {
             })
     }
 
-    // The near GPU cache contains native dry columns. A patch with any overlay
-    // sends every ray to the general solver, regardless of its changed runs.
-    // Only entering/leaving that state can invalidate retained local columns.
+    // Explicit columns use the general solver. Refresh retained slots when
+    // their ownership changes, including within an existing patch.
     fn changed_local_coverage(&self, previous: &Self, center: [i32;2], side: u32) -> Option<[i32;4]> {
         let half = side as i32 / (2 * PITCH_CELLS as i32);
         let mut rect = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
         for z in center[1]-half..center[1]+half {
             for x in center[0]-half..center[0]+half {
                 let key = x + z * SIDE as i32;
-                if self.patches.contains_key(&key) != previous.patches.contains_key(&key) {
+                // The local cache now retains generated columns within edited
+                // patches. A second cut can change which columns it owns.
+                let changed = match (self.patches.get(&key), previous.patches.get(&key)) {
+                    (Some(a), Some(b)) => !Arc::ptr_eq(a, b) && (a.columns != b.columns ||
+                        a.rows[..a.columns].iter().zip(&b.rows[..b.columns]).any(|(a,b)| a[0] != b[0])),
+                    (None, None) => false,
+                    _ => true,
+                };
+                if changed {
                     rect[0] = rect[0].min(x);
                     rect[1] = rect[1].min(z);
                     rect[2] = rect[2].max(x+1);
@@ -1639,6 +1646,10 @@ impl NativeLattice {
             && std::env::var_os("FRONTIER_NATIVE_COLUMN_HIERARCHY").is_none_or(|v| v != "0");
         let mut local_constants = config.shader_constants();
         let wet_cache = std::env::var_os("FRONTIER_NATIVE_WET_CACHE").is_none_or(|v| v != "0");
+        local_constants.insert("LOCAL_SPARSE".to_owned(), f64::from(u32::from(
+            crate::woodland_volume::render_option("FRONTIER_LOCAL_SPARSE", true))));
+        local_constants.insert("LOCAL_STAY".to_owned(), f64::from(u32::from(
+            crate::woodland_volume::render_option("FRONTIER_LOCAL_STAY", true))));
         local_constants.insert("LOCAL_WET".to_owned(), f64::from(u32::from(wet_cache)));
         local_constants.insert("LOCAL_SIDE".to_owned(), f64::from(local_side));
         local_constants.insert("LOCAL_HIERARCHY".to_owned(), f64::from(u32::from(local_hierarchy)));
@@ -1857,7 +1868,7 @@ impl NativeLattice {
                 })
             }),
             local_build: local
-                .then(|| pipeline("local_build", &local_constants, &[32, 33, 34, 40, 51, 59])),
+                .then(|| pipeline("local_build", &local_constants, &[32, 33, 34, 35, 40, 51, 59])),
             local_reduce: local_hierarchy.then(|| pipeline(
                 "local_reduce_roofs", &HashMap::from([("LOCAL_SIDE".to_owned(), f64::from(local_side))]), &[32,51])),
             local_trace: local.then(|| {
@@ -2313,6 +2324,10 @@ impl NativeLattice {
                     wgpu::BindGroupEntry {
                         binding: 34,
                         resource: roofs.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 35,
+                        resource: edits.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 40,
@@ -3120,14 +3135,16 @@ mod tests {
         let mut prior = WindowOverlay {
             origin: [0,0], support: 0..SIDE, source: World::new(7), patches: BTreeMap::new(),
         };
-        let p = Arc::new(OverlayPatch { columns: 1, dense_index: 0, rows: Vec::new(), roof: 0 });
+        let p = Arc::new(OverlayPatch { columns: 1, dense_index: 0, rows: vec![[3, 0, 0, 0]], roof: 0 });
         let cell = |x,z| x + z*SIDE as i32;
         prior.patches.insert(cell(32,32), p.clone());
         let mut next = WindowOverlay { origin:prior.origin, support:prior.support.clone(),
             source:prior.source.clone(), patches:prior.patches.clone() };
         next.patches.insert(cell(40,40),p.clone());
-        next.patches.insert(cell(32,32),Arc::new(OverlayPatch { roof:20, columns:2, dense_index:0, rows:Vec::new() }));
+        next.patches.insert(cell(32,32),Arc::new(OverlayPatch { roof:20, columns:1, dense_index:0, rows:vec![[3, 1, 0, 0]] }));
         assert_eq!(next.changed_local_coverage(&prior,[32,32],1024),None);
+        Arc::get_mut(next.patches.get_mut(&cell(32,32)).unwrap()).unwrap().rows[0][0] = 4;
+        assert_eq!(next.changed_local_coverage(&prior,[32,32],1024),Some([32,32,33,33]));
         next.patches.remove(&cell(32,32));
         next.patches.insert(cell(29,35),p);
         assert_eq!(next.changed_local_coverage(&prior,[32,32],1024),Some([29,32,33,36]));

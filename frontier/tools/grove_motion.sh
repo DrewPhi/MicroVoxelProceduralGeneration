@@ -4,6 +4,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 count=3
+require_rest=0
 if [[ $# -gt 0 && $1 != -* ]]; then count=$1; shift; fi
 unset FRONTIER_GROVE_TRIAL FRONTIER_GROVE_RECUT FRONTIER_WORLD_SAVE
 export FRONTIER_GROVE_MOTION=1
@@ -12,13 +13,14 @@ case "$count" in
     1) export FRONTIER_GROVE_TRIAL='5079,6427' ;;
     3) ;;
     6) scene=(six) ;;
-    *) echo 'Usage: tools/grove_motion.sh [1|3|6] [--repeat] [--report FILE] [game options]' >&2; exit 2 ;;
+    *) echo 'Usage: tools/grove_motion.sh [1|3|6] [--repeat] [--require-rest] [--report FILE] [game options]' >&2; exit 2 ;;
 esac
 report="output/grove-motion/$count-$(date +%Y%m%d-%H%M%S)-$$.json"
 limit=(--seconds 10)
 args=()
 while (( $# )); do
     case "$1" in
+        --require-rest) require_rest=1 ;;
         --repeat) export FRONTIER_GROVE_RECUT=1 ;;
         --report) report=${2:?missing report path}; shift ;;
         --seconds|--frames) limit=("$1" "${2:?missing duration}"); shift ;;
@@ -31,9 +33,9 @@ done
 mkdir -p -- "$(dirname -- "$report")"
 log="$report.log"
 ./tools/grove_64.sh "${scene[@]}" --walk on --warmup 5 "${limit[@]}" "${args[@]}" --report "$report" 2>&1 | tee "$log"
-python3 - "$report" "$log" "$count" <<'PY'
+python3 - "$report" "$log" "$count" "$require_rest" <<'PY'
 import ast, json, math, os, pathlib, re, statistics, sys
-report, log, n = sys.argv[1:]
+report, log, n, require_rest = sys.argv[1:]
 data = json.loads(pathlib.Path(report).read_text())
 text = pathlib.Path(log).read_text()
 frames = data["frame_observations"]["frames"]
@@ -70,8 +72,12 @@ summary = dict(final_large=[describe(*row) for row in last], trees=int(n), frame
                max_ms=quantile(1), over_33ms=sum(t>1000/30 for t in times),
                walk_m=round(travel,2), yaw_range_deg=round(turn,2),
                cut_to_one_degree_ms=latencies, recuts=recuts)
+summary["unsettled_large"] = [b["body"] for b in summary["final_large"] if not b["sleeping"]]
+summary["contact_worker"] = data["mining"].get("contact_worker")
 print(json.dumps(summary,sort_keys=True))
 pathlib.Path(report+".summary.json").write_text(json.dumps(summary,indent=2)+"\n")
 if len(latencies)!=int(n) or travel<1 or turn<5 or (os.getenv("FRONTIER_GROVE_RECUT") and recuts!=3):
     sys.exit("Incomplete trial. Check the physical camera path and tree motion in "+log)
+if int(require_rest) and (not last or summary["unsettled_large"]):
+    sys.exit("Missing or unsettled large bodies at end of trial. See "+report+".summary.json")
 PY

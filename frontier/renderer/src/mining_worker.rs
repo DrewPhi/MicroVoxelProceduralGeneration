@@ -27,9 +27,26 @@ pub(super) struct Pending {
     elapsed: f32,
     late: bool,
     chips: SettledBodies,
+    published: u64,
+    discarded: u64,
+    waits: u64,
+    peak_elapsed: f32,
+    skipped: f64,
 }
 
 impl Pending {
+    pub(super) fn report(&self) -> String {
+        format!(
+            concat!(
+                "{{\"in_flight\":{},\"published\":{},\"discarded\":{},",
+                "\"waiting_frames\":{},\"buffered_ms\":{},",
+                "\"peak_buffered_ms\":{},\"clipped_ms\":{}}}"
+            ),
+            self.step.is_some(), self.published, self.discarded,
+            self.waits, self.elapsed * 1000., self.peak_elapsed * 1000., self.skipped * 1000.
+        )
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.invalidated = true;
     }
@@ -77,7 +94,12 @@ impl Mining {
                 .advance_in_air(&mut self.detached, world, dt, Some(eye), surface, air);
         }
         let tick = physics::seconds(physics::BODY);
-        self.worker.elapsed = (self.worker.elapsed + dt).min(3. * tick);
+        let requested = self.worker.elapsed + dt;
+        self.worker.elapsed = requested.min(3. * tick);
+        if self.worker.step.is_some() {
+            self.worker.peak_elapsed = self.worker.peak_elapsed.max(self.worker.elapsed);
+            self.worker.skipped += f64::from(requested - self.worker.elapsed);
+        }
         if let Some(step) = &self.worker.step {
             // Never send the same water reaction twice while waiting.
             if !split {
@@ -86,6 +108,7 @@ impl Mining {
             self.worker.invalidated |= !independent || split != step.slots.is_some();
             if !step.job.is_finished() {
                 if independent && split == step.slots.is_some() {
+                    self.worker.waits += 1;
                     self.worker.late = true;
                     return;
                 }
@@ -107,6 +130,7 @@ impl Mining {
                             next,
                             &mut contacts,
                         );
+                        self.worker.published += 1;
                         self.worker.chips = contacts;
                         return;
                     }
@@ -116,10 +140,12 @@ impl Mining {
                     && next.len() == self.detached.len()
                     && next.iter().zip(&self.detached).all(|(a, b)| a.id == b.id)
                 {
+                    self.worker.published += 1;
                     self.detached = next;
                     self.contacts = contacts;
                     return;
                 }
+                self.worker.discarded += 1;
             }
         }
 
@@ -172,6 +198,7 @@ impl Mining {
             } else {
                 elapsed
             };
+            self.worker.skipped += f64::from(elapsed - seconds);
             let job = std::thread::Builder::new()
                 .name("detached-contacts".into())
                 .spawn(move || {
@@ -304,6 +331,9 @@ mod tests {
         wait(&m);
         m.step_contacts(&world, DVec3::ZERO, dt, None, None, false);
         assert!(m.worker.step.is_none());
+        assert_eq!(m.worker.published, 1);
+        assert_eq!(m.worker.discarded, 1);
+        assert!(m.worker.report().contains("\"in_flight\":false"));
         if split {
             assert!(top(&m) < y1);
         }

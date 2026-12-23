@@ -15,16 +15,16 @@ For each completed item, link the build and shortest useful evidence beside the 
 
 ## Current engineering work
 
-See [Phase 1 mechanics](MECHANICS.md) for the latest controls, test routes and limits.
+[Phase 1 measurements](MECHANICS.md#continuous-play-and-destruction) include two six-tree recut runs with all large pieces asleep, the [walking demonstration](reference/physics64/walking-trees.mp4), a one-minute no-reset route, and a populated save. The [mining trial](MECHANICS.md#contact-measurements-at-95b3294) covers a 10 m tunnel with automated aim. The controls are in [Play](MECHANICS.md#play).
 
-[Playable project examples and commands](PROJECTS.md) cover part placement, loading, failure, a finite channel and a driven hinge. [Measurements and remaining limits](PROJECTS.md#qualification) cover movement, repeat cuts, checkpoints and rendering on the reference laptop. These are partial results for Gates 1–3. The startup crash, combined play route, frame time under motion and complete external project API remain open.
+[Playable project examples and commands](PROJECTS.md) cover part placement, loading, failure, a finite channel and a driven hinge. [Measurements and remaining limits](PROJECTS.md#qualification) cover movement, repeat cuts, checkpoints and rendering on the reference laptop. These are partial results for Gates 1–3. The original input-library crash, sustained mixed play, frame times during motion and the complete external project API remain open.
 
 ## Evidence already in hand
 
 - [x] [Recorded three- and six-tree falls](reference/physics64/grove.mp4) at normal speed. [Measurements and launcher](PHYSICS_6_4.md) at `44e1ff1` cover fixed cameras on a Radeon 760M at native 720p and 6 km. The six-tree take averaged 60.1 FPS with one 41.88 ms frame.
 - [x] [Documented 6.4 qualification and outstanding work](STATUS_6_4.md), including save reload, water transport, mixed play and the limits of the performance evidence.
 
-The first result proves that trees can fall while the renderer keeps up in those views. Camera motion, prolonged destruction, other hardware and simulation time still need separate evidence.
+The first result proves that trees can fall while the renderer keeps up in those views. The newer moving tests above measure camera motion separately. Prolonged destruction and cross-platform performance still need evidence.
 
 ## Gate 1 — Make destruction predictable and fun
 

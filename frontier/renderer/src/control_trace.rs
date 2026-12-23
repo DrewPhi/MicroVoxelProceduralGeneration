@@ -120,8 +120,12 @@ impl Trace {
                         "mixed replay requires a positive cycle count and a fresh slot".into(),
                     );
                 }
-                length = u64::from(count) * MIXED_PERIOD;
-                Mode::Mixed(Mixed::default())
+                let continuous = std::env::var("FRONTIER_MIXED_CONTINUOUS").as_deref() == Ok("1");
+                if continuous && count != 1 {
+                    return Err("continuous route requires one fresh lap".into());
+                }
+                length = if continuous { 1800 } else { u64::from(count) * MIXED_PERIOD };
+                Mode::Mixed(Mixed { continuous, ..Default::default() })
             }
             (Some(path), None, None) => {
                 let mut f = File::create_new(path)?;
@@ -433,6 +437,8 @@ impl Viewer {
             let mining = self.mining.as_ref().ok_or("missing mixed tool")?;
             scenario.check(
                 trace.tick,
+                &self.world,
+                self.parked_aircraft.as_ref(),
                 boat,
                 mining,
                 self.aircraft.as_ref(),
@@ -544,6 +550,13 @@ const MIXED_PERIOD: u64 = 600;
 
 #[derive(Default)]
 struct Mixed {
+    continuous: bool,
+    flight: Option<(Camera, DVec3)>,
+    collected_kg: f64,
+    thrown_kg: f64,
+    last_elapsed: f32,
+    last_eye: Option<DVec3>,
+    flight_m: f64,
     started: Option<Instant>,
     wet: f64,
     litres: f64,
@@ -556,6 +569,28 @@ struct Mixed {
 }
 
 impl Mixed {
+    // Keep the short route's input timings on either side of the two
+    // flights. The new route uses normal F free-camera mode between the
+    // river and runway. Only the controls change, never any actor pose.
+    fn stage(&self, tick: u64) -> u64 {
+        if !self.continuous {
+            return tick % MIXED_PERIOD;
+        }
+        match tick {
+            0..=242 => tick,
+            793..=1080 => tick - 550,
+            1775..=1798 => tick - 1240,
+            1799 => 599,
+            _ => tick + 1800,
+        }
+    }
+
+    fn aim(bytes: &mut Vec<u8>, camera: Camera, yaw: f64, pitch: f64) {
+        bytes.push(1);
+        bytes.extend(((f64::from(camera.yaw) - yaw) / 0.002).to_le_bytes());
+        bytes.extend(((f64::from(camera.pitch) - pitch) / 0.002).to_le_bytes());
+    }
+
     fn input(&mut self, tick: u64) -> Vec<u8> {
         use KeyCode::*;
         let mut bytes = Vec::new();
@@ -565,11 +600,76 @@ impl Mixed {
         let tap = |code| [key(code, true), key(code, false)];
         // Work outside-in so the next approach never crosses a prior cut.
         // Nine radii and ten angles give 90 distinct targets in 30 minutes.
-        let lap = tick / MIXED_PERIOD;
+        let lap = if self.continuous { 0 } else { tick / MIXED_PERIOD };
+        if self.continuous {
+            match tick {
+                243..=792 | 1181..=1730 => {
+                    let (eye, destination) = self.flight.expect("flight target set before departure");
+                    let frame = if tick < 793 { tick - 243 } else { tick - 1181 };
+                    if frame == 0 {
+                        bytes.extend(tap(KeyF));
+                    }
+                    // Release controls on arrival too. Keep hands off the
+                    // switches for the final second to settle on foot.
+                    for control in [KeyW, Space, ControlLeft, ShiftLeft] {
+                        bytes.push(key(control, false));
+                    }
+                    if frame == 520 {
+                        bytes.extend(tap(KeyF));
+                    } else if frame < 520 {
+                        let d = destination - eye.position;
+                        let range = d.x.hypot(d.z);
+                        let mut yaw = d.x.atan2(d.z);
+                        // Climb above the ridge before crossing the valley.
+                        if frame < 60 && eye.position.y < 235. {
+                            bytes.push(key(Space, true));
+                            bytes.push(key(ShiftLeft, true));
+                        } else if range > 0.60 {
+                            bytes.push(key(KeyW, true));
+                            if range > 3. {
+                                bytes.push(key(ShiftLeft, true));
+                            } else if range < 35. / 30. {
+                                // Two equal steps land on the endpoint.
+                                yaw += (range * 15. / 35.).acos();
+                            }
+                        } else if d.y < -1.17 {
+                            bytes.push(key(ControlLeft, true));
+                            if d.y < -3. {
+                                bytes.push(key(ShiftLeft, true));
+                            }
+                        }
+                        Self::aim(&mut bytes, eye, yaw, -0.3);
+                    }
+                    return bytes;
+                }
+                793 => return bytes,
+                1081 => {
+                    bytes.push(key(ControlLeft, true));
+                    bytes.push(key(BracketLeft, true));
+                }
+                1090..=1160 if tick % 10 == 0 => {
+                    let (eye, _) = self.flight.unwrap();
+                    Self::aim(&mut bytes, eye, f64::from(eye.yaw) + 0.45, -1.4);
+                }
+                1161 => {
+                    bytes.push(key(BracketLeft, false));
+                    bytes.push(key(ControlLeft, false));
+                }
+                1731 if self.collected_kg > 0. => {
+                    let (eye, target) = self.flight.unwrap();
+                    let d = eye.position - target;
+                    Self::aim(&mut bytes, eye, d.x.atan2(d.z), 0.18);
+                    bytes.push(key(KeyY, true));
+                }
+                1756 if self.collected_kg > 0. => bytes.push(key(KeyY, false)),
+                1780 => bytes.extend(tap(KeyM)),
+                _ => (),
+            }
+        }
         let stop = 313 + 6 * (8 - (lap / 10) % 9);
-        match tick % MIXED_PERIOD {
+        match self.stage(tick) {
             0 => {
-                *self = Self::default();
+                *self = Self { continuous: self.continuous, ..Default::default() };
                 self.started = Some(Instant::now());
                 bytes.extend(tap(KeyM));
             }
@@ -640,6 +740,8 @@ impl Mixed {
     fn check(
         &mut self,
         tick: u64,
+        world: &frontier_world::World,
+        parked: Option<&(aircraft::Aircraft, Camera)>,
         boat: &rowboat::Boat,
         mining: &mining::Mining,
         plane: Option<&aircraft::Aircraft>,
@@ -647,8 +749,8 @@ impl Mixed {
         wet: f64,
         walking: bool,
     ) -> Result<()> {
-        let t = tick % MIXED_PERIOD;
-        let cycle = tick / MIXED_PERIOD + 1;
+        let t = self.stage(tick);
+        let cycle = if self.continuous { 1 } else { tick / MIXED_PERIOD + 1 };
         let require = |ok: bool, activity: &str| -> Result<()> {
             if !ok {
                 return Err(format!(
@@ -667,6 +769,41 @@ impl Mixed {
                 && boat.carried_water().is_finite(),
             "finite motion",
         )?;
+        if self.continuous {
+            require(boat.elapsed.is_finite() && boat.elapsed >= self.last_elapsed, "vessel clock reset")?;
+            self.last_elapsed = boat.elapsed;
+            if matches!(tick, 243..=762 | 1181..=1700) {
+                let step = self.last_eye.unwrap().distance(camera.position);
+                require(step <= 2.68 && !walking && !boat.aboard() && plane.is_none(), "continuous free flight")?;
+                self.flight_m += step;
+            }
+            self.last_eye = Some(camera.position);
+            if tick == 242 {
+                let (a, pose) = parked.ok_or("missing parked DA62")?;
+                let (_, door) = a.doorway(world, *pose).ok_or("blocked DA62 door")?;
+                self.flight = Some((camera, door.position));
+            } else if (1180..=1730).contains(&tick) {
+                self.flight = Some((camera, boat.exit_eye(-1.)));
+            } else if let Some((eye, _)) = &mut self.flight {
+                *eye = camera;
+            }
+            match tick {
+                1180 => self.collected_kg = mining.carried_kg(),
+                1730 => {
+                    require(walking && !boat.aboard() && self.flight_m > 1300., "return to river")?;
+                    self.flight = Some((camera, boat.position()));
+                }
+                1756 => self.thrown_kg = self.collected_kg - mining.carried_kg(),
+                1799 => {
+                    require(boat.elapsed >= 59.9 && self.after_bail < self.litres, "uninterrupted vessel")?;
+                    eprintln!(
+                        r#"Mixed continuous {{"boat_s":{},"flight_m":{},"collected_kg":{},"thrown_kg":{}}}"#,
+                        boat.elapsed, self.flight_m, self.collected_kg, self.thrown_kg
+                    );
+                }
+                _ => (),
+            }
+        }
         if (92..137).contains(&t) {
             self.litres = self.litres.max(1000. * boat.carried_water());
         }
@@ -710,7 +847,7 @@ impl Mixed {
             599 => {
                 require(
                     boat.aboard() && !boat.moored && !boat.layout.breach,
-                    "vessel reset",
+                    "aboard repaired unmoored vessel",
                 )?;
                 eprintln!(
                     r#"Mixed cycle {{"cycle":{cycle},"wall_s":{},"flood_l":{},"after_bail_l":{},"wet_fraction":{},"walk_m":{},"impacts":{},"mined":{},"reposition":{},"loose_bodies":{}}}"#,

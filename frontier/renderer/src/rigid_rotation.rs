@@ -242,7 +242,41 @@ impl FallingBody {
             let omega = self.angular.as_dvec3();
             let arm = self.center - pivot.world;
             let pinned = inertia + parallel_axis(arm);
-            let momentum = pinned * omega + arm.cross(gravity) * dt;
+            let gravity_impulse = arm.cross(gravity) * dt;
+            let mut momentum = pinned * omega + gravity_impulse;
+            if self.anchors.len() == 2 && crate::physics::enabled() {
+                let edge = self.anchors[1].world - pivot.world;
+                let axis = edge.normalize_or_zero();
+                let radial = arm - axis * axis.dot(arm);
+                // A body suspended across two contacts rocks in a potential
+                // well. Leave unstable toppling edges and free flight alone.
+                if radial.y < 0. && axis != DVec3::ZERO {
+                    // Model the finite contact patch as a rolling resistance
+                    // moment. Weight acts through at most a quarter cell of
+                    // offset. Momentum here is per unit mass. Bound the
+                    // impulse so friction can stop spin but never reverse it.
+                    let limit = 0.25 * voxel_size() * -gravity.y * dt;
+                    let axial = momentum.dot(axis);
+                    if axial.abs() <= limit {
+                        // A turning point alone is insufficient. The static
+                        // moment must hold gravity on the following step and
+                        // both contacts must be in compression.
+                        let share = planar(arm).dot(planar(edge));
+                        let span = planar(edge).length_squared();
+                        if gravity_impulse.dot(axis).abs() <= limit
+                            && share > 0.
+                            && share < span
+                            && self.velocity.y <= destruction::GRAVITY * step
+                        {
+                            self.settle_on_supports();
+                            return (self.rotation, self.center);
+                        }
+                        momentum = DVec3::ZERO;
+                    } else {
+                        momentum -= axis * limit.copysign(axial);
+                    }
+                }
+            }
             let spin = pinned_spin(pinned, momentum, &self.anchors);
             let rotation =
                 (Quat::from_scaled_axis(spin.as_vec3() * step) * self.rotation).normalize();
@@ -444,6 +478,46 @@ mod tests {
             Vec3::ZERO,
             7,
         )
+    }
+
+    #[test]
+    fn suspended_edge_dissipates_rocking_without_sleeping_at_the_turn() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let mut b = mixed_rod();
+        b.velocity = Vec3::ZERO;
+        b.angular = Vec3::ZERO;
+        b.rotation = Quat::IDENTITY;
+        let initial = b.center;
+        for x in [-0.5, 0.5] {
+            let local = Vec3::new(x, 1., 0.10);
+            b.anchors.push(Support {
+                world: b.center + local.as_dvec3(),
+                local,
+                cell: Cell { x: 0, y: 0, z: 0 },
+            });
+        }
+        let mut crossed = false;
+        for i in 0..(20. / STEP) as usize {
+            let energy = b.kinetic_energy();
+            let height = b.center.y;
+            let (q, c) = b.predicted_motion();
+            b.rotation = q;
+            b.center = c;
+            b.limit_pivot_work(energy, height);
+            if i == 0 {
+                assert!(!b.resting && b.angular.x.abs() > 0.);
+            }
+            crossed |= c.z > initial.z + 0.10;
+            if b.resting {
+                break;
+            }
+        }
+        assert!(crossed && b.resting);
+        assert_eq!(b.kinetic_energy(), 0.);
+        assert!(b.center.y < initial.y);
+        assert!((b.center.z - b.anchors[0].world.z).abs() <= voxel_size() * 0.25);
     }
 
     #[test]

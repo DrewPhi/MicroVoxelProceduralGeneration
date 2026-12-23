@@ -18,6 +18,7 @@ pub(super) struct Foot {
 impl Mining {
     pub(crate) fn walking_material(&self, cell: Cell) -> Option<Material> {
         self.settled_material(cell)
+            .or_else(|| self.rotor_material(cell))
             .or_else(|| self.foot.cells.get(&cell).copied())
     }
 

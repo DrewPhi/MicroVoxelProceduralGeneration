@@ -15,7 +15,7 @@ An experimental project is a JSON file containing a generated site, a camera, a 
 
 These scenes are separate from your play save. In the bridge project a 9 kN load is applied to the deck twice. Between those measurements a pier is removed. Two subsequent loads test the remaining overhangs. The house project takes out two eastern posts at 2 and 6 seconds. The support solver determines which other cells fall. The dam project removes part of a retaining wall at 2 seconds in a small reserved channel. Its positive X end is a metered outlet.
 
-The rotor is a separate wind fixture with a fixed axle. Press **L** for spring return with mechanical stops. Press **N** to switch between weather and steady wind, **R** to reverse the wind, **M** to toggle the motor and **B** to brake. Air forces are computed on exposed voxel faces and integrated with the shared hinge motor limits. The demo model does not collide with the player or enter ordinary debris saves.
+The rotor is a separate wind fixture with a fixed axle. Press **L** for spring return with mechanical stops. Press **N** to switch between weather and steady wind, **R** to reverse the wind, **M** to toggle the motor and **B** to brake. Air forces are computed on exposed voxel faces and integrated with the shared hinge motor limits. Use `./tools/rotor_64.sh --walk on` to walk into the base or stall a paddle. The player acts as a stationary obstacle during each sweep. Press **F5** to save the mechanism to `output/rotor64/shaft.bin`. Press **F9** to reload it, including after a restart. Move away from the paddle if the saved pose would overlap you. The checkpoint covers the shaft and controls only. Weather and world changes are separate.
 
 ## Work without a window
 
