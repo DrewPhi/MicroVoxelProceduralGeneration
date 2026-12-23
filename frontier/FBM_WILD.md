@@ -182,3 +182,17 @@ target/release/volume_fbm --highlands --trees --beam 4 --temporal --split 100 \
   --sun 172,9 --wind 12,15 --time 9 --frames 150 --fps 30 \
   --size 1280x720 --movie output/inlet.mp4 --out output/inlet.png
 ```
+
+### Reusing integer clearance
+
+After rounding a safe box down to native cells, the traversal subtracts its exact slope cost. It spends the remainder on whole cells in X, Y, Z order. A zero-cost axis can extend to the nearest tile or plant boundary. Every accepted box still satisfies the original inequality.
+
+| Wind (12,15) m/s, 720p | Previous median (ms) | Median (ms) | p95 (ms) |
+| --- | ---: | ---: | ---: |
+| High | 23.61 | 21.62 | 24.69 |
+| Level | 15.03 | 12.79 | 17.21 |
+| Arch | 25.84 | 23.89 | 26.27 |
+| Ravine | 25.93 | 22.40 | 24.07 |
+| Cavern | 20.74 | 18.98 | 20.55 |
+
+Each row uses 40 measured release frames. Both sets of five final images (Wild and Highlands with wind) matched the respective previous output. The moving ravine CPU check used 6,333 GPU iterations across 215 rays, down from 7,095. The original game's independent ocean regression checked 24,197 comparisons on the Radeon 760M with a maximum reported ray error of 0.022 mm.

@@ -997,7 +997,17 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 }
                 if TREES && plant>0 {depth=t*.0625;break;}
                 if TREES {wall=min(wall,q+min(treeWall,treeStep));}
-                edge=min(wall,q+extent(w,proof.budget,1+dot(w,proof.g)));
+                // The rounded box leaves a nonnegative remainder. Spend
+                // it in whole cells, charging each axis before trying the
+                // next one. Zero-cost directions can reach the wall.
+                let g=proof.g;
+                let span=extent(w,proof.budget,1+dot(w,g));
+                let loose=proof.budget-dot(span,g);
+                let x=i32(g.x<=loose);
+                let more=loose-x*g.x;
+                let y=i32(g.y<=more);
+                let extra=vec3i(x,y,i32(g.z<=more-y*g.y));
+                edge=min(wall,q+select(span+extra,vec3i(1023),g==vec3i(0)));
                 if PREDICT && all(edge<wall) && any(edge-q>vec3i(8)) {forecast=(edge-q)*2/3;}
             }
         }
