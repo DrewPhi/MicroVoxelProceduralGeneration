@@ -329,3 +329,9 @@ In a 96 m cube around (592,160,176) on seed 51 the detached count at 50 cm latti
 Octave 10 falls exactly on a lattice vertex, so its hash can be rounded directly with the original tie rule. Row bands distribute the near-surface support searches across available workers. A two-bit sign mask on each four-corner column serves both adjacent cubes. The mixed list feeds the cache allocator without rescanning the volume. Capacity includes the 30 × 30 climate apron before upload.
 
 An isolated CPU check of seeds 51, 19 and 337 took roughly 115–140 ms per initial grid after these changes, down from 230–240 ms. The density and slot map checksums matched on initial grids and shifts by (9,0,4) controls. A 1,960 m stress flight ended with identical geometry, depth and color, including a comparison against the freshly loaded destination. The five original Wild captures also matched. These savings primarily affect world entry and streaming work.
+
+### Valley mist
+
+Try `FBM_CLOUDS=.68 tools/fbm_wild.sh caldera play` at low sun or `FBM_CLOUDS=.86 FBM_WIND=16,20 tools/fbm_wild.sh bridge play` in overcast conditions. Below 48% cover the additional mist is zero.
+
+The vertical profile is 6h(1−h) on a finite layer. Horizontal density varies with the wind as (1 + 0.73 cos u)(1 + 0.81 cos v), where u and v are oblique linear phases. Expanding the product yields four harmonics. Clipping the sightline to the layer and the nearest visible rock, plant or sea leaves the first three moments of each harmonic over a symmetric interval. The shader uses a series near zero frequency. A separate float32 formula check against 80-point quadrature over 32,768 intervals found a maximum normalized mass error of 0.0000018. This is an illumination model. It does not alter occupancy, water or visibility certificates.

@@ -1020,6 +1020,55 @@ fn daylight(dir:vec3f)->vec3f {
     }
     return sky+open*tint*((.52+.33*warm)*pow(g,720.)+1.32*pow(g,16900.)+4.*smoothstep(.999975,.99999,g));
 }
+// Integrate a parabolic altitude profile times a nonnegative
+// wind-advected density. Each horizontal mode is evaluated exactly
+// along the clipped ray. No sampling step or viewport grid.
+fn valleyMist(rgb:vec3f,dir:vec3f,range:f32,strength:f32)->vec3f {
+    let storm=overcast();
+    let base=mix(-1510.,-1640.,storm);
+    let span=mix(3450.,6090.,storm);
+    let h=(view.eye.y-base)/span;
+    let rise=dir.y/span;
+    var a=0.;
+    var b=range;
+    if abs(dir.y)>.000001 {
+        let lo=-h/rise;
+        let hi=(1.-h)/rise;
+        a=max(a,min(lo,hi));
+        b=min(b,max(lo,hi));
+    }
+    if b<=a {return rgb;}
+    let mid=.5*(a+b);
+    let halfSpan=.5*(b-a);
+    let alt=clamp(h+rise*mid,0.,1.);
+    let d=rise*halfSpan;
+    let w=alt*(1.-alt);
+    let m=w-d*d/3.;
+    if m<=0. {return rgb;}
+
+    // Expand (1+.73 cos u)(1+.81 cos v). Normalized zeroth,
+    // first and second moments on [-1,1] are finite at grazing angles.
+    let wave=mat2x2f(vec2f(.000202,.000349),vec2f(-.000077,.000456));
+    let phase=wave*(view.eye.xz+mid*dir.xz-.34*view.drift.xy)+vec2f(1.82,4.13)+
+        vec2f(vec2u(view.size.z,view.size.z>>8u)&vec2u(255u))*.0245436926;
+    let delta=wave*(dir.xz*halfSpan);
+    let phi=vec4f(phase,phase.x+phase.y,phase.x-phase.y);
+    let z=vec4f(delta,delta.x+delta.y,delta.x-delta.y);
+    let small=abs(z)<vec4f(.24);
+    let inv=1./select(z,vec4f(1.),small);
+    let z2=z*z;
+    let j0=select(sin(z)*inv,1.-z2*(1./6.-z2/120.),small);
+    let j1=select((j0-cos(z))*inv,z*(1./3.-z2*(1./30.-z2/840.)),small);
+    let j2=select(j0-2.*j1*inv,1./3.-z2*(.1-z2/168.),small);
+    let terms=(w*j0-d*d*j2)*cos(phi)-d*(1.-2.*alt)*j1*sin(phi);
+    let mass=max(0.,m+dot(terms,vec4f(.73,.81,.29565,.29565)));
+    let path=6.*(b-a)*mass;
+    let opacity=1.-exp(-strength*path*.000021);
+    let shine=max(dot(dir,view.sunlight.xyz),0.);
+    let color=mix(vec3f(.318,.438,.596)+sunlight()*(.09+.51*pow(shine,6.)),vec3f(.243,.329,.438),storm);
+    return mix(rgb,color,opacity);
+}
+
 // Integrate a density that falls with altitude. The farthest atmospheric
 // path meets the background sky continuously, including over open sea.
 fn atmosphere(rgb:vec3f,sky:vec3f,p:vec3i,t:f32)->vec3f {
@@ -1843,6 +1892,11 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 weight*=1.-fraction;
             }
             rgb=weight*rgb+sum;
+        }
+        let mist=smoothstep(.48,.78,view.sunlight.w)*(.33+.67*max(airMass(),overcast()));
+        if mist>0. {
+            let stop=min(select(96000.,t,depth>=0.),select(96000.,water,wet));
+            rgb=valleyMist(rgb,dir,stop,mist*(1.-shelter));
         }
     }
     if TEMPORAL && !reuse {
