@@ -29,5 +29,5 @@ binary=${FBM_BINARY:-target/release/volume_fbm}
 if [[ ! -x "$binary" && -z ${FBM_BINARY:-} ]]; then
     cargo build --release --locked -p frontier-renderer --bin volume_fbm
 fi
-exec "$binary" --wild --trees --beam "${FBM_BEAM:-4}" --temporal --split "${FBM_SPLIT:-100}" \
+exec "$binary" "--${FBM_RECIPE:-wild}" --trees --beam "${FBM_BEAM:-4}" --temporal --split "${FBM_SPLIT:-100}" \
     --seed "$seed" --eye "$eye" --aim "$aim" "${options[@]}" --out "$out/$scene-$mode.png"

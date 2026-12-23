@@ -33,6 +33,7 @@ struct Options {
     alpine: bool,
     oblique: bool,
     wild: bool,
+    highlands: bool,
     trees: bool,
     split: u32,
 }
@@ -284,6 +285,7 @@ fn main() -> Result<()> {
         alpine: false,
         oblique: false,
         wild: false,
+        highlands: false,
         trees: false,
         split: 0,
     };
@@ -311,7 +313,8 @@ fn main() -> Result<()> {
             o.packed = true;
             continue;
         }
-        if k == "--wild" {
+        if k == "--wild" || k == "--highlands" {
+            o.highlands |= k == "--highlands";
             o.packed = true;
             o.wild = true;
             o.oblique = true;
@@ -613,6 +616,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     ("RESUME".into(), f64::from(resume)),
                     ("TEMPORAL".into(), f64::from(o.temporal)),
                     ("WILD".into(), f64::from(o.wild)),
+                    ("HIGHLANDS".into(), f64::from(o.highlands)),
                     ("ALPINE".into(), f64::from(o.alpine)),
                 ]
                 .into(),
@@ -638,6 +642,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     ("WIDTH".into(), f64::from(o.beam)),
                     ("TREES".into(), f64::from(o.trees)),
                     ("WILD".into(), f64::from(o.wild)),
+                    ("HIGHLANDS".into(), f64::from(o.highlands)),
                     ("PACKED".into(), f64::from(o.packed)),
                     ("TEMPORAL".into(), f64::from(o.temporal)),
                 ]
@@ -659,6 +664,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         seed: o.seed,
         oblique: o.oblique,
         wild: o.wild,
+        highlands: o.highlands,
     };
     assert_eq!(field::bound(10), 28352, "shader tail must match the field");
     let mut previous = None;

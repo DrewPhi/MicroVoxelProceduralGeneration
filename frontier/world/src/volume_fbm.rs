@@ -25,6 +25,17 @@ fn hash([x, y, z]: [i32; 3], seed: u32) -> u32 {
     h = (h ^ (h >> 15)).wrapping_mul(0x846ca68b);
     h ^ (h >> 16)
 }
+// Two odd axis products at -x and -y can cancel both sign changes
+// under XOR. Independent phases break that symmetry at the origin.
+// Match simplexCorners in the volume_fbm viewer, including wrapping.
+fn detail_hash([x, y, z]: [i32; 3], seed: u32) -> u32 {
+    let a = (x as u32).wrapping_mul(0x9e3779b9).wrapping_add(0x7f4a7c15);
+    let b = (y as u32).wrapping_mul(0x85ebca6b).wrapping_add(0x38123da7);
+    let c = (z as u32).wrapping_mul(0xc2b2ae35).wrapping_add(0xb2f4ba3b);
+    let h = a ^ b ^ c ^ seed;
+    (h ^ (h >> 15)).wrapping_mul(0x846ca68b) >> 26
+}
+
 fn lattice(base: [i32; 3], frac: [f64; 3], seed: u32) -> f64 {
     let f = frac.map(|t| t * t * (3. - 2. * t));
     let h = |i: i32, j: i32, l: i32| {
@@ -72,12 +83,14 @@ pub struct Recipe {
     pub seed: u32,
     pub oblique: bool,
     pub wild: bool,
+    pub highlands: bool,
 }
 pub fn knot(q: [i32; 3], seed: u32) -> i32 {
     Recipe {
         seed,
         oblique: false,
         wild: false,
+        highlands: false,
     }
     .knot(q)
 }
@@ -170,7 +183,13 @@ impl Recipe {
                 .map(|k| {
                     let a = amplitude(k);
                     i64::from(interpolate(p, k, |q| {
-                        (hash(q, seed ^ k.wrapping_mul(0x27d4eb2d)) as i32 & (2 * a - 1)) - a
+                        let salt = seed ^ k.wrapping_mul(0x27d4eb2d);
+                        let v = if self.highlands {
+                            detail_hash(q, salt)
+                        } else {
+                            hash(q, salt)
+                        };
+                        (v as i32 & (2 * a - 1)) - a
                     }))
                 })
                 .sum::<i64>()
@@ -184,6 +203,7 @@ pub fn density(p: [i32; 3], seed: u32) -> i64 {
         seed,
         oblique: false,
         wild: false,
+        highlands: false,
     }
     .density(p)
 }
@@ -204,6 +224,7 @@ pub fn bounds(origin: [i32; 3], k: u32, seed: u32) -> [i64; 2] {
             seed,
             oblique: false,
             wild: false,
+            highlands: false,
         }
         .partial(p, k);
         lo = lo.min(v);
@@ -214,11 +235,17 @@ pub fn bounds(origin: [i32; 3], k: u32, seed: u32) -> [i64; 2] {
 
 #[test]
 fn packed_knots_are_lossless_for_all_recipes() {
-    for (oblique, wild) in [(false, false), (true, false), (true, true)] {
+    for (oblique, wild, highlands) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let recipe = Recipe {
             seed: 325,
             oblique,
             wild,
+            highlands,
         };
         for y in [-24, -1, 0, 1, 24] {
             for x in -16..16 {

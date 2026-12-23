@@ -1,3 +1,4 @@
+override HIGHLANDS:bool=false;
 override WILD:bool=false;
 struct View {
     eye:vec4f,forward:vec4f,right:vec4f,up:vec4f,
@@ -34,11 +35,18 @@ fn simplexCorners(q:vec3i,k:u32,a:i32,u:vec3i,v:vec3i)->vec4i{
         return vec4i(vertex(base),vertex(base+dot(u,stride)),vertex(base+dot(v,stride)),vertex(base+50851));
     }
     let prime=vec3u(0x9e3779b9u,0x85ebca6bu,0xc2b2ae35u);
-    let l=vec3u(q)*prime;
+    // Independent axis phases and upper product bits, shared with detail_hash.
+    // Keep the full mixer for climate, pigments, clouds and existing worlds.
+    let detail=HIGHLANDS && a<=32;
+    let l=vec3u(q)*prime+select(vec3u(0),vec3u(0x7f4a7c15u,0x38123da7u,0xb2f4ba3bu),detail);
     let h=l+prime;
     let b=select(l,h,u!=vec3i(0));
     let c=select(l,h,v!=vec3i(0));
     var r=vec4u(l.x^l.y^l.z,b.x^b.y^b.z,c.x^c.y^c.z,h.x^h.y^h.z)^vec4u(view.size.z^(k*0x27d4eb2du));
+    if detail {
+        let bits=((r^(r>>vec4u(15)))*0x846ca68bu)>>vec4u(26);
+        return (vec4i(bits)&vec4i(2*a-1))-a;
+    }
     r=(r^(r>>vec4u(16)))*0x7feb352du;
     r=(r^(r>>vec4u(15)))*0x846ca68bu;
     return (vec4i(r^(r>>vec4u(16)))&vec4i(2*a-1))-a;

@@ -117,3 +117,11 @@ The shader now shares coordinate products across four simplex corners. Face reco
 Radeon 760M, 1280×720, 40 measured frames per scene against 3ed4c1b. All five final PNGs matched byte for byte. The moving ravine and 900 m streaming checks also passed.
 
 Two longer level flights measured 15.11–15.50 ms median and 18.55–18.72 ms p95. The 2D reference measured 16.82–16.95 ms median and 17.90–17.91 ms p95 along the same track. The worlds differ, so this only compares the cost of these two views. High aerial views remain substantially more expensive in 3D.
+
+### Highlands detail field
+
+Use `FBM_RECIPE=highlands ./tools/fbm_wild.sh ravine` or pass `--highlands` directly to the viewer. The default `--wild` remains reproducible. Switching recipes changes the world, including the exact rock surfaces under vegetation.
+
+At the origin, reflecting two integer coordinates can cancel both sign changes when XOR combines the axis products. For example, odd x and y have identical bit changes under negation after multiplication by odd constants. Highlands adds a different phase to each axis product, then uses the upper bits of one mixed product for the 0.5–32 m wavelengths. The native integer interpolation, octave amplitudes and conservative bounds stay the same. In the seed 19 lattice at octave 5, comparing samples in [-48,47]³ with their reflections through the Z axis gave Pearson correlations of 0.331 before and 0.0003 after. This measures the lattice, not a complete biome or a universal statistical guarantee.
+
+With identical lighting and camera tracks, the first release build of Highlands measured 22.56, 13.50, 24.86, 23.24 and 19.07 ms median for high, level, arch, ravine and cavern respectively. Wild measured 24.73, 14.91, 28.58, 25.34 and 20.81 ms in the same session. This includes changes to the field and ray workloads. All five Wild frames still match f164f08. The Highlands ravine audit matched all 215 sampled CPU rays, including 17 plant intersections.
