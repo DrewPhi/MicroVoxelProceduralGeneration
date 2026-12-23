@@ -1433,9 +1433,10 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     var forecast=vec3i(0);
     var rgb=sky;var depth=-1.;var p=eye;var steps=0u;
     if reuse {
-        let g=geometry[i];p=g.xyz;plant=i32(u32(g.w)>>6u);
+        let g=geometry[i];p=g.xyz;plant=i32(u32(g.w)>>3u);
         depth=bitcast<f32>(pixels[i].x);
-        face=vec3f(vec3i(g.w&3,(g.w>>2u)&3,(g.w>>4u)&3)-1);
+        let axis=vec3i(1,2,3)==vec3i(g.w&3);
+        face=vec3f(axis)*select(1.,-1.,(g.w&4)!=0);
         t=depth*16.;
         if depth>=0. && p.y< -24064 {rgb=vec3f(.11);}
     }
@@ -1587,7 +1588,8 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 scatter=vec3f(.42,.36,.115)*exposure*pow(toward,4.);
             }
             if exposed {material=mix(material,vec3f(.68,.80,.97),ice);}
-            let light=ambient+bright*(key*sunlight()+scatter);
+            let open=f32((plant>>26u)&7)/7.;
+            let light=ambient*(.59+.56*open)+bright*(key*sunlight()*(.35+.74*open)+scatter);
             rgb=atmosphere(material*light*(.72+.65*h),sky,p,t);
         }
     }
@@ -1688,7 +1690,11 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         rgb=mix(vec3f(.004,.075,.097),rgb,exp(-max(0.,path)*vec3f(.012,.004,.003)));
     }
     if TEMPORAL && !reuse {
-        geometry[i]=vec4i(p,(plant<<6u)+dot(vec3i(face)+1,vec3i(1,4,16)));
+        // Six axis-aligned faces need just three bits. Keep all
+        // 29 bits of native pigment, exposure and local sky access.
+        let axis=dot(vec3i(abs(face)),vec3i(1,2,3));
+        let signBit=select(0,4,any(face<vec3f(0.)));
+        geometry[i]=vec4i(p,(plant<<3u)|axis|signBit);
     }
     pixels[i]=vec2u(bitcast<u32>(depth),pack4x8unorm(vec4f(pow(max(rgb,vec3f(0.)),vec3f(.454545)),1.)));
     if view.size.w>0u {reports[i]=Report(p,u32(depth>=0.)|(u32(RESUME)<<1u)|(sea.steps<<2u),ray,steps);}

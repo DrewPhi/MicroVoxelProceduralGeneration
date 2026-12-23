@@ -267,3 +267,13 @@ For a direction magnitude d on one axis and a certified Q22 parameter u, the nat
 Each Highlands tree brick also keeps a 64-bit rock mask. A bit can be clear if every one of the eight 16 m corners is at most −14. The maximum positive contribution from unresolved octaves is 3,528, below 14 × 256. Beam tests intersect this mask with the clipped volume after checking the root and crown masks separately. Individual pixels still use the native field.
 
 The high track cache increased from 101,336,468 to 103,029,988 bytes. In 400×225 moving audits, steps per pixel fell from 19.17 to 18.23 in high flight, 28.67 to 24.84 at the arch, 23.39 to 20.71 in the forest and 16.29 to 15.49 underground. The full geometry, depth and color digests matched. All 860 sampled CPU rays agreed and a three-handoff flight matched its fresh endpoint.
+
+### Seven-biome capture
+
+```bash
+FBM_TOUR=biomes FBM_SIZE=1920x1080 FBM_FRAMES=150 tools/highlands_reel.sh output/highlands-biomes
+```
+
+The seven shots cross a snow ridge, a wooded gorge, a dry wash, a sandstone inlet, a grotto, a palm-lined lagoon and sunset islands. At 30 fps this produces a 35-second movie. For individual flights use `tools/fbm_wild.sh lagoon play`, `arroyo`, `ochre` or `grotto`.
+
+Broadleaf sprays extend from real leaf cells. The plant atlas samples nine upward directions at four fixed distances per occupied native voxel and stores local sky access in three bits alongside its original color. A face is one of six axis normals, so the geometry cache fits the result in its existing 32-bit material and face word. Repeat frames at 641×361 matched uncached first frames in the forest and ravine. CPU rays also matched all 645 sampled hits and misses across the forest, ravine and lagoon.

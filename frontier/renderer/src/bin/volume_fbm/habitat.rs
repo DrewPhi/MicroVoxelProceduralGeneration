@@ -77,17 +77,57 @@ fn source(id: usize) -> Vec<PlantVoxel> {
     .voxels
     .clone()
 }
+// A broadleaf cluster ends in small connected fans. Grow from the
+// original cell in one of the outward horizontal directions. Leave
+// headroom for a turn towards the light and a pair of lateral shoots.
+fn leaf_fan(out: &mut Vec<PlantVoxel>, mut bud: PlantVoxel, hash: u32, bound: i64) {
+    let dx = if hash & 32 == 0 {
+        bud.cell.x.signum()
+    } else {
+        0
+    };
+    let dz = if dx == 0 { bud.cell.z.signum() } else { 0 };
+    if dx == 0 && dz == 0 {
+        return;
+    }
+    let reach = 2 + i64::from((hash >> 9) & 3);
+    let bend = if hash & 64 == 0 { 1 } else { -1 };
+    let Cell { x, y, z } = bud.cell;
+    if (x + dx * reach).abs() > bound - 1 || (z + dz * reach).abs() > bound - 1 || y + 3 >= 224 {
+        return;
+    }
+    let tint = 0.81 + ((hash >> 15) & 255) as f32 * 0.0017;
+    bud.color = bud.color.map(|v| v * tint);
+    for j in 0..reach {
+        bud.cell.x += dx;
+        bud.cell.z += dz;
+        out.push(bud);
+        if j % 2 == 0 {
+            bud.cell.y += bend;
+            out.push(bud);
+        }
+        if j + 1 < reach {
+            let mut tip = bud;
+            let side = if hash & (1 << (11 + j)) == 0 { 1 } else { -1 };
+            tip.cell.x += side * dz;
+            tip.cell.z += side * dx;
+            out.push(tip);
+        }
+    }
+}
+
 // Short downward sprays grow from actual leaf voxels on the engine's
 // spruce branches. Walk one axis at a time to keep six-connected twigs.
 // Original cells win collisions, including every trunk and branch cell.
 fn sprays(model: &[PlantVoxel], id: usize) -> Vec<frontier_world::vegetation::PlantVoxel> {
     use frontier_world::Material;
     let mut out = Vec::new();
-    if !matches!(id, 0 | 1 | 4 | 6 | 8 | 9) {
+    let deciduous = matches!(id, 2 | 3 | 5 | 7 | 10 | 11);
+    if !deciduous && !matches!(id, 0 | 1 | 4 | 6 | 8 | 9) {
         return out;
     }
     let height = model.iter().map(|v| v.cell.y + 1).max().unwrap();
-    let bound = if id == 9 { 17 } else { 39 };
+    let bound = if matches!(id, 9 | 11) { 17 } else { 39 };
     for v in model {
         let Cell { x, y, z } = v.cell;
         if v.material != Material::Leaf || y < 12 || x * x + z * z < 12 {
@@ -97,6 +137,12 @@ fn sprays(model: &[PlantVoxel], id: usize) -> Vec<frontier_world::vegetation::Pl
             ^ (y as u32).wrapping_mul(0x85ebca6b)
             ^ (z as u32).wrapping_mul(0xc2b2ae35);
         hash = (hash ^ (hash >> 16)).wrapping_mul(0x7feb352d);
+        if deciduous {
+            if hash & 31 == 0 {
+                leaf_fan(&mut out, *v, hash, bound);
+            }
+            continue;
+        }
         if hash & 15 > 1 {
             continue;
         }
@@ -139,26 +185,47 @@ fn sprays(model: &[PlantVoxel], id: usize) -> Vec<frontier_world::vegetation::Pl
     out
 }
 
+// Seven levels of local sky access plus full occlusion, evaluated
+// once on the native plant. The symmetric set of upward directions
+// is unchanged by instance rotations and reflections.
+fn openness(occupied: &[bool], x: usize, y: usize, z: usize) -> u32 {
+    let mut open = 0;
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            let blocked = [2usize, 4, 8, 16].into_iter().any(|d| {
+                let u = (x as i32 + dx * d as i32) as usize;
+                let v = (z as i32 + dz * d as i32) as usize;
+                u < 80 && v < 80 && y + d < 224 && occupied[u + 80 * (v + 80 * (y + d))]
+            });
+            open += u32::from(!blocked);
+        }
+    }
+    (7 * open + 4) / 9
+}
+
 pub fn models(highlands: bool) -> Vec<u32> {
     let variants = &MODELS[..if highlands { MODELS.len() } else { 4 }];
     let mut atlas = vec![0; PAGES * variants.len()];
     let mut bounds = Vec::with_capacity(variants.len());
+    let mut occupied = vec![false; if highlands { 80 * 80 * 224 } else { 0 }];
     for id in 0..variants.len() {
         let model = source(id);
-        let needles = if highlands {
+        let shoots = if highlands {
             sprays(&model, id)
         } else {
             vec![]
         };
-        let cells = needles.iter().chain(&model);
+        let cells = shoots.iter().chain(&model);
         // Keep two material flags with each original pigment. A leaf
         // can collect snow only where the vertical column is exposed.
         let mut top = [-1i64; 80 * 80];
         if highlands {
+            occupied.fill(false);
             for v in cells.clone() {
                 let Cell { x, y, z } = v.cell;
                 let column = (x + 40 + 80 * (z + 40)) as usize;
                 top[column] = top[column].max(y);
+                occupied[column + 80 * 80 * y as usize] = true;
             }
         }
         // Pack dimensions from the actual voxels, including sprays.
@@ -187,6 +254,7 @@ pub fn models(highlands: bool) -> Vec<u32> {
             let cell = atlas[page] as usize + x % 4 + 4 * (z % 4 + 4 * (y % 4));
             let mut pigment = (r | (g << 8) | (b << 16)).max(1);
             if highlands {
+                pigment |= openness(&occupied, x, y, z) << 26;
                 if voxel.material == frontier_world::Material::Leaf {
                     pigment |= 1 << 24;
                 }

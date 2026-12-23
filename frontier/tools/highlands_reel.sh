@@ -49,7 +49,23 @@ coast)
     shot caldera --seed 51 --sun -52,14 --clouds .5 --wind 11,8 \
         --eye 1056,320,480 --aim 1056,304,384 --end-eye 1095,331,412 --end-aim 1075,299,310
     ;;
-*) echo "Choose FBM_TOUR=highlands or FBM_TOUR=coast" >&2; exit 2 ;;
+biomes)
+    shot ridgeline --seed 567 --sun 38,20 --clouds .47 --wind 11,5 \
+        --eye 576,208,1152 --aim 672,213,1152 --end-eye 620,231,1168 --end-aim 708,214,1090
+    shot gorge --seed 93 --sun 101,35 --clouds .52 --wind 8,6 \
+        --eye 57,-55,126 --aim -36,-48,128 --end-eye 13,-51,124 --end-aim -68,-42,139
+    shot arroyo --seed 44 --sun -41,24 --clouds .35 --wind 6,3 \
+        --eye -1158.12,-21.81,-764.94 --aim -1146.12,-20.5,-768.94 --end-eye -1145,-18,-767 --end-aim -1126,-20,-774
+    shot ochre --seed 44 --sun -41,24 --clouds .41 --wind 9,8 \
+        --eye -1218,13.19,-877.38 --aim -1230,14.5,-873.38 --end-eye -1232,19,-875 --end-aim -1251,10,-870
+    shot grotto --seed 44 --sun 100,19 --clouds .32 --wind 6,4 \
+        --eye -1169.38,-72.06,-171.06 --aim -1181.38,-70.75,-167.06 --end-eye -1201,-69,-162 --end-aim -1230,-74,-154
+    shot lagoon --seed 93 --sun -41,24 --clouds .34 --wind 9,6 \
+        --eye -1291.38,-64.56,912.62 --aim -1295.38,-63.25,900.62 --end-eye -1296,-62,899 --end-aim -1300,-66,880
+    shot islands --seed 93 --sun 176,11 --clouds .54 --wind 9,7 \
+        --eye 526.25,29.19,-573.19 --aim 514.25,30.5,-569.19 --end-eye 490,47,-568 --end-aim 392,14,-570
+    ;;
+*) echo "Choose FBM_TOUR=highlands, coast or biomes" >&2; exit 2 ;;
 esac
 ffmpeg -loglevel error -nostdin -n -f concat -safe 1 -i "$out/shots.ffconcat" \
     -c copy -movflags +faststart "$out/highlands.mp4"
