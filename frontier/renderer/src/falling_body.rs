@@ -712,7 +712,6 @@ impl FallingBody {
     fn tilt(&self) -> f32 {
         (self.rotation * Vec3::Y).y.clamp(-1., 1.).acos()
     }
-    #[cfg(test)]
     pub(crate) fn native_cells(&self) -> usize {
         self.stone.as_ref().map_or_else(
             || self.grids.cells.iter().filter(|&&word| word != 0).count(),
@@ -1229,6 +1228,7 @@ impl FallingBody {
     /// partial overlaps after a rotation. A brick bound is only a broad phase.
     pub(crate) fn settled_cells(
         &self,
+        ordered: bool,
         mut column: impl FnMut(i64, i64) -> bool,
         mut emit: impl FnMut(Cell, Material),
     ) {
@@ -1238,6 +1238,15 @@ impl FallingBody {
         let collider = self.collider();
         let (origin, rotation) = self.model_pose();
         let edge = voxel_size();
+        let mut spans = Vec::new();
+        let mut visit = |x, z, lo, hi| {
+            for y in lo..=hi {
+                let c = Cell { x, y, z };
+                if let Some(m) = collider.material(c) {
+                    emit(c, m);
+                }
+            }
+        };
         for grid in &self.grids.grid {
             let (lo, [sx, sy, sz, _]) = grid.block();
             let mut min = DVec3::splat(f64::INFINITY);
@@ -1257,17 +1266,30 @@ impl FallingBody {
             let b = Cell::from_meters((max + edge * 0.001).to_array());
             for x in a.x..=b.x {
                 for z in a.z..=b.z {
-                    if !column(x, z) {
-                        continue;
-                    }
-                    for y in a.y..=b.y {
-                        let c = Cell { x, y, z };
-                        if let Some(m) = collider.material(c) {
-                            emit(c, m);
-                        }
+                    if ordered {
+                        spans.push((x, z, a.y, b.y));
+                    } else if column(x, z) {
+                        visit(x, z, a.y, b.y);
                     }
                 }
             }
+        }
+        // Adjacent brick bounds overlap. Union the candidate intervals
+        // before sampling, in the same column order World::set_batch uses.
+        spans.sort_unstable();
+        for group in spans.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let (x, z, mut lo, mut hi) = group[0];
+            if !column(x, z) {
+                continue;
+            }
+            for &(_, _, a, b) in &group[1..] {
+                if a > hi.saturating_add(1) {
+                    visit(x, z, lo, hi);
+                    lo = a;
+                }
+                hi = hi.max(b);
+            }
+            visit(x, z, lo, hi);
         }
     }
 

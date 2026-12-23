@@ -312,6 +312,22 @@ fn cut_the_river_ledge_from_a_camera() {
             .sum::<usize>(),
         expected
     );
+    // The live projector must reject a result if the body disappears.
+    // A synchronous checkpoint waits for the replacement and gets exactly
+    // the same hydraulic overrides as the fixed-step projector.
+    let mut live = RubbleBed { enabled: true, ..Default::default() };
+    live.update_frame(&world, Some(&m), &w.voxels, true);
+    assert!(live.pending.is_some());
+    let empty = live.update(&world, None, &w.voxels);
+    assert!(empty.shares_terrain_edits(&world));
+    live.update_frame(&world, Some(&m), &w.voxels, true);
+    let synced = live.update(&world, Some(&m), &w.voxels);
+    let expected_bed = w.rubble.update(&world, Some(&m), &w.voxels);
+    assert!(synced.changed_override_cells(expected_bed).is_empty());
+    let mut edited = world.clone();
+    edited.set(at(500, 500, 0), Material::Stone);
+    let after = live.update_frame(&edited, Some(&m), &w.voxels, true);
+    assert_eq!(after.changed_override_cells(expected_bed), vec![at(500, 500, 0)]);
     let bytes = encode(&world, &m, &mut w).unwrap();
     let (mut other, mut n, mut v) = load(base, true, vec![lip], Some(&bytes)).unwrap();
     assert!(encode(&other, &n, &mut v).unwrap() == bytes);

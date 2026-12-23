@@ -183,6 +183,19 @@ pub(super) struct PreparedInitialWindow {
     overlay: Arc<WindowOverlay>,
 }
 
+#[derive(Clone)]
+pub(super) struct EditBuilder {
+    window: Arc<Window>,
+    previous: Option<Arc<WindowOverlay>>,
+}
+
+impl EditBuilder {
+    pub(super) fn build(self, world: &World) -> PreparedInitialWindow {
+        let overlay = Arc::new(self.window.build_overlay(world, self.previous.as_deref()));
+        PreparedInitialWindow { window: self.window, overlay }
+    }
+}
+
 struct PreparedWindow {
     window: Arc<Window>,
     gpu: Option<PreparedBuffers>,
@@ -1556,14 +1569,10 @@ pub(crate) struct NativeLattice {
 impl NativeLattice {
     // Large structural changes already own an immutable snapshot on a worker.
     // Only prepare CPU rows there. GPU buffer publication stays on this thread.
-    pub(super) fn edit_builder(
-        &self,
-    ) -> Option<impl FnOnce(&World) -> PreparedInitialWindow + Send + 'static> {
-        let window = self.window.clone()?;
-        let previous = self.overlay.clone();
-        Some(move |world: &World| {
-            let overlay = Arc::new(window.build_overlay(world, previous.as_deref()));
-            PreparedInitialWindow { window, overlay }
+    pub(super) fn edit_builder(&self) -> Option<EditBuilder> {
+        Some(EditBuilder {
+            window: self.window.clone()?,
+            previous: self.overlay.clone(),
         })
     }
 
@@ -2714,6 +2723,14 @@ impl NativeLattice {
                 || x == end_x
                 || y == end_y);
         if reuse {
+            // Offscreen changes can still lie on a refracted water ray.
+            if self.wet_cache && (edits_dirty || !same_water || old_limit != 0 || self.ocean.get().limit() != 0)
+                && width.saturating_mul(height) <= self.compute_pixels
+            {
+                if let Some(key) = self.prepared_local.get() {
+                    self.refresh_local(encoder, key);
+                }
+            }
             if !flora_dirty {
                 self.reused_frames.set(self.reused_frames.get() + 1);
                 return;
@@ -2740,6 +2757,30 @@ impl NativeLattice {
             }
         }
         self.encoded.set(frame);
+    }
+
+    fn refresh_local(&self, encoder: &mut wgpu::CommandEncoder, key: ([i32; 2], bool)) {
+        if self.local_key.get() != Some(key) || self.dirty_local.get().is_some() {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("cache exact near terrain"),
+                ..Default::default()
+            });
+            pass.set_pipeline(self.local_build.as_ref().unwrap());
+            pass.set_bind_group(0, self.local_build_bind.as_ref().unwrap(), &[]);
+            pass.dispatch_workgroups(self.local_side / 8, self.local_side / 8, 1);
+            drop(pass);
+            if let Some((pipeline, bind)) = self.local_reduce.as_ref().zip(self.local_reduce_bind.as_ref()) {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("reduce native column cache roofs"),
+                    ..Default::default()
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, bind, &[]);
+                pass.dispatch_workgroups(self.local_side / 128, self.local_side / 128, 1);
+            }
+            self.local_key.set(Some(key));
+            self.dirty_local.set(None);
+        }
     }
 
     fn encode_visibility(
@@ -2774,27 +2815,7 @@ impl NativeLattice {
         let mut primary = (if cockpit { &self.airframe_trace } else { &self.visibility })
             .as_ref().zip(self.visibility_bind.as_ref());
         if let Some(key) = self.prepared_local.get() {
-            if self.local_key.get() != Some(key) || self.dirty_local.get().is_some() {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("cache exact near terrain"),
-                    ..Default::default()
-                });
-                pass.set_pipeline(self.local_build.as_ref().unwrap());
-                pass.set_bind_group(0, self.local_build_bind.as_ref().unwrap(), &[]);
-                pass.dispatch_workgroups(self.local_side / 8, self.local_side / 8, 1);
-                drop(pass);
-                if let Some((pipeline, bind)) = self.local_reduce.as_ref().zip(self.local_reduce_bind.as_ref()) {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("reduce native column cache roofs"),
-                        ..Default::default()
-                    });
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, bind, &[]);
-                    pass.dispatch_workgroups(self.local_side / 128, self.local_side / 128, 1);
-                }
-                self.local_key.set(Some(key));
-                self.dirty_local.set(None);
-            }
+            self.refresh_local(encoder, key);
             primary = (if cockpit { &self.airframe_local_trace } else { &self.local_trace })
                 .as_ref().zip(self.local_trace_bind.as_ref());
         }

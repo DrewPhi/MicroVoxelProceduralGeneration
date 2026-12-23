@@ -146,10 +146,127 @@ impl Mining {
         if t.as_secs_f32() < 2. {
             return;
         }
+        if std::env::var("FRONTIER_GROVE_BLAST").as_deref() == Ok("1") {
+            self.grove.cut = Some(Instant::now());
+            self.blast_trunks(world, roots);
+            return;
+        }
         let cuts = Self::grove_slice(world, roots, 38);
         eprintln!("grove cut trees={} cells={}", roots.len(), cuts.len());
         self.grove.cut = Some(Instant::now());
         self.remove_terrain(world, cuts, Vec3::X);
+    }
+
+    // Synthetic internal pressure pulses, one per trunk. The trial supplies
+    // the fracture field and initial impulses only. Ordinary support discovery,
+    // contact, secondary fracture and rendering take over from there.
+    fn blast_trunks(&mut self, world: &mut World, roots: &[(i64, i64)]) {
+        use crate::falling_body::FallingBody;
+        use frontier_world::{mechanics, tree_felling::DetachedVoxelBody, vegetation::PlantVoxel};
+
+        let started = Instant::now();
+        let mut cuts = Vec::new();
+        let mut pieces = Vec::new();
+        let mut fracture_j = 0.;
+        let mut ejected = 0usize;
+        let mut pulses = 0usize;
+        let mut launch_j = 0.;
+        let mut recoil = DVec3::ZERO;
+        let mut seen = HashSet::new();
+        let volume = voxel_size().powi(3);
+        let mass = mechanics::density(Material::Wood) * volume;
+        let crush = f64::from(mechanics::toughness(Material::Wood)) * volume;
+        for &root in roots {
+            let layer = Self::grove_slice(world, &[root], 38);
+            // Place the charge toward one side of the trunk. The cut support
+            // receives the opposite of the net momentum carried by ejecta.
+            let origin = layer.iter().copied().map(center).sum::<DVec3>() / layer.len() as f64
+                + 0.18 * DVec3::X;
+            let (x, z) = root;
+            let terrain = world.fbm_terrain().unwrap();
+            let (kind, r) = module_flora::nearby_plants(terrain, Cell { x, y: 0, z })
+                .find(|(k, r)| module_flora::is_mature_tree(*k) && r.root.x == x && r.root.z == z)
+                .expect("missing blast tree");
+            let mut pending = HashMap::new();
+            let first = cuts.len();
+            for v in &module_flora::templates()[kind].voxels {
+                if v.material != Material::Wood || v.cell.y.abs_diff(38) > 16 {
+                    continue;
+                }
+                let cell = r.world_cell(v.cell);
+                let delta = center(cell) - origin;
+                // A finite core and inverse-square work density. Spend the
+                // crushing work before coupling 2% of the excess to motion.
+                let available = 2.4e6 * volume / (0.40 + delta.length_squared());
+                // Templates include cells removed by earlier edits.
+                if available <= crush
+                    || !seen.insert(cell)
+                    || world.material_without_fluid(cell) != Material::Wood
+                {
+                    continue;
+                }
+                let impulse =
+                    delta.normalize_or_zero() * (2. * mass * 0.02 * (available - crush)).sqrt();
+                // Split along four radial sectors, then flood each connected
+                // piece. Disconnected splinters never share a rigid body.
+                let sector = (delta.x >= 0., delta.z >= 0.);
+                pending.insert(cell, (PlantVoxel { cell, ..*v }, sector, impulse));
+                cuts.push(cell);
+                fracture_j += crush;
+            }
+            pulses += usize::from(cuts.len() > first);
+            for &pivot in &cuts[first..] {
+                let Some((v, sector, mut impulse)) = pending.remove(&pivot) else {
+                    continue;
+                };
+                let mut voxels = vec![v];
+                let mut cursor = 0;
+                while cursor < voxels.len() {
+                    let c = voxels[cursor].cell;
+                    cursor += 1;
+                    for dir in DIRECTIONS {
+                        let neighbor = offset(c, dir);
+                        if pending.get(&neighbor).is_some_and(|p| p.1 == sector) {
+                            let (v, _, force) = pending.remove(&neighbor).unwrap();
+                            voxels.push(v);
+                            impulse += force;
+                        }
+                    }
+                }
+                ejected += voxels.len();
+                recoil -= impulse;
+                let mut body = FallingBody::new(
+                    DetachedVoxelBody {
+                        pivot,
+                        voxels,
+                        module: None,
+                    },
+                    Vec3::ZERO,
+                    world.seed(),
+                );
+                let node = body.node();
+                // Every radial impulse passes through the same point.
+                let velocity = impulse * node.inverse_mass;
+                let angular = (origin - node.center).cross(impulse);
+                let spin = node.inverse_inertia * angular;
+                launch_j += 0.5 * (impulse.dot(velocity) + angular.dot(spin));
+                body.launch(
+                    node.center,
+                    Quat::IDENTITY,
+                    velocity.as_vec3(),
+                    spin.as_vec3(),
+                );
+                pieces.push(body);
+            }
+        }
+        let cells = cuts.len();
+        let count = pieces.len();
+        assert!(cells > 0 && cells == ejected);
+        self.ingest_prepared(pieces);
+        // The support solver accepts a representative impact for this batch.
+        self.remove_terrain(world, cuts, (recoil / pulses as f64).as_vec3());
+        eprintln!("grove_blast pulses={pulses} cells={cells} pieces={count} ejected_kg={:.3} crush_j={fracture_j:.2} launch_j={launch_j:.2} submit_ms={:.2}",
+            mass * ejected as f64, started.elapsed().as_secs_f64()*1000.);
     }
 
     fn grove_slice(world: &World, roots: &[(i64, i64)], y: i64) -> Vec<Cell> {

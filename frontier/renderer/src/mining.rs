@@ -110,6 +110,7 @@ pub struct Overlay {
     pub visible: bool,
     pub outline: Option<[[f32; 2]; 4]>,
     pub charge: Option<f32>,
+    pulse: Option<[f32; 2]>,
     cracked: bool,
     bag_litres: Option<f64>,
     build_outlines: Vec<[[f32; 2]; 4]>,
@@ -128,6 +129,13 @@ impl Overlay {
         ));
         let rect = ctx.screen_rect();
         let cursor = rect.center();
+        if let Some([x, y]) = self.pulse {
+            // Tool feedback only. The target is the original ray hit.
+            let end = cursor + Vec2::new(x * rect.width(), -y * rect.height()) * 0.5;
+            let line = [rect.right_bottom() - Vec2::new(rect.width() * 0.15, 0.), end];
+            painter.line_segment(line, Stroke::new(3., Color32::from_rgb(253, 37, 15)));
+            painter.line_segment(line, Stroke::new(1., Color32::from_rgb(255, 228, 192)));
+        }
         let bright = Color32::from_rgb(244, 245, 237);
         if let Some(message) = &self.build_message {
             painter.text(
@@ -619,6 +627,7 @@ mod worker;
 mod body_labels;
 #[derive(Default)]
 pub struct Mining {
+    quarry: quarry_saw::Trial,
     grove: grove_trial::Trial,
     build: construction::Build,
     rotor: rotor_trial::Trial,
@@ -1313,6 +1322,7 @@ impl Mining {
         mut vessel: Option<&mut (crate::rowboat::Boat, Mining)>,
         air: Option<crate::aircraft::Air<'_>>,
     ) {
+        self.quarry_trial(world, camera, dt);
         if !active {
             self.cancel();
         }
@@ -1424,8 +1434,9 @@ impl Mining {
         active: bool,
         now: Instant,
     ) -> Overlay {
+        let pulse = self.quarry.pulse(camera, aspect);
         if !active {
-            return Overlay::default();
+            return Overlay { visible: pulse.is_some(), pulse, ..Default::default() };
         }
         let outline = self.aim.and_then(|aim| {
             let (center, rotation) = match aim.body {
@@ -1459,6 +1470,7 @@ impl Mining {
         });
         let (build_outlines, build_message) = self.build_overlay(camera, aspect);
         Overlay {
+            pulse,
             build_outlines,
             build_message,
             visible: true,

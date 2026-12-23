@@ -337,18 +337,50 @@ impl Spillway {
     // A fixed reach has immutable layout and source geometry. A column's
     // transport mask and inlets depend only on its four immediate neighbors.
     // Stage all fallible queries before publishing any changes.
-    pub(super) fn repair_bed(&mut self, world: &World) -> bool {
-        if !world.shares_source_lineage(&self.bed_world) || !self.dirty.is_empty() {
-            return false;
+    pub(super) fn repair_bed(&mut self, world: &World, previous: &World, edits: &[Cell]) -> bool {
+        // A previous multi-reach repair may have stopped partway through.
+        // Only share the diff if it starts at this reach's actual snapshot.
+        let own_edits;
+        let edits = if previous.revision() == self.bed_world.revision()
+            && previous.shares_terrain_source_lineage(&self.bed_world)
+        {
+            edits
+        } else {
+            own_edits = world.changed_override_cells(&self.bed_world);
+            &own_edits
+        };
+        let mut indices = Vec::new();
+        let mut candidates = edits.iter().filter_map(|&cell| self.index(cell));
+        if edits.len() <= 4096 {
+            indices.extend(candidates);
+            indices.sort_unstable();
+            indices.dedup();
+        } else if let Some(first) = candidates.next() {
+            // A tall falling body can alter hundreds of thousands of cells
+            // over only a few thousand columns. Mark each column once, then
+            // visit in survey order to keep displacement ties deterministic.
+            let mut bits = vec![0u64; self.cols.len().div_ceil(64)];
+            for i in std::iter::once(first).chain(candidates) {
+                bits[i / 64] |= 1u64 << (i % 64);
+            }
+            for (block, mut word) in bits.into_iter().enumerate() {
+                while word != 0 {
+                    indices.push(block * 64 + word.trailing_zeros() as usize);
+                    word &= word - 1;
+                }
+            }
         }
-        let mut indices: Vec<_> = world
-            .changed_override_cells(&self.bed_world)
-            .into_iter()
-            .filter_map(|cell| self.index(cell))
-            .collect();
-        indices.sort_unstable();
-        indices.dedup();
-        if indices.len() > 4096 {
+        if indices.is_empty() {
+            if world.shares_terrain_source_lineage(&self.bed_world) {
+                self.bed_world = world.clone();
+            }
+            return true;
+        }
+        // When the updated columns and their four neighbours can span
+        // the entire reach, prefer a contiguous resurvey.
+        if !world.shares_terrain_source_lineage(&self.bed_world) || !self.dirty.is_empty()
+            || indices.len() > (self.cols.len() / 5).max(4096)
+        {
             return false;
         }
         let mut changes = Vec::new();
@@ -517,6 +549,10 @@ impl Spillway {
             p < self.origin[i] as f64 * edge - 64.
                 || p > (self.origin[i] + self.size[i] as i64) as f64 * edge + 64.
         })
+    }
+
+    pub(super) fn column_bounds(&self) -> [[i64; 2]; 2] {
+        [self.origin, std::array::from_fn(|i| self.origin[i] + self.size[i] as i64)]
     }
 
     pub fn index(&self, cell: Cell) -> Option<usize> {
@@ -1397,13 +1433,21 @@ mod tests {
         let stone = local.cell(i, local.cols[i].bottom);
         // A detached chip above the survey range changes the terrain journal
         // but must leave the hydraulic state byte-for-byte intact.
+        let previous = world.clone();
         world.set_batch([(Cell { y: stone.y + 256, ..stone }, Material::Stone)]);
-        assert!(local.repair_bed(&world));
+        assert!(local.repair_bed(&world, &previous, &world.changed_override_cells(&previous)));
         let (mut before, mut after) = (Vec::new(), Vec::new());
         reference.encode_state(&mut before);
         local.encode_state(&mut after);
         assert!(before == after);
-        world.set_batch([
+        // Force journal overflow and more than 4096 distinct columns,
+        // including repeated heights. Only the low stones affect water.
+        let previous = world.clone();
+        let overhead = (0..4200).flat_map(|j| {
+            let c = local.cell(j, local.cols[i].bottom + 4096);
+            [(c, Material::Stone), (Cell { y: c.y + 1, ..c }, Material::Stone)]
+        });
+        world.set_batch(overhead.chain([
             (stone, Material::Stone),
             (inlet, Material::Stone),
             (
@@ -1413,8 +1457,10 @@ mod tests {
                 },
                 Material::Stone,
             ),
-        ]);
-        assert!(local.repair_bed(&world));
+        ]));
+        let edits = world.changed_override_cells(&previous);
+        assert!(edits.len() > 4096);
+        assert!(local.repair_bed(&world, &previous, &edits));
         assert!(local.cols[i] != reference.cols[i]);
         let mut full = Spillway::new(&world, reach).unwrap();
         full.preserve_water(reference);

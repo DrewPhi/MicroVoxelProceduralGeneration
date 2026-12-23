@@ -138,7 +138,7 @@ impl Host {
                             .collect();
                         let edit = builder
                             .filter(|_| snapshot.revision() != revision)
-                            .map(|build| build(&snapshot));
+                            .map(|builder| builder.build(&snapshot));
                         Ok(Prepared {
                             edit,
                             scene,

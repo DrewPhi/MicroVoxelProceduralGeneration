@@ -3,6 +3,19 @@
 override LOCAL_SPARSE:bool=true;
 override LOCAL_STAY:bool=true;
 override LOCAL_WET:bool=true;
+
+
+// Wet slots are republished every frame. A local datum keeps the 11-bit
+// signed surface height lossless in high rivers too. Deep ocean columns
+// keep their absolute datum so flying over the sea never shrinks its range.
+fn local_river_datum()->i32 {
+    return max(0,i32(floor(lattice_view.eye.y*16.))-512);
+}
+
+fn local_water_head(word:u32,bits:u32)->i32 {
+    let shift=32u-bits;
+    return ((i32(word)<<shift)>>shift)+select(0,local_river_datum(),bits==11u);
+}
 @group(0) @binding(50) var<storage,read> local_columns:array<u32>;
 @group(0) @binding(51) var<storage,read_write> build_columns:array<u32>;
 override LOCAL_SIDE:i32=1024;
@@ -43,14 +56,14 @@ fn local_build(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation
         let wet=((tags.x|tags.y|tags.z|tags.w)&(1<<30))!=0;
         let q=position&vec2i(127);
         var edited=(roof&(1<<30))!=0;
-        if LOCAL_SPARSE && edited && !wet && (roof&FALL_ROOF)==0 {
+        if LOCAL_SPARSE && edited {
             // Keep the original run solver for every explicitly owned column,
             // including empty overrides. Its neighbours still use their exact
             // generated heights, materials and blades.
             let section=lattice_find_edit(tile.x+tile.y*side,1,lattice_edits[0].x);
             edited=section.y==0 || lattice_edit_column(section,q.x+q.y*128).y>0;
         }
-        if !edited && (!wet || (LOCAL_WET && (roof&FALL_ROOF)==0)) {
+        if !edited && (!wet || LOCAL_WET) {
             let world=position+lattice_view.origin.xy;
             let materials=vec4u((tags>>vec4u(22))&vec4i(15));
             let corner=lattice_material_corner(q,world,materials);
@@ -65,14 +78,20 @@ fn local_build(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation
                 let heads=lattice_heads(tags,heights);
                 let head=lattice_interpolate(heads,q);
                 if head>carrier {height=min(height,head-1);}
-                let depth=water_top(position,height,head,q,heads,tags)-height;
+                var depth=0;
+                // Flowing water remains a separate native intersection.
+                // Match the full solver at open waterfall columns.
+                if !lattice_fall_open(lattice_fall_slot(tile,roof),position,head) {
+                    depth=water_top(position,height,head,q,heads,tags)-height;
+                }
                 if depth>0 {
                     // The dry material field doubles as the water tag. Use
                     // the low 19 bits for signed head and positive depth.
                     height+=depth;
                     let pigments=(7u<<19u)|(mat<<23u)|(below<<27u);
-                    if depth<=255 && height>=-1024 && height<1024 {
-                        water_word=(u32(height)&2047u)|(u32(depth)<<11u)|pigments;
+                    let relative=height-local_river_datum();
+                    if depth<=255 && relative>=-1024 && relative<1024 {
+                        water_word=(u32(relative)&2047u)|(u32(depth)<<11u)|pigments;
                     } else if depth<=4095 && height>=-64 && height<64 {
                         // Deep ocean needs more depth bits and little head
                         // range. Bit 31 selects a second lossless layout.
@@ -199,8 +218,7 @@ fn local_trace(dir:vec3f,start:f32,far:f32)->LatticeHit {
         if LOCAL_WET && (attrs&15u)==7u {
             let deep=(col&0x80000000u)!=0u;
             let bits=select(11u,7u,deep);
-            let shift=32u-bits;
-            h=(i32(col)<<shift)>>shift;
+            h=local_water_head(col,bits);
             depth=i32((col&0x7ffffu)>>bits);
             attrs=(attrs>>4u)&255u;
         }

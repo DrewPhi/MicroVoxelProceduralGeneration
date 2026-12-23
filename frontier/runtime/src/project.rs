@@ -46,8 +46,50 @@ struct Part {
     at: [i64; 3],
     size: [u32; 3],
     material: String,
+    field: Option<Field>,
     #[serde(default)]
     foundation: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Field {
+    union: Vec<Ellipsoid>,
+    #[serde(default)]
+    subtract: Vec<Ellipsoid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ellipsoid {
+    center: [f64; 3],
+    radii: [f64; 3],
+}
+
+impl Field {
+    fn valid(&self) -> bool {
+        !self.union.is_empty()
+            && self.union.len() + self.subtract.len() <= 64
+            && self.union.iter().chain(&self.subtract).all(|e| {
+                e.center.iter().all(|c| c.is_finite())
+                    && e.radii.iter().all(|r| r.is_finite() && *r > 0.)
+            })
+    }
+
+    // Sample native voxel centres in metres relative to the bounding box centre.
+    fn contains(&self, local: [i64; 3], size: [u32; 3]) -> bool {
+        let scale = frontier_world::voxel_size();
+        let p: [f64; 3] = std::array::from_fn(|i| {
+            (local[i] as f64 + 0.5 - size[i] as f64 * 0.5) * scale
+        });
+        let inside = |e: &Ellipsoid| {
+            (0..3)
+                .map(|i| ((p[i] - e.center[i]) / e.radii[i]).powi(2))
+                .sum::<f64>()
+                <= 1.
+        };
+        self.union.iter().any(inside) && !self.subtract.iter().any(inside)
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -113,6 +155,9 @@ impl Project {
         }
         let mut ids = std::collections::BTreeSet::new();
         for part in &scene.parts {
+            if part.field.as_ref().is_some_and(|f| !f.valid()) {
+                return Err(format!("invalid ellipsoid field for {}", part.id));
+            }
             if part.id.is_empty()
                 || part.id.len() > 64
                 || !part
@@ -167,6 +212,7 @@ impl Project {
         let mut next = world.clone();
         let mut parts = BTreeMap::new();
         let mut budget = MAX_CELLS;
+        let mut placed = 0;
         let mut all = Vec::new();
         let mut grass = Vec::new();
         for part in self.parts {
@@ -175,6 +221,8 @@ impl Project {
             if part.size.iter().any(|&n| n == 0 || n > 2048) || sx * sy * sz > budget as i64 {
                 return Err(format!("invalid dimensions or cell budget for {}", part.id));
             }
+            // Charge even empty samples so sparse fields cannot evade the limit.
+            budget -= (sx * sy * sz) as usize;
             let mat = Material::ALL
                 .into_iter()
                 .find(|m| format!("{m:?}").eq_ignore_ascii_case(&part.material) && m.is_blocking())
@@ -182,12 +230,20 @@ impl Project {
             let mut cells = Vec::new();
             for x in base.x..base.x + sx {
                 for z in base.z..base.z + sz {
+                    let solid = |y: i64| {
+                        y < base.y || part.field.as_ref().is_none_or(|field| {
+                            field.contains([x - base.x, y - base.y, z - base.z], part.size)
+                        })
+                    };
                     let mut low = base.y;
-                    if part.foundation {
+                    if part.foundation && solid(base.y) {
                         while !next.material(Cell { x, y: low - 1, z }).is_blocking() {
                             if base.y - low >= 512 {
                                 return Err(format!("{} has no footing", part.id));
                             }
+                            budget = budget
+                                .checked_sub(1)
+                                .ok_or("project exceeds native cell budget")?;
                             low -= 1;
                         }
                     }
@@ -200,7 +256,8 @@ impl Project {
                             ..(base.y + sy)
                                 .min(surface + frontier_world::module_flora::GRASS_HEIGHT)
                         {
-                            if column.material_without_fluid(y) == Material::Air
+                            if solid(y)
+                                && column.material_without_fluid(y) == Material::Air
                                 && matches!(
                                     column.terrain_and_ground_cover(y),
                                     Material::Leaf | Material::Flower
@@ -215,13 +272,13 @@ impl Project {
                         }
                     }
                     for y in low..base.y + sy {
-                        budget = budget
-                            .checked_sub(1)
-                            .ok_or("project exceeds native cell budget")?;
-                        cells.push((Cell { x, y, z }, mat));
+                        if solid(y) {
+                            cells.push((Cell { x, y, z }, mat));
+                        }
                     }
                 }
             }
+            placed += cells.len();
             all.extend_from_slice(&cells);
             parts.insert(
                 part.id,
@@ -267,7 +324,7 @@ impl Project {
             actions: self.actions,
             channel,
             tick: 0,
-            placed: MAX_CELLS - budget,
+            placed,
         })
     }
 }
@@ -455,6 +512,29 @@ mod tests {
         World::from_fbm_terrain(source.with_native_detail().with_physical_waterfalls())
             .with_vegetation()
             .with_module_flora(true)
+    }
+
+    #[test]
+    fn field_tunnel_leaves_no_central_footing() {
+        let manifest = json!({
+            "version":1, "seed":6401777571733596131u64, "site":[5360,7024],
+            "eye":[9,7,11], "target":[0,5,0],
+            "parts":[{"id":"arch","at":[-1,32,0],"size":[3,1,1],"material":"stone",
+                "foundation":true, "field":{
+                    "union":[{"center":[0,0,0],"radii":[1,1,1]}],
+                    "subtract":[{"center":[0,0,0],"radii":[0.01,1,1]}]
+                }}]
+        });
+        let project = Project::read(manifest.to_string().as_bytes()).unwrap();
+        let mut world = fresh(project.seed);
+        let session = project.mount(&mut world).unwrap();
+        for y in [31, 32] {
+            for x in [-1, 0, 1] {
+                let c = offset(session.origin, [x, y, 0]).unwrap();
+                let expected = if x == 0 { Material::Air } else { Material::Stone };
+                assert_eq!(world.material(c), expected);
+            }
+        }
     }
 
     #[test]

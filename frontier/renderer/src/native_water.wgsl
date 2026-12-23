@@ -136,8 +136,7 @@ fn water_column(p:WaterPatch,local:vec2i,world:vec2i,y:f32,dy:f32,t:f32,end:f32,
             let word=local_columns[slot.x+slot.y*cache_side];
             if ((word>>19u)&15u)==7u {
                 let bits=select(11u,7u,(word&0x80000000u)!=0u);
-                let shift=32u-bits;
-                let top=(i32(word)<<shift)>>shift;
+                let top=local_water_head(word,bits);
                 let bed=top-i32((word&0x7ffffu)>>bits);
                 let stop=fma(end-t,dy,y);
                 if min(y,stop)>=f32(bed)*.0625 && max(y,stop)<f32(top)*.0625 {

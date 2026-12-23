@@ -46,6 +46,78 @@ fn slot(world: &World, hit: RayHit, vertical: bool) -> Vec<Cell> {
     cells
 }
 
+#[derive(Default)]
+pub(super) struct Trial {
+    pulse: Option<(DVec3, f32)>,
+    elapsed: f64,
+    shot: Option<Instant>,
+    initial_y: Option<f64>,
+    sample: usize,
+}
+
+impl Trial {
+    pub(super) fn pulse(&self, camera: Camera, aspect: f32) -> Option<[f32; 2]> {
+        let (point, _) = self.pulse?;
+        let clip =
+            camera.matrix(camera.position, aspect) * (point - camera.position).as_vec3().extend(1.);
+        (clip.w > 0.025 && clip.x.abs() <= clip.w && clip.y.abs() <= clip.w)
+            .then(|| [clip.x / clip.w, clip.y / clip.w])
+    }
+}
+
+impl Mining {
+    // Bind the scripted input to a specific disposable checkpoint. Never
+    // construct the detached body here or force a support job to finish.
+    pub(super) fn quarry_trial(&mut self, world: &mut World, camera: Camera, dt: f32) {
+        if let Some((_, remaining)) = &mut self.quarry.pulse {
+            *remaining -= dt;
+            if *remaining <= 0. {
+                self.quarry.pulse = None;
+            }
+        }
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| {
+            std::env::var_os("FRONTIER_LASER_TRIAL").is_some_and(|p| {
+                !p.is_empty() && Some(p) == std::env::var_os("FRONTIER_WORLD_SAVE")
+            })
+        }) {
+            return;
+        }
+        self.quarry.elapsed += f64::from(dt);
+        if self.quarry.elapsed < 2. {
+            return;
+        }
+        let Some(shot) = self.quarry.shot else {
+            let start = Instant::now();
+            self.quarry.shot = Some(start);
+            let removed = self.quarry_cut(world, camera, true);
+            eprintln!(
+                "quarry_fire cells={removed} ms={:.3}",
+                start.elapsed().as_secs_f64() * 1000.
+            );
+            return;
+        };
+        let sample = (self.quarry.elapsed * 10.) as usize;
+        if self.quarry.initial_y.is_some() && sample == self.quarry.sample {
+            return;
+        }
+        let Some(main) = self.detached.iter().max_by_key(|b| b.native_cells()) else {
+            return;
+        };
+        let y = main.world_pose().0.y;
+        let initial = *self.quarry.initial_y.get_or_insert(y);
+        self.quarry.sample = sample;
+        let cells: usize = self.detached.iter().map(|b| b.native_cells()).sum();
+        let asleep = self.detached.iter().filter(|b| b.sleeping()).count();
+        eprintln!(
+            "quarry_state ms={:.3} cells={cells} drop_m={:.4} bodies={} asleep={asleep}",
+            shot.elapsed().as_secs_f64() * 1000.,
+            initial - y,
+            self.detached.len()
+        );
+    }
+}
+
 impl Mining {
     pub(crate) fn quarry_cut(
         &mut self,
@@ -69,7 +141,11 @@ impl Mining {
             .contacts
             .near(&self.detached, camera.position, hit.distance as f32 + 0.001)
             .into_iter()
-            .any(|i| self.detached[i].ray(camera.position, dir, hit.distance).is_some())
+            .any(|i| {
+                self.detached[i]
+                    .ray(camera.position, dir, hit.distance)
+                    .is_some()
+            })
         {
             return 0;
         }
@@ -78,6 +154,7 @@ impl Mining {
         if count == 0 {
             return 0;
         }
+        self.quarry.pulse = Some((camera.position + dir.as_dvec3() * hit.distance, 0.18));
         self.impacts += 1;
         self.remove_terrain(world, cells, Vec3::ZERO);
         self.aim_signature = None;

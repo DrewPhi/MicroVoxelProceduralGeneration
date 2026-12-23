@@ -9,6 +9,7 @@ An experimental project is a JSON file containing a generated site, a camera, a 
 ```bash
 ./tools/project.sh examples/bridge.json
 ./tools/project.sh examples/house.json
+./tools/project.sh examples/arch.json
 ./tools/project.sh examples/dam.json
 ./tools/rotor_64.sh
 ```
@@ -31,7 +32,11 @@ The scene query reports units and coordinate frames. The [example query batch](e
 
 ## Author a fixture
 
-Start from [bridge.json](examples/bridge.json). Set version 1, the world seed, horizontal site in native X and Z cells, and eye and target in meters relative to the center of the datum cell. The datum Y is the generated visible top. Parts use local cells. Each part fills an axis-aligned box starting at `at`, with three positive dimensions in `size`. IDs are unique ASCII letters, digits, underscores or hyphens. A foundation extends downward to a blocking surface within 512 cells. It can clear generated grass. Placement rejects overlapping boxes, occupied terrain and water. All parts are staged before publication.
+Start from [bridge.json](examples/bridge.json). Set version 1, the world seed, horizontal site in native X and Z cells, and eye and target in meters relative to the center of the datum cell. The datum Y is the generated visible top. Parts use local cells. By default each part fills an axis-aligned box starting at `at`, with three positive dimensions in `size`. IDs are unique ASCII letters, digits, underscores or hyphens. A foundation extends downward to a blocking surface within 512 cells. It can clear generated grass. Placement rejects overlapping solid cells, occupied terrain and water. All parts are staged before publication.
+
+The [stone arch](examples/arch.json) ([in-game capture](reference/physics64/arch.png)) uses a bounded 3D function. An optional `field` keeps cells inside any ellipsoid in `union` and outside every ellipsoid in `subtract`. The sample point is the native voxel center. Each primitive contributes the test Σ((pᵢ − centerᵢ) / radiiᵢ)² ≤ 1. The center is relative to the center of the part box. Both vectors use meters in X, Y, Z order. Radii must be positive. A field can use up to 64 ellipsoids in total, with at least one in the union.
+
+Mounting evaluates the field once. The resulting stone cells go into the ordinary editable world so that light, queries, impacts and movement share the same openings. The box clips the result and counts against the sampling budget even where empty. A foundation grows down only from occupied bottom cells. Subtraction leaves existing world material alone. This first version works within a project and leaves the generated landscape outside it unchanged.
 
 | Action | When it runs |
 | --- | --- |
@@ -39,7 +44,7 @@ Start from [bridge.json](examples/bridge.json). Set version 1, the world seed, h
 | `remove` | Remove a complete matching part by ID, then check the remaining native supports. A conflicting edit is reported and left intact. |
 | `breach` | Open the supplied 24 × 12 × 10 cell channel at its dam. Reserve empty space at the optional local `channel` coordinate. |
 
-Actions at the same tick run in manifest order. Tick 0 precedes the first simulation step. Projects are limited to 1 MiB, 1,024 parts, 262,144 authored cells and 4,096 actions. A query batch is limited to 64 commands and 64 KiB. These limits bound the project tools. They do not limit the size of a generated world.
+Actions at the same tick run in manifest order. Tick 0 precedes the first simulation step. Projects are limited to 1 MiB, 1,024 parts, 262,144 bounding-box and footing cells and 4,096 actions. A query batch is limited to 64 commands and 64 KiB. These limits bound the project tools. They do not limit the size of a generated world.
 
 ### Structural model
 

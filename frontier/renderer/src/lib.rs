@@ -3718,7 +3718,9 @@ impl Viewer {
             record(4);
             let native = self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref())
                 .is_some_and(|rolling| rolling.lattice.is_some());
-            let bed = water.rubble.update(&self.world, self.mining.as_ref(), &water.voxels);
+            let bed = water.rubble.update_frame(&self.world, self.mining.as_ref(), &water.voxels,
+                !self.fixed_replay && self.control_trace.is_none() && !shared_world::enabled()
+                    && self.rowing.is_none() && !self.pick_replay);
             let eye = self.camera.position;
             let overlapped = water.voxels.with_surface_step(&mut water.falls, bed, eye, dt, native, last,
                 !self.fixed_replay && !shared_world::enabled() && self.control_trace.is_none()
@@ -4013,7 +4015,20 @@ impl Viewer {
             if let Some(lattice) = gpu.rolling.as_mut().and_then(|r| r.lattice.as_mut()) {
                 lattice.reserve_screen(&gpu.device, [width, height]);
             }
+            if let (Some(mining), Some(lattice)) = (
+                self.mining.as_mut(),
+                gpu.rolling.as_mut().and_then(|r| r.lattice.as_mut()),
+            ) {
+                if let Some(edit) = mining.support.staged_edit.take() {
+                    lattice.stage_edit(edit);
+                }
+            }
             gpu.update_rolling(&self.world, self.camera)?;
+            if let Some(mining) = self.mining.as_mut() {
+                mining.support.edit_builder = gpu.rolling.as_ref()
+                    .and_then(|r| r.lattice.as_ref())
+                    .and_then(|l| l.edit_builder());
+            }
             gpu.update_vegetation(
                 self.live_water
                     .as_ref()

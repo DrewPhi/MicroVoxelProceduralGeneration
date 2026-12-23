@@ -74,6 +74,17 @@ summary = dict(final_large=[describe(*row) for row in last], trees=int(n), frame
                cut_to_one_degree_ms=latencies, recuts=recuts)
 summary["unsettled_large"] = [b["body"] for b in summary["final_large"] if not b["sleeping"]]
 summary["contact_worker"] = data["mining"].get("contact_worker")
+if os.getenv("FRONTIER_GROVE_BLAST") == "1":
+    events = re.findall(r"^grove_blast (.*)$", text, re.M)
+    if len(events) != 1:
+        sys.exit("Expected one simultaneous blast in "+log)
+    fields = dict(pair.split("=", 1) for pair in events[0].split())
+    blast = {key: int(fields[key]) for key in ("pulses", "cells", "pieces")}
+    blast.update({k: float(fields[k]) for k in ("ejected_kg", "crush_j", "launch_j", "submit_ms")})
+    if (blast["pulses"] != int(n) or not int(n) <= blast["pieces"] <= blast["cells"]
+            or not all(math.isfinite(v) and v > 0 for v in blast.values())):
+        sys.exit("Incomplete blast or invalid counters in "+log)
+    summary["blast"] = blast
 print(json.dumps(summary,sort_keys=True))
 pathlib.Path(report+".summary.json").write_text(json.dumps(summary,indent=2)+"\n")
 if len(latencies)!=int(n) or travel<1 or turn<5 or (os.getenv("FRONTIER_GROVE_RECUT") and recuts!=3):

@@ -107,6 +107,7 @@ impl WaterVoxels {
                 && self.pending.is_none()
                 && self.world.as_ref().is_some_and(|w| {
                     w.shares_terrain_source_lineage(world) && w.shares_terrain_edits(world)
+                        && (w.revision() == world.revision() || w.fluid_edits().eq(world.fluid_edits()))
                 }),
         )?;
         Ok(self.encode(world.seed())?)

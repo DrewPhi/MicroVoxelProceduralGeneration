@@ -572,15 +572,54 @@ impl World {
         let recent = self.shares_terrain_source_lineage(other).then(|| {
             self.changes.lock().unwrap().candidates(self.change_token, other.change_token)
         }).flatten();
-        let mut cells = recent.unwrap_or_else(|| {
-            let mut candidates: Vec<_> = self.edits.keys().chain(other.edits.keys()).copied().collect();
-            if include_fluid { candidates.extend(self.fluid.keys().chain(other.fluid.keys()).copied()); }
-            candidates.sort_unstable();
-            candidates.dedup();
-            candidates
-        });
-        cells.retain(|c| self.edits.get(c) != other.edits.get(c)
-            || (include_fluid && self.fluid.get(c) != other.fluid.get(c)));
+        if let Some(mut cells) = recent {
+            cells.retain(|c| self.edits.get(c) != other.edits.get(c)
+                || (include_fluid && self.fluid.get(c) != other.fluid.get(c)));
+            return cells;
+        }
+
+        // A large collapse can overflow the journal. Both snapshot streams
+        // are already in Cell order. Merge them once instead of sorting both
+        // maps and doing random point queries for every cell, unchanged or not.
+        fn diff<T: Eq>(
+            left: impl Iterator<Item = (Cell, T)>,
+            right: impl Iterator<Item = (Cell, T)>,
+        ) -> Vec<Cell> {
+            let mut out = Vec::new();
+            let mut a = left.peekable();
+            let mut b = right.peekable();
+            while let (Some((x, u)), Some((y, v))) = (a.peek(), b.peek()) {
+                match x.cmp(y) {
+                    std::cmp::Ordering::Less => out.push(a.next().unwrap().0),
+                    std::cmp::Ordering::Greater => out.push(b.next().unwrap().0),
+                    std::cmp::Ordering::Equal => {
+                        if u != v {
+                            out.push(*x);
+                        }
+                        a.next();
+                        b.next();
+                    }
+                }
+            }
+            out.extend(a.chain(b).map(|(c, _)| c));
+            out
+        }
+        let mut cells = if self.shares_terrain_edits(other) {
+            Vec::new()
+        } else {
+            diff(self.terrain_edits(), other.terrain_edits())
+        };
+        if include_fluid && !Arc::ptr_eq(&self.fluid, &other.fluid) {
+            let wet = diff(self.fluid_edits(), other.fluid_edits());
+            if cells.is_empty() {
+                return wet;
+            }
+            if !wet.is_empty() {
+                cells.extend(wet);
+                cells.sort_unstable();
+                cells.dedup();
+            }
+        }
         cells
     }
 
@@ -1598,6 +1637,22 @@ mod tests {
         let revision = world.revision();
         world.set_batch([(b, Material::Air), (b, Material::Stone)]);
         assert_eq!(world.revision(), revision);
+    }
+
+    #[test]
+    fn ordered_override_diff_handles_independent_terrain_and_fluid() {
+        // Independent sources deliberately bypass the shared edit journal.
+        let mut a = World::new(7);
+        let mut b = World::new(7);
+        let c = |x| Cell { x, y: 12000, z: 0 };
+        a.set_batch([(c(-1), Material::Stone), (c(1), Material::Wood), (c(2), Material::Wood)]);
+        b.set_batch([(c(1), Material::Wood), (c(2), Material::Stone), (c(4), Material::Stone)]);
+        a.set_fluid_occupancy([(c(0), true), (c(2), true), (c(3), true)]);
+        b.set_fluid_occupancy([(c(3), true), (c(5), true)]);
+        assert_eq!(a.changed_terrain_overrides(&b), [-1, 2, 4].map(c));
+        let expected = [-1, 0, 2, 4, 5].map(c);
+        assert_eq!(a.changed_override_cells(&b), expected);
+        assert_eq!(b.changed_override_cells(&a), expected);
     }
 
     #[test]

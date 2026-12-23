@@ -1,6 +1,6 @@
 # Phase 1 mechanics on 6.4-changes
 
-See [the latest measurements](#continuous-play-and-destruction) for the no-reset route and the timber stress test.
+See [continuous play](#continuous-play-and-destruction) for the no-reset route and [mass destruction](#mass-destruction-and-river-rendering) for the latest stress tests.
 
 ## Play
 
@@ -14,6 +14,9 @@ Run from `frontier/` after `cargo build --release --locked --bin frontier`. The 
 | `./tools/project.sh examples/house.json` | Watch the releases at the two scheduled post removals. |
 | `./tools/project.sh examples/bridge.json --until 155` | Inspect the deck with the pier removed before the second load. |
 | `./tools/grove_motion.sh 6 --repeat --seconds 24` | Walk past six simultaneous cuts with three further stump slices. Examine the summary beside the JSON report. |
+| `./tools/laser_64.sh` | Run a timed Z cut on a disposable river ledge. For manual play run `FRONTIER_PHYSICS_64=1 ./tools/ledge_63.sh` and press Z. |
+| `./tools/blast_64.sh 3 --seconds 20` | Trigger one internal pressure pulse per tree while walking. Use 1, 3 or 6 trees. |
+| `./tools/project.sh examples/arch.json` | Explore a [native stone arch](reference/physics64/arch.png) generated from a bounded 3D function. |
 
 ## Mechanics and limits
 
@@ -136,3 +139,31 @@ The final continuous run took 66.93 wall seconds for 60 simulated seconds. It lo
 ### Remaining acceptance work
 
 The 20 ms p95 target for moving views is open. The local smoke checks cannot certify other hardware, an uninterrupted half-hour in storm conditions, arbitrary player-built machinery or player satisfaction with the mining controls. The fixed installation treats a walker as an immovable obstacle. The 6.4 branch remains a trial.
+
+## Mass destruction and river rendering
+
+[Watch the 16-second game capture](reference/physics64/destruction.mp4). The first five seconds show the quarry cut. Two separate three-tree runs follow, first at trunk height and then at canopy height. Each take runs at normal speed. The video is encoded at 30 FPS and was recorded separately from the benchmarks.
+
+The saved river view, ledge and grove use native 1280 × 720 on a Radeon 760M with 6 km visibility. These are single-machine runs with six startup frames excluded and capture turned off. The first cut and the landing are included. The same camera and fresh copies of the same populated save were used for both river measurements.
+
+| Scene | FPS | Median ms | p95 ms | p99 ms | Worst ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| River before | 23.39 | 40.50 | 69.00 | 79.47 | 82.80 |
+| River after | 38.59 | 24.31 | 41.92 | 57.09 | 59.16 |
+| Quarry before destruction optimizations | 42.29 | 16.83 | 36.37 | 118.81 | 873.76 |
+| Quarry after | 55.38 | 16.92 | 30.75 | 55.99 | 164.33 |
+| Quarry repeat | 55.76 | 16.81 | 29.29 | 52.73 | 143.27 |
+| Three simultaneous blasts, walking, 20 s | 24.91 | 40.23 | 43.13 | 59.22 | 87.77 |
+| Six simultaneous blasts, walking, 35 s | 25.03 | 40.03 | 43.58 | 45.74 | 131.32 |
+
+The continuous play route on this build took 58.45 wall seconds for 60 simulated seconds, compared with 66.93 previously. It again covered 1,882 m of free-camera flight, 8.1 m of walking, 218 mined cells and 15.38 kg collected and thrown. The boat clock ran the full minute. Bailing reduced 36.4 L to 13.6 L. Frame intervals after startup were 25.25 ms median, 58.83 ms p95, 61.33 ms p99 and 66.89 ms maximum. The moving target remains open despite the improvement in elapsed time.
+
+**Water.** Shallow columns now encode the exact surface height relative to a nearby vertical datum. The old layout could miss the cache on rivers higher than 64 m. Deep ocean columns retain their own layout. Primary rays and refracted rays share the decoder. The cache respects explicitly edited columns and open waterfall cells. Four native PNGs at the river and waterfall matched the previous renderer byte for byte. Median GPU time on the populated river view went from 38.02 to 22.90 ms. There is no LOD, geometry filtering or change to the voxel pitch.
+
+**Laser trial.** The script fires the existing quarry saw through a 97-cell support on a disposable copy of the river fixture. The short red line marks the actual hit. The ledge is deliberately constructed. Support discovery, motion, impacts and secondary fracture run in play. In the first and optimized runs 341,139 detached cells fell 6.06 m and ended in two sleeping pieces. The delay from trigger to first observed released body went from 1.22 s to 0.66 s. The 12 s average includes quiet time. The maximum frame interval is more informative about the remaining hitch. This particular cut leaves 525 inlet faces open in the deterministic replay. The separate dam test closes the supply.
+
+**Blast trials.** Charges are scripted sources inside the trunks. The test applies a radial energy field to wood, splits the crushed region into connected pieces in four sectors and passes the mean recoil to the support solver. It models neither gas propagation nor a universal explosion weapon. All counted ejecta are actual wood cells. Three blasts launched 13,971 cells in 17 pieces. Six launched 24,644 cells in 24 pieces. First observed tilt of at least one degree ranged from 1.16 to 14.80 s for six trees. Six large pieces were still awake after 35 s. Motion timing associates pieces with the nearest root, so the test cannot prove which root every fragment came from. Use `--require-rest` for a separate test of large-body sleep.
+
+**How the bed catches up.** After a large edit, a sorted comparison of snapshots replaces repeated point lookups. Reaches share the edit list. Tall changes are grouped by column before surveying the riverbed. The structural worker prepares native visibility data for large releases. The frame thread accepts that data only while its camera window and world revision remain valid.
+
+Large newly settled bodies in interactive play can take several frames to start blocking water. One worker samples their exact oriented colliders. Moving, splitting or removing a piece invalidates its pending result. Previously committed obstructions are checked synchronously when invalidated. Checkpoints and deterministic playback synchronize before advancing the bed. This preserves save consistency but allows different water timing in interactive play. A large recut can still stall a frame. The local bed test compares the repaired solver state with a full resurvey after edits spanning over 4,096 columns.

@@ -214,8 +214,8 @@ impl WaterVoxels {
         self.sources[0].spillway.as_ref().unwrap().upstream_faces()
     }
 
-    pub(crate) fn has_column(&self, x:i64, z:i64) -> bool {
-        self.sources.iter().any(|s| s.spillway.as_ref().is_some_and(|r| r.index(Cell{x,y:0,z}).is_some()))
+    pub(crate) fn bed_bounds(&self) -> Vec<[[i64; 2]; 2]> {
+        self.sources.iter().filter_map(|s| Some(s.spillway.as_ref()?.column_bounds())).collect()
     }
 
     pub(crate) fn cells(&self) -> &[Cell] {
@@ -505,40 +505,43 @@ impl WaterVoxels {
             let old = self.world.as_ref().unwrap();
             if !world.shares_terrain_edits(old) {
                 self.survey = None;
-                if self.fixed {
-                    // A fixed session can edit unrelated terrain without
-                    // touching a single bed. Reconcile a changed reach before
-                    // advancing its next tick or accepting a checkpoint.
-                    let changed = world.changed_terrain_overrides(old);
-                    for (source, anchor) in self.sources.iter_mut().zip(self.anchors.iter().copied()) {
-                        let old = source.spillway.as_ref().unwrap();
-                        if !changed.iter().any(|&c| old.index(c).is_some()) {
-                            continue;
-                        }
-                        if source.spillway.as_mut().unwrap().repair_bed(world) {
-                            continue;
-                        }
-                        let Some(mut next) = anchored_sources(world, &[anchor])
-                            .pop()
-                            .filter(|s| s.key == source.key)
-                        else {
-                            // Keep the last valid state, retry and refuse a stale save.
-                            return;
-                        };
-                        next.spillway
-                            .as_mut()
-                            .unwrap()
-                            .preserve_water(source.spillway.take().unwrap());
-                        *source = next;
+            }
+            // Journal candidates include fluid overrides and reverts. A
+            // redundant survey is harmless because repair compares geometry.
+            // On overflow, merge the override maps once for all pinned beds.
+            let recent = (self.fixed || crate::physics::enabled())
+                .then(|| world.edit_candidates(&old.edit_cursor()))
+                .flatten();
+            if self.fixed {
+                let full;
+                let changed = match &recent {
+                    Some(cells) => cells,
+                    None => {
+                        full = world.changed_override_cells(old);
+                        &full
                     }
+                };
+                for (source, anchor) in self.sources.iter_mut().zip(self.anchors.iter().copied()) {
+                    if source.spillway.as_mut().unwrap().repair_bed(world, old, changed) {
+                        continue;
+                    }
+                    let Some(mut next) = anchored_sources(world, &[anchor])
+                        .pop()
+                        .filter(|s| s.key == source.key)
+                    else {
+                        // Keep the last valid state, retry and refuse a stale save.
+                        return;
+                    };
+                    next.spillway
+                        .as_mut()
+                        .unwrap()
+                        .preserve_water(source.spillway.take().unwrap());
+                    *source = next;
                 }
             }
             // A cut outside this reach must not evict the entire bed.
             // Journal overflow or a different tree mask requires a full refresh.
-            if let Some(cells) = crate::physics::enabled()
-                .then(|| world.edit_candidates(&old.edit_cursor()))
-                .flatten()
-            {
+            if let Some(cells) = recent.filter(|_| crate::physics::enabled()) {
                 for cell in cells {
                     self.solids.pages.invalidate(cell);
                 }

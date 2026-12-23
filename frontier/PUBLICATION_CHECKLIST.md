@@ -21,6 +21,8 @@ For each completed item, link the build and shortest useful evidence beside the 
 
 ## Evidence already in hand
 
+- [x] [Mass destruction, waterfall repair and river rendering](MECHANICS.md#mass-destruction-and-river-rendering) include a 341,139-cell quarry release, simultaneous trunk blasts and four matching native images. Large recut stalls, delayed timber motion and the moving frame target remain open.
+
 - [x] [Recorded three- and six-tree falls](reference/physics64/grove.mp4) at normal speed. [Measurements and launcher](PHYSICS_6_4.md) at `44e1ff1` cover fixed cameras on a Radeon 760M at native 720p and 6 km. The six-tree take averaged 60.1 FPS with one 41.88 ms frame.
 - [x] [Documented 6.4 qualification and outstanding work](STATUS_6_4.md), including save reload, water transport, mixed play and the limits of the performance evidence.
 
