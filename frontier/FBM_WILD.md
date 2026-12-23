@@ -29,10 +29,21 @@ Each listed scene selects Highlands and a sun angle automatically. Earlier scene
 ```sh
 FBM_RECIPE=highlands FBM_WIND=12,15 ./tools/fbm_wild.sh high bench
 FBM_WIND=20,26 FBM_CLOUDS=.92 ./tools/fbm_wild.sh outcrop play
+FBM_TOUR=passage FBM_SIZE=1920x1080 FBM_FRAMES=2400 tools/highlands_reel.sh output/highlands-passage
 FBM_TOUR=summits FBM_SIZE=1920x1080 FBM_FRAMES=300 tools/highlands_reel.sh output/highlands-summits
 FBM_TOUR=habitats FBM_SIZE=1920x1080 FBM_FRAMES=180 tools/highlands_reel.sh output/highlands-habitats
 FBM_TOUR=submerged FBM_SIZE=1920x1080 FBM_FRAMES=180 tools/highlands_reel.sh output/highlands-submerged
 ```
+
+Passage follows a single 6.79 km flight on seed 554. It starts above the peaks and flies beneath two natural arches, with a turn along the coast between them. To measure the same motion without encoding a movie, run
+
+```sh
+target/release/volume_fbm --route tools/highlands_passage.txt --seed 554 --highlands --trees \
+    --wind 7,9 --sun -69,12 --clouds .56 --size 1280x720 --frames 2400 --fps 30 \
+    --beam 4 --temporal --split auto --out output/last720.png
+```
+
+For custom headless flights, give `--route` a whitespace-separated file of increasing times followed by eye XYZ and target XYZ in metres. Use at least two rows. Lines can contain # comments. The first and last times map to the first and last frames. Each segment follows a cubic Hermite curve with shared velocities at the knots. The path can overshoot, so check camera clearance when editing. Frame count and fps control playback duration. This option replaces the other camera and speed flags.
 
 The Summits tour starts among the pines, circles a peak on seed 93, passes a sea stack on seed 321 and descends beneath the arch on seed 554. The Habitats tour follows lupines and yucca down to a sinkhole, an underground lake, a cave mouth and two coastal views. Exports use a fixed clock at 30 fps by default. Choose a fresh output directory to repeat the export. Use `bench` to measure live frame time separately.
 

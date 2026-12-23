@@ -23,6 +23,11 @@ shot() {
     printf "file '%s.mp4'\n" "$name" >> "$out/shots.ffconcat"
 }
 case "${FBM_TOUR:-highlands}" in
+passage)
+    shot highlands --seed 554 --sun -69,12 --clouds .56 --wind 7,9 --route tools/highlands_passage.txt
+    echo "Saved $out/highlands.mp4"
+    exit 0
+    ;;
 submerged)
     shot seaweed --seed 93 --sun -61,58 --clouds .32 --wind 10,13 \
         --eye -12.94,-85,712 --aim -10.94,-86,722 --mid-eye -10.54,-92.81,720.51 --mid-aim -10.24,-93.94,726.31 \
@@ -128,7 +133,7 @@ biomes)
     shot islands --seed 93 --sun 176,11 --clouds .54 --wind 9,7 \
         --eye 526.25,29.19,-573.19 --aim 514.25,30.5,-569.19 --end-eye 490,47,-568 --end-aim 392,14,-570
     ;;
-*) echo "Choose FBM_TOUR=highlands, coast, archway, crossings, summits, habitats, submerged or biomes" >&2; exit 2 ;;
+*) echo "Choose FBM_TOUR=highlands, passage, coast, archway, crossings, summits, habitats, submerged or biomes" >&2; exit 2 ;;
 esac
 ffmpeg -loglevel error -nostdin -n -f concat -safe 1 -i "$out/shots.ffconcat" \
     -c copy -movflags +faststart "$out/highlands.mp4"

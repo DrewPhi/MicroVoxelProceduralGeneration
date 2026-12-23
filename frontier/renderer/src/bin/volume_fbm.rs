@@ -5,6 +5,8 @@ mod certificates;
 mod habitat;
 #[path = "volume_fbm/movie.rs"]
 mod movie;
+#[path = "volume_fbm/route.rs"]
+mod route;
 #[path = "polynomial_ground/window.rs"]
 mod window;
 use frontier_world::volume_fbm as field;
@@ -42,6 +44,7 @@ struct Options {
     time: f32,
     movie: Option<String>,
     fps: u32,
+    route: Option<route::Route>,
     mid_eye: Option<DVec3>,
     mid_aim: Option<DVec3>,
     end_eye: Option<DVec3>,
@@ -481,6 +484,7 @@ fn main() -> Result<()> {
         time: 0.,
         movie: None,
         fps: 60,
+        route: None,
         mid_eye: None,
         mid_aim: None,
         end_eye: None,
@@ -491,6 +495,7 @@ fn main() -> Result<()> {
     };
     let mut args = std::env::args().skip(1);
     let mut play = false;
+    let mut explicit_motion = false;
     while let Some(k) = args.next() {
         if k == "--packed" {
             o.packed = true;
@@ -550,7 +555,12 @@ fn main() -> Result<()> {
             continue;
         }
         let v = args.next().ok_or("missing value")?;
+        explicit_motion |= matches!(
+            k.as_str(),
+            "--eye" | "--aim" | "--mid-eye" | "--mid-aim" | "--end-eye" | "--end-aim" | "--speed"
+        );
         match k.as_str() {
+            "--route" => o.route = Some(route::Route::parse(&fs::read_to_string(v)?)?),
             "--split" => {
                 o.auto_split = v == "auto";
                 o.split = if o.auto_split { 100 } else { v.parse()? };
@@ -594,6 +604,9 @@ fn main() -> Result<()> {
             "--audit" => o.audit = v.parse()?,
             _ => return Err(format!("unknown argument {k}").into()),
         }
+    }
+    if o.route.is_some() && (play || explicit_motion) {
+        return Err("--route provides the full headless camera path".into());
     }
     if !(1..=240).contains(&o.fps) {
         return Err("fps must be in 1..=240".into());
@@ -1069,7 +1082,11 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             }
             p.pose(o.speed)
         } else {
-            let (eye, dir) = if o.end_eye.is_some() || o.end_aim.is_some() {
+            let (eye, dir) = if let Some(route) = &o.route {
+                let u = frame as f64 / o.frames.saturating_sub(1).max(1) as f64;
+                let (eye, target) = route.pose(u);
+                (eye, (target - eye).normalize())
+            } else if o.end_eye.is_some() || o.end_aim.is_some() {
                 let u = frame as f64 / o.frames.saturating_sub(1).max(1) as f64;
                 // The middle point is a position on the path at half time,
                 // not an off-curve Bezier handle. Existing linear tracks
@@ -1174,7 +1191,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                 }),
             );
             println!(
-                "resident_bytes={} foreground_prep_ms={:.2} origin={origin}",
+                "resident_bytes={} foreground_prep_ms={:.2} origin={origin} frame={frame}",
                 data.len() * 4,
                 start.elapsed().as_secs_f64() * 1000.
             );
@@ -1351,12 +1368,13 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
     } else if !times.is_empty() {
         times.sort_by(f64::total_cmp);
         println!(
-            "n={} mean_ms={:.3} p50_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+            "n={} mean_ms={:.3} p50_ms={:.3} p95_ms={:.3} max_ms={:.3} p99_ms={:.3}",
             times.len(),
             times.iter().sum::<f64>() / times.len() as f64,
             times[times.len() / 2],
             times[times.len() * 95 / 100],
-            times.last().unwrap()
+            times.last().unwrap(),
+            times[times.len() * 99 / 100]
         );
     }
     Ok(())
