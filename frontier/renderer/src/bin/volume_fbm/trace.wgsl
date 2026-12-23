@@ -1859,9 +1859,14 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     let peak=lattice_view.ocean_grid.z;
     let clip=OCEAN && (view.origin.w&2)!=0 && eye.y>=peak-1440;
     let deep=select(-30000,-1440-peak-4-i32(abs(dir.y)*4320.),clip);
+    // Below the lowest trough for the first 512 m, extinction
+    // reduces even a sunlit background to less than half an ULP.
+    let immersed=OCEAN && (view.origin.w&2)!=0 &&
+        eye.y+1440+4+i32(max(dir.y,0.)*8192.)< -peak;
+    let rangeLimit=select(view.eye.w,8200.,immersed);
     if RESUME {steps=splitAfter;}
     loop {
-        if reuse || t>view.eye.w {break;}
+        if reuse || t>rangeLimit {break;}
         if !RESUME && SPLIT>0u && steps==splitAfter {
             let slot=atomicAdd(&work.count,1u);
             work.jobs[slot]=Work(q,i);

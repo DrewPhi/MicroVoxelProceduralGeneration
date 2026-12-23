@@ -19,6 +19,7 @@ Fly with WASD, rise with Space, descend with left Ctrl, accelerate with Shift, t
 | Arches | `skybridge`, `archway`, `forestbridge`, `snowgate`, `seaarch` |
 | Caves and stone formations | `cenote`, `vault`, `dripstone`, `grotto`, `portal` |
 | Coastlines | `outcrop`, `sandbar`, `marram`, `strand`, `cove`, `lagoon`, `headland` |
+| Underwater and looking up through waves | `swim`, `surface` |
 | Flowering hillsides | `lupines`, `poppies`, `meadow` |
 | Arid landscapes | `dune`, `ochre`, `arroyo`, `agave`, `yucca` |
 | Long views | `caldera`, `bridge`, `daybreak` |
@@ -454,3 +455,15 @@ For close views, run `tools/fbm_wild.sh lupines play`, `tools/fbm_wild.sh poppie
 Calcite bands follow sheltered bedding and mineral stains in the rock. Hanging deposits use the top of their native voxel model for contact shading. Directional near-field fill and a cool tint near sea level help show the fluting in the stone. The camera adapts to a dark chamber using the existing sky and lateral opening probes at the eye. This is a shading approximation. It does not simulate bounced light transport or adapt over time.
 
 The seven Habitats paths cleared a terrain scan at half-cell steps per axis. The scan checks rock. Watch the rendered paths as well to check vegetation clearance.
+
+### Submerged visibility
+
+A color-only ray can stop searching for terrain after 8,200 native cells if the entire first 8,192 cells (512 m) stay below the lowest possible trough. Four vertical cells cover direction rounding and the eye cell. The slowest underwater extinction coefficient is 0.003 per cell. Even a background value of 16 contributes less than 3.5e-10 at that distance, below half an f32 step at the blue asymptote 0.097. Green and red decay faster. The final RGB8 result is unchanged. Surface crossings remain exact, and depth captures still query all six kilometres.
+
+Ten 45-frame tracks produced the same frame color hashes with both underwater exits disabled and enabled. They included a dive, a submerged turn, calm and stormy seas and a stationary underwater camera. For repeatable tests `swim`, `surface`, `sandbar` and `outcrop` bench mode follows a fixed track at 30 simulation steps per second. The default downward gaze on the sandbar previously flew into the ground.
+
+```sh
+FBM_FRAMES=135 FBM_WIND=12,15 tools/fbm_wild.sh swim bench
+```
+
+The 720p swim median on the Radeon 760M went from 28.96 to 25.55 ms in the shader comparison. The release binary measured 25.87 ms on this route and 16.81 ms looking up through the waves.
