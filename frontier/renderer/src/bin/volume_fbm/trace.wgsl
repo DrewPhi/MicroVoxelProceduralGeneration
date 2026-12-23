@@ -1,4 +1,5 @@
 override HIGHLANDS:bool=false;
+override CURVE:i32=0;
 override WILD:bool=false;
 struct View {
     eye:vec4f,forward:vec4f,right:vec4f,up:vec4f,
@@ -136,7 +137,7 @@ fn rootXZ(h:u32,k:u32)->vec2i {
                        18+vec2i(i32(h%92u),i32((h>>7u)%92u)),small);
     return offsets+128*vec2i(i32(k&1u),i32(k>>1u));
 }
-// Sample the full trilinear control volume once at each 16 m knot.
+// Linear reference for conservative beam certificates.
 // 4^3 denominator, then convert from 64 m units to 16 m units.
 fn quarter(base:vec3i,f:vec3i)->i32 {
     let i=index3(base);
@@ -145,6 +146,42 @@ fn quarter(base:vec3i,f:vec3i)->i32 {
     let w=vec4i(4-f.x,f.x,4-f.x,f.x)*vec4i(4-f.z,4-f.z,f.z,f.z);
     return (dot(a*(4-f.y)+b*f.y,w)+8)>>4u;
 }
+// The eight corners and their axial second differences serve all
+// 125 native control samples of one block. Use the same rounding and
+// face restrictions as the CPU reference in volume_fbm::sculpt.
+var<workgroup> stencil:array<vec4i,8>;
+fn sculpt(tile:vec3i,f:vec3i,lane:i32)->i32 {
+    if lane<8 {
+        let ip=tile+((vec3i(lane)>>vec3u(0,1,2))&vec3i(1));
+        let i=index3(ip);
+        let v=vertex(i);
+        let q=ip-view.origin.xyz;
+        let d=select(vec3i(0),vec3i(1,50625,225),(q>vec3i(0))&(q<vec3i(224,48,224)));
+        let sums=vec3i(vertex(i-d.x)+vertex(i+d.x),vertex(i-d.y)+vertex(i+d.y),vertex(i-d.z)+vertex(i+d.z));
+        stencil[lane]=vec4i(sums-2*v,v);
+    }
+    workgroupBarrier();
+    var total=0;
+    var base=0;
+    var lo=32767;
+    var hi=-32768;
+    let influence=f*(4-f);
+    for(var j=0;j<8;j++){
+        let bit=(vec3i(j)>>vec3u(0,1,2))&vec3i(1);
+        let w=select(4-f,f,bit==vec3i(1));
+        let weight=w.x*w.y*w.z;
+        let v=stencil[j].w;
+        let lap=stencil[j].xyz;
+        lo=select(lo,min(lo,v),weight>0);
+        hi=select(hi,max(hi,v),weight>0);
+        base+=weight*v;
+        total+=weight*dot(influence,lap);
+    }
+    let start=(base+8)>>4u;
+    let corrected=clamp(((base<<5u)-total+256)>>9u,4*lo,4*hi);
+    return clamp(corrected,start-CURVE,start+CURVE);
+}
+
 var<workgroup> knots:array<i32,126>;
 @compute @workgroup_size(125)
 fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) idx:u32) {
@@ -161,7 +198,7 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
     let anchor=min(p,limit-1);
     let coarse=sample3(anchor,10u,64);
     var value64=coarse.w+dot(p-anchor,coarse.xyz);
-    if HIGHLANDS {value64=quarter(base,(p-base*1024)>>vec3u(8))*256;}
+    if HIGHLANDS {value64=sculpt(base,(p-base*1024)>>vec3u(8),j)*256;}
     let knot=(value64+scalar(p,9u,32)+scalar(p,8u,32))>>8u;
     let start=COUNT+2+bricks[COUNT+1];
     if PACKED {
@@ -1158,7 +1195,8 @@ fn planeAir(tile:vec3i,low:vec3i,high:vec3i)->bool {
                   max(vec3i(xz-z,xy-x,yz-y),b-vec3i(yz,xz,xy)));
     let v=select(lo,1024-hi,flip);
     let w=select(hi,1024-lo,flip);
-    let ceiling=a*1024+dot(slope,select(v,w,slope>vec3i(0)))+27336;
+    let tail=27336+select(0,CURVE*256,HIGHLANDS);
+    let ceiling=a*1024+dot(slope,select(v,w,slope>vec3i(0)))+tail;
     // Trilinear quarter-step slopes are convex combinations of the
     // original parallel edges. Rounding commutes with integer translation,
     // so each signed integer upper bound remains valid after rounding.
@@ -1172,7 +1210,7 @@ fn planeAir(tile:vec3i,low:vec3i,high:vec3i)->bool {
         let mid=node*256;
         let anchor=quarter(tile,select(node,4-node,flip))*256;
         let upper=max((w-mid)*slope,(mid-v)*negative);
-        return anchor+dot(upper,vec3i(1))+27336<=0;
+        return anchor+dot(upper,vec3i(1))+tail<=0;
     }
     let mid=(v+w)/2;
     let centre=tile*1024+select(mid,1024-mid,flip);

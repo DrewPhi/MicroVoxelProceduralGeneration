@@ -100,6 +100,7 @@ impl Survey {
         ray: IVec3,
         sampler: &mut field::Sampler,
         expected: Option<IVec3>,
+        curved: bool,
     ) {
         let d = ray.abs().as_i64vec3();
         let mut cell = eye;
@@ -127,19 +128,25 @@ impl Survey {
             q += step;
             let prev = cell;
             cell = eye + q * ray.signum();
-            let base = prev.min(cell) >> 10u32;
+            // In Highlands include both curved controls and the
+            // first two detail layers in the piecewise affine field.
+            let level = if curved { 8u32 } else { 10u32 };
+            let base = prev.min(cell) >> level;
             if tile != base {
                 tile = base;
                 let v: [i32; 8] = std::array::from_fn(|i| {
                     let p = tile + IVec3::new(i as i32 & 1, (i >> 1) as i32 & 1, (i >> 2) as i32);
-                    sampler.control(p.to_array()) - field::TREND * p.y
+                    if curved {
+                        (sampler.partial((p * 256).to_array(), 8) / 256) as i32
+                    } else {
+                        sampler.control(p.to_array()) - field::TREND * p.y
+                    }
                 });
-                // Trilinear quarter steps are convex combinations of
-                // parallel coarse edges. Rounding both endpoints preserves
-                // their integer difference bounds, including ties.
-                // Fine slope bound = 2*63 + 3*31 + 2*15.
+                // Remaining fine slopes are bounded by 3*31+2*15.
+                // The 64 m mode also has two layers bounded by 63 each.
+                let fine = if curved { 123 } else { 249 };
                 slopes = IVec3::from_array(std::array::from_fn(|j| {
-                    249 + (0..8)
+                    fine + (0..8)
                         .map(|i| (v[i] - v[i ^ (1 << j)]).abs())
                         .max()
                         .unwrap()

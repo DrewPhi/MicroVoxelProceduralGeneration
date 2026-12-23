@@ -237,6 +237,7 @@ fn support_search<T: Fn([i32; 3]) -> i32>(p: [i32; 3], value: &T) -> i32 {
 
 // The trilinear density at a 16 m knot has denominator 4^3. Round
 // once, to quarter control units, just as in the GPU expansion.
+#[cfg(test)]
 fn quarter(q: [i32; 3], mut value: impl FnMut([i32; 3]) -> i32) -> i32 {
     let f = q.map(|v| v & 3);
     let mut total = 0;
@@ -252,6 +253,55 @@ fn quarter(q: [i32; 3], mut value: impl FnMut([i32; 3]) -> i32) -> i32 {
         }
     }
     (total + 8) >> 4
+}
+
+// Limit the difference from the linear reference in 16 m control units.
+// The beam pass accounts for this whole interval on each side.
+pub const CURVE: i32 = 80;
+
+/// Add the pure axial second-difference terms of cardinal cubic
+/// interpolation to trilinear interpolation. The mixed terms are
+/// omitted. Zero-weight vertices must not affect the face extrema.
+fn sculpt(q: [i32; 3], mut value: impl FnMut([i32; 3]) -> i32) -> i32 {
+    let f = q.map(|v| v & 3);
+    let mut sample = |p: [i32; 3]| value(p) - TREND * p[1];
+    let mut base = 0;
+    let mut correction = 0;
+    let mut low = i32::MAX;
+    let mut high = i32::MIN;
+    for mask in 0..8 {
+        let mut weight = 1;
+        let p = std::array::from_fn(|axis| {
+            let bit = (mask >> axis) & 1;
+            weight *= if bit == 0 { 4 - f[axis] } else { f[axis] };
+            (q[axis] >> 2) + bit
+        });
+        if weight == 0 {
+            continue;
+        }
+        let v = sample(p);
+        low = low.min(v);
+        high = high.max(v);
+        base += weight * v;
+        for axis in 0..3 {
+            let t = f[axis];
+            if t == 0 {
+                continue;
+            }
+            let mut prev = p;
+            let mut next = p;
+            prev[axis] -= 1;
+            next[axis] += 1;
+            let d2 = sample(prev) + sample(next) - 2 * v;
+            correction += weight * t * (4 - t) * d2;
+        }
+    }
+    let linear = (base + 8) >> 4;
+    let curved = (32 * base - correction + 256) >> 9;
+    curved
+        .clamp(4 * low, 4 * high)
+        .clamp(linear - CURVE, linear + CURVE)
+        + TREND * q[1]
 }
 
 fn interpolate(p: [i32; 3], k: u32, mut value: impl FnMut([i32; 3]) -> i32) -> i32 {
@@ -278,7 +328,7 @@ impl Recipe {
     }
     pub fn partial(self, p: [i32; 3], k_min: u32) -> i64 {
         let coarse = if self.highlands {
-            interpolate(p, 8, |q| quarter(q, |j| self.knot(j)))
+            interpolate(p, 8, |q| sculpt(q, |j| self.knot(j)))
         } else {
             interpolate(p, 10, |q| self.knot(q))
         };
@@ -336,7 +386,7 @@ impl Sampler {
             interpolate(p, 8, |q| {
                 let slot = ((q[0] & 15) + 16 * (q[1] & 15) + 256 * (q[2] & 15)) as usize;
                 if self.quarters[slot].0 != q {
-                    let d = quarter(q, |n| self.control(n));
+                    let d = sculpt(q, |n| self.control(n));
                     self.quarters[slot] = (q, d);
                 }
                 self.quarters[slot].1
@@ -461,6 +511,31 @@ fn quarter_edges_obey_signed_control_bounds() {
                 }
                 let slope = quarter(step(p), v) - quarter(p, v);
                 assert!((min..=max).contains(&slope));
+            }
+        }
+    }
+}
+
+#[test]
+fn curve_is_face_local_bounded_and_affine_exact() {
+    for x in -8..=8 {
+        for y in -4..=4 {
+            for z in -4..=4 {
+                let q = [x, y, z];
+                let flat = |[x, y, z]: [i32; 3]| 117 * x + 33 * y - 197 * z;
+                assert_eq!(sculpt(q, flat), flat(q));
+                let value = |p| (hash(p, 29) & 8191) as i32 - 4096;
+                let result = sculpt(q, value);
+                assert!((result - quarter(q, value)).abs() <= CURVE);
+                let mut lo = i32::MAX;
+                let mut hi = i32::MIN;
+                for mask in 0..8 {
+                    let p = std::array::from_fn(|axis| (q[axis] + 3 * ((mask >> axis) & 1)) >> 2);
+                    let v = 4 * (value(p) - TREND * p[1]);
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                assert!((lo..=hi).contains(&(result - TREND * y)));
             }
         }
     }

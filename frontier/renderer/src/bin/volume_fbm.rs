@@ -177,9 +177,9 @@ fn build(
                         // At the bottom of the highest 16 m layer, the
                         // quarter-knot is a convex combination of these
                         // four values. Octaves 9 and 8 can add at most
-                        // 2*31+31. A solid root base requires > 14.
+                        // 2*31+31, plus the bounded curvature correction.
                         && [0, 1, SIDE, SIDE + 1].into_iter().any(|d| {
-                            i32::from(a[i+d-SIDE*SIDE] as i16) + 3*i32::from(a[i+d] as i16) + 93 > 14
+                            i32::from(a[i+d-SIDE*SIDE] as i16) + 3*i32::from(a[i+d] as i16) + 93 + field::CURVE > 14
                         });
                     a[i] |= if canopy { 1 << 31 } else { 1 << 16 };
                 }
@@ -210,7 +210,7 @@ fn build(
         }
     }
     let map = if cached {
-        cache_map(&a, origin, previous)
+        cache_map(&a, origin, previous, recipe.highlands)
     } else {
         vec![]
     };
@@ -287,7 +287,12 @@ impl Stream {
 }
 // One 5^3 brick for each ambiguous 64 m tile. The prefix stores
 // tile -> brick, followed by the inverse map for the expansion kernel.
-fn cache_map(data: &[u32], origin: IVec3, previous: Option<(IVec3, &Grid)>) -> Vec<u32> {
+fn cache_map(
+    data: &[u32],
+    origin: IVec3,
+    previous: Option<(IVec3, &Grid)>,
+    curved: bool,
+) -> Vec<u32> {
     let mut map = vec![u32::MAX; data.len()];
     let mut new = Vec::new();
     let mut occupied = vec![false; previous.map_or(0, |(_, g)| g.map[data.len() + 1] as usize)];
@@ -310,7 +315,11 @@ fn cache_map(data: &[u32], origin: IVec3, previous: Option<(IVec3, &Grid)>) -> V
                 if let Some((old, g)) = previous {
                     let ox = (x as i32 + origin.x - old.x) as usize;
                     let oz = (z as i32 + origin.z - old.z) as usize;
-                    if ox < SIDE - 1 && oz < SIDE - 1 {
+                    // The outer ring lacks one horizontal neighbor for
+                    // the curvature stencil. It is outside the visible
+                    // halo. Regenerate before it can become interior.
+                    let halo = usize::from(curved);
+                    if ox >= halo && oz >= halo && ox < SIDE - 1 - halo && oz < SIDE - 1 - halo {
                         let slot = g.map[ox + SIDE * (oz + SIDE * y)];
                         occupied[slot as usize] = true;
                         map[i] = slot;
@@ -639,6 +648,7 @@ fn audit(
                 IVec3::from_array(d),
                 &mut sampler,
                 (h[3] & 1 != 0).then(|| IVec3::new(h[0] as i32, h[1] as i32, h[2] as i32)),
+                recipe.highlands,
             );
             continue;
         }
@@ -868,6 +878,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     ("TEMPORAL".into(), f64::from(o.temporal)),
                     ("WILD".into(), f64::from(o.wild)),
                     ("HIGHLANDS".into(), f64::from(o.highlands)),
+                    ("CURVE".into(), f64::from(field::CURVE)),
                     ("ALPINE".into(), f64::from(o.alpine)),
                 ]
                 .into(),
@@ -894,6 +905,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                     ("TREES".into(), f64::from(o.trees)),
                     ("WILD".into(), f64::from(o.wild)),
                     ("HIGHLANDS".into(), f64::from(o.highlands)),
+                    ("CURVE".into(), f64::from(field::CURVE)),
                     ("PACKED".into(), f64::from(o.packed)),
                     ("TEMPORAL".into(), f64::from(o.temporal)),
                 ]
