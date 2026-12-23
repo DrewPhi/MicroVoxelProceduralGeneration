@@ -101,3 +101,19 @@ The ray queue stores the pixel and three integer crossing counts, reducing alloc
 | Cavern | 28.36 | 29.42 |
 
 These 40-frame release samples used the same Radeon 760M scene settings. The five final PNGs matched the previous vegetation pass. The moving ravine audit matched 215 rays, including 15 plant intersections. The 900 m flight matched the fresh view in color, geometry and depth.
+
+### Packed corner reads and vectorized simplex evaluation
+
+The shader now shares coordinate products across four simplex corners. Face reconstruction happens at hits, so continuation records only need the three crossing counts and a pixel index. Directional clearance skips empty plant cells.
+
+| Scene | Previous median (ms) | Median (ms) | p95 (ms) |
+| --- | ---: | ---: | ---: |
+| High | 37.00 | 24.86 | 28.20 |
+| Level | 22.79 | 15.24 | 18.56 |
+| Arch | 45.01 | 28.38 | 30.95 |
+| Ravine | 34.66 | 24.38 | 26.40 |
+| Cavern | 32.14 | 20.71 | 22.03 |
+
+Radeon 760M, 1280×720, 40 measured frames per scene against 3ed4c1b. All five final PNGs matched byte for byte. The moving ravine and 900 m streaming checks also passed.
+
+Two longer level flights measured 15.11–15.50 ms median and 18.55–18.72 ms p95. The 2D reference measured 16.82–16.95 ms median and 17.90–17.91 ms p95 along the same track. The worlds differ, so this only compares the cost of these two views. High aerial views remain substantially more expensive in 3D.

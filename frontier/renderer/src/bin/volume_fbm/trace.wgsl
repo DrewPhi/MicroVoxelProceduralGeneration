@@ -25,9 +25,23 @@ fn index3(p:vec3i)->i32 {
     let q=p-view.origin.xyz;
     return q.x+225*(q.z+225*q.y);
 }
-fn value(p:vec3i,k:u32,a:i32)->i32 {
-    if k==10u {return (i32(grid[index3(p)])<<16u)>>16u;}
-    return (i32(hash(p,k))&(2*a-1))-a;
+// A corner selects either q or q+1 on each axis. Compute each axis
+// product once, then hash the four combinations with identical u32 wrapping.
+fn simplexCorners(q:vec3i,k:u32,a:i32,u:vec3i,v:vec3i)->vec4i{
+    if k==10u {
+        let base=index3(q);
+        let stride=vec3i(1,50625,225);
+        return vec4i(vertex(base),vertex(base+dot(u,stride)),vertex(base+dot(v,stride)),vertex(base+50851));
+    }
+    let prime=vec3u(0x9e3779b9u,0x85ebca6bu,0xc2b2ae35u);
+    let l=vec3u(q)*prime;
+    let h=l+prime;
+    let b=select(l,h,u!=vec3i(0));
+    let c=select(l,h,v!=vec3i(0));
+    var r=vec4u(l.x^l.y^l.z,b.x^b.y^b.z,c.x^c.y^c.z,h.x^h.y^h.z)^vec4u(view.size.z^(k*0x27d4eb2du));
+    r=(r^(r>>vec4u(16)))*0x7feb352du;
+    r=(r^(r>>vec4u(15)))*0x846ca68bu;
+    return (vec4i(r^(r>>vec4u(16)))&vec4i(2*a-1))-a;
 }
 // Sort fractional coordinates, then follow three edges of the simplex.
 fn sample3(p:vec3i,k:u32,a:i32)->vec4i {
@@ -36,12 +50,28 @@ fn sample3(p:vec3i,k:u32,a:i32)->vec4i {
     let f=p&vec3i(n-1);
     let u=vec3i(vec3<bool>(f.x>=max(f.y,f.z),f.y>f.x && f.y>=f.z,f.z>max(f.x,f.y)));
     let v=vec3i(vec3<bool>(f.x>=min(f.y,f.z),f.y>f.x || f.y>=f.z,f.z>min(f.x,f.y)));
-    let c0=value(q,k,a);
-    let c1=value(q+u,k,a);
-    let c2=value(q+v,k,a);
-    let c3=value(q+1,k,a);
+    let corners=simplexCorners(q,k,a,u,v);
+    let c0=corners.x;let c1=corners.y;let c2=corners.z;let c3=corners.w;
     let grad=u*(c1-c0)+(v-u)*(c2-c1)+(1-v)*(c3-c2);
-    return vec4i(grad,c0*n+dot(grad,f));
+    let hi=max(f.x,max(f.y,f.z));
+    let lo=min(f.x,min(f.y,f.z));
+    let mid=f.x+f.y+f.z-hi-lo;
+    return vec4i(grad,c0*n+(c1-c0)*hi+(c2-c1)*mid+(c3-c2)*lo);
+}
+// The gradient needs a consistent tie order. Density alone does not:
+// if hi==mid or mid==lo the corresponding intermediate weight vanishes.
+fn scalar(p:vec3i,k:u32,a:i32)->i32 {
+    let n=1i<<k;
+    let q=p>>vec3u(k);
+    let f=p&vec3i(n-1);
+    let hi=max(f.x,max(f.y,f.z));
+    let lo=min(f.x,min(f.y,f.z));
+    let mid=clamp(f.z,min(f.x,f.y),max(f.x,f.y));
+    let u=vec3i(f==vec3i(hi));
+    let v=vec3i(f>vec3i(lo));
+    let corners=simplexCorners(q,k,a,u,v);
+    let c0=corners.x;let c1=corners.y;let c2=corners.z;let c3=corners.w;
+    return c0*n+(c1-c0)*hi+(c2-c1)*mid+(c3-c2)*lo;
 }
 fn upper(a:i32,b:i32,c:i32,d:i32,sg:i32)->i32 {
     let v=vec4i(a,b,c,d)*sg;
@@ -95,7 +125,7 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
     let anchor=min(p,limit-1);
     let coarse=sample3(anchor,10u,64);
     let value64=coarse.w+dot(p-anchor,coarse.xyz);
-    let knot=(value64+sample3(p,9u,32).w+sample3(p,8u,32).w)>>8u;
+    let knot=(value64+scalar(p,9u,32)+scalar(p,8u,32))>>8u;
     let start=COUNT+2+bricks[COUNT+1];
     if PACKED {
         knots[j]=knot;
@@ -123,13 +153,7 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
     } else {bricks[start+125*bricks[tile]+j]=knot;}
 }
 fn control(i:i32)->i32 {
-    if CACHE {
-        if PACKED {
-            let word=bricks[(COUNT+2+bricks[COUNT+1])+(i>>1u)];
-            return (word<<u32(16-16*(i&1)))>>16u;
-        }
-        return bricks[i];
-    }
+    if CACHE {return bricks[i];}
     return vertex(i);
 }
 
@@ -158,7 +182,7 @@ fn canGrow(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->bool {
     if wet< -.18 || f32(h>>24u)>168.+300.*wet {return false;}
     // Reject sites with rock overhead. Evaluate only on brick creation.
     for(var i=1;i<=6;i++){
-        if sample3(seed+vec3i(0,512*i,0),10u,64).w>0 {return false;}
+        if scalar(seed+vec3i(0,512*i,0),10u,64)>0 {return false;}
     }
     return true;
 }
@@ -233,8 +257,31 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
     }
     let z=225-220*i32(CACHE);
     let y=z*z;
-    let a0=control(i);let b0=control(i+1);let c0=control(i+z);let d0=control(i+z+1);
-    let a1=control(i+y);let b1=control(i+y+1);let c1=control(i+y+z);let d1=control(i+y+z+1);
+    var a0:i32;var b0:i32;var c0:i32;var d0:i32;
+    var a1:i32;var b1:i32;var c1:i32;var d1:i32;
+    if PACKED {
+        let base=COUNT+2+bricks[COUNT+1]+(i>>1u);
+        let parity=i&1;
+        // X pairs start at offsets 0,5,25,30 in the 5³ brick.
+        // Exactly two pairs lie within one word. The other two span
+        // adjacent words. The slot stride is even in halfwords.
+        // Even origin: whole words 0,15 and split pairs at 2,12.
+        // Odd origin: whole words 3,13 and split pairs at 0,15.
+        let pair=vec2i(bricks[base+3*parity],bricks[base+15-2*parity]);
+        let j=base+2-2*parity;
+        let k=base+12+3*parity;
+        let odd=vec2i(bricks[j],bricks[k])>>vec2u(16);
+        let next=(vec2i(bricks[j+1],bricks[k+1])<<vec2u(16))>>vec2u(16);
+        let l=vec4i((pair<<vec2u(16))>>vec2u(16),odd);
+        let r=vec4i(pair>>vec2u(16),next);
+        let left=select(l.xzwy,l.zxyw,parity==1);
+        let right=select(r.xzwy,r.zxyw,parity==1);
+        a0=left.x;c0=left.y;a1=left.z;c1=left.w;
+        b0=right.x;d0=right.y;b1=right.z;d1=right.w;
+    } else {
+        a0=control(i);b0=control(i+1);c0=control(i+z);d0=control(i+z+1);
+        a1=control(i+y);b1=control(i+y+1);c1=control(i+y+z);d1=control(i+y+z+1);
+    }
     let mx=max(vec4i(a0,b0,c0,d0),vec4i(a1,b1,c1,d1));
     if max(max(mx.x,mx.y),max(mx.z,mx.w))*side<=shift-tail {return Proof(vec3i(0),1024,vec3i(0));}
     let slopes=vec3i(upper(b0-a0,d0-c0,b1-a1,d1-c1,sg.x)
@@ -253,23 +300,23 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i)->Proof {
     // Resolve grouped octaves only while the sign is uncertain or the
     // proven air interval is short. Neither test depends on camera distance.
     if !CACHE && (density+tail-shift)*16> -lip && density<=tail {
-        density+=sample3(p,9u,32).w;
+        density+=scalar(p,9u,32);
         tail-=16384; lip+=scale*63;
-        density+=sample3(p,8u,32).w;
+        density+=scalar(p,8u,32);
         shift=248;fine+=126;tail-=8192; lip+=scale*63;
     }
     if (density+tail-shift)*16> -lip && density<=tail {
-        density+=sample3(p,7u,16).w;
+        density+=scalar(p,7u,16);
         tail-=2048; lip+=scale*31;
-        density+=sample3(p,6u,16).w;
+        density+=scalar(p,6u,16);
         shift=56;fine+=62;tail-=1024; lip+=scale*31;
     }
     if (density+tail-shift)*16> -lip && density<=tail {
-        density+=sample3(p,5u,16).w;
+        density+=scalar(p,5u,16);
         tail-=512; lip+=scale*31;
-        density+=sample3(p,4u,8).w;
+        density+=scalar(p,4u,8);
         tail-=128; lip+=scale*15;
-        density+=sample3(p,3u,8).w;
+        density+=scalar(p,3u,8);
         shift=0;fine+=61;tail-=64; lip+=scale*15;
     }
     var reverse=vec3i(0);
@@ -337,8 +384,8 @@ fn weather(p:vec3i)->vec2f {
                mix(unpack2x16unorm(grid[i+30]),unpack2x16unorm(grid[i+31]),f.x),f.y);
 }
 fn rainfall(p:vec3i)->f32 {
-    return .98*(weather(p).y-.5)+.83*f32(sample3(p+vec3i(6713,821,3209),14u,64).w)/1048576.
-          +.23*f32(sample3(p,12u,64).w)/262144.;
+    return .98*(weather(p).y-.5)+.83*f32(scalar(p+vec3i(6713,821,3209),14u,64))/1048576.
+          +.23*f32(scalar(p,12u,64))/262144.;
 }
 // Probe the same root masks used by traversal for soft canopy shadows.
 fn canopy(p:vec3i,sun:vec3f)->f32 {
@@ -372,9 +419,9 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     // boundaries of the piecewise-linear field without moving any cell.
     let dx=vec3i(512,0,0);
     let smoothGrad=vec3f(vec3i(
-        sample3(p+dx,10u,64).w-sample3(p-dx,10u,64).w,
-        sample3(p+dx.zxy,10u,64).w-sample3(p-dx.zxy,10u,64).w,
-        sample3(p+dx.yzx,10u,64).w-sample3(p-dx.yzx,10u,64).w))/1024.;
+        scalar(p+dx,10u,64)-scalar(p-dx,10u,64),
+        scalar(p+dx.zxy,10u,64)-scalar(p-dx.zxy,10u,64),
+        scalar(p+dx.yzx,10u,64)-scalar(p-dx.yzx,10u,64)))/1024.;
     let rockGrad=vec3f(grad-coarse.xyz)+mix(smoothGrad,vec3f(coarse.xyz),select(.23,0.,ALPINE));
     let broad=normalize(-smoothGrad+vec3f(0.,.01,0.));
     let normal=normalize(-rockGrad+vec3f(0.,.01,0.)+face*26.);
@@ -382,7 +429,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     let y=f32(p.y)/16.;
     let h=f32(hash(p,0u)&255u)/255.;
     let slope=.35*normal.y+.65*broad.y;
-    let climate=f32(sample3(p+vec3i(-315,120,480),11u,64).w)/131072.;
+    let climate=f32(scalar(p+vec3i(-315,120,480),11u,64))/131072.;
     let soil=smoothstep(-1.05,1.12,.57*vein+.08*h+.95*climate);
     let rock=mix(vec3f(.129,.122,.113),vec3f(.34,.29,.258),soil);
     let meadow=mix(vec3f(.018,.073,.041),vec3f(.245,.255,.074),soil);
@@ -393,8 +440,8 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     if ALPINE && !WILD {
         // Use local shelter and two independent wind-scoured bands. All samples
         // are tied to the hit cell, including on the underside of an arch.
-        let pocket=f32(sample3(p+vec3i(317,-93,748),9u,64).w)/32768.;
-        let fleck=f32(sample3(p+vec3i(-38,51,9),6u,64).w)/4096.;
+        let pocket=f32(scalar(p+vec3i(317,-93,748),9u,64))/32768.;
+        let fleck=f32(scalar(p+vec3i(-38,51,9),6u,64))/4096.;
         let exposure=dot(broad,vec3f(.72,0.,-.43));
         let cover=.65*broad.y+.35*normal.y+.14*pocket+.09*fleck-.13*exposure;
         let line=y+106.*cover-39.*vein+11.*h-64.*climate;
@@ -406,7 +453,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     }
     if WILD {
         let rain=rainfall(p);
-        let heat=(.50-weather(p).x)+.76*f32(sample3(p+vec3i(817,-3001,2000),15u,64).w)/2097152.;
+        let heat=(.50-weather(p).x)+.76*f32(scalar(p+vec3i(817,-3001,2000),15u,64))/2097152.;
         let arid=1.-smoothstep(-.42,.02,rain+.03*vein);
         let cold=smoothstep(-.17,.46,heat);
         let facing=dot(broad,vec3f(.65,0.,-.72));
@@ -414,11 +461,11 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         let mottle=.9*vein+.6*climate+.35*h;
         // Irregular depositional bands tilt with the long waves.
         let beds=y+.04*f32(p.x)/16.+11.*climate+2.*vein;
-        let lens=f32(sample3(vec3i(p.x>>2u,i32(beds*75.),p.z>>2u),9u,64).w)/32768.;
+        let lens=f32(scalar(vec3i(p.x>>2u,i32(beds*75.),p.z>>2u),9u,64))/32768.;
         let seam=smoothstep(-.67,.72,lens+.19*sin(beds*1.46)+.21*vein);
         let sandstone=mix(vec3f(.236,.055,.025),vec3f(.83,.418,.148),seam);
         let basalt=mix(vec3f(.060,.066,.089),vec3f(.322,.294,.249),.68*soil+.32*seam);
-        let moss=f32(sample3(p+vec3i(-19,47,84),6u,64).w)/4096.;
+        let moss=f32(scalar(p+vec3i(-19,47,84),6u,64))/4096.;
         let forest=mix(vec3f(.012,.057,.033),vec3f(.216,.343,.075),smoothstep(.03,1.,soil+.19*moss));
         let field=mix(forest,vec3f(.504,.30,.072),smoothstep(-.06,.73,climate+.24*mottle-.66*rain+.12*moss));
         let sand=mix(vec3f(.86,.54,.246),vec3f(.42,.128,.048),soil);
@@ -434,7 +481,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         let l=290+i*i*43;
         let q=p+vec3i(sun*f32(l));
         if q.y>=24576 {break;}
-        let b=sample3(q,10u,64).w-coarse.w;
+        let b=scalar(q,10u,64)-coarse.w;
         shade=min(shade,smoothstep(-.15,.43,-f32(b)/(192.*f32(l))));
     }
     if TREES && p.y>= -1536 && p.y<3840 {shade*=canopy(p,sun);}
@@ -450,7 +497,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             for(var i=1;i<=4;i++){
                 let probe=p+vec3i(0,768*i,0);
                 if probe.y>=24576 {openness+=.25;}
-                else {openness+=.25*smoothstep(-137000.,74000.,-f32(sample3(probe,10u,64).w));}
+                else {openness+=.25*smoothstep(-137000.,74000.,-f32(scalar(probe,10u,64)));}
             }
             diffuse*=.11+.89*openness;
             diffuse+=vec3f(.43,.26,.13)*exp(-t*.0011);
@@ -506,7 +553,7 @@ fn planeAir(tile:vec3i,low:vec3i,high:vec3i)->bool {
     let mid=(v+w)/2;
     let centre=tile*1024+select(mid,1024-mid,flip);
     let upper=max((w-mid)*slope,(mid-v)*negative);
-    return sample3(centre,10u,64).w+dot(upper,vec3i(1))+27336<=0;
+    return scalar(centre,10u,64)+dot(upper,vec3i(1))+27336<=0;
 }
 
 override WIDTH:u32=0u;
@@ -591,11 +638,13 @@ fn refine(@builtin(global_invocation_id) id:vec3u) {
 }
 
 @compute @workgroup_size(8,8)
-fn trace(@builtin(global_invocation_id) gid:vec3u){
+fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_index) lane:u32, @builtin(workgroup_id) group:vec3u){
     var id=gid;
-    let job=gid.x+gid.y*view.size.x;
+    // Neighboring slots came from lanes that stalled together. Consume
+    // adjacent jobs in one group, including on non-multiple dimensions.
+    let job=64u*(group.x+group.y*((view.size.x+7u)/8u))+lane;
     if RESUME {
-        if gid.x>=view.size.x || job>=atomicLoad(&work.count){return;}
+        if job>=atomicLoad(&work.count){return;}
         let index=work.jobs[job].pixel;
         id=vec3u(index%view.size.x,index/view.size.x,0u);
     }
@@ -630,13 +679,13 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
     var sky=mix(vec3f(.84,.87,.94),vec3f(.045,.199,.52),1.-exp(-4.1*max(0.,dir.y+.025)));
     if ALPINE {
         let v=vec3i(dir*vec3f(3400.,14800.,3400.));
-        let cloud=f32(sample3(v,11u,64).w)/131072.+.43*f32(sample3(v,9u,64).w)/32768.+.17*f32(sample3(v,7u,64).w)/8192.;
+        let cloud=f32(scalar(v,11u,64))/131072.+.43*f32(scalar(v,9u,64))/32768.+.17*f32(scalar(v,7u,64))/8192.;
         let blue=mix(vec3f(.80,.842,.91),vec3f(.018,.115,.355),1.-exp(-5.8*max(0.,dir.y+.035)));
         sky=mix(blue,vec3f(1.,.955,.91),.64*smoothstep(.12,.74,cloud));
     }
     if WILD {
         let v=vec3i(dir*vec3f(6800.,21000.,6800.));
-        let vapor=f32(sample3(v,11u,64).w)/131072.+.5*f32(sample3(v,9u,64).w)/32768.;
+        let vapor=f32(scalar(v,11u,64))/131072.+.5*f32(scalar(v,9u,64))/32768.;
         sky=mix(sky,vec3f(.94,.811,.73),.42*smoothstep(.18,.75,vapor));
         let glow=max(0.,dot(dir,normalize(vec3f(-.94,.55,.13))));
         sky+=vec3f(1.,.7,.36)*(.30*pow(glow,12.)+.55*pow(glow,90.)+3.*pow(glow,12000.));
@@ -727,33 +776,37 @@ fn trace(@builtin(global_invocation_id) gid:vec3u){
         t=f32(numerator)/f32(dot(d,axis))*length(vec3f(d))*.5;
         depth=t*.0625;
     }
-    if depth>=0. && p.y>= -24064 && plant==0 {rgb=color(p,face,t,sky);}
+    // Keep the actual underwater geometry for depth and diagnostics.
+    // Material lighting is redundant only at exactly zero transmission.
+    var water=100000.;
+    if WILD && eye.y> -1440 && dir.y<0. {water=(-1440.-f32(eye.y))/dir.y;}
+    let wet=WILD && water<=96000. && (depth== -1. || water<t);
+    let basin=select(96000.,t-water,depth>=0.);
+    var transmission=1.;
+    if wet {transmission=.48*exp(-basin*.025);}
+    if depth>=0. && p.y>= -24064 && plant==0 && transmission>0. {rgb=color(p,face,t,sky);}
     if TREES && plant!=0 {
         let h=f32(hash(p>>vec3u(2),17u)&255u)/255.;
         let c=unpack4x8unorm(u32(plant)).rgb;
         let sun=vec3f(-.94,.55,.13);
-        let opening=sample3(p+vec3i(1024.*sun),10u,64).w;
+        let opening=scalar(p+vec3i(1024.*sun),10u,64);
         let light=.19+.11*face.y+smoothstep(-40000.,280000.,-f32(opening))*(.19+max(0.,dot(face,sun)));
         rgb=mix(c*light*(.64+.83*h),mix(vec3f(.115,.256,.526),sky,smoothstep(8000.,83000.,t)),1.-exp(-t*.0000087));
     }
     // Translucent sea over the terrain hit. Keep the rock depth available
     // to the native-cell audit, including through shallow turquoise water.
-    if WILD && eye.y> -1440 && dir.y<0. {
-        let water=(-1440.-f32(eye.y))/dir.y;
-        if water<=96000. && (depth== -1. || water<t) {
-            let surface=eye+vec3i(dir*water);
-            let ripple=f32(sample3(surface,6u,64).w)/4096.;
-            let basin=select(96000.,t-water,depth>=0.);
-            let shallow=exp(-basin*.0024);
-            let teal=mix(vec3f(.008,.078,.126),vec3f(.018,.58,.47),shallow);
-            let fresnel=.04+.42*pow(1.+dir.y,5.);
-            let foam=(1.-smoothstep(1.,24.,basin+12.*ripple))*.67;
-            let wave=f32(sample3(surface,4u,64).w)/1024.;
-            let normal=normalize(vec3f(.125*ripple,1.,.084*wave));
-            let spec=pow(max(0.,dot(reflect(dir,normal),normalize(vec3f(-.94,.55,.13)))),310.);
-            let sea=mix(teal,vec3f(.21,.44,.69),fresnel)*(.95+.16*ripple+.06*wave)+foam+vec3f(2.3,1.92,1.29)*spec;
-            rgb=mix(mix(sea,sky,1.-exp(-water*.000006)),rgb,.48*exp(-basin*.025));
-        }
+    if wet {
+        let surface=eye+vec3i(dir*water);
+        let ripple=f32(scalar(surface,6u,64))/4096.;
+        let shallow=exp(-basin*.0024);
+        let teal=mix(vec3f(.008,.078,.126),vec3f(.018,.58,.47),shallow);
+        let fresnel=.04+.42*pow(1.+dir.y,5.);
+        let foam=(1.-smoothstep(1.,24.,basin+12.*ripple))*.67;
+        let wave=f32(scalar(surface,4u,64))/1024.;
+        let normal=normalize(vec3f(.125*ripple,1.,.084*wave));
+        let spec=pow(max(0.,dot(reflect(dir,normal),normalize(vec3f(-.94,.55,.13)))),310.);
+        let sea=mix(teal,vec3f(.21,.44,.69),fresnel)*(.95+.16*ripple+.06*wave)+foam+vec3f(2.3,1.92,1.29)*spec;
+        rgb=mix(mix(sea,sky,1.-exp(-water*.000006)),rgb,transmission);
     }
     if TEMPORAL && !reuse {
         geometry[i]=vec4i(p,(plant<<8u)+dot(vec3i(face)+1,vec3i(1,4,16)));

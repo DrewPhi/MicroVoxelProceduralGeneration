@@ -878,6 +878,22 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                             / count as f64
                     };
                     println!("steps_per_pixel={:.3}", sum(7));
+                    let mut steps: Vec<_> = hits.chunks_exact(8).map(|h| h[7]).collect();
+                    steps.sort_unstable();
+                    let percentile = |p: usize| steps[(steps.len() - 1) * p / 100];
+                    let resumed = if o.split == 0 {
+                        0
+                    } else {
+                        steps.len() - steps.partition_point(|n| *n <= o.split)
+                    };
+                    println!(
+                        "steps_p50={} p95={} p99={} max={} resumed_pixels={}",
+                        percentile(50),
+                        percentile(95),
+                        percentile(99),
+                        steps.last().unwrap(),
+                        resumed
+                    );
                 }
                 if o.audit > 0 {
                     audit(
