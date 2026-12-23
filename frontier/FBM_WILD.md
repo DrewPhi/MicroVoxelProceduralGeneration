@@ -359,3 +359,13 @@ An early version stored a forward-shifted beam centre but bounded its slabs arou
 The Highlands curvature stencil also measures how strongly the density changes horizontally compared to vertically. Steep walls receive cuts along oblique, vertically extended 3D noise fields. At each 16 m knot the cut can remove at most three quarters of the density magnitude beyond 15 units and stays within the original two-octave interval. The entire uncertain band stays unchanged. This protects the signs and connectivity of the 16 m controls. At finer scales, the surfaces can still change topology. A half-meter survey around (−816,64,144) on seed 19 found 2,433 isolated samples after the change.
 
 Broad incident lighting uses derivatives of the carved field. The shader gathers eight corners plus four neighbors per axis. It interpolates differences from their interval centres across tile faces, falling back to a one-sided difference against an uncached homogeneous neighbor. Pigments and finer lighting still evaluate the local detail. All 19 camera paths passed a terrain clearance survey at steps of at most 3.125 cm per axis. Four native ray audits matched across the agave, vault, high and portal locations.
+
+### Crossings
+
+Run `tools/fbm_wild.sh forestbridge play`, `tools/fbm_wild.sh snowgate play` or `tools/fbm_wild.sh seaarch play` to explore the three coastal passages. To export all three continuous flights at 30 frames per second:
+
+```sh
+FBM_TOUR=crossings FBM_SIZE=1920x1080 FBM_FRAMES=360 tools/highlands_reel.sh output/highlands-crossings
+```
+
+The export samples a fixed clock. Use the interactive viewer or benchmark for frame timing.
