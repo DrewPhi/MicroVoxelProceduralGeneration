@@ -323,3 +323,9 @@ FBM_TOUR=archway FBM_FRAMES=600 FBM_SIZE=1920x1080 tools/highlands_reel.sh outpu
 The Highlands 16 m controls now cap the sum of curvature and the first two detail layers using the maximum signed density h among contributing 64 m corners. The ceiling is 8 max(h,0) − 14. A fully air-side face stays negative because −14 × 256 + 3528 < 0. At h ≥ 27 the natural upper bound 4h + 93 already satisfies the ceiling. This one-sided change preserves the air-skipping proof. It also limits a weak spur where it meets a cliff. The 2 m pigment derivative now uses the same continuous interpolation as the coarser pigment layers to remove triangular color facets.
 
 In a 96 m cube around (592,160,176) on seed 51 the detached count at 50 cm lattice vertices fell from 18,173 to zero. In five 192 × 77 × 192 grids at 16 m spacing, 758 of 2,664,712 positive samples became air. These checks do not guarantee connectivity at native voxel resolution. A second site on seed 19 still contains small disconnected pieces at 50 cm spacing.
+
+### Control grid preparation
+
+Octave 10 falls exactly on a lattice vertex, so its hash can be rounded directly with the original tie rule. Row bands distribute the near-surface support searches across available workers. A two-bit sign mask on each four-corner column serves both adjacent cubes. The mixed list feeds the cache allocator without rescanning the volume. Capacity includes the 30 × 30 climate apron before upload.
+
+An isolated CPU check of seeds 51, 19 and 337 took roughly 115–140 ms per initial grid after these changes, down from 230–240 ms. The density and slot map checksums matched on initial grids and shifts by (9,0,4) controls. A 1,960 m stress flight ended with identical geometry, depth and color, including a comparison against the freshly loaded destination. The five original Wild captures also matched. These savings primarily affect world entry and streaming work.

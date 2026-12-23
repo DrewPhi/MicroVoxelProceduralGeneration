@@ -80,18 +80,29 @@ fn grid_index(r: IVec3) -> Option<usize> {
     }
 }
 fn fill_controls<T: Send>(origin: IVec3, data: &mut [T], value: impl Fn(IVec3) -> T + Sync) {
+    // Interleave bands of complete rows. The expensive support searches
+    // cluster at intermediate elevations, and a streaming shift can put
+    // all new columns along a single side of the grid.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(SIDE);
+    const ROWS: usize = 8;
+    let mut bands: Vec<Vec<_>> = (0..workers).map(|_| Vec::new()).collect();
+    for (i, part) in data.chunks_mut(SIDE * ROWS).enumerate() {
+        bands[i % workers].push((i * ROWS, part));
+    }
     std::thread::scope(|s| {
         let value = &value;
-        for (j, slab) in data.chunks_mut(SIDE * SIDE * 8).enumerate() {
+        for parts in bands {
             s.spawn(move || {
-                for (i, v) in slab.iter_mut().enumerate() {
-                    let q = origin
-                        + IVec3::new(
-                            (i % SIDE) as i32,
-                            (j * 8 + i / (SIDE * SIDE)) as i32,
-                            (i / SIDE % SIDE) as i32,
-                        );
-                    *v = value(q);
+                for (base, part) in parts {
+                    for (index, row) in part.chunks_mut(SIDE).enumerate() {
+                        let j = base + index;
+                        let start = origin + IVec3::new(0, (j / SIDE) as i32, (j % SIDE) as i32);
+                        for (x, v) in row.iter_mut().enumerate() {
+                            *v = value(start + IVec3::X * x as i32);
+                        }
+                    }
                 }
             });
         }
@@ -109,7 +120,21 @@ fn build(
         let (old, grid) = previous?;
         grid_index(q - old).map(|i| (i, grid))
     };
-    let mut a = vec![0; SIDE * SIDE * LAYERS];
+    // Climate follows the density buffer on the GPU. Reserve both
+    // upfront to avoid a full grid copy when appending the first sample.
+    let controls = || {
+        let len = SIDE * SIDE * LAYERS;
+        let mut v = Vec::with_capacity(
+            len + if recipe.wild {
+                habitat::CLIMATE_SIDE.pow(2)
+            } else {
+                0
+            },
+        );
+        v.resize(len, 0u32);
+        v
+    };
+    let mut a = controls();
     fill_controls(origin, &mut a, |q| {
         if let Some((i, g)) = reused(q) {
             if !recipe.highlands {
@@ -148,7 +173,7 @@ fn build(
             // including when this position was inside the old window.
             field::foundation(p, |v| recipe.raw(v) - field::TREND * v[1])
         };
-        let mut result = vec![0; a.len()];
+        let mut result = controls();
         fill_controls(origin, &mut result, |q| {
             if let Some((i, g)) = reused(q) {
                 return g.density[i] & 65535;
@@ -159,15 +184,28 @@ fn build(
         a = result;
     }
 
+    // Two bits encode whether either sign is possible at a column of
+    // four corners. Share each column between the two adjacent tiles.
+    let mut mixed = Vec::new();
+    let mut signs = [0u8; SIDE];
+    let classify = |v: u32| {
+        let d = i32::from(v as i16) * 1024;
+        u8::from(d > -field::bound(10)) | (u8::from(d <= field::bound(10)) << 1)
+    };
     for y in 0..LAYERS - 1 {
         for z in 0..SIDE - 1 {
+            let base = SIDE * (z + SIDE * y);
+            let block = &a[base..base + SIDE * SIDE + 2 * SIDE];
+            for x in 0..SIDE {
+                signs[x] = classify(block[x])
+                    | classify(block[x + SIDE])
+                    | classify(block[x + SIDE * SIDE])
+                    | classify(block[x + SIDE * SIDE + SIDE]);
+            }
             for x in 0..SIDE - 1 {
-                let i = x + z * SIDE + y * SIDE * SIDE;
-                let mut max = i16::MIN;
-                for d in [0, SIDE, SIDE * SIDE, SIDE * SIDE + SIDE] {
-                    max = max.max(a[i + d] as i16).max(a[i + d + 1] as i16);
-                }
-                if i32::from(max) * 1024 + field::bound(10) <= 0 {
+                let i = base + x;
+                let tag = signs[x] | signs[x + 1];
+                if tag == 2 {
                     // An empty tile immediately over a possible root
                     // may still contain its crown. Keep these out of
                     // empty ancestors without allocating a rock brick.
@@ -182,6 +220,8 @@ fn build(
                             i32::from(a[i+d-SIDE*SIDE] as i16) + 3*i32::from(a[i+d] as i16) + 93 + field::CURVE > 14
                         });
                     a[i] |= if canopy { 1 << 31 } else { 1 << 16 };
+                } else if cached && tag == 3 {
+                    mixed.push(i as u32);
                 }
             }
         }
@@ -210,7 +250,7 @@ fn build(
         }
     }
     let map = if cached {
-        cache_map(&a, origin, previous, recipe.highlands)
+        cache_map(mixed, origin, previous, recipe.highlands)
     } else {
         vec![]
     };
@@ -288,57 +328,44 @@ impl Stream {
 // One 5^3 brick for each ambiguous 64 m tile. The prefix stores
 // tile -> brick, followed by the inverse map for the expansion kernel.
 fn cache_map(
-    data: &[u32],
+    mixed: Vec<u32>,
     origin: IVec3,
     previous: Option<(IVec3, &Grid)>,
     curved: bool,
 ) -> Vec<u32> {
-    let mut map = vec![u32::MAX; data.len()];
-    let mut new = Vec::new();
-    let mut occupied = vec![false; previous.map_or(0, |(_, g)| g.map[data.len() + 1] as usize)];
-    for y in 0..LAYERS - 1 {
-        for z in 0..SIDE - 1 {
-            for x in 0..SIDE - 1 {
-                let i = x + SIDE * (z + SIDE * y);
-                if data[i] >> 16 != 0 {
-                    continue;
-                }
-                let solid = [0, SIDE, SIDE * SIDE, SIDE * SIDE + SIDE]
-                    .into_iter()
-                    .all(|d| {
-                        i32::from((data[i + d] as i16).min(data[i + d + 1] as i16)) * 1024
-                            > field::bound(10)
-                    });
-                if solid {
-                    continue;
-                }
-                if let Some((old, g)) = previous {
-                    let ox = (x as i32 + origin.x - old.x) as usize;
-                    let oz = (z as i32 + origin.z - old.z) as usize;
-                    // The outer ring lacks one horizontal neighbor for
-                    // the curvature stencil. It is outside the visible
-                    // halo. Regenerate before it can become interior.
-                    let halo = usize::from(curved);
-                    if ox >= halo && oz >= halo && ox < SIDE - 1 - halo && oz < SIDE - 1 - halo {
-                        let slot = g.map[ox + SIDE * (oz + SIDE * y)];
-                        occupied[slot as usize] = true;
-                        map[i] = slot;
-                        continue;
-                    }
-                }
-                new.push(i as u32);
+    let len = SIDE * SIDE * LAYERS;
+    let mut map = vec![u32::MAX; len];
+    let mut occupied = vec![false; previous.map_or(0, |(_, g)| g.map[len + 1] as usize)];
+    let mut new = mixed;
+    if let Some((old, g)) = previous {
+        // The outer ring lacks one horizontal neighbor for the curvature
+        // stencil. Regenerate before it can become interior.
+        let halo = usize::from(curved);
+        new.retain(|&i| {
+            let i = i as usize;
+            let ox = ((i % SIDE) as i32 + origin.x - old.x) as usize;
+            let oz = ((i / SIDE % SIDE) as i32 + origin.z - old.z) as usize;
+            if ox >= halo && oz >= halo && ox < SIDE - 1 - halo && oz < SIDE - 1 - halo {
+                let y = i / (SIDE * SIDE);
+                let slot = g.map[ox + SIDE * (oz + SIDE * y)];
+                occupied[slot as usize] = true;
+                map[i] = slot;
+                return false;
             }
-        }
+            true
+        });
     }
     let count = occupied.iter().filter(|v| **v).count() + new.len();
     let capacity = if count > occupied.len() {
         // A larger allocation has no valid contents. Rebuild every slot.
-        new.extend(
-            map.iter()
-                .enumerate()
-                .filter(|(_, b)| **b != u32::MAX)
-                .map(|(i, _)| i as u32),
-        );
+        if !occupied.is_empty() {
+            new.extend(
+                map.iter()
+                    .enumerate()
+                    .filter(|(_, b)| **b != u32::MAX)
+                    .map(|(i, _)| i as u32),
+            );
+        }
         occupied.clear();
         count + count / 8
     } else {

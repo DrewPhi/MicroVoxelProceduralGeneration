@@ -11,6 +11,7 @@ mod coastal;
 #[path = "dripstone.rs"]
 mod dripstone;
 
+pub const CLIMATE_SIDE: usize = 30;
 pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
     let weather = FbmTerrain::new(
         seed.into(),
@@ -21,8 +22,8 @@ pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
     )
     .unwrap();
     // A global 512 m climate lattice with a halo for bilinear interpolation.
-    for z in 0..30 {
-        for x in 0..30 {
+    for z in 0..CLIMATE_SIDE as i32 {
+        for x in 0..CLIMATE_SIDE as i32 {
             let [_, warmth, moisture] = weather.sample_climate_surface(
                 f64::from((origin.x >> 3) + x) * 512.,
                 f64::from((origin.z >> 3) + z) * 512.,

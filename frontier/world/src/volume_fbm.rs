@@ -105,8 +105,11 @@ impl Recipe {
     }
     pub fn raw(self, q: [i32; 3]) -> i32 {
         let seed = self.seed;
-        let mut sum = 0;
-        for k in 10..=FIRST {
+        // Octave 10 lands exactly on a lattice vertex. Its amplitude
+        // scales by 1/4, with nearest ties rounded away from zero.
+        let h = (hash(q, seed ^ 10u32.wrapping_mul(0x27d4eb2d)) as i32 & 255) - 128;
+        let mut sum = (h + 2 * h.signum()) / 4;
+        for k in 11..=FIRST {
             let n = 1 << (k - 10);
             // Rotate successive ridge octaves about different diagonal axes.
             // Orthogonal rows preserve wavelength. The half-knot offsets break
