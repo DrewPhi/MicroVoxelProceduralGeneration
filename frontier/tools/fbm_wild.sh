@@ -6,7 +6,15 @@ scene=${1:-arch}
 mode=${2:-play}
 out=${3:-output/wild}
 mkdir -p "$out"
+light=
 case "$scene" in
+    timberline) seed=899; eye=-384,208,576; aim=-384,196,480; light=-52,30 ;;
+    glacier) seed=567; eye=576,208,1152; aim=672,203,1152; light=38,30 ;;
+    daybreak) seed=337; eye=-864,256,768; aim=-768,240,864; light=83,14 ;;
+    caldera) seed=51; eye=1056,320,480; aim=1056,304,384; light=-52,14 ;;
+    bridge) seed=51; eye=192,0,384; aim=288,-12,480; light=83,30 ;;
+    portal) seed=337; eye=672,256,192; aim=768,268,192; light=38,30 ;;
+    headland) seed=44; eye=384,-86,480; aim=480,-83,384; light=-7,12 ;;
     arch) seed=337; eye=-832,0,960; aim=-832,8,1060 ;;
     cavern) seed=93; eye=-768,-32,960; aim=-768,-24,1060 ;;
     ravine) seed=93; eye=64,-64,128; aim=-36,-45,128 ;;
@@ -16,8 +24,16 @@ case "$scene" in
     fjord) seed=19; eye=-640,-64,576; aim=-740,-56,576 ;;
     high) seed=19; eye=-780,1200,-840; aim=0,520,100 ;;
     level) seed=19; eye=-780,720,-838; aim=-780,720,100 ;;
-    *) echo "Scenes: arch cavern ravine forest mesa spire fjord high level" >&2; exit 2 ;;
+    *) echo "Scenes: arch cavern ravine forest mesa spire fjord high level timberline glacier daybreak caldera bridge portal headland" >&2; exit 2 ;;
 esac
+# The gallery locations were scouted in Highlands. Explicit recipe and
+# lighting settings always take precedence.
+if [[ -n $light ]]; then
+    : "${FBM_RECIPE:=highlands}"
+    if [[ $FBM_RECIPE == highlands ]]; then
+        : "${FBM_SUN:=$light}" "${FBM_WIND:=8,6}"
+    fi
+fi
 case "$mode" in
     play) options=(--play --size 1280x720) ;;
     render) options=(--frames 1 --size 1920x1080 --speed 0) ;;

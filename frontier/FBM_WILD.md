@@ -202,3 +202,19 @@ Each row uses 40 measured release frames. Both sets of five final images (Wild a
 A grid update now dispatches two GPU passes. The first records the highest solid crossing of each control column for sky access only. The second estimates indirect illumination through eight directions at three distances and direct sun visibility at four distances. Each control stores four lighting channels in one word. The additional buffers total 10,125,000 bytes. Terrain, vegetation and water still intersect the original native cells. The light field is approximate and small occluders can leak light.
 
 Highlands starts preparing the next window six tiles from center. The hard limit of twelve leaves space for the light probes beyond the 6 km horizon. A 1,960 m flight at 1,200 m/s crossed three handoffs and matched a fresh render at the endpoint. Direct light on terrain and water also checks distant ridges. The canopy uses taller sky probes to reject trees under cavern roofs.
+
+### Highlands gallery
+
+Try `tools/fbm_wild.sh daybreak play` after rebuilding the release viewer. These locations default to Highlands with wind (8, 6) m/s. The preset supplies the camera, seed and sun angle. Set `FBM_WIND`, `FBM_SUN` or `FBM_CLOUDS` to change conditions.
+
+| Scene | View |
+| --- | --- |
+| timberline | Snowy conifers |
+| glacier | Alpine cirque |
+| daybreak | Sunrise on the coastal ridge |
+| caldera | Layered sandstone and distant islands |
+| bridge | Channel through the headland |
+| portal | A passage in a high cliff |
+| headland | Sea level beneath overhanging sandstone |
+
+The lighting normal uses derivatives of a cubic interpolant through the same noise controls for wavelengths of 4–32 metres. This removes large triangular jumps in illumination. The native voxel face still contributes to the normal. The sign tests, field and cell size are unchanged. With seed 337 at daybreak (960×540), the 348,998 geometry hits retained depth digest `30d5b0f21b756a1f`.

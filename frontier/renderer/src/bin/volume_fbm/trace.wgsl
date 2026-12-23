@@ -770,15 +770,42 @@ fn atmosphere(rgb:vec3f,sky:vec3f,p:vec3i,t:f32)->vec3f {
     return mix(air,rgb,through);
 }
 
+// Derivatives of the cubic interpolant through the same eight native
+// noise controls. These affect incident light and pigment only. The
+// first-hit test still evaluates the exact integer simplex at every scale.
+fn pigment(p:vec3i,k:u32,a:i32)->vec4f {
+    let n=1i<<k;
+    let base=(p>>vec3u(k));
+    let prime=vec3u(0x9e3779b9u,0x85ebca6bu,0xc2b2ae35u);
+    let l=vec3u(base)*prime+vec3u(0x7f4a7c15u,0x38123da7u,0xb2f4ba3bu);
+    let h=l+prime;
+    let pairs=vec4u(l.x,h.x,l.x,h.x)^vec4u(l.y,l.y,h.y,h.y)^vec4u(view.size.z^(k*0x27d4eb2du));
+    let low=pairs^vec4u(l.z);
+    let high=pairs^vec4u(h.z);
+    let mask=vec4i(2*a-1);
+    let x=vec4f((vec4i(((low^(low>>vec4u(15)))*0x846ca68bu)>>vec4u(26))&mask)-vec4i(a));
+    let y=vec4f((vec4i(((high^(high>>vec4u(15)))*0x846ca68bu)>>vec4u(26))&mask)-vec4i(a));
+    let t=vec3f(p&vec3i(n-1))/f32(n);
+    let u=t*t*(3.-2.*t);
+    let du=6.*t*(1.-t);
+    let s=mix(x,y,u.z);
+    let dx=mix(s.y-s.x,s.w-s.z,u.y);
+    let dy=mix(s.z-s.x,s.w-s.y,u.x);
+    let b=mix(vec4f(x.xz,y.xz),vec4f(x.yw,y.yw),u.x);
+    let c=mix(b.xz,b.yw,u.y);
+    return vec4f(du*vec3f(dx,dy,c.y-c.x),mix(c.x,c.y,u.z)*f32(n));
+}
 fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     let coarse=sample3(p,10u,64);
-    var grad=coarse.xyz;
+    var grad=vec3f(0.);
     var vein=0.;
     for(var k=9i;k>=3;k--){
         let a=32i>>u32((10-k)/3);
-        let v=sample3(p,u32(k),a);
-        grad+=select(v.xyz,vec3i(0),k<5);
-        vein+=f32(k-2)*.115*f32(v.w)/f32(a<<u32(k));
+        var v=vec4f(0.);
+        if HIGHLANDS && k>=6 {v=pigment(p,u32(k),a);}
+        else {v=vec4f(sample3(p,u32(k),a));}
+        grad+=select(v.xyz,vec3f(0.),k<5);
+        vein+=f32(k-2)*.115*v.w/f32(a<<u32(k));
     }
     // Centre differences across one knot spacing soften the material
     // boundaries of the piecewise-linear field without moving any cell.
@@ -787,7 +814,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         scalar(p+dx,10u,64)-scalar(p-dx,10u,64),
         scalar(p+dx.zxy,10u,64)-scalar(p-dx.zxy,10u,64),
         scalar(p+dx.yzx,10u,64)-scalar(p-dx.yzx,10u,64)))/1024.;
-    let rockGrad=vec3f(grad-coarse.xyz)+mix(smoothGrad,vec3f(coarse.xyz),select(.23,0.,ALPINE));
+    let rockGrad=grad+mix(smoothGrad,vec3f(coarse.xyz),select(.23,0.,ALPINE));
     let broad=normalize(-smoothGrad+vec3f(0.,.01,0.));
     let normal=normalize(-rockGrad+vec3f(0.,.01,0.)+face*26.);
     let sun=select(normalize(vec3f(-.94,.55,.13)),view.sunlight.xyz,HIGHLANDS);
@@ -1029,14 +1056,21 @@ fn prove(first:vec2u,width:u32,i:u32,initial:i32,child:bool) {
         pad=16;
     }
     var start=initial;
-    var span=select(512,192,child);
+    // Leave 128 cells of a control tile for angular spread and
+    // temporal padding. Retry with half a tile when the beam widens.
+    var span=select(896,192,child);
     loop {
         if start>=96000 {break;}
         let end=min(start+span,96000);
         let lo=eye-pad+((min(low*start,low*end)-2048)>>vec3u(12));
         let hi=eye+pad+((max(high*start,high*end)+2048)>>vec3u(12));
         let a=lo>>vec3u(10);let b=hi>>vec3u(10);
-        if a.y< -24 || any(b-a>vec3i(1)) {break;}
+        if a.y< -24 {break;}
+        if any(b-a>vec3i(1)) {
+            if span<=512 {break;}
+            span=512;
+            continue;
+        }
         var clear=true;
         for(var y=a.y;y<=min(23,b.y);y++){
             for(var z=a.z;z<=b.z;z++){
