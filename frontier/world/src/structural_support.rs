@@ -162,6 +162,9 @@ impl SupportSearch {
                 i128::from(column.height_cells()),
                 i128::from(i64::MAX) + 1,
             ];
+            if world.is_highlands() {
+                crate::highlands::extend_edges(world.seed(), x, z, &mut edges);
+            }
             if let Some(r) = world.fbm_terrain().and_then(|t| t.gallery(x,z)) {
                 edges.extend([i128::from(r.start), i128::from(r.end)]);
             }

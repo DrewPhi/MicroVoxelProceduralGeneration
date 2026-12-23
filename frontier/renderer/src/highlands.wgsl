@@ -1,0 +1,23 @@
+// Resolve a native ray into the game's linear scene color and perspective depth.
+struct Camera {
+    eye:vec4f,forward:vec4f,right:vec4f,up:vec4f,size:vec4u,
+    origin:vec4i,sun:vec4f,drift:vec4f
+}
+@group(0) @binding(0) var<uniform> camera:Camera;
+@group(0) @binding(1) var<storage,read> pixels:array<vec2u>;
+@vertex fn vertex(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
+    return vec4f(vec2f(f32((i<<1u)&2u),f32(i&2u))*2.-1.,0.,1.);
+}
+struct Output { @location(0) color:vec4f, @builtin(frag_depth) depth:f32 }
+@fragment fn fragment(@builtin(position) screen:vec4f)->Output {
+    let p=vec2u(screen.xy);
+    let pixel=pixels[p.x+p.y*camera.size.x];
+    let color=unpack4x8unorm(pixel.y);
+    let range=bitcast<f32>(pixel.x);
+    let uv=screen.xy*2./vec2f(camera.size.xy)-1.;
+    let scale=length(camera.forward.xyz+camera.right.xyz*uv.x-camera.up.xyz*uv.y);
+    let z=range/scale;
+    let far=camera.forward.w;
+    let depth=select(clamp(far/(far-.025)*(1.-.025/max(z,.025)),0.,1.),1.,range<0.);
+    return Output(vec4f(pow(color.rgb,vec3f(2.2)),1.),depth);
+}

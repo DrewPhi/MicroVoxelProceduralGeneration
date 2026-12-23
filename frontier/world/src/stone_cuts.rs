@@ -64,6 +64,7 @@ impl World {
             let col = self.column(c.x, c.z);
             let cover = col.terrain_column().map_or(0, |t| i64::from(t.cover_depth));
             if c.high >= col.ground_height_cells() - 160.max(cover + 12)
+                || (self.is_highlands() && !crate::highlands::stone_interval(self.seed(), c.x, c.z, c.low, c.high))
                 || self.fbm_terrain().and_then(|t|t.gallery(c.x,c.z)).is_some_and(|r|r.start <= c.high && c.low < r.end)
                 || self
                     .natural_span(c.x, c.z)

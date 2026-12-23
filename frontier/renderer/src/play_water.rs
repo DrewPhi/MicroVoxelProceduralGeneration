@@ -52,6 +52,7 @@ pub(crate) fn surface(world: &World, position: DVec3, bottom: f64) -> Option<f64
 }
 
 pub fn surface_flow(world: &World, point: DVec3, stage: Option<f64>) -> SurfaceFlow {
+    if world.is_highlands() { return SurfaceFlow::default(); }
     let Some((terrain, stage)) = world.fbm_terrain().zip(stage) else {
         return SurfaceFlow::default();
     };

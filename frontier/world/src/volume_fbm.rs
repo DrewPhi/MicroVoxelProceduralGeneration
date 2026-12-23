@@ -440,6 +440,11 @@ impl Sampler {
             quarters: vec![([i32::MAX; 3], 0); 4096],
         }
     }
+    pub(crate) fn trim_controls(&mut self) {
+        if self.controls.len() >= 32768 {
+            self.controls.clear();
+        }
+    }
     pub fn control(&mut self, p: [i32; 3]) -> i32 {
         *self
             .controls
@@ -449,6 +454,22 @@ impl Sampler {
     pub fn probe(&mut self, p: [i32; 3]) -> i64 {
         i64::from(interpolate(p, 10, |q| self.control(q))) - i64::from(p[1]) * i64::from(TREND)
     }
+    /// Exact Highlands occupancy. Most samples along walking sweeps and
+    /// rays are certified by the 16 m controls without hashing all octaves.
+    pub(crate) fn highlands_solid(&mut self, p: [i32; 3]) -> bool {
+        debug_assert!(self.recipe.highlands);
+        let mut d = self.partial(p, 8);
+        let mut tail = i64::from(bound(8));
+        for k in (LAST..8).rev() {
+            if d > tail || d <= -tail {
+                return d > 0;
+            }
+            d += i64::from(self.recipe.detail(p, k));
+            tail -= i64::from(amplitude(k) << k);
+        }
+        d > 0
+    }
+
     pub fn partial(&mut self, p: [i32; 3], k: u32) -> i64 {
         let coarse = if self.recipe.highlands && k > 8 {
             interpolate(p, 8, |q| sculpt(q, |n| self.control(n)).0)

@@ -1506,11 +1506,11 @@ fn place_tile_region(
 }
 impl World {
     pub fn with_vegetation(mut self) -> Self {
-        self.vegetation = Some(Arc::default());
+        if !self.is_highlands() { self.vegetation = Some(Arc::default()); }
         self
     }
     pub fn with_vegetation_enabled(mut self, enabled: bool) -> Self {
-        self.vegetation = enabled.then(|| self.vegetation.clone().unwrap_or_default());
+        self.vegetation = (enabled && !self.is_highlands()).then(|| self.vegetation.clone().unwrap_or_default());
         self
     }
     pub fn with_module_flora(mut self, enabled: bool) -> Self {
@@ -1594,6 +1594,9 @@ impl World {
         records
     }
     pub fn vegetation_voxel(&self, c: Cell) -> Option<PlantVoxel> {
+        if let Some(flora) = &self.highlands_flora {
+            return if self.edits.contains_key(&c) { None } else { flora.voxel(c) };
+        }
         if self.module_flora_enabled() {
             return self.standing_module_voxel(c, false);
         }
@@ -1649,6 +1652,13 @@ impl World {
             return if m.is_blocking() { m } else { Material::Air };
         }
         let terrain = self.source(c);
+        if let Some(flora) = &self.highlands_flora {
+            if matches!(terrain, Material::Air | Material::Water) {
+                if let Some(v) = flora.voxel(c).filter(|v| v.material.is_blocking()) {
+                    return v.material;
+                }
+            }
+        }
         if terrain != Material::Air {
             return terrain;
         }

@@ -57,7 +57,7 @@ impl Field {
         bed.max(level + if bed < 0 { local } else { 0 })
     }
 
-    fn displacement(&self, x: i64, z: i64) -> i32 {
+    pub(crate) fn displacement(&self, x: i64, z: i64) -> i32 {
         let x = x as i32;
         let z = z as i32;
         let mut sum = 0;

@@ -45,6 +45,7 @@ pub mod visual_source;
 pub mod volume_summary;
 pub mod volume;
 pub mod volume_fbm;
+pub mod highlands;
 pub use terrain::{
     DirtRunway, FbmError, FbmParams, FbmRecipe, FbmTerrain, ALPINE_APPEARANCE_VERSION,
     ALPINE_FBM_SOURCE_VERSION, FBM_SOURCE_VERSION, REGIONAL_APPEARANCE_VERSION,
@@ -184,6 +185,7 @@ impl ChangeJournal {
 /// journal miss. Keeping this cursor does not force copy-on-write on edits.
 #[derive(Clone, Debug)]
 pub struct EditCursor {
+    highlands_flora: Option<std::sync::Weak<dyn highlands::HighlandsFlora>>,
     vegetation: Option<std::sync::Weak<vegetation::TileCache>>,
     formation: std::sync::Weak<[rock_formation::RockFormation]>,
     module_flora: bool,
@@ -199,6 +201,7 @@ pub struct EditCursor {
 /// need a separate runtime identity in cache keys. No save journal yet.
 #[derive(Clone, Debug)]
 pub struct World {
+    highlands_flora: Option<Arc<dyn highlands::HighlandsFlora>>,
     seed: u64,
     terrain: Option<FbmTerrain>,
     vegetation: Option<Arc<vegetation::TileCache>>,
@@ -228,16 +231,18 @@ pub struct WorldColumn<'a> {
     natural_span: std::sync::OnceLock<Option<(std::ops::Range<i64>, Material)>>,
 }
 impl WorldColumn<'_> {
-    /// The canonical heightfield sample already computed for this column.
+    /// Top envelope only. Volumetric point queries do not require a vertical scan.
     pub fn terrain_column(&self) -> Option<terrain::TerrainColumn> {
-        self.terrain_column
+        self.terrain_column.or_else(|| {
+            self.world.is_highlands().then(|| highlands::column(self.world.seed, self.x, self.z))
+        })
     }
 
     pub fn height_cells(&self) -> i64 {
-        self.height
+        self.terrain_column().map_or(self.height, |column| column.visible_top)
     }
     pub fn ground_height_cells(&self) -> i64 {
-        self.terrain_column
+        self.terrain_column()
             .map_or(self.height, |column| column.ground_top)
     }
     pub fn height_m(&self) -> f64 {
@@ -265,7 +270,11 @@ impl WorldColumn<'_> {
     /// or a single dry fluid override can divide one column into several runs.
     pub fn water_top(&self, wet: i64) -> Option<i64> {
         if self.material(wet) != Material::Water { return None; }
-        if let Some(base) = self.terrain_column.filter(|_| {
+        // Shallow ocean queries usually hit air in a few probes. For a
+        // deep dive, use the exact run boundaries including buried roofs.
+        let deep = self.world.is_highlands() && wet < -256;
+        let envelope = if deep { self.terrain_column() } else { self.terrain_column };
+        if let Some(base) = envelope.filter(|_| {
             self.world.topology_base.is_none() && self.world.rock_formations.is_empty()
         }) {
             let mut top = i64::MAX;
@@ -274,6 +283,14 @@ impl WorldColumn<'_> {
             };
             boundary(base.ground_top);
             boundary(base.visible_top);
+            if deep {
+                boundary(0);
+                let mut edges = Vec::new();
+                highlands::extend_edges(self.world.seed, self.x, self.z, &mut edges);
+                for y in edges {
+                    boundary(y as i64);
+                }
+            }
             if let Some((range,_)) = self.natural_span.get_or_init(|| self.world.natural_span(self.x,self.z)) {
                 boundary(range.start);
                 boundary(range.end);
@@ -330,7 +347,9 @@ impl WorldColumn<'_> {
             z: self.z,
         };
         let base = self.material_without_fluid(y);
-        if base == Material::Air && !self.world.edits.contains_key(&c) {
+        if (base == Material::Air || (base == Material::Water && self.world.highlands_flora.is_some()))
+            && !self.world.edits.contains_key(&c)
+        {
             self.world.vegetation_voxel(c).map_or(base, |v| v.material)
         } else {
             base
@@ -353,6 +372,7 @@ impl World {
             seed,
             terrain: None,
             vegetation: None,
+            highlands_flora: None,
             module_flora: false,
             tree_masks: Arc::default(),
             topology_base: None,
@@ -366,6 +386,26 @@ impl World {
             counter: Arc::new(AtomicU64::new(0)),
         }
     }
+    pub fn has_cell_override(&self, c: Cell) -> bool {
+        self.edits.contains_key(&c) || self.fluid.contains_key(&c)
+    }
+
+    pub fn with_highlands_flora(mut self, flora: Arc<dyn highlands::HighlandsFlora>) -> Self {
+        if self.is_highlands() {
+            self.highlands_flora = Some(flora);
+        }
+        self
+    }
+
+    /// Fully volumetric terrain, with the field's sea plane at game y = 0.
+    pub fn highlands(seed: u64) -> Self {
+        let params = FbmParams { recipe: FbmRecipe::Highlands, ..Default::default() };
+        Self::from_fbm_terrain(FbmTerrain::new(seed, params).unwrap().with_native_detail())
+    }
+    pub fn is_highlands(&self) -> bool {
+        self.terrain.as_ref().is_some_and(FbmTerrain::is_highlands)
+    }
+
     /// Procedural heightfield source. No fixture cave or bridge is added.
     pub fn fbm(seed: u64, params: FbmParams) -> Result<Self, FbmError> {
         Ok(Self::from_fbm_terrain(FbmTerrain::new(seed, params)?))
@@ -388,7 +428,7 @@ impl World {
         Ok(world)
     }
     pub fn with_formation_site(mut self, site: [f64; 2]) -> Self {
-        if let Some(terrain) = self.fbm_terrain() {
+        if let Some(terrain) = self.fbm_terrain().filter(|t| !t.is_highlands()) {
             self.rock_formations = Arc::from(rock_formation::RockFormation::site(terrain, site));
         }
         self
@@ -408,7 +448,7 @@ impl World {
     }
 
     pub fn formations_intersect_columns(&self, min: [i64; 2], max: [i64; 2]) -> bool {
-        self.terrain.as_ref().is_some_and(|t| t.karst_enabled())
+        self.is_highlands() || self.terrain.as_ref().is_some_and(|t| t.karst_enabled())
             || self.raised_formations_intersect_columns(min, max)
     }
 
@@ -519,6 +559,11 @@ impl World {
     /// Terrain and ground-cover caches exclude the independently owned woody models.
     pub fn shares_terrain_source_lineage(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.counter, &other.counter)
+            && match (&self.highlands_flora, &other.highlands_flora) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
             && self.module_flora == other.module_flora
             && self.topology_base == other.topology_base
             && (Arc::ptr_eq(&self.rock_formations, &other.rock_formations)
@@ -547,6 +592,7 @@ impl World {
     pub fn edit_cursor(&self) -> EditCursor {
         EditCursor {
             vegetation: self.vegetation.as_ref().map(Arc::downgrade),
+            highlands_flora: self.highlands_flora.as_ref().map(Arc::downgrade),
             formation: Arc::downgrade(&self.rock_formations),
             module_flora: self.module_flora,
             topology: self.topology_base,
@@ -560,6 +606,11 @@ impl World {
         cursor.journal.ptr_eq(&Arc::downgrade(&self.changes))
             && cursor.masks.ptr_eq(&Arc::downgrade(&self.tree_masks))
             && cursor.formation.ptr_eq(&Arc::downgrade(&self.rock_formations))
+            && match (&cursor.highlands_flora, &self.highlands_flora) {
+                (Some(a), Some(b)) => a.ptr_eq(&Arc::downgrade(b)),
+                (None, None) => true,
+                _ => false,
+            }
             && cursor.module_flora == self.module_flora
             && cursor.topology == self.topology_base
             && match (&cursor.vegetation, &self.vegetation) {
@@ -720,7 +771,7 @@ impl World {
     pub fn material_without_fluid(&self, c: Cell) -> Material {
         self.edits.get(&c).copied().unwrap_or_else(|| {
             let m = self.source(c);
-            if m == Material::Air {
+            if m == Material::Air || (m == Material::Water && self.highlands_flora.is_some()) {
                 self.vegetation_voxel(c).map_or(m, |v| v.material)
             } else {
                 m
@@ -730,6 +781,7 @@ impl World {
     /// Point occupancy used by optics and immersion. Plants can displace
     /// live water, so only an explicit wet fluid override needs a flora query.
     pub fn contains_water(&self, c: Cell) -> bool {
+        if self.is_highlands() { return self.material(c) == Material::Water; }
         match self.fluid.get(&c) {
             Some(false) => return false,
             Some(true) => return matches!(self.material_without_fluid(c), Material::Air | Material::Water),
@@ -903,12 +955,21 @@ impl World {
     }
     /// Terrain and edits only. Vegetation has separate volume ownership.
     pub fn column(&self, x: i64, z: i64) -> WorldColumn<'_> {
-        let terrain_column = self.terrain.as_ref().map(|t| t.column_cells(x, z));
+        // In Highlands only explicit requests for the top envelope need a
+        // profile. Local cell queries go straight to the density sampler.
+        let (terrain_column, height) = match &self.terrain {
+            Some(t) if t.is_highlands() => (None, 0),
+            Some(t) => {
+                let column = t.column_cells(x, z);
+                (Some(column), column.visible_top)
+            }
+            None => (None, self.height_cells(x, z)),
+        };
         WorldColumn {
             world: self,
             x,
             z,
-            height: terrain_column.map_or_else(|| self.height_cells(x, z), |c| c.visible_top),
+            height,
             terrain_column,
             natural_span: std::sync::OnceLock::new(),
         }
@@ -1003,6 +1064,7 @@ impl World {
         h
     }
     fn source(&self, c: Cell) -> Material {
+        if self.is_highlands() { return highlands::material(self.seed, c); }
         let column = self
             .terrain
             .as_ref()
@@ -1040,6 +1102,7 @@ impl World {
         {
             return Material::Stone;
         }
+        if self.is_highlands() { return highlands::material(self.seed, c); }
         let mut h = h;
         if let Some(base) = self.topology_base.filter(|_| self.volume_owned(c)) {
             // An open excavation reveals a tunnel mouth; a second trench runs

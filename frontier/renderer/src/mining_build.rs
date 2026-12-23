@@ -317,17 +317,16 @@ impl Mining {
 impl crate::Viewer {
     fn deck(&self) -> Result<Deck, String> {
         let mining = self.mining.as_ref().ok_or("Mining unavailable")?;
-        let rolling = self
-            .gpu
-            .as_ref()
-            .and_then(|g| g.rolling.as_ref())
-            .ok_or("Native terrain unavailable")?;
+        let gpu = self.gpu.as_ref().ok_or("Native terrain unavailable")?;
+        if gpu.rolling.is_none() && gpu.highlands.is_none() {
+            return Err("Native terrain unavailable".into());
+        }
         let eye = self.camera.position;
         let deck = mining.plan_deck(
             &self.world,
             self.camera,
             self.walking.physical_eye().unwrap_or(eye.to_array()),
-            |cell| rolling.owns_column(cell),
+            |cell| gpu.highlands.is_some() || gpu.rolling.as_ref().is_some_and(|r| r.owns_column(cell)),
             Reach::near(eye, self.rowing.as_ref(), self.parked_aircraft.as_ref()),
         )?;
         if self.rowing.as_ref().is_some_and(|(_, models)| {

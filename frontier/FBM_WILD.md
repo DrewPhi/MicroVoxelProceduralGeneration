@@ -1,6 +1,6 @@
 # Highlands and Wild in the volumetric viewer
 
-Highlands is the current experimental landscape. It traces native 6.25 cm cells out to 6 km. The rock comes from a three-dimensional density function, including caves, overhangs and the first surface. Weather, illumination and vegetation have their own fields. The viewer supports free flight, screenshots, deterministic movies and native ray checks. The main game still uses its own terrain and physics.
+Highlands is the current experimental landscape. It traces native 6.25 cm cells out to 6 km. The rock comes from a three-dimensional density function, including caves, overhangs and the first surface. Weather, illumination and vegetation have their own fields. The viewer supports free flight, screenshots, deterministic movies and native ray checks. For collisions, mining, building, saves and ocean physics, use the [experimental game launcher](HIGHLANDS_GAME.md).
 
 ## Quick start
 

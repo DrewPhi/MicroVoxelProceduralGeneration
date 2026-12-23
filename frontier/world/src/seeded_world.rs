@@ -2062,6 +2062,42 @@ fn project(r: Reach, x: f64, z: f64) -> (f64, f64) {
         r.stage_at(t),
     )
 }
+/// The Highlands renderer shares the regional weather model. Use the true
+/// 3D surface for elevation, lapse and sea occupancy, without a drainage map.
+pub(super) fn highlands_fields(seed: u64, mut p: FbmParams, x: f64, z: f64, ground: f64) -> SeededFields {
+    p.recipe = FbmRecipe::Eroded;
+    let climate = regional_climate(seed, p, x, z);
+    let temperature = climate.warmth - 0.00019 * ground.max(0.);
+    let biome = if ground < -4. {
+        SeededBiome::Ocean
+    } else if ground < 10. {
+        SeededBiome::Coast
+    } else if temperature < 0.29 {
+        SeededBiome::Tundra
+    } else if ground > 350. {
+        SeededBiome::Mountains
+    } else if climate.moisture < 0.39 && temperature > 0.48 {
+        SeededBiome::Desert
+    } else if climate.moisture >= 0.56 {
+        SeededBiome::Woodland
+    } else if climate.moisture < 0.44 {
+        SeededBiome::Steppe
+    } else {
+        SeededBiome::Plains
+    };
+    SeededFields {
+        continentalness: smooth((ground + 100.) / 200.),
+        temperature,
+        moisture: climate.moisture,
+        mountain: smooth(ground / 500.),
+        biome,
+        ground_height_m: ground,
+        water_height_m: (ground < 0.).then_some(0.),
+        dune_potential: 0.,
+        summer_warmth_offset: climate.summer,
+    }
+}
+
 pub(super) fn climate_surface(seed: u64, p: FbmParams, x: f64, z: f64) -> [f64; 3] {
     let land = land(seed, p, x, z);
     let climate = land.climate.unwrap_or_else(|| regional_climate(seed, p, x, z));

@@ -104,7 +104,7 @@ pub fn bound_native_height(
     region: ColumnBox,
     budget: BoundBudget,
 ) -> Option<HeightBound> {
-    if region.size_cells.contains(&0) {
+    if terrain.is_highlands() || region.size_cells.contains(&0) {
         return None;
     }
     let end = [

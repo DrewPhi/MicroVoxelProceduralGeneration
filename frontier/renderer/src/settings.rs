@@ -281,6 +281,22 @@ pub struct SettingsChanges {
 }
 
 impl VisualSettings {
+    /// Applied both on launch and when the player changes a quality preset.
+    /// The volumetric backend owns the terrain, vegetation and sky.
+    pub(crate) fn constrain_highlands(&mut self) {
+        self.view_distance = self.view_distance.min(6000.);
+        self.msaa = 1;
+        self.native_lattice = true;
+        self.native_detail = true;
+        self.module_flora = false;
+        self.vegetation = false;
+        self.exact_vegetation = false;
+        self.naadf_enabled = false;
+        self.atmosphere = false;
+        self.voxel_filter = false;
+        self.native_shading_filter = false;
+    }
+
     pub fn light_direction(&self) -> glam::Vec3 {
         self.celestial.map_or_else(
             || crate::atmosphere::sun_direction(self.sun_elevation, self.sun_azimuth),

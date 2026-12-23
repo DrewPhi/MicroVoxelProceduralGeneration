@@ -71,6 +71,7 @@ impl Water<'_> {
     // centroid instead needs the current of the layer containing that point.
     pub(crate) fn incident(self, p: DVec3, reach: f64) -> Vec3 {
         let c = Cell::from_meters(p.to_array());
+        if self.world.is_highlands() { return self.current(p, 0.); }
         let Some(h) = self.world.column(c.x, c.z).terrain_column() else {
             return Vec3::ZERO;
         };
@@ -128,6 +129,32 @@ pub(crate) fn character(
         .is_some_and(|m| m.contains(eye.with_y(feet + voxel_size() * 0.5)))
     {
         return FootWater::default();
+    }
+    if world.is_highlands() && crate::physics::enabled() {
+        if let Some((head, current)) = water.voxels.foot_flow(eye, feet) {
+            return FootWater { surface: Some(head), wake_stage: Some(head), current };
+        }
+        // A player can stand below an arch or in a narrow wet crevice.
+        // Only follow the connected water touching the feet. No column
+        // search above a fully immersed player is needed to compute drag.
+        let query = Water { world, surface: Some(&water.motion) };
+        let size = voxel_size();
+        let cell = Cell::from_meters([eye.x, feet + 0.002, eye.z]);
+        let upper = cell.y + (0.3 / size).ceil() as i64;
+        let Some(start) = (cell.y - 1..=upper).find(|&y| query.wet(Cell { y, ..cell }))
+            else { return FootWater::default(); };
+        let end = Cell::from_meters(eye.to_array()).y + 2;
+        let top = (start + 1..=end).find(|&y| !query.wet(Cell { y, ..cell }));
+        let head = top.unwrap_or(end) as f64 * size;
+        let stage = top
+            .filter(|h| h.unsigned_abs() > (water.motion.ocean.field.limit() + crate::voxel_waves::MAX_LIFT) as u64)
+            .map_or(0., |_| head);
+        let v = query.current(eye, stage);
+        return FootWater {
+            surface: Some(head),
+            wake_stage: Some(stage),
+            current: [f64::from(v.x), f64::from(v.z)],
+        };
     }
     let base = crate::play_water::surface(world, eye, feet);
     if crate::physics::enabled() {

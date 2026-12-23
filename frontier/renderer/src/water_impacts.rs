@@ -134,6 +134,11 @@ impl Detector {
     // The native source interpolates the four water heads on a lattice patch.
     // Their extrema bound every possible stage, even on an eroded shoreline.
     fn stage_range(&mut self, terrain: &FbmTerrain, x: i64, z: i64) -> Option<(i64, i64)> {
+        if terrain.is_highlands() {
+            // Only the base plane is generated. Dynamic regions and edits
+            // are tested independently by dry_sweep.
+            return Some((0, 0));
+        }
         let generation = self.terrain_epoch;
         self.stages.get(Cell { x, y: 0, z }, generation, || {
             let controls = [(x, z), (x + 1, z), (x, z + 1), (x + 1, z + 1)].map(|(x, z)| {
@@ -225,7 +230,7 @@ impl Detector {
         // A native heightfield without local overrides exposes water only at
         // visible_top. Formations may cover that plane, so verify actual cells
         // before admitting a contact. Authored topology can cut other planes.
-        if !edited && world.topology_base_cells().is_none() {
+        if !edited && !world.is_highlands() && world.topology_base_cells().is_none() {
             if !static_water {
                 return false;
             }
@@ -376,14 +381,17 @@ impl Detector {
                         continue;
                     }
                     let c = Cell::from_meters(b.to_array());
-                    let col = world.column(c.x, c.z);
-                    let Some(h) = col
-                        .terrain_column()
-                        .filter(|h| h.visible_top > h.ground_top)
-                    else {
-                        continue;
+                    let base = if world.is_highlands() {
+                        0.
+                    } else {
+                        let Some(h) = world.column(c.x, c.z)
+                            .terrain_column()
+                            .filter(|h| h.visible_top > h.ground_top)
+                        else {
+                            continue;
+                        };
+                        h.visible_top as f64 * voxel_size()
                     };
-                    let base = h.visible_top as f64 * voxel_size();
                     let Some(top) = surface.stage(b, Some(base)) else {
                         continue;
                     };

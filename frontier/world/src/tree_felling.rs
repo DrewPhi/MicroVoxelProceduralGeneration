@@ -376,6 +376,37 @@ impl World {
         removed: &[Cell],
         known_previous_support: bool,
     ) -> Vec<DetachedTree> {
+        if let Some(atlas) = self.highlands_flora.as_ref() {
+            // Reuse the support flood and crown ownership rules. These trees
+            // have no legacy template ID, so publish ordinary native edits.
+            let mut hits = BTreeMap::<Cell, (Cell, Vec<Cell>)>::new();
+            for &cut in removed {
+                if !self.edits.contains_key(&cut) { continue; }
+                let above = Cell { y: cut.y.saturating_add(1), ..cut };
+                for cell in [cut, above] {
+                    let Some(root) = atlas.tree_root(cell) else { continue };
+                    hits.entry(root).or_insert_with(|| (cell, Vec::new())).1.push(cut);
+                    break;
+                }
+            }
+            let mut pieces = Vec::new();
+            for (root, (hit, cuts)) in hits {
+                let Some(mut model) = atlas.tree_model(hit) else { continue };
+                let record = PlantRecord {
+                    root, rotation: 0, seed: self.seed, species: Species::Rowan, variant: 0,
+                };
+                // Buried template samples belong to the rock. Never carve
+                // them out when a branch or trunk comes loose.
+                model.voxels.retain(|v| !self.source(record.world_cell(v.cell)).is_blocking());
+                let local: Vec<_> = cuts.into_iter().map(|p| record.local_cell(p)).collect();
+                if let Some((bodies, _)) = split_tree(self, &record, LEGACY_TREE, &model, &local, None) {
+                    pieces.extend(bodies);
+                }
+            }
+            self.replay_terrain_edits(pieces.iter().flat_map(|body| body.voxels.iter())
+                .map(|v| (v.cell, Material::Air)));
+            return pieces;
+        }
         if !self.vegetation_enabled() || removed.is_empty() {
             return Vec::new();
         }

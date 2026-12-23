@@ -19,6 +19,9 @@ pub(crate) struct SeaColumn {
 
 impl SeaColumn {
     pub(crate) fn resolve(world: &World, limit: i32, cell: Cell) -> Option<Self> {
+        // A roof says nothing about a sea cave below it. Highlands uses
+        // the actual three-dimensional contact cell in Surface::occupancy.
+        if world.is_highlands() { return None; }
         let column = world.column(cell.x, cell.z);
         let base = column.terrain_column()?;
         let bed = base.ground_top;
@@ -167,6 +170,8 @@ impl Surface {
         debug_assert!(self.shore.is_none() && self.dry_hull.is_none());
         let mut snapshot = Self {
             patch: self.patch.clone(),
+            bounds: self.bounds,
+            positions: self.positions.clone(),
             source: self.source.clone(),
             satellites: self.satellites.iter().map(Self::collision_snapshot).collect(),
             ..Default::default()
@@ -228,8 +233,26 @@ impl Surface {
         Vec3::new(x, 0., z) * (1. - immersion)
     }
 
+    // The game shader consumes these published integer positions in
+    // regions() order. Never expose a worker's next, unpublished patch.
+    fn highlands_head(&self, cell: Cell) -> i64 {
+        let lift = self.regions().find_map(|region| {
+            let (_, bounds, cells) = region.frame()?;
+            let x = cell.x.wrapping_sub(bounds.origin[0]) as usize;
+            let z = cell.z.wrapping_sub(bounds.origin[1]) as usize;
+            (x < SIDE && z < SIDE).then(|| cells[z * SIDE + x])
+        }).unwrap_or(0);
+        i64::from(self.ocean.field.displacement(cell.x, cell.z)) + i64::from(lift)
+    }
+
     pub fn stage(&self, point: DVec3, base: Option<f64>) -> Option<f64> {
         let cell = Cell::from_meters(point.to_array());
+        if let Some(world) = self.source.as_ref().filter(|w| w.is_highlands()) {
+            if base.is_some_and(|h| h != 0.) { return base; }
+            let top = self.highlands_head(cell);
+            let surface = Cell { y: top - 1, ..cell };
+            return self.is_water(world, surface).then_some(top as f64 * voxel_size());
+        }
         if let Some((bed, top)) = self.shore.as_ref().and_then(|s| s.column(cell)) {
             return (top > bed).then_some(top as f64 * voxel_size());
         }
@@ -264,6 +287,20 @@ impl Surface {
     }
 
     pub fn occupancy(&self, cell: Cell) -> Option<bool> {
+        if let Some(world) = self.source.as_ref().filter(|w| w.is_highlands()) {
+            // The game shader clips the raw analytical sea against rock
+            // and explicit edits. Never infer an open column from a roof.
+            let field = &self.ocean.field;
+            if cell.y.unsigned_abs() > (field.limit() + MAX_LIFT) as u64 || world.has_cell_override(cell) {
+                return None;
+            }
+            let top = self.highlands_head(cell);
+            if !(top.min(0)..top.max(0)).contains(&cell.y) { return None; }
+            return match world.material_without_fluid(cell) {
+                Material::Water | Material::Air => Some(cell.y < top),
+                _ => None,
+            };
+        }
         if let Some((bed, top)) = self.shore.as_ref().and_then(|s| s.column(cell)) {
             return (cell.y >= bed).then_some(cell.y < top);
         }
@@ -351,8 +388,13 @@ impl Surface {
         );
     }
 
-    fn deposit(&mut self, world: &World, event: Impulse) {
+    fn deposit(&mut self, world: &World, mut event: Impulse) {
         self.observe(world);
+        if world.is_highlands()
+            && event.stage.abs() <= f64::from(self.ocean.field.limit() + MAX_LIFT) * voxel_size()
+        {
+            event.stage = 0.;
+        }
         self.contacts += 1;
         if !self.second_deposit(world,event) {self.deposit_here(world,event);}
     }
@@ -409,6 +451,8 @@ impl Surface {
             return;
         }
         self.last_wind = 0.;
+        // Highlands has no river current to add to the analytical sea.
+        if world.is_highlands() { return; }
         let Some(terrain) = world.fbm_terrain().filter(|t| t.native_lattice_enabled()) else {
             return;
         };
@@ -670,6 +714,22 @@ impl Patch {
                 if edited.contains(&(x, z)) {
                     continue;
                 }
+                if world.is_highlands() {
+                    // Only sample the coupled slab at sea level. A full
+                    // vertical profile can end on a roof hundreds of metres
+                    // above this wave, and misses the water below it.
+                    if stage != 0. { continue; }
+                    let count = (1i64..=10)
+                        .take_while(|&dy| world.contains_water(Cell { x, y: -dy, z }))
+                        .count() as u8;
+                    if count == 0 { continue; }
+                    let room = (0..i64::from(MAX_LIFT))
+                        .take_while(|&y| world.material(Cell { x, y, z }) == Material::Air)
+                        .count() as u8;
+                    columns[i] = Column { head: 0, depth: count, room };
+                    depth[i] = (f32::from(count) * metres).min(0.42);
+                    continue;
+                }
                 let col = world.column(x, z);
                 let Some(c) = col
                     .terrain_column()
@@ -697,7 +757,7 @@ impl Patch {
                 depth[i] = (f32::from(count) * metres).min(0.42);
             }
         }
-        let flow = world.fbm_terrain().map_or([0.; 2], |terrain| {
+        let flow = world.fbm_terrain().filter(|t| !t.is_highlands()).map_or([0.; 2], |terrain| {
             terrain.surface_flow([c.x, c.z], stage).velocity_mps
         });
         let absolute = (flow[0].abs() + flow[1].abs()).max(2.5);
@@ -1247,6 +1307,33 @@ mod tests {
             vec![0.4; COUNT],
             [0.; 2],
         )
+    }
+
+    #[test]
+    fn highlands_contacts_use_published_wake_and_preserve_edits() {
+        let mut world = World::highlands(93);
+        // Take a clear ocean cell near the shore launcher.
+        let c = (-64..=64)
+            .map(|n| Cell { x: (-1149 + n) * 16, y: 0, z: 548 * 16 })
+            .find(|&c| world.material(c) == Material::Air
+                && world.contains_water(Cell { y: -1, ..c }))
+            .expect("shore must include ocean water");
+        let mut p = flat();
+        p.origin = [c.x - 7, c.z - 5];
+        p.occupied[5 * SIDE + 7] = 1;
+        let mut sea = Surface {
+            bounds: p.bounds(),
+            positions: p.occupied.clone(),
+            patch: Some(p),
+            source: Some(world.clone()),
+            ..Default::default()
+        };
+        assert!(sea.is_water(&world, c));
+        assert!(sea.collision_snapshot().is_water(&world, c));
+        assert!(!sea.is_water(&world, Cell { y: 1, ..c }));
+        world.set(c, Material::Stone);
+        sea.source = Some(world.clone());
+        assert!(!sea.is_water(&world, c));
     }
 
     #[test]

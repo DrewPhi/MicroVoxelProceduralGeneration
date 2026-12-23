@@ -42,8 +42,8 @@ impl FbmTerrain {
     /// Returns descriptors whose water-core bounding boxes overlap the query.
     /// No hydraulic rate or accumulated watershed discharge is implied.
     pub fn water_reaches(&self, min: [f64; 2], max: [f64; 2]) -> Result<Vec<WaterReach>, String> {
-        if self.params().recipe != FbmRecipe::SeededWorld {
-            return Err("procedural water descriptors require SeededWorld".into());
+        if !self.is_highlands() && self.params().recipe != FbmRecipe::SeededWorld {
+            return Err("procedural water descriptors require SeededWorld or Highlands".into());
         }
         let max_span = 9600. * self.params().horizontal_scale / 1800.;
         if (0..2).any(|a| {
@@ -55,6 +55,10 @@ impl FbmTerrain {
                 || max[a] - min[a] > max_span
         }) {
             return Err("invalid or excessive procedural water query".into());
+        }
+        if self.is_highlands() {
+            // The only reservoir is the sea. No generated rivers or lakes.
+            return Ok(Vec::new());
         }
         let mut reaches: Vec<_> = self
             .seeded_reaches(min, max)
@@ -224,7 +228,12 @@ impl TileGeometry {
         for z in 0..16 {
             for x in 0..16 {
                 let column = world.column(o.x + x, o.z + z);
-                if let Some(c) = column.terrain_column {
+                if world.is_highlands() {
+                    let c = Cell { x: o.x + x, y: -1, z: o.z + z };
+                    if crate::highlands::material(world.seed(), c) == Material::Water {
+                        source_head = Some(0.);
+                    }
+                } else if let Some(c) = column.terrain_column {
                     if c.visible_top > c.ground_top {
                         source_head = Some(
                             source_head.map_or(c.visible_top as f64 * voxel_size(), |old| {
@@ -345,8 +354,8 @@ impl ProceduralWater {
     fn identity(world: &World) -> Result<[u64; 8], String> {
         let t = world.fbm_terrain().ok_or("procedural water requires FBM")?;
         let p = t.params();
-        if p.recipe != FbmRecipe::SeededWorld {
-            return Err("procedural water requires SeededWorld".into());
+        if !t.is_highlands() && p.recipe != FbmRecipe::SeededWorld {
+            return Err("procedural water requires SeededWorld or Highlands".into());
         }
         Ok([
             world.seed(),

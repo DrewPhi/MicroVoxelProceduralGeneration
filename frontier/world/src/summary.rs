@@ -72,6 +72,7 @@ impl TerrainSummary {
 pub fn fbm_height_envelope(terrain: &FbmTerrain) -> [f64; 2] {
     let p = terrain.params();
     let range = match p.recipe {
+        FbmRecipe::Highlands => crate::highlands::HEIGHT_RANGE,
         FbmRecipe::SeededWorld => [
             (-402.0 * p.amplitude / 1000.0).next_down() - voxel_size(),
             (1663.0 * p.amplitude / 1000.0).next_up(),
@@ -132,7 +133,7 @@ pub fn conservative_fbm_slope(terrain: &FbmTerrain) -> f64 {
         | FbmRecipe::Watershed
         | FbmRecipe::Landscapes
         | FbmRecipe::Landforms
-        | FbmRecipe::Eroded => f64::INFINITY,
+        | FbmRecipe::Eroded | FbmRecipe::Highlands => f64::INFINITY,
         FbmRecipe::Alpine => {
             // Work in authored scene meters then scale to physical meters.
             // smooth(1-d²) has |gradient|<=3|gradient d| on its active support.

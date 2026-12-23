@@ -81,6 +81,8 @@ mod player_edit;
 mod procedural_water_live;
 mod rolling_terrain;
 mod native_lattice;
+mod highlands;
+mod highland_edits;
 mod rolling_walk;
 mod rolling_woodland_shadow;
 mod settings;
@@ -353,6 +355,7 @@ struct Gpu {
     pages: Option<page_terrain::PageGpu>,
     adaptive: Option<adaptive_gpu::AdaptiveGpu>,
     rolling: Option<rolling_terrain::RollingTerrain>,
+    highlands: Option<highlands::Highlands>,
     formation_mesh: formation_mesh::FormationMesh,
     rolling_probe_depth: std::cell::Cell<Option<f32>>,
     vegetation: Option<vegetation_gpu::VegetationGpu>,
@@ -621,6 +624,7 @@ impl Gpu {
             pages: None,
             adaptive: None,
             rolling: None,
+            highlands: None,
             formation_mesh: Default::default(),
             airframe: None,
             airframe_pose: None,
@@ -1190,6 +1194,18 @@ impl Gpu {
             }
         });
         let capture_layer = naadf::capture_layer();
+        let mut timestamps = timestamps;
+        if let Some(terrain) = &self.highlands {
+            // Include visibility in the terrain timer, ending after composition.
+            let begin = timestamps.as_mut().and_then(|t| {
+                t.beginning_of_pass_write_index.take().map(|i| wgpu::ComputePassTimestampWrites {
+                    query_set: t.query_set,
+                    beginning_of_pass_write_index: Some(i),
+                    end_of_pass_write_index: None,
+                })
+            });
+            terrain.encode(self, encoder, *camera, [width,height], begin).expect("Highlands visibility");
+        }
         let mut cockpit_drawn = false;
         let sky_clear = wgpu::Color { r: 0.34, g: 0.57, b: 0.80, a: 1. };
         if let (Some(rolling), Some(settings)) = (&self.rolling, &self.visual_settings) {
@@ -1412,8 +1428,12 @@ impl Gpu {
                 occlusion_query_set: None,
             });
         }
-        if let Some(rolling) = &self.rolling {
-            rolling.draw(&mut pass, occlusion.as_ref());
+        if self.highlands.is_some() || self.rolling.is_some() {
+            if let Some(terrain) = &self.highlands {
+                terrain.draw(&mut pass);
+            } else if let Some(rolling) = &self.rolling {
+                rolling.draw(&mut pass, occlusion.as_ref());
+            }
             if let Some(ship) = &self.frigate_display {
                 ship.draw(&mut pass);
             }
@@ -1909,7 +1929,9 @@ impl Gpu {
         let eye = camera.position.to_array();
         let target = (camera.position + camera.direction().as_dvec3()).to_array();
         let native_voxel_m = voxel_size();
-        let terrain_renderer = if self.rolling.is_some() {
+        let terrain_renderer = if self.highlands.is_some() {
+            "highlands"
+        } else if self.rolling.is_some() {
             "rolling"
         } else if self.adaptive.is_some() {
             "packed"
@@ -2656,6 +2678,9 @@ impl Viewer {
         let origin = self.camera.position.to_array();
         let direction = self.camera.direction().as_dvec3().to_array();
         let pending = self.pending_edit.is_some();
+        if self.world.is_highlands() {
+            return edit_target_in(&self.world, origin, direction, place, pending, |_| true);
+        }
         if let Some(rolling) = self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref()) {
             return edit_target_in(&self.world, origin, direction, place, pending, |cell| {
                 rolling.owns_column(cell)
@@ -3717,7 +3742,7 @@ impl Viewer {
             water.waves.apply_edits(&self.world);
             water.waves.advance(dt);
             record(4);
-            let native = self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref())
+            let native = self.world.is_highlands() || self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref())
                 .is_some_and(|rolling| rolling.lattice.is_some());
             let bed = water.rubble.update_frame(&self.world, self.mining.as_ref(), &water.voxels,
                 !self.fixed_replay && self.control_trace.is_none() && !shared_world::enabled()
@@ -3960,6 +3985,9 @@ impl Viewer {
         let plants_started = Instant::now();
         let display_camera = self.display_camera();
         if let Some(gpu) = &mut self.gpu {
+            if let Some(terrain) = &gpu.highlands {
+                terrain.ocean(&gpu.queue, self.play_water.as_ref().map(|w| &w.motion));
+            }
             if let Some(native) = gpu.rolling.as_ref().and_then(|rolling| rolling.lattice.as_ref()) {
                 native.update_waves(&gpu.queue, self.play_water.as_ref().map(|water| &water.waves));
                 native.ocean.set(self.play_water.as_ref().map_or_else(Default::default, |w| w.motion.ocean.field));
@@ -4208,7 +4236,7 @@ impl Viewer {
                 && self
                     .gpu
                     .as_ref()
-                    .is_some_and(|g| g.rolling.as_ref().is_some_and(|r| r.coverage_ready()))))
+                    .is_some_and(|g| g.highlands.is_some() || g.rolling.as_ref().is_some_and(|r| r.coverage_ready()))))
         {
             self.adaptive_route_started = true;
             self.route_started = Instant::now();
@@ -4367,7 +4395,7 @@ impl Viewer {
                 display.position,
                 &self.visual_settings,
                 visual_time.unwrap_or_else(|| self.visual_started.elapsed().as_secs_f32()),
-                if gpu.rolling.is_some() {
+                if gpu.rolling.is_some() || gpu.highlands.is_some() {
                     display.far
                 } else {
                     0.
@@ -4550,7 +4578,7 @@ impl ApplicationHandler for Viewer {
             if trace_startup {
                 eprintln!("Play startup window ready, initializing graphics");
             }
-            let initial = if self.rolling_terrain {
+            let initial = if self.rolling_terrain && !self.world.is_highlands() {
                 native_lattice::start_initial_window(&self.world, self.camera, &self.visual_settings)
             } else {
                 None
@@ -4964,18 +4992,31 @@ pub fn run() -> Result<()> {
     else {
         return Ok(());
     };
+    let highlands = std::env::var("FRONTIER_HIGHLANDS").as_deref() == Ok("1");
+    if highlands && (!rolling_terrain || !visual.native_lattice
+        || voxel_size() != frontier_world::VOXEL_SIZE || seed > u64::from(u32::MAX)
+        || msaa != 1 || capture_far.is_none_or(|d| d > 6000.)
+        || flight_parked || shared_world::enabled() || formation_site.is_some()
+        || std::env::var("FRONTIER_KARST").as_deref()==Ok("1")) {
+        return Err("Use tools/play_highlands.sh with a 32-bit seed and no runway, karst or formation fixture".into());
+    }
+    let voxel_filter = voxel_filter && !highlands;
     let visual_menu_enabled =
         scene == "adaptive" && !benchmark_input_lock && !adaptive_wait_quality;
     let jet_trial = std::env::var("FRONTIER_JETSKI").as_deref() == Ok("1");
     let sail_trial = std::env::var("FRONTIER_CONSTITUTION").as_deref() == Ok("1");
     let mining_enabled = rolling_terrain && visual.native_lattice && visual_menu_enabled
         && !live_water_enabled && !player_edit_enabled
-        && !jet_trial && !sail_trial;
+        && !jet_trial && !sail_trial
+        && !(highlands && std::env::var_os("FRONTIER_ROWBOAT").is_some());
     if red_pickaxe && !mining_enabled {
         return Err("--red-pickaxe requires the playable native terrain renderer".into());
     }
     let spec = project_host::specification(mining_enabled)?;
     let seed = spec.as_ref().map_or(seed, |project| project.seed);
+    if highlands && spec.is_some() {
+        return Err("The Highlands generator requires a separate world from authored projects".into());
+    }
     let visual_disk_cache = adaptive_disk_cache.clone();
     let mut visual_settings = settings::VisualSettings {
         pixel_error,
@@ -4994,11 +5035,14 @@ pub fn run() -> Result<()> {
         ),
         ..visual
     };
+    if highlands {
+        visual_settings.constrain_highlands();
+    }
     if capture_linear {
         visual_settings.atmosphere = false;
         visual_settings.render_scale = 1.;
     }
-    if visual_settings.day_night {
+    if visual_settings.day_night && !highlands {
         visual_settings.atmosphere = true;
     }
     if visual_settings.beauty
@@ -5008,7 +5052,7 @@ pub fn run() -> Result<()> {
         appearance_method::initialize_meadow_application();
     }
     adaptive_geometry::distant_voxels::Mode::initialize_application();
-    let graded_source = if visual_settings.native_lattice || (rolling_terrain && flight_parked) {
+    let graded_source = if !highlands && (visual_settings.native_lattice || (rolling_terrain && flight_parked)) {
         let terrain = frontier_world::FbmTerrain::new(seed, params)?;
         let terrain = if visual_settings.native_detail {
             let mut terrain = terrain.with_native_detail();
@@ -5044,7 +5088,9 @@ pub fn run() -> Result<()> {
     } else {
         None
     };
-    let world = if let Some(source) = graded_source {
+    let world = if highlands {
+        highlands::world(seed)
+    } else if let Some(source) = graded_source {
         World::from_fbm_terrain(source)
     } else if scene == "hybrid-topology"
         || scene == "adaptive-topology"
@@ -5056,6 +5102,7 @@ pub fn run() -> Result<()> {
     } else {
         World::fbm(seed, params)?
     };
+    let params = world.fbm_terrain().map_or(params, |t| t.params());
     let world = if let Some(site) = formation_site {
         let world = world.with_formation_site(site);
         for rock in world.rock_formations() {
@@ -5145,7 +5192,7 @@ pub fn run() -> Result<()> {
                 camera.pitch = direction.y.asin() as f32;
             }
         }
-        if camera_preset == "seeded-world" {
+        if !highlands && camera_preset == "seeded-world" {
             if let Some(source) = world.fbm_terrain() {
                 (camera.yaw, camera.pitch) =
                     terrain::seeded_world_heading(source, start_x, start_z);
@@ -5625,7 +5672,7 @@ pub fn run() -> Result<()> {
         {
             return Err("diagnostic capture set requires normal view, --capture-linear --msaa 1, atmosphere/shadows off".into());
         }
-        let initial = if rolling_terrain {
+        let initial = if rolling_terrain && !highlands {
             native_lattice::start_initial_window(&world, camera, &visual_settings)
         } else {
             None
@@ -5752,7 +5799,9 @@ pub fn run() -> Result<()> {
             });
         // --renderer selects a fixture backend and defaults to "mesh" even
         // when the active terrain pipeline is the native voxel lattice.
-        let renderer = if gpu.rolling.as_ref().is_some_and(|r| r.lattice.is_some()) {
+        let renderer = if highlands {
+            "volumetric-highlands"
+        } else if gpu.rolling.as_ref().is_some_and(|r| r.lattice.is_some()) {
             "native-lattice"
         } else {
             renderer.as_str()
@@ -6092,9 +6141,11 @@ pub fn run() -> Result<()> {
             water.motion.shore = Some(shore::Shore::new(&viewer.world, &value)?);
         }
     }
+    // The original seed puts the launch 115 m inside rock in Highlands.
+    let open_ocean = viewer.world.seed() == if highlands { 8 } else { 7 };
     if let Ok(mode) = std::env::var("FRONTIER_ROWBOAT") {
-        let river = mode=="river" && viewer.world.seed()==19;
-        if !(river || (matches!(mode.as_str(), "head" | "beam") && viewer.world.seed()==7))
+        let river = !highlands && mode=="river" && viewer.world.seed()==19;
+        if !(river || (matches!(mode.as_str(), "head" | "beam") && open_ocean))
             || viewer.play_water.is_none() || !play_water::physical_surface(&viewer.world)
             || play_path.is_some() || water_path.is_some() || viewer.mining.is_some()
             || viewer.aircraft.is_some() || std::env::var("FRONTIER_OCEAN").as_deref()==Ok("0")
@@ -6112,7 +6163,7 @@ pub fn run() -> Result<()> {
         viewer.rowing = Some((boat, models));
     }
     if jet_trial || sail_trial {
-        if viewer.world.seed() != 7 || viewer.play_water.is_none() || !play_water::physical_surface(&viewer.world)
+        if !open_ocean || viewer.play_water.is_none() || !play_water::physical_surface(&viewer.world)
             || viewer.rowing.is_some() || viewer.aircraft.is_some() || viewer.mining.is_some()
             || !ocean::coastal() || shared_world::enabled() || !physics::enabled()
             || (jet_trial && sail_trial) || std::env::var_os("FRONTIER_SKIP_TRIAL").is_some() {
@@ -6122,7 +6173,7 @@ pub fn run() -> Result<()> {
     }
     if let Ok(mode) = std::env::var("FRONTIER_SKIP_TRIAL") {
         if !matches!(mode.as_str(), "flat" | "steep" | "round" | "slow" | "nospin")
-            || viewer.world.seed() != 7 || viewer.play_water.is_none() || !play_water::physical_surface(&viewer.world)
+            || !open_ocean || viewer.play_water.is_none() || !play_water::physical_surface(&viewer.world)
             || viewer.rowing.is_some() || play_path.is_some() || water_path.is_some()
             || viewer.mining.is_some() || viewer.aircraft.is_some()
             || viewer.camera.position.distance(DVec3::new(0., 0., -5500.)) > 15. {
@@ -6302,7 +6353,7 @@ pub fn run() -> Result<()> {
         json.pop();
         json.push_str(&format!(",\"source\":{{\"version\":{},\"native_voxel_m\":{},\"horizontal_scale_m\":{},\"amplitude_m\":{},\"octaves\":{},\"roughness\":{}}},\"representation\":{{\"name\":\"{}\",\"surface_only\":{},\"fixed_center\":{},\"half_extent_m\":{},\"finest_spacing_m\":{},\"levels\":{},\"triangles\":{},\"gpu_page_bytes\":{}}},\"route_height_policy\":\"FBM proxy routes clamp to canonical surface +10m; hybrid routes clamp +1.7m; freefly unconstrained\",\"route_step_seconds\":{},\"camera_start\":{{\"position\":[{},{},{}],\"yaw\":{},\"pitch\":{}}}}}",
             viewer.world.fbm_terrain().map_or(frontier_world::SOURCE_VERSION, |source| source.source_version()),voxel_size(),params.horizontal_scale,params.amplitude,params.octaves,params.roughness,
-            if viewer.visual_settings.native_detail {"multiscale_relief_exact_native_voxel_columns"} else if viewer.visual_settings.native_lattice {"fixed_lattice_exact_native_voxel_columns"} else if rolling_terrain {"rolling_meshless_heightfield_and_exact_voxel_columns"} else if scene.starts_with("pages") {"bounded_uniform_reusable_gpu_source_pages_with_native_collar"} else if scene.starts_with("adaptive") {"adaptive_pooled_canonical_clusters"} else if fbm {if viewer.surface_layout=="quadtree" {"bounded_adaptive_quadtree_probe"} else if terrain_static {"experimental_static_nested_surface_grids"} else {"experimental_moving_nested_surface_grids"}} else if scene.starts_with("hybrid") && scene!="hybrid-static" {"moving_chunked_native_64m_coherent_collar_gpu_proxy"} else if scene=="hybrid-static" {"fixed_native_64m_cpu_proxy_reference"} else if viewer.renderer!="mesh" {"exact_native_brick_rays"} else {"exact_native_greedy"},scene=="adaptive" || scene=="pages" || fbm || (scene.starts_with("hybrid") && scene!="hybrid-topology"),(fbm && terrain_static) || scene=="hybrid-static" || (scene=="hybrid" && terrain_static),if scene.starts_with("pages") {page_terrain::HALF_EXTENT_M*page_spacing as f64} else if scene.starts_with("adaptive") {viewer.camera.far as f64} else if fbm || scene.starts_with("hybrid") {terrain::half_extent(view_levels)} else if scene=="fbm-native" {4.} else {8.},if fbm {0.5} else {voxel_size()},if fbm || scene.starts_with("hybrid") {view_levels} else {1},viewer.gpu.as_ref().map_or(0,|g|g.adaptive.as_ref().map_or_else(||g.surface_probe.as_ref().map_or_else(||g.pages.as_ref().map_or_else(||g.terrain.as_ref().map_or(g.index_count,|t|t.index_count)/3,|_|(page_terrain::MAX_PAGES*page_terrain::SIDE*page_terrain::SIDE*2) as u32)+g.hybrid.as_ref().map_or(0,|h|h.triangles())+if g.volume_owner {g.index_count/3}else{0},|p|p.stats().triangles),|_|viewer.adaptive_view.as_ref().map_or(0,|v|v.stats.triangles as u32)+if g.volume_owner {g.index_count/3}else{0})),if scene.starts_with("pages") {page_terrain::GPU_BYTES} else if fbm || scene.starts_with("hybrid") {terrain::page_bytes(view_levels)} else {0},route_step,viewer.initial_camera.position.x,viewer.initial_camera.position.y,viewer.initial_camera.position.z,viewer.initial_camera.yaw,viewer.initial_camera.pitch));
+            if viewer.world.is_highlands() {"volumetric_highlands_native_3d_fbm"} else if viewer.visual_settings.native_detail {"multiscale_relief_exact_native_voxel_columns"} else if viewer.visual_settings.native_lattice {"fixed_lattice_exact_native_voxel_columns"} else if rolling_terrain {"rolling_meshless_heightfield_and_exact_voxel_columns"} else if scene.starts_with("pages") {"bounded_uniform_reusable_gpu_source_pages_with_native_collar"} else if scene.starts_with("adaptive") {"adaptive_pooled_canonical_clusters"} else if fbm {if viewer.surface_layout=="quadtree" {"bounded_adaptive_quadtree_probe"} else if terrain_static {"experimental_static_nested_surface_grids"} else {"experimental_moving_nested_surface_grids"}} else if scene.starts_with("hybrid") && scene!="hybrid-static" {"moving_chunked_native_64m_coherent_collar_gpu_proxy"} else if scene=="hybrid-static" {"fixed_native_64m_cpu_proxy_reference"} else if viewer.renderer!="mesh" {"exact_native_brick_rays"} else {"exact_native_greedy"},scene=="adaptive" || scene=="pages" || fbm || (scene.starts_with("hybrid") && scene!="hybrid-topology"),(fbm && terrain_static) || scene=="hybrid-static" || (scene=="hybrid" && terrain_static),if scene.starts_with("pages") {page_terrain::HALF_EXTENT_M*page_spacing as f64} else if scene.starts_with("adaptive") {viewer.camera.far as f64} else if fbm || scene.starts_with("hybrid") {terrain::half_extent(view_levels)} else if scene=="fbm-native" {4.} else {8.},if fbm {0.5} else {voxel_size()},if fbm || scene.starts_with("hybrid") {view_levels} else {1},viewer.gpu.as_ref().map_or(0,|g|g.adaptive.as_ref().map_or_else(||g.surface_probe.as_ref().map_or_else(||g.pages.as_ref().map_or_else(||g.terrain.as_ref().map_or(g.index_count,|t|t.index_count)/3,|_|(page_terrain::MAX_PAGES*page_terrain::SIDE*page_terrain::SIDE*2) as u32)+g.hybrid.as_ref().map_or(0,|h|h.triangles())+if g.volume_owner {g.index_count/3}else{0},|p|p.stats().triangles),|_|viewer.adaptive_view.as_ref().map_or(0,|v|v.stats.triangles as u32)+if g.volume_owner {g.index_count/3}else{0})),if scene.starts_with("pages") {page_terrain::GPU_BYTES} else if fbm || scene.starts_with("hybrid") {terrain::page_bytes(view_levels)} else {0},route_step,viewer.initial_camera.position.x,viewer.initial_camera.position.y,viewer.initial_camera.position.z,viewer.initial_camera.yaw,viewer.initial_camera.pitch));
         if let Some(gpu) = &viewer.gpu {
             json.pop();
             json.push_str(&format!(",{}}}", gpu.vegetation_json()));

@@ -131,7 +131,7 @@ pub fn generate_visual(world: &World, request: VisualRequest) -> Result<VisualPa
         | FbmRecipe::Watershed
         | FbmRecipe::Landscapes
         | FbmRecipe::Landforms
-        | FbmRecipe::Eroded => {
+        | FbmRecipe::Eroded | FbmRecipe::Highlands => {
             unreachable!("rejected above")
         }
         FbmRecipe::Legacy => 3 + retained,

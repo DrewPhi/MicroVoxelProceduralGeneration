@@ -752,6 +752,83 @@ fn advance(edge:vec3i,d:vec3u)->Step {
 // Select the latest crossed plane of the hit voxel. A zero count
 // contributes no face. Break simultaneous crossings in X,Y,Z order.
 override OCEAN:bool=false;
+// Game mode reuses the diagnostic buffer. Two records store the palette.
+// Nodes follow in preorder: cell/ray = inclusive bounds, hit = flags,
+// steps = next record after the subtree. Each leaf owns 512 packed bytes.
+override GAME_EDITS:bool=false;
+const CUT:u32=16u;
+const PLACED:u32=32u;
+const WET:u32=64u;
+const DRY:u32=128u;
+const LEAF:u32=256u;
+const ALL_CUT:u32=512u;
+const EDIT_ROOT:u32=2u;
+fn editWord(i:u32)->u32 {
+    let row=reports[i>>3u];
+    let word=select(vec4u(vec3u(row.cell),row.hit),vec4u(vec3u(row.ray),row.steps),(i&4u)!=0u);
+    return word[i&3u];
+}
+fn editByte(node:u32,p:vec3i)->u32 {
+    let k=dot(vec3u(p)&vec3u(7u),vec3u(1u,8u,64u));
+    let word=editWord((node+1u)*8u+(k>>2u));
+    return (word>>(8u*(k&3u)))&255u;
+}
+fn editAt(p:vec3i)->u32 {
+    var i=EDIT_ROOT;
+    let end=reports[EDIT_ROOT].steps;
+    while i<end {
+        let n=reports[i];
+        if any(p<n.cell) || any(p>n.ray) {i=n.steps;continue;}
+        if (n.hit&LEAF)!=0u {return editByte(i,p)|(n.hit&ALL_CUT);}
+        i++;
+    }
+    return 0u;
+}
+// Native edits and the terrain beam are independent. Intersect additions
+// even inside a certified empty beam. The float test only rejects obvious
+// misses. At a leaf the last entry plane and every subsequent crossing
+// use the same exact rational arithmetic as the native terrain walk.
+fn editRay(eye:vec3i,sg:vec3i,d:vec3u,mask:u32,stop:i32)->Step {
+    var best=Step(vec3i(0),100000.,0u);
+    var count=stop;
+    let end=reports[EDIT_ROOT].steps;
+    let inv=4194304./vec3f(max(d,vec3u(1u)));
+    var i=EDIT_ROOT;
+    while i<end {
+        let n=reports[i];
+        if (n.hit&mask)==0u {i=n.steps;continue;}
+        let a=(n.cell-eye)*sg;
+        let b=(n.ray-eye)*sg;
+        let first=max(vec3i(0),min(a,b));
+        let last=max(a,b);
+        if any(last<vec3i(0)) || any(first>vec3i(96000)) ||
+            any((first>vec3i(0))&(d==vec3u(0u))) || dot(first,vec3i(1))>=count {
+            i=n.steps;continue;
+        }
+        let near=(vec3f(first)-.6)*inv;
+        let far=(vec3f(last)+.6)*inv;
+        if max(near.x,max(near.y,near.z))>min(far.x,min(far.y,far.z)) {i=n.steps;continue;}
+        if (n.hit&LEAF)==0u {i++;continue;}
+        var s=Step(vec3i(0),0.,0u);
+        if any(first>vec3i(0)) {
+            let side=hitFace(first,d,sg);
+            s=advance(select(vec3i(200000),first-1,side!=vec3f(0.)),d);
+        }
+        while s.t<=96000. && all(s.delta<=last) {
+            let rank=dot(s.delta,vec3i(1));
+            if rank>=count {break;}
+            if (editByte(i,eye+sg*s.delta)&mask)!=0u {
+                best=s;
+                count=rank;
+                break;
+            }
+            s=advance(s.delta,d);
+        }
+        i=n.steps;
+    }
+    return best;
+}
+
 struct OceanField {
     ocean_grid:vec4i,
     ocean_phase:array<vec4i,2>,
@@ -764,19 +841,56 @@ struct OceanField {
 struct SeaHit {cell:vec3i, t:f32, steps:u32, submerged:bool, axis:u32}
 // --wind supplies one constant velocity over the whole field. Every
 // node therefore carries identical energy, including after recentering.
+// Lift and Chebyshev radius safe for the analytic wave interval.
+// Keep the first published tile for overlaps, as in Surface::highlands_head.
+fn wakeAt(q:vec2i)->vec2i {
+    var radius=200000;
+    for(var i=0;i<i32(view.up.w);i++){
+        let local=q-geometry[i].xy;
+        let distance=max(-local,local-127);
+        let k=max(distance.x,distance.y);
+        if k<=0 {
+            let j=local.x+128*local.y;
+            let word=geometry[4+i*1024+(j>>4u)][(j>>2u)&3];
+            let value=(word<<u32(24-8*(j&3)))>>24u;
+            return vec2i(value,0);
+        }
+        radius=min(radius,k-1);
+    }
+    return vec2i(0,radius);
+}
+// Thousands of rays can visit one nearby ocean column. Evaluate each
+// oscillator once per cell in the 32 m square. Far cells use identical math.
+@compute @workgroup_size(8,8)
+fn waterTile(@builtin(global_invocation_id) id:vec3u) {
+    let q=vec2i(view.eye.xz)+vec2i(i32(id.x)*4,i32(id.y))-256;
+    geometry[4100u+id.x+128u*id.y]=vec4i(
+        ocean_fixed(q),ocean_fixed(q+vec2i(1,0)),
+        ocean_fixed(q+vec2i(2,0)),ocean_fixed(q+vec2i(3,0)));
+}
+fn gameSwell(q:vec2i)->i32 {
+    let local=q-vec2i(view.eye.xz)+256;
+    if abs(i32(view.eye.y)+1440)<=256 && all(vec2u(local)<vec2u(512)) {
+        return geometry[4100+(local.x>>2u)+128*local.y][local.x&3];
+    }
+    return ocean_fixed(q);
+}
 fn swellFixed(q:vec2i)->i32 {
+    if GAME_EDITS {return gameSwell(q)+wakeAt(q).x*1048576;}
     return ocean_sum(q,lattice_view.ocean_amp[0]);
 }
 // Derivative of the unrounded parabolic bands at this cell. Only
 // highlights use this derivative. Wetness retains both integer shifts.
 fn waveSlope(q:vec2i)->vec2f {
     var result=vec2f(0.);
+    var amp=lattice_view.ocean_amp[0];
+    if GAME_EDITS {amp=ocean_amplitude(q);}
     for(var b=0u;b<2u;b++) {
         let dx=lattice_view.ocean_dx[b];
         let dz=lattice_view.ocean_dz[b];
         let p=q.x*dx+q.y*dz+lattice_view.ocean_phase[b];
         let phase=vec4f((p&vec4i(65535))-vec4i(32768));
-        let tangent=(.5-abs(phase)/32768.)*vec4f(lattice_view.ocean_amp[0]);
+        let tangent=(.5-abs(phase)/32768.)*vec4f(amp);
         let scale=select(1.,.25,b==1u)/1048576.;
         result+=scale*vec2f(dot(tangent,vec4f(dx)),dot(tangent,vec4f(dz)));
     }
@@ -798,7 +912,8 @@ fn seabedFlux(p:vec3i,depth:f32,sun:vec3f)->f32 {
     let theta=vec4f(phase)*.0000958738+kx*offset.x+kz*offset.y;
     // Smooth periodic curvature avoids discontinuities at the joins
     // of the piecewise parabolic oscillator. Heights stay unchanged.
-    let amplitude=vec4f(lattice_view.ocean_amp[0])/1024.;
+    var amplitude=vec4f(lattice_view.ocean_amp[0])/1024.;
+    if GAME_EDITS {amplitude=vec4f(ocean_amplitude(p.xz))/1024.;}
     // Higher integer harmonics of those same phases approximate
     // capillary structure. Each join is periodic under phase wrap.
     let detail=sin(vec4f(5.,4.,4.,3.)*theta+2.2*sin(theta.yzwx)+1.3*cos(2.*theta.zwxy)+vec4f(.6,1.4,3.2,2.1));
@@ -889,14 +1004,34 @@ fn wetAt(p:vec3i,peak:i32)->bool {
 // March only inside the bounded crest slab. The same Q22 crossings as
 // terrain give an integer ordering even when a ray grazes two surfaces.
 fn seaHit(eye:vec3i,sg:vec3i,d:vec3u,w:vec3i,stop:i32)->SeaHit {
-    let peak=lattice_view.ocean_grid.z;
-    let below=wetAt(eye,peak);
-    let miss=SeaHit(eye,100000.,0u,below,0u);
+    let peak=lattice_view.ocean_grid.z+select(0,8,GAME_EDITS && view.up.w>0.);
+    let startWet=wetAt(eye,peak);
+    var below=startWet;
+    var limit=stop;
+    var edited=false;
+    if GAME_EDITS {
+        edited=(reports[EDIT_ROOT].hit&(WET|DRY))!=0u;
+        if edited {
+            let flags=editAt(eye);
+            if (flags&(WET|DRY))!=0u {below=(flags&WET)!=0u;}
+        }
+    }
+    var miss=SeaHit(eye,100000.,0u,below,0u);
+    if GAME_EDITS && edited {
+        let kind=select(WET,DRY,below);
+        if (reports[EDIT_ROOT].hit&kind)!=0u {
+            let hit=editRay(eye,sg,d,kind,stop);
+            if hit.t<=96000. {
+                limit=dot(hit.delta,vec3i(1));
+                miss=SeaHit(eye+sg*hit.delta,hit.t,u32(limit),below,hit.axis);
+            }
+        }
+    }
     var axis=0u;
     let y=eye.y+1440;
     var q=vec3i(0);
     var t=0.;
-    if y>=peak || y< -peak {
+    if below==startWet && (y>=peak || y< -peak) {
         if d.y==0u || (below!=(sg.y>0)) {return miss;}
         let gap=select(y-peak,-peak-1-y,below);
         let entry=advance(vec3i(200000,gap,200000),d);
@@ -910,33 +1045,61 @@ fn seaHit(eye:vec3i,sg:vec3i,d:vec3u,w:vec3i,stop:i32)->SeaHit {
     let amp=lattice_view.ocean_amp[0];
     let dx=lattice_view.ocean_dx;
     let dz=lattice_view.ocean_dz;
-    let gx=(dot(amp,4*abs(dx[0])+abs(dx[1]))+127)>>7u;
-    let gz=(dot(amp,4*abs(dz[0])+abs(dz[1]))+127)>>7u;
-    let rounding=12*dot(amp,vec4i(1));
+    var gx=(dot(amp,4*abs(dx[0])+abs(dx[1]))+127)>>7u;
+    var gz=(dot(amp,4*abs(dz[0])+abs(dz[1]))+127)>>7u;
+    var rounding=12*dot(amp,vec4i(1));
+    if GAME_EDITS {
+        // Nonuniform weather uses the Field-wide slope bound. Reserve
+        // oscillator rounding and two bilinear truncations per channel.
+        gx=lattice_view.ocean_grid.w;
+        gz=gx;
+        rounding=12*((peak*1024+4)/5)+8*5120;
+    }
     let closing=select(0,65536,below==(sg.y>0));
     let horizontal=1+w.x*gx+w.z*gz;
     let lip=horizontal+w.y*closing;
     loop {
         let steps=q.x+q.y+q.z;
-        if steps>=stop || t>96000. {break;}
+        if steps>=limit || t>96000. {break;}
         let p=eye+sg*q;
         let v=p.y+1440;
         // At the final trough (or crest from beneath), the first
         // changed cell can lie just OUTSIDE the oscillator slab.
         // Its sign is known exactly, so emit that crossing before exit.
         if v>=peak || v< -peak {
-            if (v< -peak)!=below {return SeaHit(p,t,u32(steps),below,axis);}
-            break;
+            if (v< -peak)==below {break;}
+            if GAME_EDITS && edited && (editAt(p)&select(DRY,WET,below))!=0u {
+                let next=advance(q,d);
+                q=next.delta;t=next.t;axis=next.axis;
+                continue;
+            }
+            return SeaHit(p,t,u32(steps),below,axis);
         }
-        let h=swellFixed(p.xz);
+        var h:i32;
+        var radius=200000;
+        if GAME_EDITS {
+            let wake=wakeAt(p.xz);
+            radius=wake.y;
+            h=gameSwell(p.xz)+wake.x*1048576;
+        } else {h=swellFixed(p.xz);}
         let gap=v*1048576+524288-h;
-        if (gap<=0)!=below {return SeaHit(p,t,u32(steps),below,axis);}
+        if (gap<=0)!=below {
+            if GAME_EDITS && edited && (editAt(p)&select(DRY,WET,below))!=0u {
+                let next=advance(q,d);
+                q=next.delta;t=next.t;axis=next.axis;
+                continue;
+            }
+            return SeaHit(p,t,u32(steps),below,axis);
+        }
         let budget=max(0,(abs(gap)-1-rounding)>>4u);
         // Whole vertical cells leave some slack. Spend the remainder
         // on the horizontal interval within the last proven layer.
         let up=extent(w,budget,lip).y;
         let span=extent(w,budget-closing*up,horizontal);
-        let edge=q+vec3i(span.x,up,span.z);
+        var edge=q+vec3i(span.x,up,span.z);
+        if GAME_EDITS && view.up.w>0. {
+            edge=min(edge,q+vec3i(radius,200000,radius));
+        }
         let next=advance(edge,d);
         q=next.delta;t=next.t;axis=next.axis;
     }
@@ -1995,10 +2158,22 @@ fn march(eye:vec3i,dir:vec3f,d:vec3u,sg:vec3i,start:vec3i,deep:i32,rangeLimit:f3
                     if dot(ahead,proof.reverse)>proof.budget {continue;}
                     q+=ahead;
                 }
-                if proof.budget<0 {
-                    plant=0;depth=t*.0625;break;
+                if proof.budget<0 || (TREES && plant>0) {
+                    if proof.budget<0 {plant=0;}
+                    if GAME_EDITS && (reports[EDIT_ROOT].hit&CUT)!=0u {
+                        let code=editAt(p);
+                        if (code&CUT)!=0u {
+                            // Re-enter at the next cell unless all 512
+                            // samples in the native leaf have been cut.
+                            let side=select(0,7,(code&ALL_CUT)!=0u);
+                            let f=p&vec3i(side);
+                            let next=advance(q+select(f,side-f,sg>vec3i(0)),d);
+                            plant=0;q=next.delta;t=next.t;
+                            continue;
+                        }
+                    }
+                    depth=t*.0625;break;
                 }
-                if TREES && plant>0 {depth=t*.0625;break;}
                 if TREES {wall=min(wall,q+min(treeWall,treeStep));}
                 // The rounded box leaves a nonnegative remainder. Spend
                 // it in whole cells, charging each axis before trying the
@@ -2030,6 +2205,18 @@ fn march(eye:vec3i,dir:vec3f,d:vec3u,sg:vec3i,start:vec3i,deep:i32,rangeLimit:f3
         if next.t<=96000. && all(next.delta==q){depth=-2.;break;}
         t=next.t;q=next.delta;
     }
+    if GAME_EDITS && (reports[EDIT_ROOT].hit&PLACED)!=0u {
+        let stop=select(200000,dot(abs(p-eye),vec3i(1))+1,depth>=0.);
+        let placed=editRay(eye,sg,d,PLACED,stop);
+        if placed.t<=rangeLimit {
+            p=eye+sg*placed.delta;
+            t=placed.t;
+            depth=t*.0625;
+            // Game geometry does not reuse plant pigment. A negative
+            // marker carries the placed material through this invocation.
+            plant= -i32(editAt(p)&15u);
+        }
+    }
     // At a simultaneous crossing, different empty boxes can exit on
     // different axes. Evaluate the final rational depth on the canonical
     // face once, so equivalent fractions have the same float rounding.
@@ -2045,6 +2232,13 @@ fn march(eye:vec3i,dir:vec3f,d:vec3u,sg:vec3i,start:vec3i,deep:i32,rangeLimit:f3
 fn shadeSurface(dir:vec3f,input:vec3f,p:vec3i,face:vec3f,t:f32,depth:f32,sky:vec3f,transmission:f32)->vec3f {
     var rgb=input;
     if depth>=0. && p.y>= -24064 && plant==0 && transmission>0. {rgb=color(p,face,t,sky);}
+    if GAME_EDITS && plant<0 {
+        let pigment=unpack4x8unorm(editWord(u32(-plant))).rgb;
+        let key=max(0.,dot(face,view.sunlight.xyz));
+        let ambient=vec3f(.21,.28,.40)*(.76+.24*face.y);
+        let light=ambient+sunlight()*(.16+.84*key)*cloudShade(vec3f(p));
+        return atmosphere(pigment*light,sky,p,t);
+    }
     if TREES && plant!=0 {
         let h=f32(hash(p>>vec3u(2),17u)&255u)/255.;
         let c=unpack4x8unorm(u32(plant)).rgb;
@@ -2205,8 +2399,23 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
 
     var rgb=sky;var depth=-1.;var p=eye;var steps=0u;
     if reuse {
-        let g=geometry[i];p=g.xyz;plant=i32(u32(g.w)>>3u);
-        depth=bitcast<f32>(pixels[i].x);
+        var g:vec4i;
+        if GAME_EDITS {
+            let k=view.size.x*view.size.y+3u*i;
+            g=bitcast<vec4i>(vec4u(pixels[k],pixels[k+1u]));
+            depth=bitcast<f32>(pixels[k+2u].x);
+            plant=g.w;
+            g.w=i32(pixels[k+2u].y);
+        } else {
+            g=geometry[i];
+            depth=bitcast<f32>(pixels[i].x);
+            plant=i32(u32(g.w)>>3u);
+        }
+        p=g.xyz;
+        if GAME_EDITS && REFLECTIONS && (reports[EDIT_ROOT].hit&PLACED)!=0u {
+            let code=editAt(p);
+            if (code&PLACED)!=0u {plant= -i32(code&15u);}
+        }
         let axis=vec3i(1,2,3)==vec3i(g.w&3);
         face=vec3f(axis)*select(1.,-1.,(g.w&4)!=0);
         t=depth*16.;
@@ -2217,7 +2426,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     // exp(-108), below half the smallest positive f32. Four extra Y
     // cells cover both crossing ties and the Q22 direction rounding.
     // The shader still finds the first wet voxel by exact traversal.
-    let peak=lattice_view.ocean_grid.z;
+    let peak=lattice_view.ocean_grid.z+select(0,8,GAME_EDITS && view.up.w>0.);
     let clip=OCEAN && (view.origin.w&2)!=0 && eye.y>=peak-1440;
     let deep=select(-30000,-1440-peak-4-i32(abs(dir.y)*4320.),clip);
     // Below the lowest trough for the first 512 m, extinction
@@ -2260,7 +2469,15 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         water=sea.t;
         wet=sea.steps!=0u;
     }
-    if (TEMPORAL || DEFER_WATER) && !reuse {
+    if GAME_EDITS && (view.origin.w&4)!=0 {
+        // Keep the dry hit independent of the animated water depth.
+        let k=view.size.x*view.size.y+3u*i;
+        let axis=dot(vec3i(abs(face)),vec3i(1,2,3));
+        pixels[k]=bitcast<vec2u>(p.xy);
+        pixels[k+1u]=bitcast<vec2u>(vec2i(p.z,plant));
+        pixels[k+2u]=vec2u(bitcast<u32>(depth),u32(axis)|select(0u,4u,any(face<vec3f(0.))));
+    }
+    if !GAME_EDITS && (TEMPORAL || DEFER_WATER) && !reuse {
         // Six axis-aligned faces need just three bits. Keep all
         // 29 bits of native pigment, exposure and local sky access.
         let axis=dot(vec3i(abs(face)),vec3i(1,2,3));
@@ -2275,7 +2492,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         // crossing can round the floating-point distance differently.
         let token=(u32(delta[sea.axis-1u])<<2u)|sea.axis;
         pixels[i]=vec2u(bitcast<u32>(depth),token);
-        if view.size.w>0u {reports[i]=Report(p,u32(depth>=0.)|(u32(RESUME)<<1u)|(sea.steps<<2u),ray,steps);}
+        if !GAME_EDITS && view.size.w>0u {reports[i]=Report(p,u32(depth>=0.)|(u32(RESUME)<<1u)|(sea.steps<<2u),ray,steps);}
         return;
     }
     // A hit closer than the onset of far haze has zero background
@@ -2456,6 +2673,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         }
     }
     if REFLECTIONS && reflectionFailed {depth=-2.;}
+    if GAME_EDITS && wet && !sea.submerged {depth=water*.0625;}
     pixels[i]=vec2u(bitcast<u32>(depth),pack4x8unorm(vec4f(pow(max(rgb,vec3f(0.)),vec3f(.454545)),1.)));
-    if view.size.w>0u && !REFLECTIONS {reports[i]=Report(p,u32(depth>=0.)|(u32(RESUME)<<1u)|(sea.steps<<2u),ray,steps);}
+    if !GAME_EDITS && view.size.w>0u && !REFLECTIONS {reports[i]=Report(p,u32(depth>=0.)|(u32(RESUME)<<1u)|(sea.steps<<2u),ray,steps);}
 }

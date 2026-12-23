@@ -3,7 +3,7 @@
 use frontier_world::vegetation::PlantVoxel;
 use frontier_world::{
     vegetation::{living_flora, model_for, PlantRecord, Species},
-    Cell, FbmParams, FbmRecipe, FbmTerrain,
+    Cell,
 };
 use glam::IVec3;
 #[path = "coastal.rs"]
@@ -15,29 +15,9 @@ mod evergreen;
 #[path = "growth.rs"]
 mod growth;
 
-pub const CLIMATE_SIDE: usize = 30;
-pub fn climate(origin: IVec3, out: &mut Vec<u32>, seed: u32) {
-    let weather = FbmTerrain::new(
-        seed.into(),
-        FbmParams {
-            recipe: FbmRecipe::Eroded,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    // A global 512 m climate lattice with a halo for bilinear interpolation.
-    for z in 0..CLIMATE_SIDE as i32 {
-        for x in 0..CLIMATE_SIDE as i32 {
-            let [_, warmth, moisture] = weather.sample_climate_surface(
-                f64::from((origin.x >> 3) + x) * 512.,
-                f64::from((origin.z >> 3) + z) * 512.,
-            );
-            let encode = |v: f64| (v.clamp(0., 1.) * 65535.).round() as u32;
-            out.push(encode(warmth) | (encode(moisture) << 16));
-        }
-    }
-}
-
+#[path = "climate.rs"]
+mod climate;
+pub use climate::{climate, CLIMATE_SIDE};
 // A two-level map keeps the original coordinates and per-voxel pigments.
 // Empty 4^3 pages store a Chebyshev distance to occupied pages.
 const SIDE: usize = 20;
@@ -777,6 +757,7 @@ impl Audit<'_> {
         })
     }
 }
+#[derive(Clone, Copy)]
 pub struct Site {
     kind: usize,
     h: u32,
@@ -803,6 +784,9 @@ impl Site {
         matches!(self.kind,20..=23|28..=31)
     }
     pub fn occupied(&self, p: IVec3, atlas: &[u32]) -> bool {
+        self.pigment(p, atlas).is_some()
+    }
+    pub(super) fn pigment(&self, p: IVec3, atlas: &[u32]) -> Option<u32> {
         let h = self.h;
         let IVec3 { mut x, y, mut z } = p - self.root;
         if h & 65536 != 0 {
@@ -816,12 +800,14 @@ impl Site {
         }
         let [x, y, z] = [x + 40, y, z + 40].map(|v| v as usize);
         if x >= 80 || z >= 80 || y >= 224 {
-            return false;
+            return None;
         }
-        let kind = self.kind;
-        let page = atlas[kind * PAGES + x / 4 + SIDE * (z / 4 + SIDE * (y / 4))] as usize;
-        page >> 31 != 0
-            && atlas[(page & 0x7fffffff) + x % 4 + 4 * (z % 4 + 4 * (y % 4))] < (1 << 31)
+        let page = atlas[self.kind * PAGES + x / 4 + SIDE * (z / 4 + SIDE * (y / 4))] as usize;
+        if page >> 31 == 0 {
+            return None;
+        }
+        let voxel = atlas[(page & 0x7fffffff) + x % 4 + 4 * (z % 4 + 4 * (y % 4))];
+        (voxel < 1 << 31).then_some(voxel)
     }
 }
 

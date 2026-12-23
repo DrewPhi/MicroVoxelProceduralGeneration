@@ -124,7 +124,9 @@ impl Viewer {
             self.keys.clear();
             self.grab(!now_open && !self.cockpit_cursor);
         }
-        if settings.day_night {
+        if self.world.is_highlands() {
+            settings.constrain_highlands();
+        } else if settings.day_night {
             settings.atmosphere = true;
         }
         if self.world.vegetation_enabled() != settings.vegetation {
@@ -258,7 +260,7 @@ impl Viewer {
                 .and_then(|g| g.visual_settings.as_ref())
                 .is_some_and(|old| old.render_scale != s.render_scale);
         let gpu = self.gpu.as_mut().unwrap();
-        if gpu
+        if gpu.highlands.is_none() && gpu
             .rolling
             .as_ref()
             .is_some_and(|rolling| self.sample_count != s.msaa || !rolling.fits_settings(s))

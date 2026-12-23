@@ -148,7 +148,12 @@ pub(crate) struct Slot {
 impl Slot {
     pub(crate) fn new(world: &World, spawn: Camera, red: bool, path: Option<&Path>) -> Self {
         let path = path.map(Path::to_owned).unwrap_or_else(|| {
-            Path::new("output/play64").join(format!("mining-{}.bin", world.seed()))
+            let directory = if world.is_highlands() {
+                "output/highlands-play"
+            } else {
+                "output/play64"
+            };
+            Path::new(directory).join(format!("mining-{}.bin", world.seed()))
         });
         Self {
             base: world.clone(),

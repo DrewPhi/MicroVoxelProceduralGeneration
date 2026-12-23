@@ -31,7 +31,9 @@ pub struct WaterfallReach {
     pub discharge_m3s: f64,
 }
 
-/// Canonical solid and static-water ownership of one native column.
+/// Canonical solid and static-water ownership of a heightfield column.
+/// For Highlands this is only the upper envelope. Use WorldColumn::material
+/// or World::material for occupancy below an overhang.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerrainColumn {
     pub ground_top: i64,
@@ -95,12 +97,14 @@ pub enum FbmRecipe {
     Landforms,
     /// Layered bedrock and bounded runoff erosion within the primary watersheds.
     Eroded,
+    /// Fully volumetric native density, including the first surface.
+    Highlands,
 }
 impl FbmRecipe {
     pub fn has_static_water(self) -> bool {
         matches!(
             self,
-            Self::SeededWorld | Self::Watershed | Self::Landscapes | Self::Landforms | Self::Eroded
+            Self::SeededWorld | Self::Watershed | Self::Landscapes | Self::Landforms | Self::Eroded | Self::Highlands
         )
     }
 
@@ -205,6 +209,7 @@ impl FbmTerrain {
         })
     }
     pub fn with_dirt_runway(mut self, runway: DirtRunway) -> Self {
+        if self.is_highlands() { return self; }
         self.runway = Some(runway);
         if self.native_lattice_enabled() {
             self.lattice_identity = next_lattice_identity();
@@ -212,8 +217,11 @@ impl FbmTerrain {
         self
     }
 
+    pub fn is_highlands(&self) -> bool {
+        self.params.recipe == FbmRecipe::Highlands
+    }
     pub fn with_native_lattice(mut self) -> Self {
-        assert_eq!(self.params.recipe, FbmRecipe::Eroded);
+        assert!(self.params.recipe == FbmRecipe::Eroded || self.is_highlands());
         assert_eq!(voxel_size(), crate::VOXEL_SIZE);
         self.lattice_identity = next_lattice_identity();
         self.native_detail = false;
@@ -243,7 +251,7 @@ impl FbmTerrain {
     }
 
     pub fn with_physical_waterfalls(mut self) -> Self {
-        if self.native_detail && !self.physical_waterfalls {
+        if self.native_detail && !self.is_highlands() && !self.physical_waterfalls {
             self.physical_waterfalls = true;
             self.lattice_identity = next_lattice_identity();
         }
@@ -276,6 +284,7 @@ impl FbmTerrain {
 
     /// Column, woodland suitability and arid/cold weights at one control sample.
     pub fn lattice_control_ecology(&self, [x, z]: [i64; 2]) -> (TerrainColumn, i64, [i64; 2]) {
+        if self.is_highlands() { return (self.column_cells(x, z), 0, [0; 2]); }
         if let Some(runway) = self.runway.filter(|_| self.native_lattice_enabled()) {
             let center = runway.center_m();
             let extents = runway.half_extents_m();
@@ -323,7 +332,7 @@ impl FbmTerrain {
     /// Edited pools and flat lakes have no imposed upstream flow. Speed uses
     /// the local hydraulic depth and slope with a bounded rough-channel law.
     pub fn surface_flow(&self, cell: [i64; 2], stage_m: f64) -> SurfaceFlow {
-        if !self.native_lattice_enabled() {
+        if self.is_highlands() || !self.native_lattice_enabled() {
             return SurfaceFlow::default();
         }
         let column = self.column_cells(cell[0], cell[1]);
@@ -354,7 +363,7 @@ impl FbmTerrain {
     }
 
     pub(crate) fn natural_rock_at(&self, x: i64, z: i64) -> Option<crate::rock_formation::NaturalRock> {
-        if !self.native_detail || self.params.amplitude < 100. {
+        if self.is_highlands() || !self.native_detail || self.params.amplitude < 100. {
             return None;
         }
         crate::rock_formation::NaturalRock::at(self, self.lattice_identity, x, z)
@@ -369,7 +378,7 @@ impl FbmTerrain {
     pub fn natural_rocks_in_columns(
         &self, lo: [i64; 2], hi: [i64; 2],
     ) -> Vec<crate::rock_formation::NaturalRock> {
-        if !self.native_detail || self.params.amplitude < 100. || (0..2).any(|i| lo[i] >= hi[i]) {
+        if self.is_highlands() || !self.native_detail || self.params.amplitude < 100. || (0..2).any(|i| lo[i] >= hi[i]) {
             return Vec::new();
         }
         crate::rock_formation::NaturalRock::in_columns(self, self.lattice_identity, lo, hi)
@@ -392,7 +401,7 @@ impl FbmTerrain {
         if self.karst_enabled() {
             return if self.physical_waterfalls() { 0x1_001d } else { 0x1_001c };
         }
-        if self.native_lattice_enabled() {
+        if self.native_lattice_enabled() && !self.is_highlands() {
             if self.physical_waterfalls() {
                 return 0x1_001b;
             }
@@ -402,6 +411,7 @@ impl FbmTerrain {
             FbmRecipe::SeededWorld => SEEDED_WORLD_SOURCE_VERSION,
             FbmRecipe::Watershed | FbmRecipe::Landscapes | FbmRecipe::Landforms => 1,
             FbmRecipe::Eroded => 21,
+            FbmRecipe::Highlands => 0x1_001e,
             FbmRecipe::Legacy => FBM_SOURCE_VERSION,
             FbmRecipe::Alpine => ALPINE_FBM_SOURCE_VERSION,
             FbmRecipe::Regional | FbmRecipe::RegionalUnwarped => REGIONAL_FBM_SOURCE_VERSION,
@@ -413,6 +423,7 @@ impl FbmTerrain {
             FbmRecipe::Watershed => 2,
             FbmRecipe::Landscapes | FbmRecipe::Landforms => 1,
             FbmRecipe::Eroded => 12,
+            FbmRecipe::Highlands => 1,
             FbmRecipe::Legacy => 0,
             FbmRecipe::Alpine => ALPINE_APPEARANCE_VERSION,
             FbmRecipe::Regional | FbmRecipe::RegionalUnwarped => REGIONAL_APPEARANCE_VERSION,
@@ -454,6 +465,7 @@ impl FbmTerrain {
                 )
                 .ground_height_m
             }
+            FbmRecipe::Highlands => self.ground_height_m(x * self.params.horizontal_scale, z * self.params.horizontal_scale),
             FbmRecipe::Legacy => self.legacy_elevation(x, z),
             FbmRecipe::Alpine => crate::alpine::elevation(x, z, self.params, true, |x, z, salt| {
                 noise(x, z, self.seed ^ salt)
@@ -768,7 +780,7 @@ impl FbmTerrain {
     /// Segment endpoint AABBs expanded by maximum width contain every possible
     /// wet core; tiny floating-point padding keeps boundary queries inclusive.
     pub fn seeded_water_feature_spacing(&self, min: [f64; 2], max: [f64; 2]) -> Option<f64> {
-        if !self.params.recipe.has_static_water() {
+        if self.is_highlands() || !self.params.recipe.has_static_water() {
             return None;
         }
         let scale = self.params.horizontal_scale / 1800.;
@@ -801,7 +813,7 @@ impl FbmTerrain {
     /// diameter rather than the display grid width. Vertical relief retains its
     /// independent certified bound. This is not a water-area coverage proof.
     pub fn seeded_water_feature_debt(&self, min: [f64; 2], max: [f64; 2], step_m: f64) -> f64 {
-        if !self.params.recipe.has_static_water() {
+        if self.is_highlands() || !self.params.recipe.has_static_water() {
             return 0.;
         }
         let scale = self.params.horizontal_scale / 1800.;
@@ -838,6 +850,7 @@ impl FbmTerrain {
     /// endpoints. Certified callers must use outward-rounded interval arithmetic.
     /// Quantized tops also need a native voxel of downward rounding allowance.
     pub fn seeded_height_bounds(&self, min: [f64; 2], max: [f64; 2]) -> [f64; 2] {
+        if self.is_highlands() { return crate::highlands::HEIGHT_RANGE; }
         let mut range = seeded_world::height_bounds(self.seed, self.params, min, max);
         if let Some(runway) = self.runway.filter(|r| r.intersects(min, max)) {
             let h = runway.height_m();
@@ -847,6 +860,10 @@ impl FbmTerrain {
     }
     /// Sample physical climate and landforms for diagnostics (seeded-world recipe).
     pub fn sample_fields(&self, x: f64, z: f64) -> SeededFields {
+        if self.is_highlands() {
+            let ground = self.ground_height_m(x, z);
+            return seeded_world::highlands_fields(self.seed, self.params, x, z, ground);
+        }
         let mut fields = if self.params.recipe == FbmRecipe::Eroded {
             seeded_world::eroded_column(self.seed, self.params, x, z, false).2
         } else {
@@ -871,6 +888,10 @@ impl FbmTerrain {
     }
     /// Coarse elevation and climate normals without the local drainage graph.
     pub fn sample_climate_surface(&self, x: f64, z: f64) -> [f64; 3] {
+        if self.is_highlands() {
+            let f = self.sample_fields(x, z);
+            return [f.ground_height_m, f.temperature + 0.00019 * f.ground_height_m.max(0.), f.moisture];
+        }
         seeded_world::climate_surface(self.seed, self.params, x, z)
     }
     /// Bounded drainage descriptors for the experimental GPU evaluator.
@@ -938,6 +959,7 @@ impl FbmTerrain {
     }
 
     fn column_and_cover(&self, x: i64, z: i64, sample_cover: bool) -> (TerrainColumn, f64) {
+        if self.is_highlands() { return (crate::highlands::column(self.seed, x, z), 0.); }
         if self.native_lattice_enabled() {
             let column = native_lattice::column(self, self.lattice_identity, [x, z]);
             let cover = if sample_cover
