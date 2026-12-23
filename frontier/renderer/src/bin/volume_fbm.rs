@@ -57,6 +57,7 @@ struct View {
     size: [u32; 4],
     origin: [i32; 4],
     sunlight: [f32; 4],
+    drift: [f32; 4],
 }
 
 const SIDE: usize = 225;
@@ -725,6 +726,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
     });
     let mut ocean = frontier_renderer::Ocean::default();
     let mut water_clock = Instant::now();
+    let mut weather_time = 0.0f64;
     let waves = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("shared native wave field"),
         size: std::mem::size_of::<frontier_renderer::OceanField>() as u64,
@@ -1033,6 +1035,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             size: [o.width, o.height, o.seed, u32::from(o.audit > 0 || o.stats)],
             origin: origin.extend(0).to_array(),
             sunlight: [x * r, y, z * r, cover],
+            drift: [0.; 4],
         };
         // Only the immutable viewer can use pose equality as a complete
         // geometry key. Terrain edits would require a scene revision.
@@ -1054,6 +1057,11 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                 1. / o.fps as f32
             };
             water_clock = now;
+            weather_time += f64::from(dt);
+            // Wind transports the cloud sheet in native cells. Fine
+            // surface ripples drift at a fraction of the wind speed.
+            let flow = (wind.as_dvec2() * (16. * weather_time)).as_vec2();
+            view.drift = [flow.x, flow.y, wind.x, wind.y];
             ocean.advance(eye, u64::from(o.seed), dt, |_| wind);
             queue.write_buffer(&waves, 0, bytemuck::bytes_of(&ocean.field));
         }
@@ -1139,6 +1147,12 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                 let (words, hits) =
                     bytemuck::cast_slice::<_, u32>(&buffer).split_at(count as usize * 2);
                 if let Some(writer) = &mut movie {
+                    // Every ray begins in the eye cell. Warn on a solid
+                    // crossing along the track, including a single frame
+                    // within a native twig. Submerged shots remain valid.
+                    if words[0] == 0 {
+                        eprintln!("Camera inside a solid at frame {frame}, eye={eye}");
+                    }
                     writer.frame(words)?;
                 }
                 if capture {

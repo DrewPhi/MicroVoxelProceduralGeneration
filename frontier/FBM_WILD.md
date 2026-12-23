@@ -218,3 +218,20 @@ Try `tools/fbm_wild.sh daybreak play` after rebuilding the release viewer. These
 | headland | Sea level beneath overhanging sandstone |
 
 The lighting normal uses derivatives of a cubic interpolant through the same noise controls for wavelengths of 4–32 metres. This removes large triangular jumps in illumination. The native voxel face still contributes to the normal. The sign tests, field and cell size are unchanged. With seed 337 at daybreak (960×540), the 348,998 geometry hits retained depth digest `30d5b0f21b756a1f`.
+
+### Coastal flight and moving weather
+
+```sh
+FBM_TOUR=coast FBM_SIZE=1920x1080 FBM_FRAMES=150 FBM_FPS=30 \
+    tools/highlands_reel.sh output/highlands-coast
+```
+
+This exports six five-second shots. Each starts with a fresh terrain seed or viewpoint. The camera passes the alpine ridge, the spruce grove, the cliff passage, turquoise shallows, rough water and the red coastline. Use a new output folder on subsequent runs. The capture log warns when the eye cell lies inside a solid.
+
+Wind moves the cloud sheet, its shadows and the small ripples. Wind and cloud cover are independent controls. Try `FBM_RECIPE=highlands FBM_SUN=-51,24 FBM_CLOUDS=.92 FBM_WIND=20,26 FBM_TIME=9 tools/fbm_wild.sh fjord play`. The color of the sky, haze and incident light changes with heavy cover. Reflections use sparse probes into the 3D terrain. Whitecaps and foam are shading effects. Wave lighting uses the derivative of the parabolic oscillator before integer rounding. All visibility and CPU queries still evaluate the integer water surface.
+
+### Matched tracks
+
+Build both release binaries with `cargo build --release --locked -p frontier-renderer --bin polynomial_ground --bin volume_fbm`. Run `python3 tools/compare_highlands.py output/medium-tracks` with a fresh output path. Flights run serially and save both viewers' logs and screenshots. Both tracks use seed 19, a 6 km horizon, 1280×720, 60° vertical field of view and 90 measured poses separated by 1/3 m horizontally. The volume viewer snaps the eye to a native cell. The 2D viewer uses continuous camera positions. The 2D timing includes a small diagnostics readback each frame and the final color readback. The 3D timer ends before image readback. These are viewer wall times for different scenes, not a pure solver comparison.
+
+The first Radeon 760M run after adding moving clouds used trees, clouds and wind (12,15) m/s in Highlands. Level flight measured 14.11/16.88 ms median/p95 against 16.84/17.80 ms for polynomial ground. The high view measured 22.16/25.72 ms against 16.44/17.42 ms. Neither track measures long-distance streaming stalls or interactive game physics.

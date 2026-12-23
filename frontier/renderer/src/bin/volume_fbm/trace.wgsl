@@ -2,7 +2,7 @@ override HIGHLANDS:bool=false;
 override WILD:bool=false;
 struct View {
     eye:vec4f,forward:vec4f,right:vec4f,up:vec4f,
-    size:vec4u,origin:vec4i,sunlight:vec4f,
+    size:vec4u,origin:vec4i,sunlight:vec4f,drift:vec4f,
 }
 override SPLIT:u32=0u;
 override RESUME:bool=false;
@@ -468,6 +468,21 @@ struct SeaHit {cell:vec3i, t:f32, steps:u32, submerged:bool}
 fn swellFixed(q:vec2i)->i32 {
     return ocean_sum(q,lattice_view.ocean_amp[0]);
 }
+// Derivative of the unrounded parabolic bands at this cell. Only
+// highlights use this derivative. Wetness retains both integer shifts.
+fn waveSlope(q:vec2i)->vec2f {
+    var result=vec2f(0.);
+    for(var b=0u;b<2u;b++) {
+        let dx=lattice_view.ocean_dx[b];
+        let dz=lattice_view.ocean_dz[b];
+        let p=q.x*dx+q.y*dz+lattice_view.ocean_phase[b];
+        let phase=vec4f((p&vec4i(65535))-vec4i(32768));
+        let tangent=(.5-abs(phase)/32768.)*vec4f(lattice_view.ocean_amp[0]);
+        let scale=select(1.,.25,b==1u)/1048576.;
+        result+=scale*vec2f(dot(tangent,vec4f(dx)),dot(tangent,vec4f(dz)));
+    }
+    return result;
+}
 fn wetAt(p:vec3i,peak:i32)->bool {
     let y=p.y+1440;
     if y>=peak {return false;}
@@ -615,6 +630,23 @@ fn illuminate(@builtin(global_invocation_id) id:vec3u){
     let port=mix(1.-exp(-side*.66),1.,up);
     bricks[address]=bitcast<i32>(pack4x8unorm(vec4f(up,port,sun,max(up,access*.125))));
 }
+// Approximate reflected radiance from the same 3D ridge field. Probe
+// above the waterline so submerged banks do not reflect as cliffs.
+fn reflectedShore(p:vec3i,dir:vec3f)->f32 {
+    var blocked=0.;
+    for(var i=0;i<8;i++){
+        let reach=96+i*(88+21*i*i);
+        let v=p+vec3i(vec3f(dir.x,max(0.,dir.y),dir.z)*f32(reach));
+        let radius=abs(v.xz-vec2i(view.eye.xz));
+        let extent=max(radius.x,radius.y);
+        if extent>=97000 {break;}
+        let width=43000.+18.*f32(reach);
+        let d=f32(scalar(v,10u,64));
+        let taper=1.-smoothstep(84400.,97000.,f32(extent));
+        blocked=max(blocked,taper*smoothstep(-width,width,d)*exp(-.000052*f32(reach)));
+    }
+    return blocked;
+}
 fn lightPair(i:i32,f:f32)->vec4f {
     return mix(unpack4x8unorm(u32(bricks[i])),unpack4x8unorm(u32(bricks[i+1])),f);
 }
@@ -708,13 +740,16 @@ fn cloudNoise(q:vec2f)->f32 {
 }
 fn cloudUV(p:vec3f,dir:vec3f)->vec2f {
     let plane=p.xz+dir.xz*((42500.-p.y)/max(.025,dir.y));
-    return plane*vec2f(.000046,.000062)+vec2f(42.8,-13.9);
+    return (plane-view.drift.xy)*vec2f(.000046,.000062)+vec2f(42.8,-13.9);
 }
 fn airMass()->f32 {
     return 1.-smoothstep(.035,.51,view.sunlight.y);
 }
+// Thick cover cools the skylight and screens the sun. Independent
+// wind and cover still allow a strong swell under clear skies.
+fn overcast()->f32 {return smoothstep(.57,.98,view.sunlight.w);}
 fn sunlight()->vec3f {
-    return mix(vec3f(1.68,1.48,1.20),vec3f(2.10,.71,.31),airMass());
+    return mix(vec3f(1.68,1.48,1.20),vec3f(2.10,.71,.31),airMass())*(1.-.78*overcast());
 }
 fn cloudLayer(v:vec2f)->f32 {
     let r=mat2x2f(vec2f(1.64,1.23),vec2f(-1.23,1.64));
@@ -749,6 +784,11 @@ fn daylight(dir:vec3f)->vec3f {
         sky=mix(sky,cloud,alpha);
         open=1.-.97*alpha;
     }
+    let storm=overcast();
+    let cloudBase=vec3f(.092,.125,.173);
+    let haze=mix(vec3f(.32,.417,.518),cloudBase,smoothstep(0.,.34,dir.y));
+    sky=mix(sky,haze+.24*sky,storm);
+    open*=1.-.95*storm;
     // For a view down through the atmosphere, the far radiance comes
     // from the ocean. A sky-colored lower hemisphere made a bright ring.
     if dir.y<0. && view.eye.y> -1440. {
@@ -761,9 +801,9 @@ fn daylight(dir:vec3f)->vec3f {
 // path meets the background sky continuously, including over open sea.
 fn atmosphere(rgb:vec3f,sky:vec3f,p:vec3i,t:f32)->vec3f {
     let altitude=max(0.,(view.eye.y+f32(p.y)+2880.)*.5);
-    let haze=.0000056*exp(-altitude*.000054);
+    let haze=.0000056*(1.+4.6*overcast())*exp(-altitude*.000054);
     let warm=airMass();
-    let scatter=mix(vec3f(.091,.215,.43),vec3f(.245,.139,.223),warm);
+    let scatter=mix(mix(vec3f(.091,.215,.43),vec3f(.245,.139,.223),warm),vec3f(.184,.24,.308),overcast());
     let air=mix(scatter,sky,smoothstep(9000.,92000.,t));
     let u=clamp(t/96000.,0.,1.);
     let through=exp(-t*haze)*(1.-u*u)*(1.-u*u);
@@ -955,7 +995,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             }
         }
         if HIGHLANDS {
-            diffuse*=mix(vec3f(1.),vec3f(.76,.52,.51),airMass());
+            diffuse*=mix(vec3f(1.),vec3f(.76,.52,.51),airMass())*(1.-.19*overcast());
         }
         let key=select(vec3f(1.71,1.36,1.02),sunlight(),HIGHLANDS);
         var lit=base*(diffuse+direct*key);
@@ -1166,7 +1206,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         let glow=max(0.,dot(dir,normalize(vec3f(-.94,.55,.13))));
         sky+=vec3f(1.,.7,.36)*(.30*pow(glow,12.)+.55*pow(glow,90.)+3.*pow(glow,12000.));
     }
-    if HIGHLANDS {sky=daylight(dir);}
+    if HIGHLANDS {sky=vec3f(0.);}
     var forecast=vec3i(0);
     var rgb=sky;var depth=-1.;var p=eye;var steps=0u;
     if reuse {
@@ -1275,6 +1315,13 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         water=sea.t;
         wet=sea.steps!=0u;
     }
+    // A hit closer than the onset of far haze has zero background
+    // weight. Any visible water is closer still. Sky misses also need
+    // daylight for the underwater transmission window.
+    if HIGHLANDS && (depth<0. || t>9000.) {
+        sky=daylight(dir);
+        if depth== -1. {rgb=sky;}
+    }
     let basin=select(96000.,t-water,depth>=0.);
     var transmission=1.;
     if wet && !sea.submerged {transmission=.48*exp(-max(0.,basin)*.025);}
@@ -1339,16 +1386,22 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             var whitecap=0.;
             if OCEAN {
                 let q=surface.xz;
-                let a=vec2i(5,0);
-                let gradient=vec2f(vec2i(swellFixed(q+a)-swellFixed(q-a),swellFixed(q+a.yx)-swellFixed(q-a.yx)))/10485760.;
+                let gradient=waveSlope(q);
                 let side=hitFace(abs(sea.cell-eye),d,sg);
                 let crest=f32(surface.y+1440);
-                let wind=smoothstep(3.,22.,f32(lattice_view.ocean_grid.z));
-                let rippleSlope=vec2f(.05*ripple+.039*swell,.037*wave+.033*chop);
-                let slopes=gradient-rippleSlope*(.62+wind);
+                let wind=smoothstep(1.,22.,length(view.drift.zw));
+                let drift=view.drift.xy;
+                let uv=vec2f(q)-.083*drift;
+                let pattern=vec2f(cloudNoise(uv*.032),cloudNoise((uv+.035*drift)*.066+vec2f(17.,-8.)))-.5;
+                let gust=cloudNoise((vec2f(q)-.41*drift)*.0019);
+                let rippleSlope=.15*pattern+vec2f(.024*ripple+.028*swell,.023*wave+.026*chop);
+                let slopes=gradient-rippleSlope*(.18+wind*(.52+1.19*gust));
                 facets=normalize(vec3f(-slopes.x,1.,-slopes.y)+.015*side);
-                whitecap=wind*smoothstep(.24,.56,length(gradient)+.08*chop)
-                    *smoothstep(0.,9.,crest+2.*ripple)*(.58+.29*wave);
+                let breaker=smoothstep(.18,.43,length(gradient)+.09*chop+.067*pattern.x);
+                let froth=smoothstep(.03,.59,pattern.y+.46*gust+.32*wave);
+                whitecap=wind*breaker*smoothstep(.5,8.,crest+2.*ripple)*(.25+.69*froth);
+                let swash=1.-smoothstep(2.,43.,basin+12.*chop+8.*ripple);
+                whitecap+=swash*wind*smoothstep(-5.,6.,crest)*(.27+.59*froth);
 
             }
             let sunward=clamp(dot(reflect(dir,facets),sun),0.,1.);
@@ -1373,6 +1426,11 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 let ray=reflect(dir,facets);
                 let horizon=1.-smoothstep(-.06,.36,ray.y);
                 reflection=mix(reflection,mix(vec3f(.41,.61,.85),vec3f(.69,.34,.22),airMass()),horizon);
+                let bank=reflectedShore(surface,ray);
+                let tint=mix(vec3f(.036,.058,.068),vec3f(.16,.082,.063),airMass());
+                let cloud=cloudLayer(cloudUV(vec3f(surface),ray));
+                let cover=smoothstep(.92,1.09,cloud+.86*view.sunlight.w)*smoothstep(.03,.28,ray.y);
+                reflection=mix(mix(reflection+.18*cover,vec3f(.18,.26,.33)+.07*cover,overcast()),tint,bank);
             }
             let lagoon=mix(vec3f(.008,.059,.111),vec3f(.015,.39,.37),exp(-basin*.0037));
             let angle=select(1.+dir.y,clamp(1.+dot(dir,facets),0.,1.),OCEAN);
@@ -1382,7 +1440,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 let indirect=smoothstep(.08,.67,access.x+.46*access.y);
                 let sunlit=.11+.28*indirect+.61*lit;
                 let fresnelColor=clear*(.86+.27*facets.x-.18*facets.z+.085*ripple);
-                let froth=clamp(whitecap+.76*foam,0.,1.);
+                let froth=clamp(whitecap+.53*foam,0.,1.);
                 waterColor=mix(fresnelColor,vec3f(.74,.89,.98),froth)
                     *sunlit*(1.-.33*airMass())+glitter*lit*sunlight();
                 if sea.submerged {
