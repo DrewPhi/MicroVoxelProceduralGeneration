@@ -64,6 +64,7 @@ const MODELS: [u8; 24] = [
     0,
     1,
 ];
+pub const ATLAS_VARIANTS: usize = MODELS.len();
 fn source(id: usize) -> Vec<PlantVoxel> {
     let variant = MODELS[id];
     let species = match id {

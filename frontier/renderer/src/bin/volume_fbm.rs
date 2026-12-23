@@ -852,7 +852,8 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         contents: bytemuck::cast_slice(&atlas),
     });
     let src = format!(
-        "{}\n{}",
+        "const ATLAS_VARIANTS:u32={}u;\n{}\n{}",
+        habitat::ATLAS_VARIANTS,
         include_str!("volume_fbm/trace.wgsl"),
         include_str!("../ocean_field.wgsl")
     );

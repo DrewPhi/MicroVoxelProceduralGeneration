@@ -404,7 +404,7 @@ fn rootCode(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
 
 fn modelBounds(kind:i32)->vec2i {
     // One radius and exclusive height per Highlands model at atlas end.
-    let info=plants[arrayLength(&plants)-24u+u32(kind)];
+    let info=plants[arrayLength(&plants)-ATLAS_VARIANTS+u32(kind)];
     return vec2i(i32(info&255u),i32(info>>8u));
 }
 fn plantAt(p:vec3i,k:u32,sg:vec3i,code:u32,cell:vec3i) {
@@ -1123,6 +1123,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         let beds=y+.04*f32(p.x)/16.+11.*climate+2.*vein;
         let lens=f32(scalar(vec3i(p.x>>2u,i32(beds*75.),p.z>>2u),9u,64))/32768.;
         let seam=smoothstep(-.67,.72,lens+.19*sin(beds*1.46)+.21*vein);
+        var sediment=vec3f(0.);
         var sandstone=mix(vec3f(.236,.055,.025),vec3f(.83,.418,.148),seam);
         if HIGHLANDS {
             // Beds are stretched 3D fields. The second field makes
@@ -1135,6 +1136,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             let ferric=smoothstep(-.36,.58,.72*clay+.56*lens+.2*vein);
             let strata=mix(vec3f(.221,.045,.024),vec3f(.74,.304,.107),.63*ferric+.37*seam);
             let cream=smoothstep(.38,.73,quartz+.26*clay+.29*fold+.06*vein);
+            sediment=vec3f(ferric,cream,quartz);
             sandstone=mix(strata,vec3f(.81,.583,.341),.48*cream);
         }
         let basalt=mix(vec3f(.060,.066,.089),vec3f(.322,.294,.249),.68*soil+.32*seam);
@@ -1165,23 +1167,42 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             let granite=mix(vec3f(.041,.052,.071),vec3f(.42,.401,.36),.93*exposure+.07*schist);
             let chalk=smoothstep(.22,.8,.52*climate+.31*rain+.34*vein+.29*cleavage);
             let limestone=mix(granite,vec3f(.461,.434,.354),chalk*.65);
-            let stone=mix(limestone,sandstone,arid);
+            var stone=mix(limestone,sandstone,arid);
+            // Dissolved iron follows tilted sediment beds. In sheltered
+            // rock a second, vertical field stains the exposed layers.
+            let shade=1.-skyView;
+            let gneiss=mix(vec3f(.044,.056,.079),vec3f(.355,.305,.261),.71*sediment.x+.29*schist);
+            let bedding=mix(gneiss,vec3f(.62,.507,.324),.7*sediment.y);
+            stone=mix(stone,bedding,(.16+.52*shade)*(1.-arid));
+            if shade>0. {
+                let seep=vec3i(p.x+3*i32(9.*climate),p.y>>4u,p.z-2*i32(13.*climate));
+                let flow=f32(scalar(seep,6u,64))/4096.;
+                let wet=smoothstep(.15,.61,flow+.25*rain+.19*cleavage);
+                let seam=1.-smoothstep(.026,.156,abs(sediment.z+.63*lens+.17*vein));
+                let calcite=seam*smoothstep(-.04,.53,cleavage+.33*rain);
+                let oxide=mix(vec3f(.19,.063,.019),vec3f(.57,.252,.081),sediment.x);
+                stone=mix(stone,oxide,shade*wet*(.32+.19*rough));
+                stone=mix(stone,vec3f(.72,.641,.51),.32*shade*calcite);
+            }
             let lichen=mix(stone,vec3f(.028,.097,.042),.36*turf*skyView);
             meadow=mix(lichen,mix(brush,sand,arid),turf*smoothstep(.08,.76,skyView));
             ice*=skyView;
         }
         base=mix(mix(meadow,vec3f(.71,.53,.31),shore),vec3f(.78,.89,.99),ice)*(.9+.19*h);
     }
-    var shade=1.;
-    for(var i=1;i<=6;i++){
-        let l=290+i*i*43;
-        let q=p+vec3i(sun*f32(l));
-        if q.y>=24576 {break;}
-        let b=scalar(q,10u,64)-coarse.w;
-        shade=min(shade,smoothstep(-.15,.43,-f32(b)/(192.*f32(l))));
+    var shade=0.;
+    if dot(normal,sun)>0. {
+        shade=1.;
+        for(var i=1;i<=6;i++){
+            let l=290+i*i*43;
+            let q=p+vec3i(sun*f32(l));
+            if q.y>=24576 {break;}
+            let b=scalar(q,10u,64)-coarse.w;
+            shade=min(shade,smoothstep(-.15,.43,-f32(b)/(192.*f32(l))));
+        }
+        if TREES && p.y>= -1536 && p.y<3840 {shade*=canopy(p,sun);}
+        if HIGHLANDS {shade*=cloudShade(vec3f(p))*min(illumination.z,ridgeLight(p,sun));}
     }
-    if TREES && p.y>= -1536 && p.y<3840 {shade*=canopy(p,sun);}
-    if HIGHLANDS {shade*=cloudShade(vec3f(p))*min(illumination.z,ridgeLight(p,sun));}
     let direct=max(0.,dot(normal,sun))*(.88+.12*dot(face,sun))*shade;
     let ambient=vec3f(.173,.255,.385)*(.53+.47*slope)*(.83+.17*face.y);
     let light=ambient+direct*vec3f(1.52,1.22,.87);
@@ -1205,10 +1226,11 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
                 // Cool skylight in ravines, amber bounced light on rock.
                 let sheltered=1.-openness;
                 diffuse+=vec3f(.098,.063,.038)*sheltered*(.41+.59*soil);
-                diffuse+=vec3f(.014,.055,.058)*sheltered*(1.-smoothstep(-90.,-43.,y));
+                let waterBounce=1.-smoothstep(-91.,-32.,y);
+                diffuse+=vec3f(.018,.156,.17)*sheltered*waterBounce*(.38+.62*illumination.w);
                 diffuse+=sheltered*(vec3f(.022,.041,.077)*illumination.w
                     +vec3f(.21,.32,.49)*illumination.y*(.78+.22*slope));
-                diffuse*=1.-.54*sheltered*smoothstep(300.,9200.,t);
+                diffuse*=1.-.36*sheltered*smoothstep(300.,9200.,t);
             }
         }
         if HIGHLANDS {
@@ -1790,6 +1812,32 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     if OCEAN && sea.submerged {
         let path=select(select(96000.,t,depth>=0.),water,wet);
         rgb=mix(vec3f(.004,.075,.097),rgb,exp(-max(0.,path)*vec3f(.012,.004,.003)));
+    }
+    // Integrate locally scattered light from the openings volume to
+    // the first visible surface. The last slab is clipped continuously.
+    // At an open-air camera the shelter weight goes to zero.
+    if HIGHLANDS && !sea.submerged {
+        let atEye=lightAt(eye);
+        let shelter=1.-smoothstep(.11,.84,atEye.x);
+        if shelter>0. {
+            let range=min(select(96000.,t,depth>=0.),select(96000.,water,wet));
+            let forward=max(0.,dot(dir,view.sunlight.xyz));
+            let beam=sunlight()*(.49+2.15*pow(forward,8.));
+            var sum=vec3f(0.);
+            var weight=1.;
+            for(var k=0;k<5;k++) {
+                let span=clamp(range-864.*f32(k),0.,864.);
+                if span<=0. {break;}
+                let at=vec3i(view.eye.xyz+dir*(864.*f32(k)+.5*span));
+                let light=lightAt(at);
+                let shaft=light.z*smoothstep(.18,.99,.77*light.x+.55*light.y);
+                let source=vec3f(.049,.119,.205)*light.y+beam*shaft;
+                let fraction=span*.000038*shelter;
+                sum+=weight*fraction*source;
+                weight*=1.-fraction;
+            }
+            rgb=weight*rgb+sum;
+        }
     }
     if TEMPORAL && !reuse {
         // Six axis-aligned faces need just three bits. Keep all

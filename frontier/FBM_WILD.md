@@ -305,3 +305,9 @@ Use `tools/fbm_wild.sh cenote play` for an opening to daylight, `vault` for a la
 Hanging formations reverse the sign test for a fixed subset of columns and bracket a solid attachment at the top of the deposit. A column's orientation never changes between layers, preserving the shared root byte. On suitably moist floors below a roof the smaller sites can grow upward. Their short-site codes reuse the ranges assigned to palms and cacti on larger sites. Four model variants use the same directional clearance atlas, with a reserved material value for mineral lighting. A connectivity test traverses all occupied cells from the anchor using face neighbors.
 
 At five locations 2,570 sampled CPU rays agreed, with 189 mineral intersections. The five 720p release tracks with wind took 20.16, 12.06, 24.27, 22.48 and 18.98 ms median over 40 measured frames. These tests exercise the viewer. Gameplay collision and destruction do not yet consume its placement data.
+
+### Cave illumination and bedding
+
+Iron-rich streaks follow a vertically stretched field through the same folded beds that reach the cliffs. Calcite lenses and reflected blue light from low chambers give scale to long walls. Sheltered views sample up to five 54 m intervals of the sky access and sunlight volume along each sightline. The last interval stops at rock or water. The effect fades with exposure to open sky. This is approximate single scattering with a fixed maximum path length.
+
+Back-facing rock can skip direct-shadow probes when its direct light term is zero. With this optimization the five moving final frames matched the fully shaded reference images. The 1,960 m streaming flight also matched the fresh endpoint. The Rust viewer now supplies the atlas variant count when composing the shader.
