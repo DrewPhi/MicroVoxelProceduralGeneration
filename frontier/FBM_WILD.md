@@ -353,3 +353,9 @@ All 215 audited overhead-sun rays at timberline matched, including 77 vegetation
 ### Prediction regression
 
 An early version stored a forward-shifted beam centre but bounded its slabs around the eye. Reuse could then certify more empty space than was actually checked. The shader now uses the predicted centre for both operations. In a 100-frame descent on seed 899 the original diverged on frames 19–27. At frame 19, seven pixels changed color. The corrected version matched the direct reference on every frame of that descent, reverse flight, sandstone approach and ravine test at 321 × 181. The final comparison in `tools/bench_fbm_motion.sh` retains the first failing frame and checks the complete geometry, depth and color digest.
+
+### Cliff joints and surface lighting
+
+The Highlands curvature stencil also measures how strongly the density changes horizontally compared to vertically. Steep walls receive cuts along oblique, vertically extended 3D noise fields. At each 16 m knot the cut can remove at most three quarters of the density magnitude beyond 15 units and stays within the original two-octave interval. The entire uncertain band stays unchanged. This protects the signs and connectivity of the 16 m controls. At finer scales, the surfaces can still change topology. A half-meter survey around (−816,64,144) on seed 19 found 2,433 isolated samples after the change.
+
+Broad incident lighting uses derivatives of the carved field. The shader gathers eight corners plus four neighbors per axis. It interpolates differences from their interval centres across tile faces, falling back to a one-sided difference against an uncached homogeneous neighbor. Pigments and finer lighting still evaluate the local detail. All 19 camera paths passed a terrain clearance survey at steps of at most 3.125 cm per axis. Four native ray audits matched across the agave, vault, high and portal locations.

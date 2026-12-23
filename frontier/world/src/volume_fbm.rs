@@ -265,11 +265,12 @@ pub const CURVE: i32 = 80;
 /// Add the pure axial second-difference terms of cardinal cubic
 /// interpolation to trilinear interpolation. The mixed terms are
 /// omitted. Zero-weight vertices must not affect the face extrema.
-fn sculpt(q: [i32; 3], mut value: impl FnMut([i32; 3]) -> i32) -> (i32, i32) {
+fn sculpt(q: [i32; 3], mut value: impl FnMut([i32; 3]) -> i32) -> (i32, i32, i32) {
     let f = q.map(|v| v & 3);
     let mut sample = |p: [i32; 3]| value(p) - TREND * p[1];
     let mut base = 0;
     let mut correction = 0;
+    let mut cliff = 0;
     let mut low = i32::MAX;
     let mut high = i32::MIN;
     for mask in 0..8 {
@@ -286,18 +287,22 @@ fn sculpt(q: [i32; 3], mut value: impl FnMut([i32; 3]) -> i32) -> (i32, i32) {
         low = low.min(v);
         high = high.max(v);
         base += weight * v;
+        let mut delta = [0; 3];
         for axis in 0..3 {
             let t = f[axis];
-            if t == 0 {
-                continue;
-            }
+
             let mut prev = p;
             let mut next = p;
             prev[axis] -= 1;
             next[axis] += 1;
-            let d2 = sample(prev) + sample(next) - 2 * v;
+            let (a, b) = (sample(prev), sample(next));
+            delta[axis] = (a - b).abs();
+            let d2 = a + b - 2 * v;
             correction += weight * t * (4 - t) * d2;
         }
+        // Interpolate exposure from the same stencil as curvature.
+        let slope = delta[0] + delta[2] - delta[1];
+        cliff += weight * ((slope + 40) >> 2).clamp(0, 64);
     }
     let linear = (base + 8) >> 4;
     let curved = (32 * base - correction + 256) >> 9;
@@ -308,7 +313,7 @@ fn sculpt(q: [i32; 3], mut value: impl FnMut([i32; 3]) -> i32) -> (i32, i32) {
     // Unsupported faces stay air even after all five remaining octaves
     // (positive tail 3528 < 14 * 256). Above 26 the ceiling is inactive since
     // shaped density <= 4*high and the next two octaves add at most 93.
-    (shaped, 8 * high.max(0) - 14 + TREND * q[1])
+    (shaped, 8 * high.max(0) - 14 + TREND * q[1], cliff >> 6)
 }
 
 fn interpolate(p: [i32; 3], k: u32, mut value: impl FnMut([i32; 3]) -> i32) -> i32 {
@@ -360,9 +365,22 @@ impl Recipe {
             (v as i32 & (2 * a - 1)) - a
         })
     }
-    fn quarter_knot(self, q: [i32; 3], (base, cap): (i32, i32)) -> i32 {
+    fn quarter_knot(self, q: [i32; 3], (base, cap, cliff): (i32, i32, i32)) -> i32 {
         let p = q.map(|x| x * 256);
-        cap.min(base + ((self.detail(p, 9) + self.detail(p, 8)) >> 8))
+        // Oblique sheets of weakness stretch vertically through the
+        // cliff. Erosion stays inside the existing two-octave bounds.
+        let relief = (self.detail(p, 9) + self.detail(p, 8)) >> 8;
+        let [x, y, z] = p;
+        let joint = [x + (z >> 1) + 3919, (y >> 3) + 1163, z - (x >> 1) + 671];
+        let tooth = [joint[0] + 4181, joint[1] + 203, joint[2] + 1821];
+        let crease = (self.detail(joint, 9) >> 8) + (self.detail(tooth, 8) >> 8) / 2;
+        let cut = (122 - 6 * crease.abs()).clamp(0, 112);
+        // Keep the full unresolved band unchanged. Strong controls
+        // retain their sign even after all finer octaves.
+        let signed = base - TREND * q[1] + relief;
+        let spare = 3 * (signed.abs() - 15).max(0) / 4;
+        let erosion = ((cliff * cut) >> 6).min(spare);
+        cap.min(base + (relief - erosion).max(-96))
     }
     fn finish(self, p: [i32; 3], k_min: u32, coarse: i32) -> i64 {
         let end = if self.highlands && k_min <= 8 { 8 } else { 10 };
@@ -546,7 +564,18 @@ fn curve_is_face_local_bounded_and_affine_exact() {
                 let flat = |[x, y, z]: [i32; 3]| 117 * x + 33 * y - 197 * z;
                 assert_eq!(sculpt(q, flat).0, flat(q));
                 let value = |p| (hash(p, 29) & 8191) as i32 - 4096;
-                let (result, cap) = sculpt(q, value);
+                let (result, cap, cliff) = sculpt(q, value);
+                assert!((0..=64).contains(&cliff));
+                let field = Recipe {
+                    seed: 29,
+                    oblique: true,
+                    wild: true,
+                    highlands: true,
+                };
+                let old = field.quarter_knot(q, (result, cap, 0)) - TREND * y;
+                let carved = field.quarter_knot(q, (result, cap, cliff)) - TREND * y;
+                assert!(carved <= old);
+                assert_eq!(carved.clamp(-15, 15), old.clamp(-15, 15));
                 assert!((result - quarter(q, value)).abs() <= CURVE);
                 let mut lo = i32::MAX;
                 let mut hi = i32::MIN;

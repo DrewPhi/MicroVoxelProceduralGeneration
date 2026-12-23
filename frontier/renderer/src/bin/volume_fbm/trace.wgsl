@@ -156,8 +156,9 @@ fn quarter(base:vec3i,f:vec3i)->i32 {
 // The eight corners and their axial second differences serve all
 // 125 native control samples of one block. Use the same rounding and
 // face restrictions as the CPU reference in volume_fbm::sculpt.
+var<workgroup> strata:array<i32,8>;
 var<workgroup> stencil:array<vec4i,8>;
-fn sculpt(tile:vec3i,f:vec3i,lane:i32)->vec2i {
+fn sculpt(tile:vec3i,f:vec3i,lane:i32)->vec3i {
     if lane<8 {
         let ip=tile+((vec3i(lane)>>vec3u(0,1,2))&vec3i(1));
         let i=index3(ip);
@@ -165,11 +166,15 @@ fn sculpt(tile:vec3i,f:vec3i,lane:i32)->vec2i {
         let q=ip-view.origin.xyz;
         let d=select(vec3i(0),vec3i(1,50625,225),(q>vec3i(0))&(q<vec3i(224,48,224)));
         let sums=vec3i(vertex(i-d.x)+vertex(i+d.x),vertex(i-d.y)+vertex(i+d.y),vertex(i-d.z)+vertex(i+d.z));
+        let delta=vec3i(vertex(i+d.x)-vertex(i-d.x),vertex(i+d.y)-vertex(i-d.y),vertex(i+d.z)-vertex(i-d.z));
+        let slope=abs(delta.x)+abs(delta.z)-abs(delta.y);
+        strata[lane]=clamp((slope+40)>>2u,0,64);
         stencil[lane]=vec4i(sums-2*v,v);
     }
     workgroupBarrier();
     var total=0;
     var base=0;
+    var cliff=0;
     var lo=32767;
     var hi=-32768;
     let influence=f*(4-f);
@@ -177,6 +182,7 @@ fn sculpt(tile:vec3i,f:vec3i,lane:i32)->vec2i {
         let bit=(vec3i(j)>>vec3u(0,1,2))&vec3i(1);
         let w=select(4-f,f,bit==vec3i(1));
         let weight=w.x*w.y*w.z;
+        cliff+=weight*strata[j];
         let v=stencil[j].w;
         let lap=stencil[j].xyz;
         lo=select(lo,min(lo,v),weight>0);
@@ -187,7 +193,7 @@ fn sculpt(tile:vec3i,f:vec3i,lane:i32)->vec2i {
     let start=(base+8)>>4u;
     let corrected=clamp(((base<<5u)-total+256)>>9u,4*lo,4*hi);
     // Match the face-local support ceiling in volume_fbm::sculpt.
-    return vec2i(clamp(corrected,start-CURVE,start+CURVE),8*max(0,hi)-14);
+    return vec3i(clamp(corrected,start-CURVE,start+CURVE),8*max(0,hi)-14,cliff>>6u);
 }
 
 var<workgroup> knots:array<i32,126>;
@@ -207,12 +213,26 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
     let coarse=sample3(anchor,10u,64);
     var value64=coarse.w+dot(p-anchor,coarse.xyz);
     var ceiling=32767;
+    var cliff=0;
     if HIGHLANDS {
         let shape=sculpt(base,(p-base*1024)>>vec3u(8),j);
         value64=shape.x*256;
         ceiling=shape.y;
+        cliff=shape.z;
     }
-    let knot=min(ceiling,(value64+scalar(p,9u,32)+scalar(p,8u,32))>>8u);
+    var relief=(scalar(p,9u,32)+scalar(p,8u,32))>>8u;
+    if HIGHLANDS {
+        let q=vec3i(p.x+(p.z>>1u),p.y>>3u,p.z-(p.x>>1u))+vec3i(3919,1163,671);
+        let joint=scalar(q,9u,32)>>8u;
+        let tooth=scalar(q+vec3i(4181,203,1821),8u,32)>>8u;
+        let cut=clamp(122-6*abs(joint+tooth/2),0,112);
+        // Limit cuts to the spare density outside the unresolved band.
+        // This preserves the strong and weak classifications of every
+        // 16 m control, including those capped by the support ceiling.
+        let spare=(3*max(0,abs((value64>>8u)+relief)-15))>>2u;
+        relief=max(-96,relief-min(spare,(cliff*cut)>>6u));
+    }
+    let knot=min(ceiling,(value64>>8u)+relief);
     let start=COUNT+2+bricks[COUNT+1];
     if PACKED {
         knots[j]=knot;
@@ -1171,6 +1191,48 @@ fn pigment(p:vec3i,k:u32,a:i32)->vec4f {
     let c=mix(b.xz,b.yw,u.y);
     return vec4f(du*vec3f(dx,dy,c.y-c.x),mix(c.x,c.y,u.z)*f32(n));
 }
+// Incident-light slope of the actual 16 m control field. Interpolate
+// each directed difference from its interval centre, so the slope
+// agrees at shared faces. Read four more knots along each axis.
+// Horizontal and vertical neighbors use the same packed coordinates.
+fn slopePlane(i:i32,r:i32,s:i32)->vec4f {
+    return vec4f(vec4i(packedDensity(0,i),packedDensity(0,i+r),
+                        packedDensity(0,i+s),packedDensity(0,i+r+s)));
+}
+fn slopeAxis(key:i32,base:i32,cell:i32,stride:i32,tile:i32,
+             plane:vec2i,f:vec3f,left:vec4f,right:vec4f)->f32 {
+    let weights=vec4f(1.-f.y,f.y,1.-f.y,f.y)*vec4f(1.-f.z,1.-f.z,f.z,f.z);
+    let forward=f.x>=.5;
+    let extra=select(-1,2,forward);
+    let a=dot(weights,left);
+    let b=dot(weights,right);
+    var adjacent=base+extra*stride;
+    if cell+extra<0 || cell+extra>4 {
+        let direction=select(-1,1,forward);
+        let neighbor=bricks[key+direction*tile];
+        // Uniform bricks have no array. Use the one-sided derivative
+        // on the mixed side instead of reading a nonexistent slot.
+        if neighbor<0 {return b-a;}
+        let slotJump=(neighbor-bricks[key])*2*strideWords();
+        adjacent+=slotJump-4*direction*stride;
+    }
+    let c=dot(weights,slopePlane(adjacent,plane.x,plane.y));
+    return mix(b-a,select(a-c,c-b,forward),abs(f.x-.5));
+}
+fn surfaceSlope(p:vec3i,prior:vec3f)->vec3f {
+    let key=index3(p>>vec3u(10));
+    let slot=bricks[key];
+    if slot<0 {return prior;}
+    let f=vec3f(p&vec3i(255))/256.;
+    let c=(p>>vec3u(8))&vec3i(3);
+    let base=2*(COUNT+2+bricks[COUNT+1]+strideWords()*slot)+dot(c,vec3i(1,25,5));
+    let a=slopePlane(base,1,5);
+    let b=slopePlane(base+25,1,5);
+    return vec3f(
+        slopeAxis(key,base,c.x,1,1,vec2i(25,5),f,vec4f(a.x,b.x,a.z,b.z),vec4f(a.y,b.y,a.w,b.w)),
+        slopeAxis(key,base,c.y,25,50625,vec2i(5,1),f.yzx,a.xzyw,b.xzyw),
+        slopeAxis(key,base,c.z,5,225,vec2i(1,25),f.zxy,vec4f(a.xy,b.xy),vec4f(a.zw,b.zw)));
+}
 fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     let coarse=sample3(p,10u,64);
     var grad=vec3f(0.);
@@ -1180,16 +1242,19 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         var v=vec4f(0.);
         if HIGHLANDS && k>=5 {v=pigment(p,u32(k),a);}
         else {v=vec4f(sample3(p,u32(k),a));}
-        grad+=select(v.xyz,vec3f(0.),k<5);
+        grad+=select(v.xyz,vec3f(0.),k<5 || (HIGHLANDS && k>=8));
         vein+=f32(k-2)*.115*v.w/f32(a<<u32(k));
     }
-    // Centre differences across one knot spacing soften the material
-    // boundaries of the piecewise-linear field without moving any cell.
-    let dx=vec3i(512,0,0);
-    let smoothGrad=vec3f(vec3i(
-        scalar(p+dx,10u,64)-scalar(p-dx,10u,64),
-        scalar(p+dx.zxy,10u,64)-scalar(p-dx.zxy,10u,64),
-        scalar(p+dx.yzx,10u,64)-scalar(p-dx.yzx,10u,64)))/1024.;
+    var smoothGrad=vec3f(coarse.xyz);
+    if HIGHLANDS {
+        smoothGrad=surfaceSlope(p,smoothGrad);
+    } else {
+        let dx=vec3i(512,0,0);
+        smoothGrad=vec3f(vec3i(
+            scalar(p+dx,10u,64)-scalar(p-dx,10u,64),
+            scalar(p+dx.zxy,10u,64)-scalar(p-dx.zxy,10u,64),
+            scalar(p+dx.yzx,10u,64)-scalar(p-dx.yzx,10u,64)))/1024.;
+    }
     let rockGrad=grad+mix(smoothGrad,vec3f(coarse.xyz),select(.23,0.,ALPINE));
     let broad=normalize(-smoothGrad+vec3f(0.,.01,0.));
     let normal=normalize(-rockGrad+vec3f(0.,.01,0.)+face*26.);
