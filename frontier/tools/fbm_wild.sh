@@ -25,6 +25,8 @@ case "$mode" in
     audit) options=(--frames 3 --size 400x225 --speed 20 --audit 419 --stats) ;;
     *) echo "Modes: play render bench audit" >&2; exit 2 ;;
 esac
+if [[ -n ${FBM_SUN:-} ]]; then options+=(--sun "$FBM_SUN"); fi
+if [[ -n ${FBM_CLOUDS:-} ]]; then options+=(--clouds "$FBM_CLOUDS"); fi
 binary=${FBM_BINARY:-target/release/volume_fbm}
 if [[ ! -x "$binary" && -z ${FBM_BINARY:-} ]]; then
     cargo build --release --locked -p frontier-renderer --bin volume_fbm

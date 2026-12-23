@@ -165,7 +165,7 @@ impl Audit<'_> {
         let z = (p.z & 8191) as f32 / 8192.;
         (f(i) * (1. - x) + f(i + 1) * x) * (1. - z) + (f(i + 30) * (1. - x) + f(i + 31) * x) * z
     }
-    pub fn site(&self, key: IVec3) -> Option<Site> {
+    pub fn site(&self, key: IVec3, sampler: &mut super::field::Sampler) -> Option<Site> {
         let r = self.recipe;
         let c = IVec3::new(key.x >> 1, key.y, key.z >> 1);
         if !(-5..15).contains(&c.y) {
@@ -180,13 +180,14 @@ impl Audit<'_> {
                 0,
                 41 + ((h >> 7) % 46) as i32 + 128 * (k >> 1),
             );
-        let lower = r.partial(root.to_array(), 8);
-        let upper = r.partial((root + IVec3::Y * 256).to_array(), 8);
+        let lower = sampler.partial(root.to_array(), 8);
+        let upper = sampler.partial((root + IVec3::Y * 256).to_array(), 8);
         if lower <= 3776 || upper > -3776 {
             return None;
         }
-        let [a, b, d, e] = [0, 1, 2, 3]
-            .map(|i| r.partial((base + IVec3::new(i & 1, 0, i >> 1) * 256).to_array(), 8) / 256);
+        let [a, b, d, e] = [0, 1, 2, 3].map(|i| {
+            sampler.partial((base + IVec3::new(i & 1, 0, i >> 1) * 256).to_array(), 8) / 256
+        });
         if 128 * ((b + e - a - d).abs() + (d + e - a - b).abs()) > lower - upper {
             return None;
         }
@@ -196,7 +197,7 @@ impl Audit<'_> {
         if wet < -0.18 || (h >> 24) as f32 > 168. + 300. * wet {
             return None;
         }
-        if (1..=6).any(|i| r.partial((root + IVec3::Y * (512 * i)).to_array(), 10) > 0) {
+        if (1..=6).any(|i| sampler.probe((root + IVec3::Y * (512 * i)).to_array()) > 0) {
             return None;
         }
         Some(Site { h, root })

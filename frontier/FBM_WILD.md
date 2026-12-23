@@ -125,3 +125,22 @@ Use `FBM_RECIPE=highlands ./tools/fbm_wild.sh ravine` or pass `--highlands` dire
 At the origin, reflecting two integer coordinates can cancel both sign changes when XOR combines the axis products. For example, odd x and y have identical bit changes under negation after multiplication by odd constants. Highlands adds a different phase to each axis product, then uses the upper bits of one mixed product for the 0.5–32 m wavelengths. The native integer interpolation, octave amplitudes and conservative bounds stay the same. In the seed 19 lattice at octave 5, comparing samples in [-48,47]³ with their reflections through the Z axis gave Pearson correlations of 0.331 before and 0.0003 after. This measures the lattice, not a complete biome or a universal statistical guarantee.
 
 With identical lighting and camera tracks, the first release build of Highlands measured 22.56, 13.50, 24.86, 23.24 and 19.07 ms median for high, level, arch, ravine and cavern respectively. Wild measured 24.73, 14.91, 28.58, 25.34 and 20.81 ms in the same session. This includes changes to the field and ray workloads. All five Wild frames still match f164f08. The Highlands ravine audit matched all 215 sampled CPU rays, including 17 plant intersections.
+
+### Highlands lighting and terrain
+
+Rebuild the viewer before running these examples. The sun azimuth turns from +X toward +Z in degrees. Elevation ranges from 1 to 90 degrees. Cloud cover ranges from 0 to 1.
+
+```sh
+FBM_RECIPE=highlands FBM_SUN=93,10 FBM_CLOUDS=.57 ./tools/fbm_wild.sh level
+FBM_RECIPE=highlands FBM_SUN=148,32 FBM_CLOUDS=.52 ./tools/fbm_wild.sh cavern render
+```
+
+The same cloud field drives the sky and direct sunlight. Water glints follow the sun. The ocean is still a visual surface in this viewer. Haze approaches the sky or distant ocean radiance at 6 km. No ray switches terrain representation or voxel spacing.
+
+The generator conditions only the 64 m noise controls. A fixed six-neighbor stencil reduces isolated spikes. A face-connected component with fewer than 24 solid controls and no deep core is removed. This bounded test can leave larger floating masses or small disconnected bits created by the remaining detail octaves. It does not simulate structural collapse.
+
+Each 16 m control samples all eight surrounding 64 m corners using trilinear weights. A single rounding converts the result to quarter units. For every axis the difference of two successive quarter samples before rounding is a convex combination of the four parallel edge differences. Their extrema are integers. Since nearest rounding with a fixed tie rule is monotone and commutes with integer translations, the same extrema enclose the rounded difference. This lets the beam pass use the original slope bounds and a new quarter-grid center probe. Native cells still evaluate the complete 3D field inside the resulting simplices.
+
+Streaming keeps the conditioned controls before the connectivity check, so newly exposed regions see the same boundary data as a fresh build. The CPU ray audit retains a copy of the active climate during a handoff. In a 640×360 stress test flying 1,960 m at 1,200 m/s, two earlier prefetch runs measured maximum frame times of 11.5 and 12.6 ms. Both matched a fresh final view in color, geometry and depth. First preparation remained around 400 ms on this machine.
+
+With sun and sky enabled, release medians on the five 720p flights were 21.91, 13.26, 25.90, 24.69 and 20.49 ms. All five original Wild frames matched f164f08. The revised Highlands ravine matched 215 CPU rays including eight plant intersections. A separate audit during a live handoff matched 29 rays.

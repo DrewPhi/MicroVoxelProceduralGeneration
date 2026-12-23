@@ -94,14 +94,20 @@ impl Path {
 }
 
 impl Survey {
-    pub fn ray(&mut self, eye: IVec3, ray: IVec3, recipe: field::Recipe, expected: Option<IVec3>) {
+    pub fn ray(
+        &mut self,
+        eye: IVec3,
+        ray: IVec3,
+        sampler: &mut field::Sampler,
+        expected: Option<IVec3>,
+    ) {
         let d = ray.abs().as_i64vec3();
         let mut cell = eye;
         let mut q = IVec3::ZERO;
         let mut tile = IVec3::splat(i32::MAX);
         let mut slopes = IVec3::ZERO;
         let mut s = vec![0i64];
-        let mut f = vec![recipe.density(eye.to_array())];
+        let mut f = vec![sampler.partial(eye.to_array(), field::LAST)];
         let mut first = (f[0] > 0).then_some(eye);
         // Keep tracing behind the first hit. A median probe may lie there.
         loop {
@@ -126,8 +132,11 @@ impl Survey {
                 tile = base;
                 let v: [i32; 8] = std::array::from_fn(|i| {
                     let p = tile + IVec3::new(i as i32 & 1, (i >> 1) as i32 & 1, (i >> 2) as i32);
-                    recipe.knot(p.to_array()) - field::TREND * p.y
+                    sampler.control(p.to_array()) - field::TREND * p.y
                 });
+                // Trilinear quarter steps are convex combinations of
+                // parallel coarse edges. Rounding both endpoints preserves
+                // their integer difference bounds, including ties.
                 // Fine slope bound = 2*63 + 3*31 + 2*15.
                 slopes = IVec3::from_array(std::array::from_fn(|j| {
                     249 + (0..8)
@@ -136,7 +145,7 @@ impl Survey {
                         .unwrap()
                 }));
             }
-            let value = recipe.density(cell.to_array());
+            let value = sampler.partial(cell.to_array(), field::LAST);
             let distance = i64::from(slopes.dot(step));
             assert!((value - f.last().unwrap()).abs() <= distance);
             s.push(s.last().unwrap() + distance);

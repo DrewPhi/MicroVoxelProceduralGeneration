@@ -2,7 +2,7 @@ override HIGHLANDS:bool=false;
 override WILD:bool=false;
 struct View {
     eye:vec4f,forward:vec4f,right:vec4f,up:vec4f,
-    size:vec4u,origin:vec4i,
+    size:vec4u,origin:vec4i,sunlight:vec4f,
 }
 override SPLIT:u32=0u;
 override RESUME:bool=false;
@@ -117,6 +117,15 @@ fn quadrant(p:vec3i)->u32 {return u32(((p.x>>7u)&1)+((p.z>>6u)&2));}
 fn rootXZ(h:u32,k:u32)->vec2i {
     return 41+vec2i(i32(h%46u),i32((h>>7u)%46u))+128*vec2i(i32(k&1u),i32(k>>1u));
 }
+// Sample the full trilinear control volume once at each 16 m knot.
+// 4^3 denominator, then convert from 64 m units to 16 m units.
+fn quarter(base:vec3i,f:vec3i)->i32 {
+    let i=index3(base);
+    let a=vec4i(vertex(i),vertex(i+1),vertex(i+225),vertex(i+226));
+    let b=vec4i(vertex(i+50625),vertex(i+50625+1),vertex(i+50625+225),vertex(i+50625+226));
+    let w=vec4i(4-f.x,f.x,4-f.x,f.x)*vec4i(4-f.z,4-f.z,f.z,f.z);
+    return (dot(a*(4-f.y)+b*f.y,w)+8)>>4u;
+}
 var<workgroup> knots:array<i32,126>;
 @compute @workgroup_size(125)
 fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) idx:u32) {
@@ -132,7 +141,8 @@ fn expand(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) id
     let limit=(view.origin.xyz+vec3i(224,48,224))*1024;
     let anchor=min(p,limit-1);
     let coarse=sample3(anchor,10u,64);
-    let value64=coarse.w+dot(p-anchor,coarse.xyz);
+    var value64=coarse.w+dot(p-anchor,coarse.xyz);
+    if HIGHLANDS {value64=quarter(base,(p-base*1024)>>vec3u(8))*256;}
     let knot=(value64+scalar(p,9u,32)+scalar(p,8u,32))>>8u;
     let start=COUNT+2+bricks[COUNT+1];
     if PACKED {
@@ -413,6 +423,85 @@ fn canopy(p:vec3i,sun:vec3f)->f32 {
     }
     return 1.-.82*occlusion;
 }
+// The same wind-sheared cloud sheet is sampled by the sky and by
+// sunlight incident on a voxel. Positions are in native cells.
+fn cloudNoise(q:vec2f)->f32 {
+    let cell=vec2i(floor(q));
+    let d=fract(q);
+    let f=d*d*(3.-2.*d);
+    let coord=vec2u(cell)*vec2u(0x9e3779b9u,0x85ebca6bu);
+    let next=coord+vec2u(0x9e3779b9u,0x85ebca6bu);
+    var h=vec4u(coord.x,next.x,coord.x,next.x)^vec4u(coord.yy,next.yy)^vec4u(view.size.z);
+    h=(h^(h>>vec4u(16)))*0x7feb352du;
+    h=(h^(h>>vec4u(15)))*0x846ca68bu;
+    let a=vec4f(h>>vec4u(8))/16777216.;
+    let row=mix(a.xz,a.yw,f.x);
+    return mix(row.x,row.y,f.y);
+}
+fn cloudUV(p:vec3f,dir:vec3f)->vec2f {
+    let plane=p.xz+dir.xz*((42500.-p.y)/max(.025,dir.y));
+    return plane*vec2f(.000046,.000062)+vec2f(42.8,-13.9);
+}
+fn airMass()->f32 {
+    return 1.-smoothstep(.035,.51,view.sunlight.y);
+}
+fn sunlight()->vec3f {
+    return mix(vec3f(1.68,1.48,1.20),vec3f(2.10,.71,.31),airMass());
+}
+fn cloudLayer(v:vec2f)->f32 {
+    let r=mat2x2f(vec2f(1.64,1.23),vec2f(-1.23,1.64));
+    return .69*cloudNoise(v)+.31*cloudNoise(r*v+12.8);
+}
+fn cloudShade(p:vec3f)->f32 {
+    let q=cloudUV(p,view.sunlight.xyz);
+    let field=cloudLayer(q);
+    return 1.-.67*smoothstep(.84,1.25,field+.79*view.sunlight.w);
+}
+fn daylight(dir:vec3f)->vec3f {
+    let sun=view.sunlight.xyz;
+    let g=clamp(dot(dir,sun),0.,1.);
+    let warm=airMass();
+    let gold=vec3f(1.,.54,.24);
+    let low=mix(vec3f(.70,.81,.95),vec3f(.86,.48,.32),warm);
+    let zenith=mix(vec3f(.019,.127,.41),vec3f(.019,.039,.134),warm);
+    let blue=mix(low,zenith,1.-exp(-4.3*max(0.,dir.y)));
+    let tint=mix(vec3f(1.,.89,.70),gold,warm);
+    var sky=blue+tint*(.22*pow(g,7.)+.64*pow(g,65.));
+    var open=1.;
+    if dir.y>.026 && view.sunlight.w>0. {
+        let v=cloudUV(view.eye.xyz,dir);
+        let rot=mat2x2f(vec2f(.72,.69),vec2f(-.69,.72));
+        let base=cloudLayer(v);
+        let detail=.59*cloudNoise(rot*v*4.3)+.26*cloudNoise(v*9.6)+.15*cloudNoise(rot*v*21.);
+        let field=.72*base+.28*detail+.86*view.sunlight.w;
+        let alpha=smoothstep(.912,1.10,field)*smoothstep(.026,.21,dir.y);
+        let light=cloudLayer(v+.16*sun.xz);
+        let rim=clamp(.60+2.9*(base-light)-1.34*(field-1.),0.,1.);
+        let cloud=mix(mix(vec3f(.28,.37,.53),vec3f(.18,.13,.24),warm),mix(vec3f(1.17,1.12,1.),vec3f(1.34,.56,.32),warm),rim);
+        sky=mix(sky,cloud,alpha);
+        open=1.-.97*alpha;
+    }
+    // For a view down through the atmosphere, the far radiance comes
+    // from the ocean. A sky-colored lower hemisphere made a bright ring.
+    if dir.y<0. && view.eye.y> -1440. {
+        let distant=mix(vec3f(.036,.145,.241),vec3f(.123,.077,.132),warm);
+        sky=mix(sky,distant,1.-exp(9.*dir.y));
+    }
+    return sky+open*tint*(1.6*pow(g,690.)+4.*smoothstep(.999952,.999989,g));
+}
+// Integrate a density that falls with altitude. The farthest atmospheric
+// path meets the background sky continuously, including over open sea.
+fn atmosphere(rgb:vec3f,sky:vec3f,p:vec3i,t:f32)->vec3f {
+    let altitude=max(0.,(view.eye.y+f32(p.y)+2880.)*.5);
+    let haze=.0000056*exp(-altitude*.000054);
+    let warm=airMass();
+    let scatter=mix(vec3f(.119,.253,.508),vec3f(.245,.139,.223),warm);
+    let air=mix(scatter,sky,smoothstep(9000.,92000.,t));
+    let u=clamp(t/96000.,0.,1.);
+    let through=exp(-t*haze)*(1.-u*u)*(1.-u*u);
+    return mix(air,rgb,through);
+}
+
 fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     let coarse=sample3(p,10u,64);
     var grad=coarse.xyz;
@@ -433,7 +522,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
     let rockGrad=vec3f(grad-coarse.xyz)+mix(smoothGrad,vec3f(coarse.xyz),select(.23,0.,ALPINE));
     let broad=normalize(-smoothGrad+vec3f(0.,.01,0.));
     let normal=normalize(-rockGrad+vec3f(0.,.01,0.)+face*26.);
-    let sun=normalize(vec3f(-.94,.55,.13));
+    let sun=select(normalize(vec3f(-.94,.55,.13)),view.sunlight.xyz,HIGHLANDS);
     let y=f32(p.y)/16.;
     let h=f32(hash(p,0u)&255u)/255.;
     let slope=.35*normal.y+.65*broad.y;
@@ -493,6 +582,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         shade=min(shade,smoothstep(-.15,.43,-f32(b)/(192.*f32(l))));
     }
     if TREES && p.y>= -1536 && p.y<3840 {shade*=canopy(p,sun);}
+    if HIGHLANDS {shade*=cloudShade(vec3f(p));}
     let direct=max(0.,dot(normal,sun))*(.88+.12*dot(face,sun))*shade;
     let ambient=vec3f(.173,.255,.385)*(.53+.47*slope)*(.83+.17*face.y);
     let light=ambient+direct*vec3f(1.52,1.22,.87);
@@ -510,9 +600,14 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             diffuse*=.11+.89*openness;
             diffuse+=vec3f(.43,.26,.13)*exp(-t*.0011);
         }
-        let lit=base*(diffuse+direct*vec3f(1.71,1.36,1.02));
+        if HIGHLANDS {
+            diffuse*=mix(vec3f(1.),vec3f(.76,.52,.51),airMass());
+        }
+        let key=select(vec3f(1.71,1.36,1.02),sunlight(),HIGHLANDS);
+        let lit=base*(diffuse+direct*key);
         let peak=max(lit.x,max(lit.y,lit.z));
         let toned=lit/(1.+.62*max(0.,peak-.5));
+        if HIGHLANDS {return atmosphere(toned,sky,p,t);}
         let mist=mix(vec3f(.115,.256,.526),sky,smoothstep(8000.,83000.,t));
         return mix(toned,mist,1.-exp(-t*.0000087));
     }
@@ -553,11 +648,22 @@ fn planeAir(tile:vec3i,low:vec3i,high:vec3i)->bool {
                   max(vec3i(xz-z,xy-x,yz-y),b-vec3i(yz,xz,xy)));
     let v=select(lo,1024-hi,flip);
     let w=select(hi,1024-lo,flip);
-    if a*1024+dot(slope,select(v,w,slope>vec3i(0)))+27336<=0 {return true;}
+    let ceiling=a*1024+dot(slope,select(v,w,slope>vec3i(0)))+27336;
+    // Trilinear quarter-step slopes are convex combinations of the
+    // original parallel edges. Rounding commutes with integer translation,
+    // so each signed integer upper bound remains valid after rounding.
+    if ceiling<=0 {return true;}
     // If the corner plane fails, try a tighter bound around the
     // clipped slab centre. Each oriented edge also bounds its reverse.
     let negative=max(max(a-vec3i(x,y,z),vec3i(y-xy,z-yz,x-xz)),
                      max(vec3i(z-xz,x-xy,y-yz),vec3i(yz,xz,xy)-b));
+    if HIGHLANDS {
+        let node=(v+w+256)>>vec3u(9);
+        let mid=node*256;
+        let anchor=quarter(tile,select(node,4-node,flip))*256;
+        let upper=max((w-mid)*slope,(mid-v)*negative);
+        return anchor+dot(upper,vec3i(1))+27336<=0;
+    }
     let mid=(v+w)/2;
     let centre=tile*1024+select(mid,1024-mid,flip);
     let upper=max((w-mid)*slope,(mid-v)*negative);
@@ -685,19 +791,20 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         }
     }
     var sky=mix(vec3f(.84,.87,.94),vec3f(.045,.199,.52),1.-exp(-4.1*max(0.,dir.y+.025)));
-    if ALPINE {
+    if ALPINE && !HIGHLANDS {
         let v=vec3i(dir*vec3f(3400.,14800.,3400.));
         let cloud=f32(scalar(v,11u,64))/131072.+.43*f32(scalar(v,9u,64))/32768.+.17*f32(scalar(v,7u,64))/8192.;
         let blue=mix(vec3f(.80,.842,.91),vec3f(.018,.115,.355),1.-exp(-5.8*max(0.,dir.y+.035)));
         sky=mix(blue,vec3f(1.,.955,.91),.64*smoothstep(.12,.74,cloud));
     }
-    if WILD {
+    if WILD && !HIGHLANDS {
         let v=vec3i(dir*vec3f(6800.,21000.,6800.));
         let vapor=f32(scalar(v,11u,64))/131072.+.5*f32(scalar(v,9u,64))/32768.;
         sky=mix(sky,vec3f(.94,.811,.73),.42*smoothstep(.18,.75,vapor));
         let glow=max(0.,dot(dir,normalize(vec3f(-.94,.55,.13))));
         sky+=vec3f(1.,.7,.36)*(.30*pow(glow,12.)+.55*pow(glow,90.)+3.*pow(glow,12000.));
     }
+    if HIGHLANDS {sky=daylight(dir);}
     var forecast=vec3i(0);
     var rgb=sky;var depth=-1.;var p=eye;var steps=0u;
     if reuse {
@@ -796,10 +903,16 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     if TREES && plant!=0 {
         let h=f32(hash(p>>vec3u(2),17u)&255u)/255.;
         let c=unpack4x8unorm(u32(plant)).rgb;
-        let sun=vec3f(-.94,.55,.13);
+        let sun=select(vec3f(-.94,.55,.13),view.sunlight.xyz,HIGHLANDS);
         let opening=scalar(p+vec3i(1024.*sun),10u,64);
         let light=.19+.11*face.y+smoothstep(-40000.,280000.,-f32(opening))*(.19+max(0.,dot(face,sun)));
         rgb=mix(c*light*(.64+.83*h),mix(vec3f(.115,.256,.526),sky,smoothstep(8000.,83000.,t)),1.-exp(-t*.0000087));
+        if HIGHLANDS {
+            let exposure=smoothstep(-44000.,175000.,-f32(opening));
+            let key=exposure*cloudShade(vec3f(p))*(.17+.73*max(0.,dot(face,sun)));
+            let ambient=vec3f(.19,.25,.39)*(.72+.28*face.y)*(1.-.40*airMass());
+            rgb=atmosphere(c*(ambient+key*sunlight())*(.66+.76*h),sky,p,t);
+        }
     }
     // Translucent sea over the terrain hit. Keep the rock depth available
     // to the native-cell audit, including through shallow turquoise water.
@@ -815,6 +928,20 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
         let spec=pow(max(0.,dot(reflect(dir,normal),normalize(vec3f(-.94,.55,.13)))),310.);
         let sea=mix(teal,vec3f(.21,.44,.69),fresnel)*(.95+.16*ripple+.06*wave)+foam+vec3f(2.3,1.92,1.29)*spec;
         rgb=mix(mix(sea,sky,1.-exp(-water*.000006)),rgb,transmission);
+        if HIGHLANDS {
+            let sun=view.sunlight.xyz;
+            let swell=f32(scalar(surface,9u,64))/32768.;
+            let chop=f32(scalar(surface+vec3i(307,71,-62),8u,64))/16384.;
+            let facets=normalize(vec3f(.045*ripple+.058*swell,1.,.031*wave+.06*chop));
+            let sunward=clamp(dot(reflect(dir,facets),sun),0.,1.);
+            let glitter=pow(sunward,390.)*.93+.14*pow(sunward,48.);
+            let lit=cloudShade(vec3f(surface));
+            let reflection=mix(vec3f(.025,.143,.36),vec3f(.36,.16,.19),airMass());
+            let lagoon=mix(vec3f(.008,.059,.111),vec3f(.015,.39,.37),exp(-basin*.0037));
+            let clear=mix(lagoon*(.99+.06*ripple+.07*swell),reflection,.062+.66*pow(1.+dir.y,4.));
+            let waterColor=(clear+.73*foam)*(.27+.73*lit)*(1.-.39*airMass())+glitter*lit*sunlight();
+            rgb=mix(atmosphere(waterColor,sky,surface,water),rgb,transmission);
+        }
     }
     if TEMPORAL && !reuse {
         geometry[i]=vec4i(p,(plant<<8u)+dot(vec3i(face)+1,vec3i(1,4,16)));

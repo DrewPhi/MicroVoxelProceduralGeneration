@@ -98,6 +98,12 @@ impl Recipe {
     /// Shape the long waves at fixed 64 m knots. Cubic easing is applied
     /// only here. The reconstructed field stays affine within each simplex.
     pub fn knot(self, q: [i32; 3]) -> i32 {
+        if !self.highlands {
+            return self.raw(q);
+        }
+        supported(q, |p| foundation(p, |n| self.raw(n)) - TREND * p[1]) + TREND * q[1]
+    }
+    pub fn raw(self, q: [i32; 3]) -> i32 {
         let seed = self.seed;
         let mut sum = 0;
         for k in 10..=FIRST {
@@ -152,7 +158,103 @@ impl Recipe {
         }
     }
 }
-fn interpolate(p: [i32; 3], k: u32, value: impl Fn([i32; 3]) -> i32) -> i32 {
+// Six face neighbors in the fixed 64 m control lattice.
+fn neighbors(p: [i32; 3]) -> impl Iterator<Item = [i32; 3]> {
+    (0..6).map(move |i| {
+        let mut q = p;
+        q[i / 2] += if i % 2 == 0 { -1 } else { 1 };
+        q
+    })
+}
+
+/// Condition isolated impulses in the broad noise before adding detail.
+/// The linear vertical trend passes through this stencil unchanged.
+pub fn foundation(q: [i32; 3], raw: impl Fn([i32; 3]) -> i32) -> i32 {
+    let sum = neighbors(q).map(&raw).sum::<i32>() + 16 * raw(q);
+    (sum + 11).div_euclid(22)
+}
+
+/// Remove small detached formations. A viable path uses only controls
+/// that stay solid under the entire noise tail. Air-side fringe controls
+/// may touch such a path but never bridge two rock components.
+/// The search is bounded in world space, independent of tile residency.
+pub fn supported(p: [i32; 3], value: impl Fn([i32; 3]) -> i32) -> i32 {
+    support_search(p, &value)
+}
+fn support_search<T: Fn([i32; 3]) -> i32>(p: [i32; 3], value: &T) -> i32 {
+    const SIZE: usize = 24;
+    const CORE: i32 = 28;
+    const DEEP: i32 = 768;
+    let v = value(p);
+    if v <= -CORE || v >= DEEP {
+        return v;
+    }
+    if v < CORE {
+        return if neighbors(p).any(|n| value(n) >= CORE && support_search(n, value) >= CORE) {
+            v
+        } else {
+            -40
+        };
+    }
+    // In deep material a straight downward path often reaches a
+    // known core. This is just a witness for the same graph search.
+    let mut below = p;
+    for _ in 0..6 {
+        below[1] -= 1;
+        let d = value(below);
+        if d >= DEEP {
+            return v;
+        }
+        if d < CORE {
+            break;
+        }
+    }
+    let mut frontier = [p; SIZE];
+    let mut count = 1;
+    let mut index = 0;
+    while index < count {
+        for n in neighbors(frontier[index]) {
+            let d = value(n);
+            if d < CORE {
+                continue;
+            }
+            if d >= DEEP {
+                return v;
+            }
+            if frontier[..count].contains(&n) {
+                continue;
+            }
+            frontier[count] = n;
+            count += 1;
+            if count == SIZE {
+                return v;
+            }
+        }
+        index += 1;
+    }
+    -40
+}
+
+// The trilinear density at a 16 m knot has denominator 4^3. Round
+// once, to quarter control units, just as in the GPU expansion.
+fn quarter(q: [i32; 3], mut value: impl FnMut([i32; 3]) -> i32) -> i32 {
+    let f = q.map(|v| v & 3);
+    let mut total = 0;
+    for mask in 0..8 {
+        let mut w = 1;
+        let p = std::array::from_fn(|i| {
+            let b = (mask >> i) & 1;
+            w *= if b == 0 { 4 - f[i] } else { f[i] };
+            (q[i] >> 2) + b
+        });
+        if w > 0 {
+            total += w * value(p);
+        }
+    }
+    (total + 8) >> 4
+}
+
+fn interpolate(p: [i32; 3], k: u32, mut value: impl FnMut([i32; 3]) -> i32) -> i32 {
     let n = 1 << k;
     let mut q = p.map(|v| v >> k);
     let mut axes = [0, 1, 2];
@@ -175,8 +277,15 @@ impl Recipe {
         interpolate(p, k, |q| (self.site_hash(q, k) as i32 & 127) - 64) as f32 / (64 << k) as f32
     }
     pub fn partial(self, p: [i32; 3], k_min: u32) -> i64 {
+        let coarse = if self.highlands {
+            interpolate(p, 8, |q| quarter(q, |j| self.knot(j)))
+        } else {
+            interpolate(p, 10, |q| self.knot(q))
+        };
+        self.finish(p, k_min, coarse)
+    }
+    fn finish(self, p: [i32; 3], k_min: u32, coarse: i32) -> i64 {
         let seed = self.seed;
-        let coarse = interpolate(p, 10, |q| self.knot(q));
         -i64::from(p[1]) * i64::from(TREND)
             + i64::from(coarse)
             + (k_min..10)
@@ -196,6 +305,46 @@ impl Recipe {
     }
     pub fn density(self, p: [i32; 3]) -> i64 {
         self.partial(p, LAST)
+    }
+}
+/// Independent CPU sampler for repeated native-cell queries. Cache only
+/// immutable world knots. The ray order and all sign tests stay exact.
+pub struct Sampler {
+    recipe: Recipe,
+    controls: std::collections::HashMap<[i32; 3], i32>,
+    quarters: Vec<([i32; 3], i32)>,
+}
+impl Sampler {
+    pub fn new(recipe: Recipe) -> Self {
+        Self {
+            recipe,
+            controls: Default::default(),
+            quarters: vec![([i32::MAX; 3], 0); 4096],
+        }
+    }
+    pub fn control(&mut self, p: [i32; 3]) -> i32 {
+        *self
+            .controls
+            .entry(p)
+            .or_insert_with(|| self.recipe.knot(p))
+    }
+    pub fn probe(&mut self, p: [i32; 3]) -> i64 {
+        i64::from(interpolate(p, 10, |q| self.control(q))) - i64::from(p[1]) * i64::from(TREND)
+    }
+    pub fn partial(&mut self, p: [i32; 3], k: u32) -> i64 {
+        let coarse = if self.recipe.highlands {
+            interpolate(p, 8, |q| {
+                let slot = ((q[0] & 15) + 16 * (q[1] & 15) + 256 * (q[2] & 15)) as usize;
+                if self.quarters[slot].0 != q {
+                    let d = quarter(q, |n| self.control(n));
+                    self.quarters[slot] = (q, d);
+                }
+                self.quarters[slot].1
+            })
+        } else {
+            interpolate(p, 10, |q| self.control(q))
+        };
+        self.recipe.finish(p, k, coarse)
     }
 }
 pub fn density(p: [i32; 3], seed: u32) -> i64 {
@@ -254,6 +403,64 @@ fn packed_knots_are_lossless_for_all_recipes() {
                 let packed = i16::try_from(d >> 8).unwrap();
                 assert_eq!(i64::from(packed) * 256, d);
                 assert!((recipe.density(p) - d).abs() <= i64::from(bound(8)));
+            }
+        }
+    }
+}
+
+#[test]
+fn detached_controls_do_not_use_fringe_as_a_bridge() {
+    for count in [2, 23, 24] {
+        let island = |[x, y, z]: [i32; 3]| {
+            if y != 0 || z != 0 {
+                return -100;
+            }
+            if x < 0 {
+                return 900;
+            }
+            if x == 0 {
+                return 7;
+            }
+            if x <= count {
+                50
+            } else {
+                -100
+            }
+        };
+        assert_eq!(supported([0, 0, 0], island), 7);
+        for x in 1..=count {
+            assert_eq!(
+                supported([x, 0, 0], island),
+                if count < 24 { -40 } else { 50 }
+            );
+        }
+    }
+}
+
+#[test]
+fn quarter_edges_obey_signed_control_bounds() {
+    for seed in 0..8 {
+        let v = |p| (hash(p, seed) & 16383) as i32 - 8192;
+        for axis in 0..3 {
+            let step = |mut q: [i32; 3]| {
+                q[axis] += 1;
+                q
+            };
+            let mut min = i32::MAX;
+            let mut max = i32::MIN;
+            for mask in 0..8 {
+                let q = std::array::from_fn(|i| if i == axis { -1 } else { ((mask >> i) & 1) - 1 });
+                let d = v(step(q)) - v(q);
+                min = min.min(d);
+                max = max.max(d);
+            }
+            for j in 0..125 {
+                let p = [j % 5 - 4, (j / 5) % 5 - 4, j / 25 - 4];
+                if p[axis] == 0 {
+                    continue;
+                }
+                let slope = quarter(step(p), v) - quarter(p, v);
+                assert!((min..=max).contains(&slope));
             }
         }
     }

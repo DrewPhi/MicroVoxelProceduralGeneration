@@ -34,6 +34,8 @@ struct Options {
     oblique: bool,
     wild: bool,
     highlands: bool,
+    sun: Option<(f32, f32)>,
+    clouds: Option<f32>,
     trees: bool,
     split: u32,
 }
@@ -46,6 +48,7 @@ struct View {
     up: [f32; 4],
     size: [u32; 4],
     origin: [i32; 4],
+    sunlight: [f32; 4],
 }
 
 const SIDE: usize = 225;
@@ -53,19 +56,23 @@ const LAYERS: usize = 49;
 // At multiples of 1024 every coarse contribution is exactly divisible by
 // 1024. Dyadic subdivision preserves the affine interpolant on each simplex.
 struct Grid {
+    foundation: Option<Vec<i16>>,
     density: Vec<u32>,
     // Tile-to-slot lookup, update count, capacity, then tiles needing expansion.
     map: Vec<u32>,
 }
-fn build(
-    origin: IVec3,
-    recipe: field::Recipe,
-    cached: bool,
-    previous: Option<(IVec3, &Grid)>,
-) -> Grid {
-    let mut a = vec![0u32; SIDE * SIDE * LAYERS];
+fn grid_index(r: IVec3) -> Option<usize> {
+    let r = r.as_uvec3();
+    if r.x < SIDE as u32 && r.z < SIDE as u32 && r.y < LAYERS as u32 {
+        Some(r.x as usize + SIDE * (r.z as usize + SIDE * r.y as usize))
+    } else {
+        None
+    }
+}
+fn fill_controls<T: Send>(origin: IVec3, data: &mut [T], value: impl Fn(IVec3) -> T + Sync) {
     std::thread::scope(|s| {
-        for (j, slab) in a.chunks_mut(SIDE * SIDE * 8).enumerate() {
+        let value = &value;
+        for (j, slab) in data.chunks_mut(SIDE * SIDE * 8).enumerate() {
             s.spawn(move || {
                 for (i, v) in slab.iter_mut().enumerate() {
                     let q = origin
@@ -74,22 +81,74 @@ fn build(
                             (j * 8 + i / (SIDE * SIDE)) as i32,
                             (i / SIDE % SIDE) as i32,
                         );
-                    if let Some((old, grid)) = previous {
-                        let r = (q - old).as_uvec3();
-                        if r.x < SIDE as u32 && r.z < SIDE as u32 {
-                            // Reuse only density. Empty ancestors depend on the new origin.
-                            *v = grid.density
-                                [r.x as usize + SIDE * (r.z as usize + SIDE * r.y as usize)]
-                                & 65535;
-                            continue;
-                        }
-                    }
-                    let d = recipe.knot(q.to_array()) - field::TREND * q.y;
-                    *v = i16::try_from(d).unwrap() as u16 as u32;
+                    *v = value(q);
                 }
             });
         }
     });
+}
+fn build(
+    origin: IVec3,
+    recipe: field::Recipe,
+    cached: bool,
+    previous: Option<(IVec3, &Grid)>,
+) -> Grid {
+    // Retain the stencil before connectivity filtering, so streaming shifts
+    // leave the field invariant even on the overlap boundary.
+    let reused = |q: IVec3| {
+        let (old, grid) = previous?;
+        grid_index(q - old).map(|i| (i, grid))
+    };
+    let mut a = vec![0; SIDE * SIDE * LAYERS];
+    fill_controls(origin, &mut a, |q| {
+        if let Some((i, g)) = reused(q) {
+            if !recipe.highlands {
+                return g.density[i] & 65535;
+            }
+            // Only the one-cell border of the overlap feeds any new stencil.
+            let x = i % SIDE;
+            let z = (i / SIDE) % SIDE;
+            if x > 0 && x < SIDE - 1 && z > 0 && z < SIDE - 1 {
+                return 0;
+            }
+        }
+        let d = recipe.raw(q.to_array()) - field::TREND * q.y;
+        i16::try_from(d).unwrap() as u16 as u32
+    });
+    let mut foundation = None;
+    if recipe.highlands {
+        let raw_at = |p: [i32; 3]| {
+            if let Some(i) = grid_index(IVec3::from_array(p) - origin) {
+                return i32::from(a[i] as i16);
+            }
+            recipe.raw(p) - field::TREND * p[1]
+        };
+        let mut smooth = vec![0i16; a.len()];
+        fill_controls(origin, &mut smooth, |q| {
+            if let Some((i, g)) = reused(q) {
+                return g.foundation.as_ref().unwrap()[i];
+            }
+            field::foundation(q.to_array(), raw_at) as i16
+        });
+        let at = |p: [i32; 3]| {
+            if let Some(i) = grid_index(IVec3::from_array(p) - origin) {
+                return i32::from(smooth[i]);
+            }
+            // Beyond the current working set use the unbounded function,
+            // including when this position was inside the old window.
+            field::foundation(p, |v| recipe.raw(v) - field::TREND * v[1])
+        };
+        let mut result = vec![0; a.len()];
+        fill_controls(origin, &mut result, |q| {
+            if let Some((i, g)) = reused(q) {
+                return g.density[i] & 65535;
+            }
+            field::supported(q.to_array(), at) as u16 as u32
+        });
+        foundation = Some(smooth);
+        a = result;
+    }
+
     for y in 0..LAYERS - 1 {
         for z in 0..SIDE - 1 {
             for x in 0..SIDE - 1 {
@@ -135,7 +194,11 @@ fn build(
     if recipe.wild {
         habitat::climate(origin, &mut a, recipe.seed);
     }
-    Grid { density: a, map }
+    Grid {
+        density: a,
+        map,
+        foundation,
+    }
 }
 // Keep the active grid bound until its replacement covers both primary
 // rays and the sun probes. Only the entering slabs need new noise samples.
@@ -182,7 +245,11 @@ impl Stream {
             ));
             return Ok(Some(desired));
         }
-        if shift(origin) >= 12 {
+        // Start while eight tiles of safety margin remain. Prepare twelve
+        // tiles ahead on the leading axis so we don't increase the normal
+        // update cadence. Reversals remain covered by the same shift check.
+        if shift(origin) >= 8 {
+            let desired = desired + (desired - origin).clamp(IVec3::splat(-4), IVec3::splat(4));
             let grid = self.data.take().unwrap();
             self.pending = Some(std::thread::spawn(move || {
                 (
@@ -286,6 +353,8 @@ fn main() -> Result<()> {
         oblique: false,
         wild: false,
         highlands: false,
+        sun: None,
+        clouds: None,
         trees: false,
         split: 0,
     };
@@ -360,6 +429,13 @@ fn main() -> Result<()> {
             }
             "--eye" => o.eye = position(&v)?,
             "--aim" => o.aim = position(&v)?,
+            "--sun" => {
+                let (az, el) = v
+                    .split_once(',')
+                    .ok_or("use --sun AZIMUTH,ELEVATION in degrees")?;
+                o.sun = Some((az.parse()?, el.parse()?));
+            }
+            "--clouds" => o.clouds = Some(v.parse()?),
             "--seed" => o.seed = v.parse()?,
             "--frames" => o.frames = v.parse()?,
             "--speed" => o.speed = v.parse()?,
@@ -367,6 +443,14 @@ fn main() -> Result<()> {
             "--audit" => o.audit = v.parse()?,
             _ => return Err(format!("unknown argument {k}").into()),
         }
+    }
+    if !o.highlands && (o.sun.is_some() || o.clouds.is_some()) {
+        return Err("use --highlands for sun and cloud controls".into());
+    }
+    let (az, el) = o.sun.unwrap_or((172., 28.));
+    let cover = o.clouds.unwrap_or(0.45);
+    if !az.is_finite() || !(1.0..=90.0).contains(&el) || !(0.0..=1.0).contains(&cover) {
+        return Err("sun elevation must be 1–90 degrees and cloud cover 0–1".into());
     }
     if o.trees && (o.survey || o.predict) {
         return Err("tree traversal supports --audit but not --predict or --certificates".into());
@@ -424,6 +508,7 @@ fn audit(
 ) {
     let mut stats = certificates::Survey::default();
     // Independent, one-cell-at-a-time rational DDA. Ties cross all touched axes.
+    let mut sampler = field::Sampler::new(recipe);
     let mut tree_hits = 0;
     let mut checked = 0;
     let mut visited = 0u64;
@@ -435,7 +520,7 @@ fn audit(
             stats.ray(
                 IVec3::from_array(cell),
                 IVec3::from_array(d),
-                recipe,
+                &mut sampler,
                 (h[3] != 0).then(|| IVec3::new(h[0] as i32, h[1] as i32, h[2] as i32)),
             );
             continue;
@@ -452,7 +537,7 @@ fn audit(
                 let next = IVec3::new(p.x >> 7, p.y >> 8, p.z >> 7);
                 if next != key {
                     key = next;
-                    site = audit.site(key);
+                    site = audit.site(key, &mut sampler);
                 }
                 site.as_ref()
                     .is_some_and(|tree| tree.occupied(p, audit.atlas))
@@ -460,7 +545,7 @@ fn audit(
             if tree {
                 tree_hits += 1;
             }
-            if tree || recipe.density(cell) > 0 {
+            if tree || sampler.partial(cell, field::LAST) > 0 {
                 assert_eq!(&h[..3], &cell.map(|v| v as u32), "ray {d:?}");
                 assert_ne!(h[3], 0);
                 break;
@@ -660,6 +745,9 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
     let mut binding = None;
     let mut cache: Option<wgpu::Buffer> = None;
     let mut stream = Stream::default();
+    // The worker temporarily owns the old grid. Keep the active climate
+    // alongside the binding for CPU audits, including during a handoff.
+    let mut audit_climate = Vec::new();
     let recipe = field::Recipe {
         seed: o.seed,
         oblique: o.oblique,
@@ -697,6 +785,10 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             origin = next;
             let prepared = stream.data.as_ref().unwrap();
             let data = &prepared.density;
+            if o.audit > 0 && o.trees {
+                audit_climate.clear();
+                audit_climate.extend_from_slice(&data[SIDE * SIDE * LAYERS..]);
+            }
             let grid = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 usage: wgpu::BufferUsages::STORAGE,
@@ -758,6 +850,10 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             );
         }
         let f = 1. / 3f64.sqrt();
+        let (az, el) = o.sun.unwrap_or((172., 28.));
+        let cover = o.clouds.unwrap_or(0.45);
+        let (z, x) = az.to_radians().sin_cos();
+        let (y, r) = el.to_radians().sin_cos();
         let mut view = View {
             eye: cell.as_vec3().extend(96000.).to_array(),
             forward: dir.as_vec3().extend(0.).to_array(),
@@ -768,6 +864,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
             up: (up * f).as_vec3().extend(0.).to_array(),
             size: [o.width, o.height, o.seed, u32::from(o.audit > 0 || o.stats)],
             origin: origin.extend(0).to_array(),
+            sunlight: [x * r, y, z * r, cover],
         };
         // Only the immutable viewer can use pose equality as a complete
         // geometry key. Terrain edits would require a scene revision.
@@ -910,7 +1007,7 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
                         recipe,
                         o.trees.then(|| habitat::Audit {
                             atlas: &atlas,
-                            climate: &stream.data.as_ref().unwrap().density[SIDE * SIDE * LAYERS..],
+                            climate: &audit_climate,
                             origin,
                             recipe,
                         }),
