@@ -85,7 +85,30 @@ pub(super) fn rock(q: [i32; 3], seed: u32, detail: i32) -> i32 {
     let widening = 0.23 + 0.18 * shear;
     let scour = widening * bank + (1. - widening) * floor;
     let valley = coast * (relief + 29.).clamp(0., 190.) + (1. - coast) * (112. + 87. * rough);
-    let meters = relief - 90. - scour * valley;
+    let mut meters = relief - 90. - scour * valley;
+    // Wind deposits sand only on low-gradient dry plains. Use the same
+    // volumetric moisture and heat bands as the climate sampler. Warping
+    // bends the crests and the short lee face follows the prevailing wind.
+    if rough < 0.65 && meters > -94. && meters < 225. {
+        let (temp, wet) = bands(seed, x, y, z);
+        let plain = (1. - ramp(0.16, 0.65, rough)) * (1. - ramp(90., 225., meters));
+        let sand =
+            plain * ramp(-0.09, 0.26, temp) * ramp(0.09, 0.42, -wet) * ramp(-94., -60., meters);
+        if sand > 0. {
+            let wind = if seed & 1 == 0 {
+                0.8 * x + 0.6 * z
+            } else {
+                -0.6 * x + 0.8 * z
+            };
+            let phase = (wind / 5.3 + 0.77 * side + 0.46 * shear + y / 46.).rem_euclid(1.);
+            let crest = (phase / 0.68).min((1. - phase) / 0.32);
+            meters += sand * (crest * crest * 36. - 7.);
+        }
+        // Flatten the wettest low ground toward sea level. Leave low
+        // hummocks above shallow interconnected pools where banks dip.
+        let marsh = plain * ramp(0.09, 0.45, wet) * (1. - ramp(3., 32., (meters + 90.).abs()));
+        meters += marsh * (-0.91 * (meters + 90.) + 7. * side + 3. * shear);
+    }
     let trend = TREND * q[1];
     let mass = (3. * meters * gain - trend as f64 * (gain - 1.)).round() as i32;
     let carved = if hard > 0.25 {
@@ -99,6 +122,18 @@ pub(super) fn rock(q: [i32; 3], seed: u32, detail: i32) -> i32 {
 
 // Prevailing flow crosses the actual province field at several upstream
 // distances. Temperatures here are sea-level values, not snow coverage.
+fn bands(seed: u32, x: f64, y: f64, z: f64) -> (f64, f64) {
+    let heat = noise(
+        seed ^ 0x7926b,
+        [x / 245. + 1.9, 0.22 + y / 236., z / 204. + 2.6],
+    );
+    let wet = noise(
+        seed ^ 0x4992d,
+        [x / 144. + 0.32, 0.86 + y / 159., z / 163. + 1.21],
+    );
+    (heat, wet)
+}
+
 pub fn climate(seed: u32, x: f64, z: f64) -> [f64; 2] {
     let mean = |x, z| province(seed, [x, 0., z]).0.max(0.);
     let local = mean(x, z);
@@ -114,11 +149,15 @@ pub fn climate(seed: u32, x: f64, z: f64) -> [f64; 2] {
         lift = lift.max((local - h) / (1. + d / 36.));
         barrier = barrier.max((h - local) / (1. + d / 90.));
     }
-    let heat = noise(seed ^ 0x7926b, [x / 245. + 1.9, 0.22, z / 204. + 2.6]);
-    let wet = noise(seed ^ 0x4992d, [x / 144. + 0.32, 0.86, z / 163. + 1.21]);
+    let (heat, wet) = bands(seed, x, 0., z);
     let coastal = noise(seed ^ 0xffa71, [x / 50. + 0.4, 0.21, z / 58. - 1.2]);
-    [
-        (0.53 + 0.76 * heat + 0.12 * coastal).clamp(0., 1.),
-        (0.55 + 0.74 * wet + 0.16 * coastal + 0.00087 * lift - 0.00095 * barrier).clamp(0., 1.),
-    ]
+    // Local maritime influence tempers extremes. Continental interiors
+    // lose available soil water to evaporation in the hottest regions.
+    let marine = 1. - ramp(0., 170., local);
+    let warmth = 0.51 + (1.03 - 0.18 * marine) * heat + 0.10 * coastal;
+    let evaporation = 0.135 * ramp(0.57, 0.98, warmth) * (1. - marine);
+    let humidity = 0.51 + 0.90 * wet + 0.14 * coastal + 0.10 * marine + 0.0011 * lift
+        - 0.0013 * barrier
+        - evaporation;
+    [warmth.clamp(0., 1.), humidity.clamp(0., 1.)]
 }

@@ -9,6 +9,8 @@ pub fn grow(form: usize) -> Vec<PlantVoxel> {
     let (height, width, skirt, lean, color) = match form {
         2 => (198, 27., 93, 2., [0.075, 0.185, 0.041]), // wet, tall canopy
         3 => (164, 27., 56, -2., [0.055, 0.146, 0.048]),
+        4 => (209, 27., 73, -3., [0.033, 0.138, 0.052]), // humid evergreen
+        8 => (105, 28., 61, 5., [0.163, 0.189, 0.049]),  // savanna umbrella
         5 => (118, 27., 48, 3., [0.154, 0.221, 0.043]),
         _ => (88, 25., 28, 5., [0.129, 0.168, 0.049]),
     };
@@ -30,12 +32,26 @@ pub fn grow(form: usize) -> Vec<PlantVoxel> {
     let bark = [0.105, 0.054, 0.024];
     let mut wood = Plant::default();
     let mut leaves = Plant::default();
-    for i in 0..28 {
-        let t = i as f32 / 28.;
+    let branches = match form {
+        4 => 42,
+        2 | 3 => 34,
+        8 => 19,
+        _ => 28,
+    };
+    for i in 0..branches {
+        let t = i as f32 / branches as f32;
         let root = stem(skirt + ((height - skirt - 12) as f32 * t) as i32);
         let angle = 2.39996 * i as f32 + 0.38 * draw();
-        let reach = width * (0.65 + 0.33 * draw()) * (1. - (t - 0.3).powi(2) * 1.7);
-        let rise = (height - root.y).min(12 + (draw() * 24.) as i32);
+        let reach = if form == 8 {
+            width * (0.56 + 0.44 * draw())
+        } else {
+            width * (0.65 + 0.33 * draw()) * (1. - (t - 0.3).powi(2) * 1.7)
+        };
+        let rise = if form == 8 {
+            height - root.y - (reach * 0.24) as i32
+        } else {
+            (height - root.y).min(12 + (draw() * 24.) as i32)
+        };
         let limb =
             |a: f32, r: f32, h: i32| IVec3::new((a.cos() * r) as i32, h, (a.sin() * r) as i32);
         let joint = root + limb(angle, reach * 0.51, rise / 3);
@@ -54,7 +70,11 @@ pub fn grow(form: usize) -> Vec<PlantVoxel> {
                 leaves.stroke(
                     tip,
                     end,
-                    2,
+                    if matches!(form, 2..=4) && k % 3 == 0 {
+                        3
+                    } else {
+                        2
+                    },
                     Material::Leaf,
                     color.map(|v| v * tint * (0.78 + 0.36 * draw())),
                 );

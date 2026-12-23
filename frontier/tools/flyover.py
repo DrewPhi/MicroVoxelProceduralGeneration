@@ -112,7 +112,7 @@ def render(args):
     count = len(plan) if plan is not None else args.count
     if not count or count < 0 or args.per_seed < 1:
         raise SystemExit("Expected a positive number of views and views per seed")
-    binary = ROOT / "target/release/frontier"
+    binary = args.binary.resolve() if args.binary else ROOT / "target/release/frontier"
     if not binary.is_file() or b"FRONTIER_FLYOVER_PIPE" not in binary.read_bytes():
         raise SystemExit(
             "Build the 6.8 launcher with cargo build --release --locked -p frontier-tools --bin frontier"
@@ -137,7 +137,10 @@ def render(args):
     seen = collections.deque(maxlen=64)
     env = {k: v for k, v in os.environ.items() if not k.startswith("FRONTIER_")}
     env.update(FRONTIER_FLYOVER_PIPE="1", FRONTIER_HIGHLANDS_SAVE="off")
+    env["FRONTIER_HIGHLANDS_BIN"] = str(binary)
     if args.earth:
+        if b"FRONTIER_EARTH" not in binary.read_bytes():
+            raise SystemExit("The selected launcher does not support Earth")
         env["FRONTIER_EARTH"] = "1"
     if args.spawn:
         env["FRONTIER_SURVEY_SPAWN"] = "1"
@@ -246,6 +249,7 @@ def render(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--binary", type=Path, help="Use a saved local launcher for comparisons")
     parser.add_argument(
         "--spawn",
         action="store_true",

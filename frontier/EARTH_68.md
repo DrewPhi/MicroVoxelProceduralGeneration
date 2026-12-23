@@ -10,7 +10,10 @@ cargo build --release --locked -p frontier-tools --bin frontier
 ```
 
 Choose a starting view by name. These are camera and light presets on ordinary seeds.
-The links open game captures at 1280 × 720.
+The following six links show the initial 6.8 captures at 1280 × 720.
+For the additional [climate views](https://drewphi.github.io/microvoxel-gallery/climates.html),
+run `./tools/play_earth.sh` with `taiga`, `desert`, `rainforest`, `savanna`,
+`tundra` or `marsh`.
 
 [fjord](reference/earth68/fjord.jpg) · [divide](reference/earth68/divide.jpg) ·
 [estuary](reference/earth68/estuary.jpg) · [plains](reference/earth68/plains.jpg) ·
@@ -106,3 +109,105 @@ or test fast streaming.
 | Forest | 6.39 | 7.62 | 6.83 | 9.24 |
 | Divide | 6.11 | 4.73 | 6.59 | 5.73 |
 | Plains | 6.48 | 7.23 | 6.90 | 9.17 |
+
+## Ecology iteration
+
+The first Earth revision is preserved at 76d3956. This revision uses the
+same opt-in launcher. Changing the world generator can change the ground
+below an existing camera. Recheck clearance when reusing a survey.
+
+The heat and moisture bands now influence dry sand crests and low, wet
+coastal depressions in the underlying 3D rock field. These shapes are
+analytical. No sand transport or freshwater flow is simulated by this step.
+The 512 m climate samples include marine moderation, a warm interior
+evaporation term and windward uplift. Root placement responds to a stand
+field that also darkens the forest floor. The canopy generator adds a
+low spreading umbrella form and a tall humid evergreen. Tree positions
+can move further toward the edges of their 8 m sites. These cells still
+bound crown extent, so some regular spacing remains.
+
+The Earth shader uses local moisture, available clearance and temperature
+to approximate sediment and water colour. It also varies shore materials,
+vegetation colour and atmospheric haze. These are optical changes only.
+The existing wave and buoyancy models remain in use.
+
+### Repeating the measurements
+
+The [reference manifest](reference/earth68/regions.csv) lists 186 selected
+photographs in 30 search regions, with page URLs and local file hashes.
+The images themselves are local to the development machine under
+`reference/earth68/photos/`. The geographic names describe search groups.
+They are not verified coordinates. The original 18-photo pilot is separate.
+
+Run from the frontier directory with the release launcher built.
+
+```bash
+python3 tools/flyover.py output/engine/ecology --earth --seed 68 --count 84 --per-seed 1
+OPENBLAS_NUM_THREADS=1 python3 tools/earth_probe.py output/engine/ecology reference/earth68/regions.csv
+PYTHONPATH=tools python3 - <<'PY' >output/engine/locations.txt
+from flyover import random_views
+for slot, attempt, request in random_views(69, 1600, 1, False):
+    if attempt == 0:
+        print(*request[:3])
+PY
+FRONTIER_EARTH=1 cargo run --release --locked -p frontier-world --example climate_survey <output/engine/locations.txt
+```
+
+The location survey estimates climate at the ground under the camera.
+The labels group conditions for inspection. They do not assign a biome
+to a whole frame or prove the presence of any species. Slopes, exposure,
+soil, local noise and altitude all affect the actual visible vegetation.
+Use a separate sample for deliberately selected climate extremes.
+
+The 1,600 diagnostic positions in the latest run included 305 marine sites.
+Of the remaining sites, 338 were potentially alpine, 214 tundra, 142 cold
+desert, 118 hot desert, 114 boreal, 94 temperate forest, 59 open woodland,
+52 grassland, 49 rainforest, 40 seasonal forest, 36 savanna, 29 cold steppe
+and 10 wetland. The 39 targeted cameras were chosen before the final
+lowland edits. The location under a camera can change between revisions.
+
+For a second panel, save the previous launcher before rebuilding and pass
+its path explicitly. The script records the hash of the binary actually used.
+
+```bash
+python3 tools/flyover.py output/engine/first --binary output/engine/survey68/beforebio --seed 703 --earth --count 48 --per-seed 1
+python3 tools/flyover.py output/engine/second --replay output/engine/first/frames.jsonl
+```
+
+### Expanded classifier results
+
+The same four-unit MLP and five grouped folds used the new 186-photo set
+for each row. All 84 world cameras used the same absolute poses. Each
+location group and game seed has equal weight within its class.
+
+| Revision | RGB balanced accuracy | Blurred grayscale |
+| --- | ---: | ---: |
+| Initial Earth | 78.76% | 70.79% |
+| Climate, species and shore materials | 78.07% | 74.22% |
+| Root distribution, sand and lowlands | 78.24% | 72.28% |
+| Fuller crowns, soil and aerial light | 70.89% | 67.90% |
+
+A lower value toward chance indicates less separation under this diagnostic.
+The classifier can exploit camera framing, lighting or compression. Reusing
+these views to guide changes makes them development data. The second panel
+checks generalization to new game seeds only. It uses the same photographs
+and refits the classifier with grouped cross-validation.
+
+On the 48 additional seeds, the initial Earth build scored 80.70% RGB and
+72.41% grayscale. The last pass scored 71.45% and 66.85%. All 48 camera
+positions and directions matched. The 84-view batch took 43.04 s, compared
+with 42.99 s initially. The twelve legacy control JPEGs remained identical.
+The ground envelope and gameplay point probes agreed in all 4,116 sampled
+columns in the revised world.
+
+| View | First Earth median ms | Latest median ms | Latest p95 ms |
+| --- | ---: | ---: | ---: |
+| Fjord | 8.10 | 8.76 | 9.75 |
+| Forest | 7.62 | 7.22 | 9.16 |
+| Divide | 4.73 | 5.05 | 5.97 |
+| Plains | 7.23 | 8.64 | 10.64 |
+
+Same short stationary protocol and default sun as above. Frame times
+include presentation. The most visible remaining limitations are regularly
+spaced trees, sparse tropical crowns, similar horizons, and wet ground
+without a complete floodplain or watershed simulation.

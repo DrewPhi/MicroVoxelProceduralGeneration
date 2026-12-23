@@ -74,7 +74,7 @@ const MODELS: [u8; 45] = [
 ];
 pub const ATLAS_VARIANTS: usize = MODELS.len();
 fn source(id: usize) -> Vec<PlantVoxel> {
-    if super::field::earth::enabled() && matches!(id, 2 | 3 | 5 | 7) {
+    if super::field::earth::enabled() && matches!(id, 2 | 3 | 4 | 5 | 7 | 8) {
         return canopy::grow(id);
     }
     let variant = MODELS[id];
@@ -323,12 +323,13 @@ pub fn models(highlands: bool) -> Vec<u32> {
                     .map(|v| u32::from_le_bytes(v.try_into().unwrap())),
             );
         }
-        let shoots =
-            if highlands && !(super::field::earth::enabled() && matches!(id, 2 | 3 | 5 | 7)) {
-                sprays(&model, id)
-            } else {
-                vec![]
-            };
+        let shoots = if highlands
+            && !(super::field::earth::enabled() && matches!(id, 2 | 3 | 4 | 5 | 7 | 8))
+        {
+            sprays(&model, id)
+        } else {
+            vec![]
+        };
         let cells = shoots.iter().chain(&model);
         // Keep two material flags with each original pigment. A leaf
         // can collect snow only where the vertical column is exposed.
@@ -558,11 +559,22 @@ impl Audit<'_> {
         } else {
             (41, 46)
         };
+        // Spread large roots toward site edges while keeping the full
+        // crown inside the traversal cell. Keep both axes independent of roll.
+        let offset = |n: u32| {
+            let v = (n % width) as i32;
+            if !earth || pad == 18 {
+                return pad + v;
+            }
+            let f = v.min(45 - v);
+            let near = f * f / 23;
+            pad + if v < 23 { near } else { 45 - near }
+        };
         let root = base
             + IVec3::new(
-                pad + (h % width) as i32 + 128 * (k & 1),
+                offset(h) + 128 * (k & 1),
                 0,
-                pad + ((h >> 7) % width) as i32 + 128 * (k >> 1),
+                offset(if earth { h.rotate_right(17) } else { h >> 7 }) + 128 * (k >> 1),
             );
         let lower = sampler.partial(root.to_array(), 8);
         let upper = sampler.partial((root + IVec3::Y * 256).to_array(), 8);
@@ -609,10 +621,11 @@ impl Audit<'_> {
             let grove = r.habitat_noise((root + IVec3::new(853, 198, 738)).to_array(), 9);
             let shelter = area + 0.65 * grove;
             let alpine = (c.y - 9).max(0) as f32 * 36.;
-            let chance = if super::field::earth::enabled() {
-                let warmth = self.weather(root, 0);
+            let warmth = if earth { self.weather(root, 0) } else { 0.5 };
+            let chance = if earth {
                 let exposure = (c.y as f32 - 6. - 21. * warmth).max(0.);
-                78. + 524. * wet + 394. * shelter - 53. * exposure
+                let tundra = (0.19 - warmth).max(0.) * 1800.;
+                69. + 615. * wet + 765. * shelter - 53. * exposure - tundra
             } else {
                 145. + 206. * wet + 234. * shelter - alpine
             };
@@ -621,7 +634,12 @@ impl Audit<'_> {
                 if draw > 176. + 96. * shelter {
                     return None;
                 }
-            } else if wet < -0.20 {
+            } else if earth && (warmth < 0.10 || c.y as f32 > 10. + 21. * warmth) {
+                // Only low ground cover survives above the climatic tree line.
+                if roll >= 3 || draw > 104. + 162. * wet + 76. * shelter {
+                    return None;
+                }
+            } else if wet < -0.20 && (!earth || warmth > 0.54) {
                 let small = roll < 3;
                 let density = if small { 107. } else { 42. };
                 if roll == 3 || c.y > 6 || draw > density + 47. * shelter {
@@ -754,6 +772,10 @@ impl Audit<'_> {
                 } else {
                     0
                 }
+            } else if warmth > 0.64 && moisture < 0.46 {
+                8
+            } else if warmth > 0.72 && moisture > 0.67 && h & 4 != 0 {
+                4
             } else if vigor < 0.32 {
                 7
             } else if vigor < 0.51 {

@@ -34,3 +34,6 @@
 /successor/world/output/
 
 /frontier/tools/__pycache__/
+
+# Local reference photos for the aerial survey
+/frontier/reference/earth68/photos/

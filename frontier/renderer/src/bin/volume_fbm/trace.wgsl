@@ -151,6 +151,14 @@ fn rootXZ(h:u32,k:u32)->vec2i {
     // Shrub and short sapling models have a smaller footprint, so
     // they can use a wider range without crossing a site boundary.
     let small=HIGHLANDS && ((h>>8u)&15u)<3u;
+    if EARTH {
+        let v=vec2u(h,(h>>17u)|(h<<15u));
+        let u=vec2i(v%vec2u(46u));
+        let f=min(u,45-u);
+        let edge=f*f/23;
+        let r=select(edge,45-edge,u>=vec2i(23));
+        return select(41+r,18+vec2i(v%vec2u(92u)),small)+128*vec2i(i32(k&1u),i32(k>>1u));
+    }
     let offsets=select(41+vec2i(i32(h%46u),i32((h>>7u)%46u)),
                        18+vec2i(i32(h%92u),i32((h>>7u)%92u)),small);
     return offsets+128*vec2i(i32(k&1u),i32(k>>1u));
@@ -376,15 +384,19 @@ fn habitat(cell:vec3i,lo:vec4i,hi:vec4i,k:u32)->u32 {
         let shelter=f32(area)/131072.+.65*f32(grove)/32768.;
         let alpine=max(0.,f32(cell.y-9))*36.;
         var chance=145.+206.*wet+234.*shelter-alpine;
+        let warmth=weather(seed).x;
         if EARTH {
-            let exposure=max(0.,f32(cell.y)-6.-21.*weather(seed).x);
-            chance=78.+524.*wet+394.*shelter-53.*exposure;
+            let exposure=max(0.,f32(cell.y)-6.-21.*warmth);
+            let tundra=max(0.,.19-warmth)*1800.;
+            chance=69.+615.*wet+765.*shelter-53.*exposure-tundra;
         }
         let roll=(h>>8u)&15u;
         let draw=f32(h>>24u);
         if cell.y== -6 {
             if draw>176.+96.*shelter {return 0u;}
-        } else if wet< -.20 {
+        } else if EARTH && (warmth<.10 || f32(cell.y)>10.+21.*warmth) {
+            if roll>=3u || draw>104.+162.*wet+76.*shelter {return 0u;}
+        } else if wet< -.20 && (!EARTH || warmth>.54) {
             let small=roll<3u;
             let density=select(42.,107.,small);
             if roll==3u || cell.y>6 || draw>density+47.*shelter {return 0u;}
@@ -479,6 +491,8 @@ fn plantKind(h:u32,cell:vec3i,code:u32)->i32 {
             if vigor<.55 {return select(40,1,(h&8u)!=0u);}
             return select(0,39,(h&8u)!=0u);
         }
+        if local.x>.64 && local.y<.46 {return 8;}
+        if local.x>.72 && local.y>.67 && (h&4u)!=0u {return 4;}
         if vigor<.32 {return 7;}
         if vigor<.51 {return 5;}
         return select(2,3,vigor<.72);
@@ -1589,10 +1603,24 @@ fn valleyMist(rgb:vec3f,dir:vec3f,range:f32,strength:f32)->vec3f {
 // path meets the background sky continuously, including over open sea.
 fn atmosphere(rgb:vec3f,sky:vec3f,p:vec3i,t:f32)->vec3f {
     let altitude=max(0.,(view.eye.y+f32(p.y)+2880.)*.5);
-    let haze=.0000056*(1.+4.6*overcast())*exp(-altitude*.000054);
+    var haze=.0000056*(1.+4.6*overcast())*exp(-altitude*.000054);
+    if EARTH {
+        // Approximate path humidity from the two endpoints. Cold, dry
+        // high ground stays clear while lowland canopies recede in haze.
+        let humid=.5*(weather(vec3i(view.eye.xyz)).y+weather(p).y);
+        haze*=.58+1.12*smoothstep(.30,.88,humid);
+    }
     let warm=airMass();
-    let scatter=mix(mix(vec3f(.091,.215,.43),vec3f(.245,.139,.223),warm),vec3f(.184,.24,.308),overcast());
-    let air=mix(scatter,sky,smoothstep(9000.,92000.,t));
+    var scatter=mix(mix(vec3f(.091,.215,.43),vec3f(.245,.139,.223),warm),vec3f(.184,.24,.308),overcast());
+    if EARTH {
+        // Overhead skylight on short paths is much dimmer than the bright
+        // horizon. Suspended dust warms the light over hot dry terrain.
+        let local=weather(p);
+        let dust=smoothstep(.54,.93,local.x)*(1.-smoothstep(.11,.46,local.y));
+        let day=mix(vec3f(.071,.141,.218),vec3f(.264,.193,.117),dust);
+        scatter=mix(day,scatter,max(warm,overcast()));
+    }
+    let air=mix(scatter,sky,smoothstep(select(9000.,24500.,EARTH),92000.,t));
     let u=clamp(t/96000.,0.,1.);
     let through=exp(-t*haze)*(1.-u*u)*(1.-u*u);
     return mix(air,rgb,through);
@@ -1772,11 +1800,34 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             let heatIndex=weather(p).x;
             let water=smoothstep(-.31,.28,rain+.095*moss+.04*vein-.08*facing);
             let canopy=smoothstep(.02,.38,rain+.15*moss+.09*vein+.12*climate);
-            let sod=mix(vec3f(.34,.244,.108),vec3f(.103,.188,.049),water);
+            // Thermal and moisture gradients overlap. The same climate
+            // lattice controls the actual crowns and the exposed understory.
+            let temp=heatIndex-.00125*max(0.,y+70.)-.043*facing;
+            let warm=smoothstep(.47,.78,temp);
+            let polar=1.-smoothstep(.04,.25,temp+.045*vein);
+            let grasses=mix(vec3f(.36,.276,.144),vec3f(.55,.318,.064),warm);
+            let pasture=mix(vec3f(.122,.242,.067),vec3f(.166,.245,.038),warm);
+            let sod=mix(grasses,pasture,water);
             let bog=mix(vec3f(.029,.077,.046),vec3f(.048,.125,.027),heatIndex);
             field=mix(sod,bog,canopy)*(.83+.33*soil+.12*vein+.07*h);
             sand=mix(vec3f(.40,.309,.189),vec3f(.61,.399,.208),redBeds)*(.70+.41*soil+.11*moss);
-            arid=1.-smoothstep(-.38,-.145,rain+.055*vein+.08*moss);
+            let fen=mix(vec3f(.179,.079,.028),vec3f(.206,.206,.067),smoothstep(-.26,.29,mottle+.42*vein+.12*moss));
+            let heath=mix(vec3f(.32,.26,.17),fen,water);
+            // Match the grove field that gates actual tree sites. The
+            // dark understorey connects crown shadows within each stand.
+            let stand=f32(scalar(p+vec3i(711,1179,5513),11u,64))/131072.;
+            let wood=smoothstep(-.08,.28,stand+.94*rain)*smoothstep(.09,.24,temp);
+            field=mix(field,bog,.84*wood);
+            // Shaded litter under stands and hydrated soils have lower
+            // albedo. Dry grass retains its bright straw-coloured tips.
+            field*=mix(vec3f(.92,.84,.73),vec3f(.57,.61,.51),max(wood,.84*water));
+            field=mix(field,heath,polar*.88);
+            field=mix(field,vec3f(.019,.089,.028)*(.83+.58*soil),warm*canopy);
+            sand=mix(sand,vec3f(.68,.396,.171)*(.80+.26*soil+.15*vein),warm);
+            arid=(1.-smoothstep(-.40,-.16,rain+.055*vein+.08*moss))*(.38+.62*smoothstep(.23,.58,heatIndex));
+            sand=mix(sand,vec3f(.72,.385,.126)*(.91+.15*soil+.055*moss),smoothstep(.50,.81,heatIndex));
+            let marsh=(1.-smoothstep(-89.,-72.,y+6.*vein+1.9*moss))*smoothstep(.02,.31,rain)*smoothstep(.58,.88,bank);
+            field=mix(field,mix(vec3f(.221,.24,.043),vec3f(.028,.088,.027),warm),marsh);
             treeline=y+55.*facing-51.*vein-303.*heatIndex-70.*rain;
         }
         let shrub=smoothstep(.36,.74,bank+.065*mottle)*(1.-smoothstep(166.,290.,y+98.*cold-44.*climate));
@@ -1848,7 +1899,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             if EARTH {
                 // Dark humus and litter accumulate under humid woodland.
                 let woodland=smoothstep(.04,.32,rain+.14*vein+.11*climate);
-                meadow=mix(meadow,vec3f(.058,.097,.037)*(.91+.21*soil),woodland*turf*.51);
+                meadow=mix(meadow,vec3f(.026,.049,.016)*(.79+.29*soil),woodland*turf*.57);
                 ice*=smoothstep(.26,.68,bank+.12*moss+.10*cleavage);
             }
             if ice>0. {
@@ -1872,6 +1923,15 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         }
         var beach=vec3f(.71,.53,.31);
         if HIGHLANDS && shore>0. {
+            if EARTH {
+                let climateShore=weather(p);
+                let warm=smoothstep(.44,.83,climateShore.x);
+                let shingle=mix(vec3f(.082,.077,.068),vec3f(.30,.274,.238),soil);
+                let shoal=mix(shingle,vec3f(.81,.687,.434),warm);
+                let mud=smoothstep(.54,.90,climateShore.y+.15*vein+.18*mottle);
+                beach=mix(shoal,vec3f(.127,.106,.05),mud*(1.-.57*warm));
+                beach*=.51+.49*smoothstep(-90.,-86.,y+.88*moss);
+            }
             let streak=abs(vein+.65*moss+.14*fineSoil+.09*soil);
             let gravel=smoothstep(.32,.59,streak+.14*fineSoil);
             let shell=smoothstep(.60,.88,h+.24*fineSoil-.26*moss);
@@ -2404,6 +2464,14 @@ fn shadeSurface(dir:vec3f,input:vec3f,p:vec3i,face:vec3f,t:f32,depth:f32,sky:vec
                 let pine=mix(vec3f(.61,.88,1.08),vec3f(1.42,1.13,.63),seed);
                 let gold=vec3f(.59,.265,.036)*(.54+.66*h);
                 material=mix(c*pine,gold,copper*mix(.81,.18,smoothstep(96.,162.,f32(p.y)/16.)));
+                if EARTH {
+                    let temp=climate.x-.00125*max(0.,f32(p.y)/16.+70.);
+                    let grove=smoothstep(.23,.78,climate.y+.19*seed);
+                    let boreal=vec3f(.62,.87,1.34);
+                    let tropical=vec3f(.84,1.11,.80);
+                    let dry=vec3f(1.52,1.08,.70);
+                    material*=mix(dry,mix(boreal,tropical,smoothstep(.16,.65,temp)),grove);
+                }
                 // Warm transmitted light through the backs of leaf voxels.
                 let toward=max(0.,dot(dir,sun));
                 scatter=vec3f(.42,.36,.115)*exposure*pow(toward,4.);
@@ -2412,6 +2480,11 @@ fn shadeSurface(dir:vec3f,input:vec3f,p:vec3i,face:vec3f,t:f32,depth:f32,sky:vec
             let open=f32((plant>>26u)&7)/7.;
             let light=ambient*(.59+.56*open)+bright*(key*sunlight()*(.35+.74*open)+scatter);
             var lit=material*light*(.72+.65*h);
+            if EARTH && leaf {
+                // Light that reaches inner leaves has traversed other
+                // leaves. Use packed local openness, independent of distance.
+                lit*=mix(vec3f(.43,.59,.34),vec3f(1.,1.,.91),open);
+            }
             if (plant>>24u)==28 {
                 let diffuse=mix(vec3f(.058,.043,.038),vec3f(.185,.231,.28),glow.y);
                 // Give mineral deposits the same warm near-field fill as
@@ -2740,7 +2813,23 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
                 }
             }
             let shelf=select(exp(-basin*.0037),1.-smoothstep(0.,178.,gap),OCEAN);
-            let lagoon=mix(vec3f(.008,.059,.111),vec3f(.015,.39,.37),shelf);
+            var lagoon=mix(vec3f(.008,.059,.111),vec3f(.015,.39,.37),shelf);
+            if EARTH {
+                // Scattering in the water column. Gap is a local clearance
+                // estimate in cells. Keep sun, Fresnel and bottom transmission.
+                let region=weather(surface);
+                let warm=smoothstep(.26,.82,region.x);
+                let plume=f32(scalar(surface+vec3i(3291,57,1237),12u,64))/262144.;
+                let suspended=smoothstep(.45,.87,region.y+.29*plume+.08*swell);
+                let deep=mix(vec3f(.009,.044,.053),vec3f(.004,.057,.125),warm);
+                let blue=mix(vec3f(.034,.154,.148),vec3f(.014,.408,.347),warm);
+                let green=mix(vec3f(.081,.132,.086),vec3f(.15,.171,.063),warm);
+                let particles=suspended*(1.-smoothstep(35.,1020.,gap));
+                let depth=max(0.,gap*(1.+.29*plume+.06*swell));
+                lagoon=mix(deep,blue,exp(-depth*.0039));
+                lagoon=mix(lagoon,green,.78*particles);
+                lagoon*=.95+.09*plume+.07*chop;
+            }
             let angle=select(1.+dir.y,clamp(1.+dot(dir,facets),0.,1.),OCEAN);
             let reflectance=.062+.66*pow(angle,4.);
             let scatter=lagoon*(.99+.06*ripple+.07*swell);

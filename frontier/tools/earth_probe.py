@@ -95,7 +95,12 @@ def balanced(correct, groups, labels):
 
 def evaluate(survey, reference):
     with reference.open() as f:
-        earth = [(r["group"], reference.parent / r["file"]) for r in csv.DictReader(f)]
+        earth = []
+        for row in csv.DictReader(f):
+            path = reference.parent / row["file"]
+            if row.get("sha256") and hashlib.sha256(path.read_bytes()).hexdigest() != row["sha256"]:
+                raise ValueError(f"Reference changed: {path}")
+            earth.append((row["group"], path))
     rows = [
         json.loads(line) for line in (survey / "frames.jsonl").read_text().splitlines()
     ]
