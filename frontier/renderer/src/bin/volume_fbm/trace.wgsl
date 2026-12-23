@@ -1405,6 +1405,7 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
         }
         let shore=(1.-smoothstep(-87.,-81.,y+3.*mottle))*smoothstep(.48,.82,bank);
         var meadow=ground;
+        var frost=vec3f(.78,.89,.99);
         if HIGHLANDS {
             let grain=scalar(p+vec3i(48,119,-75),4u,64);
             let rough=f32(grain)/1024.;
@@ -1438,8 +1439,26 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
             let lichen=mix(stone,vec3f(.028,.097,.042),.36*turf*skyView);
             meadow=mix(lichen,mix(brush,sand,arid),turf*smoothstep(.08,.76,skyView));
             ice*=skyView;
+            if ice>0. {
+                // Wind-driven snow gathers in flutes between buttresses.
+                // Keep the ridge field fixed to the exposed world cell.
+                let gully=vec3i(p.x-(p.z>>1u),p.y>>3u,p.z+(p.x>>1u));
+                let warp=i32(74.*cleavage+62.*climate);
+                let rill=f32(scalar(gully+vec3i(warp,2817,-warp),8u,64))/16384.;
+                let rib=abs(rill+.23*cleavage+.07*moss+.06*rough);
+                let flute=smoothstep(.04,.64,rib);
+                let hold=bank-.08*facing+.08*vein+.04*rough+.00025*(y-290.);
+                let comb=f32(scalar(gully+vec3i(517,1737,121),6u,64))/4096.;
+                let crack=1.-smoothstep(.055,.24,abs(rill+.163*comb+.073*rough));
+                let gather=smoothstep(238.,373.,high+24.*crack-12.*moss)*smoothstep(-.09,.21,hold);
+                let thin=smoothstep(.16,.46,hold-.34*flute);
+                let blue=vec3f(.25,.56,.72);
+                let compact=(1.-smoothstep(.05,.64,hold))*(1.-flute);
+                frost=mix(vec3f(.86,.91,.98),blue,.78*compact);
+                ice=mix(ice,max(ice*thin,.89*gather*crack*skyView),smoothstep(0.,.03,ice));
+            }
         }
-        base=mix(mix(meadow,vec3f(.71,.53,.31),shore),vec3f(.78,.89,.99),ice)*(.9+.19*h);
+        base=mix(mix(meadow,vec3f(.71,.53,.31),shore),frost,ice)*(.9+.19*h);
     }
     var shade=0.;
     if dot(normal,sun)>0. {
@@ -1948,7 +1967,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             let climate=weather(p);
             let cold=smoothstep(-.17,.46,(.5-climate.x)
                 +.76*f32(scalar(p+vec3i(817,-3001,2000),15u,64))/2097152.);
-            let ice=smoothstep(308.,410.,f32(p.y)/16.+112.*cold+53.*h+42.*seed);
+            let ice=smoothstep(263.,371.,f32(p.y)/16.+117.*cold+38.*h+35.*seed)*smoothstep(.14,.68,glow.x);
             let bright=select(.80,1.24,exposed);
             var material=c;
             var scatter=vec3f(0.);

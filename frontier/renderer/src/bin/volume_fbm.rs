@@ -42,6 +42,8 @@ struct Options {
     time: f32,
     movie: Option<String>,
     fps: u32,
+    mid_eye: Option<DVec3>,
+    mid_aim: Option<DVec3>,
     end_eye: Option<DVec3>,
     end_aim: Option<DVec3>,
     trees: bool,
@@ -479,6 +481,8 @@ fn main() -> Result<()> {
         time: 0.,
         movie: None,
         fps: 60,
+        mid_eye: None,
+        mid_aim: None,
         end_eye: None,
         end_aim: None,
         trees: false,
@@ -575,6 +579,8 @@ fn main() -> Result<()> {
                 }
                 o.wind = Some(wind);
             }
+            "--mid-eye" => o.mid_eye = Some(position(&v)?),
+            "--mid-aim" => o.mid_aim = Some(position(&v)?),
             "--end-eye" => o.end_eye = Some(position(&v)?),
             "--end-aim" => o.end_aim = Some(position(&v)?),
             "--movie" => o.movie = Some(v),
@@ -591,6 +597,10 @@ fn main() -> Result<()> {
     }
     if !(1..=240).contains(&o.fps) {
         return Err("fps must be in 1..=240".into());
+    }
+    if (o.mid_eye.is_some() && o.end_eye.is_none()) || (o.mid_aim.is_some() && o.end_aim.is_none())
+    {
+        return Err("a midpoint needs the corresponding --end-eye or --end-aim".into());
     }
     if play && (o.movie.is_some() || o.end_eye.is_some() || o.end_aim.is_some()) {
         return Err("scripted motion and movie export use headless mode".into());
@@ -1061,8 +1071,21 @@ async fn run(o: Options, mut preview: Option<Preview>) -> Result<()> {
         } else {
             let (eye, dir) = if o.end_eye.is_some() || o.end_aim.is_some() {
                 let u = frame as f64 / o.frames.saturating_sub(1).max(1) as f64;
-                let eye = o.eye.lerp(o.end_eye.unwrap_or(o.eye), u);
-                let target = o.aim.lerp(o.end_aim.unwrap_or(o.aim), u);
+                // The middle point is a position on the path at half time,
+                // not an off-curve Bezier handle. Existing linear tracks
+                // keep their original floating-point operations.
+                let point = |start: DVec3, mid: Option<DVec3>, end: Option<DVec3>| {
+                    let end = end.unwrap_or(start);
+                    let chord = start.lerp(end, u);
+                    match mid {
+                        None => chord,
+                        Some(middle) => {
+                            chord + (middle - start.lerp(end, 0.5)) * (4. * u * (1. - u))
+                        }
+                    }
+                };
+                let eye = point(o.eye, o.mid_eye, o.end_eye);
+                let target = point(o.aim, o.mid_aim, o.end_aim);
                 (eye, (target - eye).normalize())
             } else {
                 let dir = (o.aim - o.eye).normalize();

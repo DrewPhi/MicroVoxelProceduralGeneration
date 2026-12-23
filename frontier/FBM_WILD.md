@@ -1,4 +1,38 @@
-# Wild landscapes in the volumetric viewer
+# Highlands and Wild in the volumetric viewer
+
+Highlands is the current experimental landscape. It traces native 6.25 cm cells out to 6 km. The rock comes from a three-dimensional density function, including caves, overhangs and the first surface. Weather, illumination and vegetation have their own fields. The viewer supports free flight, screenshots, deterministic movies and native ray checks. The main game still uses its own terrain and physics.
+
+## Explore Highlands
+
+Build and run from the frontier directory.
+
+```sh
+cargo build --locked --release -p frontier-renderer --bin volume_fbm
+./tools/fbm_wild.sh skybridge play
+```
+
+Fly with WASD, rise with Space, descend with left Ctrl, accelerate with Shift, turn with the arrows and save a frame with F12. The free camera can pass through rock.
+
+| Region | Starting views |
+| --- | --- |
+| Alpine peaks and pine forests | `pinnacle`, `monolith`, `flutes`, `timberline`, `glacier` |
+| Arches | `skybridge`, `archway`, `forestbridge`, `snowgate`, `seaarch` |
+| Caves and stone formations | `cenote`, `vault`, `dripstone`, `grotto`, `portal` |
+| Coastlines | `outcrop`, `sandbar`, `marram`, `strand`, `cove`, `lagoon`, `headland` |
+| Arid landscapes | `dune`, `ochre`, `arroyo`, `agave`, `yucca` |
+| Long views | `caldera`, `bridge`, `daybreak` |
+
+Each listed scene selects Highlands and a sun angle automatically. Earlier scene names default to Wild. Set `FBM_RECIPE=highlands` and a wind vector in metres per second to try an earlier camera in the new landscape.
+
+```sh
+FBM_RECIPE=highlands FBM_WIND=12,15 ./tools/fbm_wild.sh high bench
+FBM_WIND=20,26 FBM_CLOUDS=.92 ./tools/fbm_wild.sh outcrop play
+FBM_TOUR=summits FBM_SIZE=1920x1080 FBM_FRAMES=300 tools/highlands_reel.sh output/highlands-summits
+```
+
+The Summits tour starts among the pines, circles a peak on seed 93, passes a sea stack on seed 321 and descends beneath the arch on seed 554. Exports use a fixed clock at 30 fps by default. Choose a fresh output directory to repeat the export. Use `bench` to measure live frame time separately.
+
+## Earlier Wild views
 
 Build from the frontier directory. The scene launcher uses an existing release binary when available, so rebuild after shader or source changes.
 
@@ -399,3 +433,10 @@ For a ray from above the entire wave envelope, the first wet cell must occur by 
 This comparison exposed a separate bug. A ray can enter a trough on the first cell beyond the oscillator envelope. Exiting without testing that known wet cell reported sky or seabed. The same issue applied to a crest from underwater. The motion script checks a seed 19 ray at pixel (43,25) that previously missed the crossing at step 11,222.
 
 With the crossing fixed, all color digests matched on 270 frames with and without the opaque-path exit at 481×271. The routes included calm water, a stationary shoreline, a storm descent through the surface, a fast streaming flight and two aerial views. The 90-frame Radeon 760M comparison at 720p measured 11.50/14.30 ms median/p95 versus 16.79/18.04 for 2D in level flight, and 16.80/20.13 versus 16.47/17.64 looking down. The two programs render different worlds on matched camera tracks.
+
+
+### Alpine snow and camera paths
+
+Wind-scoured ribs and cooler snow in sheltered grooves use elongated 3D fields fixed to world coordinates. The material depends on local slope, climate, exposure and stone. Snow on upper branches also depends on sky access. These terms affect the pigment of the actual voxel hit. They do not change terrain geometry.
+
+Headless paths accept `--mid-eye` with `--end-eye` and `--mid-aim` with `--end-aim`. The middle position lies on the curve at half time. Each curve adds 4t(1−t) times the displacement from the straight midpoint to the specified midpoint. Omitting a midpoint preserves linear interpolation on that track. All 26 scripted paths cleared the terrain when sampled at steps of at most half a native cell on each axis.
