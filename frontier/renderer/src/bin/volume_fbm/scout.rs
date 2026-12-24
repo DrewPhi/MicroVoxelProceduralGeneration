@@ -1,6 +1,6 @@
 //! Select cameras in an unfamiliar seed. This runs once before creating the
 //! GPU scene. The normal renderer receives only the chosen camera pose.
-use super::{build, field, habitat, DVec3, IVec3, LAYERS, SIDE};
+use super::{build, field, habitat, DVec3, IVec3, layers, SIDE};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Feature {
@@ -50,7 +50,7 @@ impl Survey {
         let mut seen = [[false; 13]; 13];
         let mut stack = vec![(left, 0)];
         while let Some((x, y)) = stack.pop() {
-            if x.abs() > 6 || !(0..=12).contains(&y) || p.y + y > 23 {
+            if x.abs() > 6 || !(0..=12).contains(&y) || p.y + y >= field::earth::top() {
                 continue;
             }
             let marked = &mut seen[y as usize][(x + 6) as usize];
@@ -221,7 +221,7 @@ fn plant_view(map: &Survey, v: &habitat::Audit, f: Feature) -> Option<(DVec3, DV
     let mut sampler = field::Sampler::new(v.recipe);
     let mut shots = Vec::new();
     for (_, p) in neighborhoods.into_iter().take(48) {
-        let base = IVec3::new(p.x >> 7, p.y >> 8, p.z >> 7);
+        let base = v.site_key(p);
         let mut patch = Vec::new();
         for dx in -2..=2 {
             for dz in -2..=2 {
@@ -315,7 +315,7 @@ pub fn find(name: &str, seed: u32, atlas: Option<&[u32]>) -> Result<(DVec3, DVec
         density: build(ORIGIN, recipe, false, None).density,
         top: vec![-24; SIDE * SIDE],
     };
-    for y in -2..=23 {
+    for y in -2..field::earth::top() {
         for (i, &v) in map.density[(y + 24) as usize * SIDE * SIDE..]
             .iter()
             .take(SIDE * SIDE)
@@ -330,7 +330,7 @@ pub fn find(name: &str, seed: u32, atlas: Option<&[u32]>) -> Result<(DVec3, DVec
         recipe,
         origin: ORIGIN,
         atlas,
-        climate: &map.density[SIDE * SIDE * LAYERS..],
+        climate: &map.density[SIDE * SIDE * layers()..],
     });
     if matches!(feature, Feature::Desert | Feature::Meadow | Feature::Forest) {
         return plant_view(
@@ -397,7 +397,7 @@ pub fn find(name: &str, seed: u32, atlas: Option<&[u32]>) -> Result<(DVec3, DVec
 fn two_pillars_require_a_continuous_span() {
     let p = IVec3::new(0, -1, 0);
     let mut map = Survey {
-        density: vec![0; super::LAYERS * SIDE * SIDE],
+        density: vec![0; super::layers() * SIDE * SIDE],
         top: vec![],
     };
     for x in -2i32..=2 {

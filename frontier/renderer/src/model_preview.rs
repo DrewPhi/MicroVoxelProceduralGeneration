@@ -96,6 +96,7 @@ impl Studio {
     fn target(&self) -> Vec3 {
         match self.aircraft {
             ModelKind::Da62 => Vec3::new(0., 0.16, -0.85),
+            ModelKind::Sr71 => Vec3::new(0.,0.,3.),
             ModelKind::Scout => Vec3::new(0., -0.12, -0.625),
             ModelKind::Skyhawk => TARGET,
         }
@@ -104,6 +105,7 @@ impl Studio {
     fn default_distance(&self) -> f32 {
         match self.aircraft {
             ModelKind::Da62 => 18.6,
+            ModelKind::Sr71 => 41.,
             ModelKind::Scout => 16.6,
             ModelKind::Skyhawk => DEFAULT_DISTANCE,
         }
@@ -120,7 +122,11 @@ impl Studio {
         };
         if self.view >= 6 {
             camera.fov_y = self.interior_fov;
-            if self.aircraft == ModelKind::Da62 {
+            if self.aircraft == ModelKind::Sr71 {
+                camera.position=aircraft_model::sr71::EYE.as_dvec3();
+                if self.view==7 {camera.position.z=10.94;}
+                camera.pitch=if self.view==6 {-0.195} else if self.view==9 {camera.yaw=0.85; -0.69} else {-0.44};
+            } else if self.aircraft == ModelKind::Da62 {
                 let (position, pitch) = match self.view {
                     6 => (aircraft_model::da62::PILOT_EYE, -0.23),
                     7 => (Vec3::new(0., 0.49, -1.50), -0.20),
@@ -186,6 +192,8 @@ impl Studio {
             gear: self.rig.gear,
             rear_door: self.rig.rear_door,
             right_power: self.right_power,
+            right_engine_running: self.engine,
+            jet_output: if self.engine {[self.power,self.right_power]} else {[0.;2]},
             right_prop_angle: if self.engine {
                 time * crate::aircraft::engine_speed_rad_s(self.right_power) + 0.58
             } else {
@@ -266,8 +274,8 @@ impl Studio {
             .show(ctx, |ui| {
                 ui.heading("Aircraft studio");
                 ui.label(format!(
-                    "{} · 6.25 cm airframe · 7.8 mm controls",
-                    self.aircraft.name()
+                    "{} · 6.25 cm airframe · {}",
+                    self.aircraft.name(), if self.aircraft==ModelKind::Sr71 {"fine cockpit"} else {"7.8 mm controls"}
                 ));
                 ui.add_space(8.);
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -336,10 +344,12 @@ impl Studio {
                     if self.aircraft == ModelKind::Scout {
                         ui.add(egui::Slider::new(&mut self.rig.doors[0], 0.0..=1.).text("Canopy"));
                     } else {
-                        for (value, label) in self.rig.doors.iter_mut().zip(["Left door", "Right door"]) {
+                        let labels=if self.aircraft==ModelKind::Sr71 {["Pilot canopy","RSO canopy"]} else {["Left door","Right door"]};
+                        for (value, label) in self.rig.doors.iter_mut().zip(labels) {
                             ui.add(egui::Slider::new(value, 0.0..=1.).text(label));
                         }
                     }
+                    if self.aircraft==ModelKind::Sr71 { ui.add(egui::Slider::new(&mut self.rig.gear,0.0..=1.).text("Gear retraction")); }
                     if self.aircraft == ModelKind::Da62 {
                         ui.add(
                             egui::Slider::new(&mut self.rig.rear_door, 0.0..=1.).text("Rear door"),
@@ -355,8 +365,8 @@ impl Studio {
                     ] {
                         ui.add(egui::Slider::new(value, -1.0..=1.).text(label));
                     }
-                    ui.add(egui::Slider::new(&mut self.rig.flaps, 0.0..=1.).text("Flaps"));
-                    if self.aircraft == ModelKind::Da62 {
+                    if self.aircraft!=ModelKind::Sr71 {ui.add(egui::Slider::new(&mut self.rig.flaps, 0.0..=1.).text("Flaps"));}
+                    if matches!(self.aircraft,ModelKind::Da62|ModelKind::Sr71) {
                         ui.add(egui::Slider::new(&mut self.power, 0.0..=1.).text("Left power"));
                         ui.add(
                             egui::Slider::new(&mut self.right_power, 0.0..=1.).text("Right power"),
@@ -375,7 +385,7 @@ impl Studio {
                                 .text("Strut travel (m)"),
                         );
                     }
-                    ui.checkbox(&mut self.engine, "Propeller running");
+                    ui.checkbox(&mut self.engine, if self.aircraft==ModelKind::Sr71 {"Engines running"} else {"Propeller running"});
                     if ui.button("Reset preview").clicked() {
                         let aircraft = self.aircraft;
                         *self = Self::default();
@@ -409,7 +419,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             continue;
         }
         if key == "--help" {
-            println!("--model-preview [--aircraft skyhawk|da62|scout] [--view orbit|front|side|rear|top|underside|pilot|rear-seat|panel|controls] [--capture FILE --width N --height N] [--inspect]\n\
+            println!("--model-preview [--aircraft skyhawk|da62|scout|sr71] [--view orbit|front|side|rear|top|underside|pilot|rear-seat|panel|controls] [--capture FILE --width N --height N] [--inspect]\n\
             Orbit: --yaw DEG --pitch DEG --distance M --orthographic --target X,Y,Z\n\
             Inspection: --isolate PART --cutaway left|right --no-glass --light DEG\n\
             Displays: --left-display and --right-display accept flight|terrain|weather|systems\n\
@@ -442,7 +452,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         match key.as_str() {
             "--aircraft" => {
                 studio.aircraft = ModelKind::parse(&value.to_ascii_lowercase())
-                    .ok_or("aircraft requires skyhawk, da62 or scout")?;
+                    .ok_or("aircraft requires skyhawk, da62, scout or sr71")?;
             }
             "--capture" => capture = Some(value.into()),
             "--width" | "--height" => {

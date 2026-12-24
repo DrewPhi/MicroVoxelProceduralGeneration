@@ -41,6 +41,8 @@ pub(super) fn run(
     let mut loaded = None;
     let mut post = None;
     let spawn = std::env::var_os("FRONTIER_SURVEY_SPAWN").is_some();
+    let close = std::env::var_os("FRONTIER_FLYOVER_CLOSE").is_some();
+    let ceiling = if camera.far > 6000. { 32000. } else { 3500. };
     for line in std::io::stdin().lock().lines() {
         let (seed, x, z, agl, bearing, depression, fixed): (
             u32,
@@ -56,7 +58,7 @@ pub(super) fn run(
             || !(80. ..=1200.).contains(&agl)
             || !(0. ..=360.).contains(&bearing)
             || !(5. ..=55.).contains(&depression)
-            || fixed.is_some_and(|y| !(1. ..=3500.).contains(&y))
+            || fixed.is_some_and(|y| y != 0. && !(1. ..=ceiling).contains(&y))
         {
             return Err("invalid flyover pose".into());
         }
@@ -77,6 +79,16 @@ pub(super) fn run(
         } else {
             (x, z)
         };
+        // An explicit zero eye altitude is a roof query for planning
+        // a flight. Do not load GPU pages or touch the frame mailbox.
+        if fixed == Some(0.) {
+            println!(
+                "FLYOVER {}",
+                json!({"seed":seed, "far":camera.far, "roof":roof(world, x, z), "captured":false})
+            );
+            std::io::stdout().flush()?;
+            continue;
+        }
         let yaw = bearing.to_radians();
         let down = depression.to_radians();
         let y = fixed.unwrap_or_else(|| altitude(world, x, z, yaw, down, agl));
@@ -86,7 +98,10 @@ pub(super) fn run(
         camera.pitch = -down as f32;
         // A frozen comparison can become buried after a terrain change.
         // Report the failed pose instead of silently relocating the camera.
-        if clearance >= 30. {
+        // Near-ground film paths supply an explicit eye. Random
+        // flyovers always keep the original clearance filter.
+        let captured = clearance >= if close && fixed.is_some() { 0.5 } else { 30. };
+        if captured {
             if loaded != Some(seed) {
                 if let Some(scene) = gpu.highlands.as_mut() {
                     scene.survey_seed(world);
@@ -101,7 +116,7 @@ pub(super) fn run(
             "FLYOVER {}",
             json!({"seed":seed,"eye":[x,y,z],"clearance":clearance,
             "direction":camera.direction().to_array(),"far":camera.far,"fov":camera.fov_y,
-            "spring":world.highlands_spring.is_some(),"captured":clearance>=30.})
+            "spring":world.highlands_spring.is_some(),"captured":captured})
         );
         std::io::stdout().flush()?;
     }

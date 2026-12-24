@@ -1597,7 +1597,7 @@ impl World {
         if let Some(flora) = &self.highlands_flora {
             if self.fbm_terrain().and_then(|t| t.dirt_runway())
                 .is_some_and(|r| r.contains_column(c.x, c.z)) { return None; }
-            return if self.edits.contains_key(&c) { None } else { flora.voxel(c) };
+            return if self.edits.contains_key(&c) { None } else { flora.voxel_in_world(c, self) };
         }
         if self.module_flora_enabled() {
             return self.standing_module_voxel(c, false);

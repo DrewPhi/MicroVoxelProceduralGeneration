@@ -121,6 +121,7 @@ impl Display {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         cells: &[Cell],
+        optics: &[u8],
         runs: &[WaterRun],
         camera: Camera,
     ) {
@@ -128,12 +129,15 @@ impl Display {
         let radius = voxel_size() as f32 * 0.87;
         let forward = camera.direction();
         let limit = camera.far + radius;
-        self.visible.extend(cells.iter().filter_map(|cell| {
+        // A supplied jet, when present, occupies the prefix. The rest
+        // of the airborne water retains its normal spray material.
+        debug_assert!(optics.len() <= cells.len());
+        self.visible.extend(cells.iter().enumerate().filter_map(|(i,cell)| {
             let center = (DVec3::from_array(cell.center_m()) - camera.position).as_vec3();
             (center.length_squared() < limit * limit && center.dot(forward) >= -radius).then_some(
                 Instance {
                     center: center.to_array(),
-                    shape: 1 | (1 << 16),
+                    shape: 1 | (1 << 16) | (u32::from(optics.get(i).copied().unwrap_or(0)) << 23),
                 },
             )
         }));

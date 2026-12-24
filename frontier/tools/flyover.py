@@ -103,12 +103,19 @@ def render(args):
         if len(plan) != manifest["requested"] or len({r[0] for r in plan}) != len(plan):
             raise SystemExit("Replay needs a complete survey with unique accepted slots")
         args.spawn = manifest["spawn"]
+        if args.sun is None:
+            args.sun = manifest.get("sun")
         if args.earth is None:
             args.earth = manifest.get("earth", False)
         args.width = manifest["width"]
         args.format = manifest["format"]
         args.seed = manifest["master_seed"]
         args.per_seed = manifest["per_seed"]
+    far = getattr(args, "far", None)
+    if far is None:
+        far = manifest.get("far",6000) if args.replay else 6000
+    if not 6000 <= far <= 800000 or (far>6000 and not args.earth):
+        raise SystemExit("Use Earth for extended surveys between 6000 and 800000 metres")
     count = len(plan) if plan is not None else args.count
     if not count or count < 0 or args.per_seed < 1:
         raise SystemExit("Expected a positive number of views and views per seed")
@@ -133,6 +140,13 @@ def render(args):
         "--height",
         str(height),
     ]
+    if far!=6000:
+        cmd.extend(["--capture-far",str(far)])
+    if args.sun is not None:
+        azimuth, elevation = args.sun
+        if not (0 <= azimuth <= 360 and -5 <= elevation <= 85):
+            raise SystemExit("Sun azimuth must be 0–360 and elevation −5–85 degrees")
+        cmd.extend(["--sun-azimuth", str(azimuth), "--sun-elevation", str(elevation)])
     rows, accepted = [], set()
     seen = collections.deque(maxlen=64)
     env = {k: v for k, v in os.environ.items() if not k.startswith("FRONTIER_")}
@@ -142,14 +156,21 @@ def render(args):
         if b"FRONTIER_EARTH" not in binary.read_bytes():
             raise SystemExit("The selected launcher does not support Earth")
         env["FRONTIER_EARTH"] = "1"
+    if getattr(args, "close", False):
+        if not args.replay:
+            raise SystemExit("--close needs explicit cameras from --replay")
+        env["FRONTIER_FLYOVER_CLOSE"] = "1"
     if args.spawn:
         env["FRONTIER_SURVEY_SPAWN"] = "1"
     meta = dict(
         earth=bool(args.earth),
+        sun=args.sun,
         spawn=args.spawn,
+        far=far,
         master_seed=args.seed,
         requested=count,
         per_seed=args.per_seed,
+        keep_similar=args.keep_similar,
         source=str(args.replay) if args.replay else None,
         width=width,
         height=height,
@@ -191,7 +212,7 @@ def render(args):
                 else:
                     raise SystemExit(f"Capture failed. See {out}/engine.log")
                 row = json.loads(line[8:])
-                if row["seed"] != req[0] or row["far"] != 6000:
+                if row["seed"] != req[0] or row["far"] != far:
                     raise SystemExit("Capture protocol mismatch")
                 row.update(slot=slot, attempt=attempt, request=req, status="obstructed")
                 if row["captured"]:
@@ -199,7 +220,7 @@ def render(args):
                         if im.size != (width, height):
                             raise SystemExit("Capture dimensions differ from request")
                         status, thumb = quality(im)
-                        if status == "ok" and any(
+                        if status == "ok" and not args.keep_similar and any(
                             np.abs(t - thumb).mean() < 2 for t in seen
                         ):
                             status = "duplicate"
@@ -258,6 +279,13 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=68)
     parser.add_argument("--earth", action=argparse.BooleanOptionalAction, default=None,
                         help="Select the 6.8 Earth experiment, overriding replay source")
+    parser.add_argument("--sun", type=float, nargs=2, metavar=("AZIMUTH","ELEVATION"),
+                        help="Fixed sun angles in degrees, inherited on replay")
+    parser.add_argument("--far",type=int,help="Earth survey range in metres, inherited on replay")
+    parser.add_argument("--close", action="store_true",
+                        help="Permit replayed field cameras down to half a metre above the ground")
+    parser.add_argument("--keep-similar", action="store_true",
+                        help="Keep visually similar views for unbiased regional surveys")
     parser.add_argument("--per-seed", type=int, default=12)
     parser.add_argument("--count", type=int, default=96)
     parser.add_argument(

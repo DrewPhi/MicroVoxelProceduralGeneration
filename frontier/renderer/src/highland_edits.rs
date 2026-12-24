@@ -483,6 +483,28 @@ impl Edits {
         out
     }
 
+    pub(super) fn has_flight_edits(&self) -> bool {
+        self.strip.is_some() || !self.roots.is_empty()
+    }
+
+    // A runway has its own header even when there are no dynamic
+    // edits. The GPU bounds are inclusive. Return an exclusive ceiling
+    // and touch only roots whose XZ bounds overlap this half-open core.
+    pub(super) fn flight_heights(&self, x: i32, z: i32, side: i32) -> Option<(i32, i32)> {
+        self.roots
+            .iter()
+            .map(|&(i, _)| i)
+            .chain(self.strip.map(|_| ROOT))
+            .filter(|&i| {
+                (self.words[i] as i32) < x + side
+                    && (self.words[i + 2] as i32) < z + side
+                    && self.words[i + 4] as i32 >= x
+                    && self.words[i + 6] as i32 >= z
+            })
+            .map(|i| (self.words[i + 1] as i32, self.words[i + 5] as i32 + 1))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+
     /// Delay uploads until encode so multiple simulation ticks produce just
     /// one set of writes. The root's skip index excludes spare capacity.
     pub(super) fn upload(
@@ -540,6 +562,10 @@ fn highlands_edits_preserve_ownership_and_full_cut_proofs() {
     assert_ne!(page[27] & ALL_CUT, 0);
     assert_eq!(page.len(), 4 * WORDS);
     let mut incremental = Edits::new(&world);
+    let datum = frontier_world::highlands::DATUM;
+    assert_eq!(incremental.flight_heights(-8, 0, 8), Some((-datum, 8 - datum)));
+    assert_eq!(incremental.flight_heights(0, 0, 8), None);
+    assert_eq!(incremental.flight_heights(-8, -8, 8), None);
     assert_eq!(page[16] as i32, -8);
     assert_eq!(page[17] as i32, -frontier_world::highlands::DATUM);
     assert_eq!(page[23] as usize * WORDS, page.len());

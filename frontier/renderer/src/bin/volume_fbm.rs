@@ -486,7 +486,7 @@ fn audit(
                 }
             }
             if tree.is_some() || sampler.partial(cell, field::LAST) > 0 {
-                assert_eq!(&h[..3], &cell.map(|v| v as u32), "ray {d:?}");
+                assert_eq!(&h[..3], &cell.map(|v| v as u32), "ray {d:?} site {tree:?}");
                 assert_ne!(h[3] & 1, 0);
                 break;
             }
@@ -617,7 +617,7 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
         )?),
         _ => None,
     };
-    let queue_bytes = if o.split > 0 { 16 + count * 16 } else { 32 };
+    let queue_bytes = if o.split > 0 { 144 + count * 16 } else { 160 };
     let geometry_bytes = if o.temporal || o.reflections {
         count * 16
     } else {
@@ -657,8 +657,8 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
         contents: bytemuck::cast_slice(&atlas),
     });
     let src = format!(
-        "const ATLAS_VARIANTS:u32={}u;\n{}\n{}",
-        habitat::ATLAS_VARIANTS,
+        "const TOP:i32={}; const ATLAS_VARIANTS:u32={}u;\n{}\n{}",
+        field::earth::top(), habitat::ATLAS_VARIANTS,
         include_str!("volume_fbm/trace.wgsl"),
         include_str!("../ocean_field.wgsl")
     );
@@ -840,15 +840,15 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
             let data = &prepared.density;
             if o.audit > 0 && o.trees {
                 audit_climate.clear();
-                audit_climate.extend_from_slice(&data[SIDE * SIDE * LAYERS..]);
+                audit_climate.extend_from_slice(&data[SIDE * SIDE * layers()..]);
             }
             let Upload { grid, slots } = upload;
             slot_upload = slots;
             let map = &prepared.map;
             let mut bytes = 4;
             if o.cache {
-                bricks = map[SIDE * SIDE * LAYERS];
-                bytes = ((SIDE * SIDE * LAYERS) as u64
+                bricks = map[SIDE * SIDE * layers()];
+                bytes = ((SIDE * SIDE * layers()) as u64
                     + 2
                     + (if o.trees {
                         if o.highlands {
@@ -860,11 +860,11 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
                         64
                     } else {
                         126
-                    }) * u64::from(map[(SIDE * SIDE * LAYERS) + 1]))
+                    }) * u64::from(map[(SIDE * SIDE * layers()) + 1]))
                     * 4;
             }
             if o.highlands {
-                bytes += (SIDE * SIDE * (LAYERS + 1) * 4) as u64;
+                bytes += (SIDE * SIDE * (layers() + 1) * 4) as u64;
             }
             if bytes > u64::from(device.limits().max_storage_buffer_binding_size) {
                 return Err("cache exceeds device limit, use without --cache".into());
@@ -968,7 +968,7 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
                     pass.set_bind_group(0, binding.as_ref().unwrap(), &[]);
                     pass.dispatch_workgroups(29, 29, 1);
                     pass.set_pipeline(light);
-                    pass.dispatch_workgroups(29, 57, 13);
+                    pass.dispatch_workgroups(29, 57, (layers() as u32).div_ceil(4));
                 }
             }
             if let Some(kernel) = &expand {

@@ -61,6 +61,18 @@ fn fragment(v: Vertex) -> @location(0) vec4f {
         let color = (fresnel * sky + light_loss * water_deep()) / max(.001, alpha);
         return mix(vec4f(color, alpha), flowing, aeration * aeration);
     }
+    if v.optics != 0u {
+        // The ballistic sheet carries its own six-bit scattering value.
+        // Diminishing thickness exposes the brighter, aerated margins.
+        let foam = f32(v.optics-1u)/62.;
+        let sun = view.sun_and_edge.xyz;
+        let sky = water_sky(reflect(-to_eye,v.normal),sun,0.);
+        let forward = pow(max(0.,-dot(to_eye,sun)),5.)*max(sun.y,0.);
+        let clear = vec3f(.051,.225,.237) * (.61+.39*light);
+        let white = vec3f(.74,.88,.91) * (.54+.46*light)+vec3f(.57,.50,.38)*forward;
+        let water = mix(clear,white,foam);
+        return vec4f(mix(water,sky,fresnel*(1.-.63*foam)),mix(.47,.93,max(foam,fresnel)));
+    }
     if BACKLIT_SPRAY {
         let sun=view.sun_and_edge.xyz;
         let sky=water_sky(reflect(-to_eye,v.normal),sun,0.);

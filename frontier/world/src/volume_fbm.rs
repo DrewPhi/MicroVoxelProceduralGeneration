@@ -103,15 +103,49 @@ impl Recipe {
         if !self.highlands {
             return self.raw(q);
         }
-        supported(q, |p| foundation(p, |n| self.raw(n)) - TREND * p[1]) + TREND * q[1]
+        self.support(q, |p| foundation(p, |n| self.raw(n)) - TREND * p[1]) + TREND * q[1]
+    }
+    pub fn support(self, q: [i32; 3], value: impl Fn([i32; 3]) -> i32) -> i32 {
+        if self.highlands && earth::enabled() {
+            earth::rooted(q, value)
+        } else {
+            supported(q, value)
+        }
     }
     pub fn raw(self, q: [i32; 3]) -> i32 {
+        self.raw_for::<false>(q)
+    }
+    fn raw_for<const POINT: bool>(self, q: [i32; 3]) -> i32 {
         let seed = self.seed;
         let earth = self.highlands && earth::enabled();
+        // Explicit bedrock and sky outside the active geological band.
+        if earth && (q[1] <= -10 || q[1] >= earth::TOP) {
+            return if q[1] < 0 {
+                0
+            } else {
+                (earth::TOP - 2) * TREND
+            };
+        }
+        if earth {
+            return earth::rock::<POINT>(q, seed, |youth| self.coarse(q, true, youth));
+        }
+        let sum = self.coarse(q, false, 1.);
+        if self.wild {
+            karst(q, seed, sum)
+        } else {
+            sum
+        }
+    }
+
+    fn coarse(self, q: [i32; 3], earth: bool, youth: f64) -> i32 {
+        let seed = self.seed;
         // Octave 10 lands exactly on a lattice vertex. Its amplitude
         // scales by 1/4, with nearest ties rounded away from zero.
         let h = (hash(q, seed ^ 10u32.wrapping_mul(0x27d4eb2d)) as i32 & 255) - 128;
-        let mut sum = (h + 2 * h.signum()) / 4;
+        // Weathering attenuates short wavelengths first. Only the coarse
+        // source is shaped here. Native detail octaves and bounds are shared.
+        let persistence = 0.63 + 0.37 * youth;
+        let mut sum = (((h + 2 * h.signum()) / 4) as f64 * persistence.powi(4)).round() as i32;
         for k in 11..=FIRST {
             let n = 1 << (k - 10);
             // Rotate successive ridge octaves about different diagonal axes.
@@ -167,16 +201,11 @@ impl Recipe {
             } else {
                 v
             };
-            sum += (r * amplitude(k) as f64 * n as f64 / 128.).round() as i32;
+            sum += (r * persistence.powi((FIRST - k) as i32) * amplitude(k) as f64 * n as f64
+                / 128.)
+                .round() as i32;
         }
-        if earth {
-            return earth::rock(q, seed, sum);
-        }
-        if self.wild {
-            karst(q, seed, sum)
-        } else {
-            sum
-        }
+        sum
     }
 }
 // Six face neighbors in the fixed 64 m control lattice.
@@ -191,8 +220,14 @@ fn neighbors(p: [i32; 3]) -> impl Iterator<Item = [i32; 3]> {
 /// Condition isolated impulses in the broad noise before adding detail.
 /// The linear vertical trend passes through this stencil unchanged.
 pub fn foundation(q: [i32; 3], raw: impl Fn([i32; 3]) -> i32) -> i32 {
-    let sum = neighbors(q).map(&raw).sum::<i32>() + 16 * raw(q);
-    (sum + 11).div_euclid(22)
+    let adjacent = neighbors(q).map(&raw).sum();
+    foundation_stencil(raw(q), adjacent)
+}
+
+/// Apply the same seven-control filter to pre-indexed dense grids.
+#[inline]
+pub fn foundation_stencil(centre: i32, neighbours: i32) -> i32 {
+    (neighbours + 16 * centre + 11).div_euclid(22)
 }
 
 /// Remove small detached formations. A viable path uses only controls
@@ -448,6 +483,7 @@ impl Recipe {
 pub struct Sampler {
     recipe: Recipe,
     controls: std::collections::HashMap<[i32; 3], i32>,
+    raw_cache: Vec<([i32; 3], i32)>,
     quarters: Vec<([i32; 3], i32)>,
 }
 impl Sampler {
@@ -455,6 +491,11 @@ impl Sampler {
         Self {
             recipe,
             controls: Default::default(),
+            raw_cache: if recipe.highlands && earth::enabled() {
+                vec![([i32::MAX; 3], 0); 16384]
+            } else {
+                Vec::new()
+            },
             quarters: vec![([i32::MAX; 3], 0); 4096],
         }
     }
@@ -464,10 +505,39 @@ impl Sampler {
         }
     }
     pub fn control(&mut self, p: [i32; 3]) -> i32 {
-        *self
-            .controls
-            .entry(p)
-            .or_insert_with(|| self.recipe.knot(p))
+        // Cache the overlapping seven-point foundation stencils along
+        // support paths. Full coordinate tags make collisions harmless.
+        let cache = std::cell::Cell::from_mut(self.raw_cache.as_mut_slice()).as_slice_of_cells();
+        let recipe = self.recipe;
+        *self.controls.entry(p).or_insert_with(|| {
+            if cache.is_empty() {
+                return recipe.knot(p);
+            }
+            let raw = |q: [i32; 3]| {
+                let [x, y, z] = q;
+                let slot = &cache[((x & 15) + 16 * (z & 7) + 128 * (y & 127)) as usize];
+                let (key, d) = slot.get();
+                if key == q {
+                    return d;
+                }
+                let d = recipe.raw_for::<true>(q);
+                slot.set((q, d));
+                d
+            };
+            // Only the root needs its full foundation. Other samples
+            // in earth::rooted are compared solely against CORE = 28.
+            // Below TOP the signed raw neighbours are >= -576. Trend
+            // cancels on the symmetric stencil and 16*254 - 6*576 = 608,
+            // enough to round to 28. Never cache this lower bound.
+            recipe.support(p, |q| {
+                if q != p && (-11..earth::TOP - 1).contains(&q[1])
+                    && raw(q) - TREND * q[1] >= 254
+                {
+                    return 28;
+                }
+                foundation(q, raw) - TREND * q[1]
+            }) + TREND * p[1]
+        })
     }
     pub fn probe(&mut self, p: [i32; 3]) -> i64 {
         i64::from(interpolate(p, 10, |q| self.control(q))) - i64::from(p[1]) * i64::from(TREND)

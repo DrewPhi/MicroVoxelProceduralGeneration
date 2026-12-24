@@ -474,6 +474,12 @@ fn screen(uv:vec2f, page:u32)->vec3f {
 fn section_hidden(v:V)->bool {
     // The cutaway removes the roof and one side of the airframe over the cabin.
     if view.inspection.x==0. {return false;}
+    if view.eye.w==3. {
+        if v.part==3u || v.part==4u {return true;}
+        return (v.part==0u || v.part==18u) && v.local.z>9.55 && v.local.z<14.96 &&
+            ((v.local.y>.81 && abs(v.local.x)<.74) ||
+             (v.local.x*view.inspection.x>.49 && v.local.y>-.17));
+    }
     if view.eye.w==2. {
         return v.part==3u || (v.part==0u && v.local.z>.40 && v.local.z<1.97
             && abs(v.local.x)<.65 && (v.local.y>.50 ||
@@ -495,6 +501,8 @@ fn section_hidden(v:V)->bool {
     if section_hidden(v) {discard;}
     if v.display>0u {
         let uv=v.uv;
+        if v.display==15u {return vec4f(navigator(uv),1.);}
+        if v.display==13u {return vec4f(blackbird(uv),1.);}
         if v.display>=10u {
             var text=array<u32,8>(69,78,71,73,78,69,83,0); // ENGINES
             var count=7u;
@@ -514,6 +522,19 @@ fn section_hidden(v:V)->bool {
         if view.screen_pages.z==0u {return vec4f(INK,1.);}
         return vec4f(screen(uv,view.screen_pages[v.display-7u]),1.);
     }
+    if view.eye.w==3. && v.local.z < -10.93 {
+        let r=length(vec2f(abs(v.local.x)-4.95,v.local.y));
+        if r < .68 {
+            let left=v.local.x>0.;
+            let power=select(view.motion.x,view.motion.y,left);
+            let running=select(view.motion.w>0.,view.screen_pages.w!=0u,left);
+            let burn=smoothstep(.83,1.,power)*f32(running);
+            let glow=f32(running)*(.08+.36*power+.74*burn);
+            let petals=cos(atan2(v.local.y,abs(v.local.x)-4.95)*24.);
+            let rings=.62+.21*cos(r*43.)+.15*petals;
+            return vec4f(vec3f(.013)+glow*rings*vec3f(1.,.24+.38*burn,.065+.21*burn),1.);
+        }
+    }
     let n=normalize(v.normal);
     let eye=normalize(view.eye.xyz-v.local);
     let half_vec=normalize(eye+view.sun.xyz);
@@ -521,6 +542,34 @@ fn section_hidden(v:V)->bool {
     let direct=vec3f(.77,.71,.63)*max(dot(n,view.sun.xyz),0.);
     let gloss=pow(max(dot(n,half_vec),0.),35.)*.075;
     var paint=v.color;
+    if view.eye.w==3. {
+        // Letters are fixed in each rudder's rest frame, even at full travel.
+        if v.part==9u || v.part==27u {
+            let joint=view.joints[v.part];
+            let rest=(transpose(joint)*vec4f(v.local-joint[3].xyz,0.)).xyz;
+            let tail=vec2f(-rest.z*sign(rest.x),-rest.y);
+            let origin=vec2f(8.36*sign(rest.x)-.75,-2.09);
+            let stencil=number(tail,origin,vec2f(.056),17972u,5u);
+            if stencil>.5 {paint=vec3f(.72,.75,.70);}
+        }
+        if v.part==0u {
+            let a=abs(v.local.x);
+            let station=19.4-v.local.z;
+            if a>6. && a<7.56 && abs(station-23.78)<.57 && abs(n.y)>.8 {
+                let p=vec2f(a-6.72,station-23.78);
+                let inset=abs(p.x)<.68 && abs(p.y)<.115;
+                if inset {paint=select(vec3f(.64,.66,.66),vec3f(.42,.067,.044),abs(p.y)<.035);}
+                if length(p)<.33 {
+                    let theta=atan2(p.x,-p.y);
+                    let radius=.26/(1.+1.25*abs(sin(2.5*theta)));
+                    paint=select(vec3f(.022,.035,.061),vec3f(.78,.79,.76),length(p)<radius);
+                }
+            }
+            if station>10. && station<27. && a>1.55 && a<3.56 && n.y>.9 {
+                paint*=.91+.09*cos(47.*a);
+            }
+        }
+    }
     if view.eye.w==1. && v.part==18u && v.color.g>.5 && v.color.r<.2
         && v.local.x>.12 && v.local.x<.23 && abs(v.local.y+.062)<.015
         && abs(v.local.z-.855)<.030 {
@@ -531,6 +580,7 @@ fn section_hidden(v:V)->bool {
 }
 
 @fragment fn fs_glass(v:V)->@location(0) vec4f {
+    if v.display==14u {return reheat(v);}
     if v.display!=9u && (view.inspection.y>.5 || section_hidden(v)) {discard;}
     if v.display==9u {
         let radius=length(v.uv*2.-1.);
@@ -550,6 +600,10 @@ fn section_hidden(v:V)->bool {
     let mirror=reflect(-eye,n);
     let sky=mix(vec3f(.21,.39,.54),vec3f(.095,.23,.44),sqrt(clamp(mirror.y,0.,1.)));
     let glint=.60*pow(max(dot(mirror,view.sun.xyz),0.),130.);
+    if view.eye.w==3. {
+        if dot(face,eye)<0. {return vec4f(vec3f(.74,.45,.21),.026+.095*pow(grazing,5.));}
+        return vec4f(sky*vec3f(.72,.68,.55)+vec3f(glint),clamp(.32+fresnel*.67,.32,.90));
+    }
     if view.eye.w==1. && dot(face,eye)<0. {
         return vec4f(sky, .035 + .12*pow(grazing,5.));
     }

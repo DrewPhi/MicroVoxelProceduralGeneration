@@ -1,4 +1,4 @@
-//! A bounded native catchment upstream of a surveyed waterfall. The drainage
+//! A bounded native catchment around a surveyed waterfall. The drainage
 //! graph only chooses routes. It never replaces the 3D density or the native
 //! voxel occupancy used for carving, collision, edits and rendering.
 use super::{generate, Spring};
@@ -14,6 +14,9 @@ pub struct Watershed {
     /// A wet point inside each impounded basin.
     pub lakes: Vec<Cell>,
     pub spillways: Vec<Vec<Cell>>,
+    /// Native current from the downstream end of the plunge pool to a
+    /// receiving hollow. Empty when there is no supported downhill path.
+    pub outflow: Vec<Cell>,
     // Per native column: inclusive bed+1 and stage, then velocity in cm/s.
     flow: HashMap<[i32; 2], [i16; 4]>,
 }
@@ -99,6 +102,7 @@ impl Watershed {
             tributaries: Vec::new(),
             lakes: Vec::new(),
             spillways: Vec::new(),
+            outflow: Vec::new(),
             flow,
         }
     }
@@ -107,7 +111,101 @@ impl Watershed {
 /// Build one local, bounded catchment. The compact waterfall remains usable
 /// if the surrounding terrain cannot support an upstream catchment.
 pub fn generate_watershed(world: &World, center: [i64; 2]) -> Option<Watershed> {
-    let spring = generate(world, center)?;
+    extend_spring(world, generate(world, center)?)
+}
+
+/// Stay within 128 m of a viable climate sample. A long search in one
+/// direction can cross a drainage divide and emerge in the rain shadow.
+pub fn wet_watershed(world: &World) -> Option<Watershed> {
+    let seed = world.seed();
+    let mut choices = Vec::new();
+    for [x, z] in crate::volume_fbm::earth::spring_candidates(seed as u32)
+        .into_iter()
+        .take(32)
+    {
+        let top = |dz| highlands::column(seed, x, z + dz).ground_top;
+        let h = top(0);
+        if !(180..=9600).contains(&h) {
+            continue;
+        }
+        let up = top(-512) - h;
+        let down = h - top(512);
+        let cost = (up - 80).abs() + (down - 170).abs() + h / 56;
+        choices.push((cost, [x, z]));
+    }
+    choices.sort_by_key(|p| p.0);
+    // Only new Earth tours call wet_watershed. The route for replayable
+    // Highlands saves must remain unchanged. A favourable 32 m slope can
+    // still conceal a flat bench. First look for an actual ledge with a
+    // low bank and a descending valley beyond the ballistic landing zone.
+    let mut ledges = Vec::new();
+    for &(cost, [x, z]) in choices.iter().take(10) {
+        for [dx, dz] in [
+            [0, 0],
+            [256, 0],
+            [-256, 0],
+            [0, 256],
+            [0, -256],
+            [768, 768],
+            [-768, 768],
+            [768, -768],
+            [-768, -768],
+            [0, 1280],
+            [0, -1280],
+            [1280, 0],
+            [-1280, 0],
+        ] {
+            let Some((score, spring)) = super::survey(world, [x + dx, z + dz]) else {
+                continue;
+            };
+            let p = spring.pool;
+            let height = |a, b| highlands::column(seed, p.x + a, p.z + b).ground_top;
+            let rim = height(0, 18) - p.y;
+            if !(-4..=18).contains(&rim) {
+                continue;
+            }
+            let descent = p.y - [-48, 0, 48].map(|d| height(d, 110)).into_iter().min()?;
+            if !(1..=96).contains(&descent) {
+                continue;
+            }
+            let rank = cost / 8 + score + 3 * (rim - 4).abs() + (descent - 30).abs();
+            ledges.push((rank, spring));
+        }
+    }
+    ledges.sort_by_key(|p| p.0);
+    // Bound expensive carving attempts even on an extensive flat shelf.
+    let mut fallback = None;
+    for (_, site) in ledges.into_iter().take(3) {
+        if let Some(mut basin) = site.carve(world).and_then(|s| extend_spring(world, s)) {
+            if add_outlet(world, &mut basin) {
+                return Some(basin);
+            }
+            fallback.get_or_insert(basin);
+        }
+    }
+    if fallback.is_some() {
+        return fallback;
+    }
+    let mut network = choices
+        .into_iter()
+        .find_map(|(_, p)| super::search(world, p, 2048).and_then(|s| extend_spring(world, s)))?;
+    add_outlet(world, &mut network);
+    Some(network)
+}
+
+fn add_outlet(world: &World, network: &mut Watershed) -> bool {
+    for pitch in [12, 8] {
+        if Plan::outlet(world.seed(), network.spring.pool, pitch)
+            .and_then(|plan| plan.apply(world, network))
+            .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extend_spring(world: &World, spring: Spring) -> Option<Watershed> {
     let mut network = Watershed::new(spring);
     let extend = |network: &mut Watershed, pitch| {
         Plan::survey(world.seed(), network.spring.source, pitch)
@@ -165,10 +263,11 @@ struct Survey {
 }
 
 impl Survey {
-    // Work against the flow. Each site chooses a downstream neighbour in
-    // the previous band. The directed graph cannot contain a drainage loop.
+    // Each site chooses a neighbour in the preceding band. Reverse both
+    // the grade and the direction of the search below the waterfall.
+    // The directed graph cannot contain a drainage loop.
     // Pay more for fill across a gap than for incision into an existing bank.
-    fn new(seed: u64, outlet: Cell, count: i64, pitch: i64) -> Self {
+    fn trace<const DOWNSTREAM: bool>(seed: u64, outlet: Cell, count: i64, pitch: i64) -> Self {
         let mut rows = vec![BTreeMap::from([(
             0,
             Node {
@@ -185,15 +284,21 @@ impl Survey {
                 let hash =
                     recipe.site_hash([outlet.x as i32, i as i32, outlet.z as i32], row as u32);
                 let x = outlet.x + i * pitch + ((hash & 7) as i64 - 4) * pitch / 16;
-                let z = outlet.z - row * pitch + (((hash >> 3) & 7) as i64 - 4) * pitch / 16;
+                let step = if DOWNSTREAM { row } else { -row };
+                let z = outlet.z + step * pitch + (((hash >> 3) & 7) as i64 - 4) * pitch / 16;
                 let terrain = highlands::column(seed, x, z).ground_top;
                 let best = prev
                     .range(i - 2..=i + 2)
                     .filter_map(|(&j, n)| {
                         let dx = (x - n.p.x).abs();
-                        let dz = n.p.z - z;
+                        let dz = (n.p.z - z).abs();
                         let distance = dx.max(dz);
-                        let stage = (terrain - 3).clamp(n.p.y, n.p.y + distance * 3 / 4);
+                        let rise = distance * 3 / 4;
+                        let stage = if DOWNSTREAM {
+                            (terrain - 3).clamp(n.p.y - rise, n.p.y)
+                        } else {
+                            (terrain - 3).clamp(n.p.y, n.p.y + rise)
+                        };
                         let residual = terrain - stage - 3;
                         if !(-16..=24).contains(&residual) {
                             return None;
@@ -203,7 +308,7 @@ impl Survey {
                             + dx / 2
                             + turn * 5
                             + residual * residual * if residual < 0 { 4 } else { 1 }
-                            + (stage - n.p.y) / 3;
+                            + (stage - n.p.y).abs() / 3;
                         Some(Node {
                             p: Cell { x, y: stage, z },
                             cost,
@@ -413,20 +518,70 @@ struct Plan {
     tributaries: Vec<Vec<Cell>>,
     lakes: Vec<Cell>,
     spillways: Vec<Vec<Cell>>,
+    outflow: Vec<Cell>,
     bed: Bed,
 }
 
 impl Plan {
+    fn outlet(seed: u64, pool: Cell, pitch: i64) -> Option<Self> {
+        // Start inside the pool on the far side of the falling sheet.
+        // The radius leaves the upstream half of the pool undisturbed.
+        let start = Cell {
+            z: pool.z + 12,
+            ..pool
+        };
+        let mut reach = Survey::trace::<true>(seed, start, 14, pitch);
+        // Prefer a longer route, but stop before a cliff or a closed ridge.
+        // Grade and bank support have priority over maximum drop.
+        while reach.rows.len() >= 6 {
+            let end = reach
+                .rows
+                .last()?
+                .iter()
+                .filter(|(_, n)| n.p.y > 24 && n.p.y < pool.y)
+                .min_by_key(|(_, n)| n.cost - 3 * (pool.y - n.p.y));
+            if let Some((&i, _)) = end {
+                let mut knots = reach.path(i);
+                knots.reverse();
+                let sink = *knots.last()?;
+                let mut bed = Bed::new();
+                let mut outflow = route(&mut bed, &knots, pitch / 3 + 1);
+                basin(&mut bed, seed, sink, pitch + 3);
+                // Pin the shared throat to the existing water level. The
+                // receiving pool may flatten the last few stream steps.
+                for (&[_, z], wet) in &mut bed {
+                    if z <= pool.z + 16 {
+                        wet.top = pool.y;
+                    }
+                }
+                for p in &mut outflow {
+                    p.y = bed[&[p.x, p.z]].top;
+                }
+                if outflow.windows(2).all(|w| w[0].y >= w[1].y) {
+                    return Some(Self {
+                        tributaries: vec![],
+                        lakes: vec![],
+                        spillways: vec![],
+                        outflow,
+                        bed,
+                    });
+                }
+            }
+            reach.rows.pop();
+        }
+        None
+    }
+
     fn survey(seed: u64, source: Cell, pitch: i64) -> Option<Self> {
         let outlet = Cell {
             z: source.z - 10,
             ..source
         };
-        let lower = Survey::new(seed, outlet, 6, pitch);
+        let lower = Survey::trace::<false>(seed, outlet, 6, pitch);
         let mut stem = lower.lake_path(seed, pitch)?;
         let lake = stem[0];
         stem.push(source);
-        let upper = Survey::new(seed, lake, 11, pitch);
+        let upper = Survey::trace::<false>(seed, lake, 11, pitch);
         let [mut a, mut b] = upper.headwaters(pitch)?;
         // Choose the flatter bank for the upper lake. The other branch
         // descends directly into the lower basin.
@@ -463,6 +618,7 @@ impl Plan {
             tributaries,
             lakes: vec![lake, tarn],
             spillways,
+            outflow: Vec::new(),
             bed,
         })
     }
@@ -481,7 +637,10 @@ impl Plan {
             for k in neighbours(key) {
                 if let Some(other) = bed.get(&k) {
                     floor = floor.min(other.top - 2);
-                } else if k[1] < network.spring.source.z - 4 {
+                } else if k[1] < network.spring.source.z - 4
+                    || (!self.outflow.is_empty()
+                        && !network.flow.contains_key(&k.map(|a| a as i32)))
+                {
                     banks
                         .entry(k)
                         .and_modify(|h| *h = (*h).max(wet.top))
@@ -558,9 +717,10 @@ impl Plan {
             .retain(|&[x, z], _| keep(&[x.into(), z.into()]));
         network.spring.edits.extend(cuts);
         network.flow.extend(flows);
-        network.lakes = self.lakes;
-        network.spillways = self.spillways;
-        network.tributaries = self.tributaries;
+        network.lakes.extend(self.lakes);
+        network.spillways.extend(self.spillways);
+        network.tributaries.extend(self.tributaries);
+        network.outflow.extend(self.outflow);
         Some(())
     }
 }

@@ -122,7 +122,8 @@ choice!(
     ModelKind,
     ModelKind::Skyhawk,
     ModelKind::Da62,
-    ModelKind::Scout
+    ModelKind::Scout,
+    ModelKind::Sr71
 );
 choice!(
     DisplayPage,

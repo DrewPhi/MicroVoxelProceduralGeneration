@@ -62,7 +62,7 @@ PREVIEW_NAME = "render_aircraft_preview"
 INSPECT_NAME = "inspect_aircraft_model"
 AIRCRAFT_ONLY = "--aircraft-only" in sys.argv[1:]
 VIEWS = ["orbit", "front", "side", "rear", "top", "underside", "pilot", "rear-seat", "panel", "controls"]
-AIRCRAFT = {"type": "string", "enum": ["skyhawk", "da62"], "default": "skyhawk"}
+AIRCRAFT = {"type": "string", "enum": ["skyhawk", "da62", "scout", "sr71"], "default": "skyhawk"}
 PREVIEW_NUMBERS = {
     "yaw": (-360, 360), "pitch": (-89, 89), "distance": (0.55, 80),
     "light": (-180, 180), "door": (0, 1), "left_door": (0, 1), "right_door": (0, 1),
@@ -92,7 +92,7 @@ PREVIEW_TOOL = {
         "Use orthographic views for proportions or custom yaw, pitch, distance and target for close-ups. "
         "Pose doors, control surfaces, wheels and propellers, change the light, "
         "or inspect the cabin and model joints with a cutaway or named part isolation. "
-        "Choose da62 for its rear door, retractable gear and second power lever."
+        "Use sr71 for the Blackbird, with engine enabled and both power levers at 1 for reheat. Use door to open both canopies."
     ),
     "inputSchema": {"type": "object", "properties": PREVIEW_PROPERTIES, "additionalProperties": False},
 }
@@ -123,7 +123,7 @@ def inspect_aircraft(arguments):
 def aircraft_name(arguments):
     name = arguments.get("aircraft", AIRCRAFT["default"])
     if name not in AIRCRAFT["enum"]:
-        raise ValueError("aircraft must be skyhawk or da62.")
+        raise ValueError("aircraft must be one of " + ", ".join(AIRCRAFT["enum"]) + ".")
     return name
 
 

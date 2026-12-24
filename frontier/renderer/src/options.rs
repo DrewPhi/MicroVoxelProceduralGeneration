@@ -946,8 +946,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
             }
             "--airborne-radar" => airborne_radar = true,
             "--aircraft" => {
-                flight_aircraft=crate::aircraft_model::ModelKind::parse(&args.next().ok_or("--aircraft needs skyhawk, da62 or scout")?)
-                    .ok_or("--aircraft needs skyhawk, da62 or scout")?;
+                flight_aircraft=crate::aircraft_model::ModelKind::parse(&args.next().ok_or("--aircraft needs skyhawk, da62, scout or sr71")?)
+                    .ok_or("--aircraft needs skyhawk, da62, scout or sr71")?;
             },
             "--flight-parked" => flight_parked = true,
             "--flight-walkup" => { flight_walkup = true; flight_parked = true; },
@@ -985,7 +985,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
                 println!("Add --flight-view chase or --flight-view pilot to fly an aircraft over rolling terrain. Click to take control. Shift/Ctrl increase/decrease throttle, W/S pitch down/up, A/D roll, Q/E rudder and ground steering, Z/X extend/retract flaps, Page Up/Down pitch trim, Space brakes, C changes view.");
                 println!("--weather off|dynamic|regional|clear|rain|convective enables a world-space atmosphere. --weather-wind X,Z adds a prevailing wind in m/s without spawning an aircraft. --weather-age SECONDS advances the simulation before spawn. --weather-day DAY --weather-hour HOUR choose the initial local time. --weather-center X,Z anchors the region. --weather-latitude DEG sets the regional Coriolis reference. --weather-save PATH resumes and saves regional weather. --weather-speed 0..64 sets the time multiplier. --day-length SECONDS sets the solar day. --day-night on|off controls celestial lighting (on with weather). F4 opens the live weather radar. In flight N/M cycle the left/right display, K cycles weather products, comma/period change range, semicolon/apostrophe change altitude or tilt. --airborne-radar adds the stabilized sweep and profile.");
                 println!("--benchmark-flight advances the airborne aircraft with neutral controls at --route-step seconds per frame.");
-                println!("--aircraft skyhawk|da62|scout selects the aircraft. G cycles DA62 landing gear in flight. --flight-altitude METRES sets the airborne spawn height above terrain. --flight-heading DEGREES sets the spawn heading. --flight-wind X,Y,Z sets constant wind in world axes in m/s. --flight-parked starts seated on a flat dirt runway with rolling terrain. --flight-walkup starts beside the plane. V boards at either door or exits when stopped. O operates both doors while parked, L toggles freelook, Tab toggles the cockpit cursor, H toggles heading/altitude hold, and [ / ] tune COM.");
+                println!("--aircraft skyhawk|da62|scout|sr71 selects the aircraft. G cycles DA62 and SR-71 landing gear in flight. --flight-altitude METRES sets the airborne spawn height above terrain. --flight-heading DEGREES sets the spawn heading. --flight-wind X,Y,Z sets constant wind in world axes in m/s. --flight-parked starts seated on a graded runway. --flight-walkup starts beside the plane. V boards at either door or exits when stopped. O operates both doors while parked, L toggles freelook, Tab toggles the cockpit cursor, H toggles heading/altitude hold, and [ / ] tune COM.");
                 println!("Terrain detail: --preset eroded enables seed-wide dissected geological relief and denser middle coverage. --terrain-mid-detail on|off, --terrain-mid-cells 512|1024|2048, --terrain-mid-spacing 0.75|1|1.5|2|3|4 metres, --terrain-mid-strips on|off. Optional extra detail: --terrain-detail on --terrain-near-spacing 0.25|0.5|0.75|1|1.5 --terrain-near-cells 512|1024; --terrain-far-detail on|off. --terrain-depth-occlusion on|off reuses foreground depth before tracing the terrain. --natural-terrain-light on|off enables the shared terrain horizon and revised clouds. Experiments: --terrain-mid-error 0..4 pixels, --terrain-mid-tile-error 0..1 metres, --terrain-mid-boundary-ascent on|off, --terrain-gray, --formation-site X,Z (Landforms). For terrain-only captures, --capture-terrain-distance writes first-hit distance in metres to the float RGB readback.");
                 println!("--rolling-walk-frames DIR captures a deterministic Alpine trail walk. Use --route fly or bank-return with --eye and --target to capture flight and terrain ownership. The walking routes work with any terrain recipe.");
                 println!("--module-flora explicitly selects the default native Eroded renderer with shared voxel trees and procedural native ground cover.");
@@ -1269,7 +1269,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     use crate::rolling_terrain::{DEFAULT_NAADF_RADIUS, MAX_FAR, MAX_NAADF_RADIUS};
     let supported_scene =
         scene == "adaptive" && !live_water && !capture_unresolved && !visual.visibility_benchmark;
-    let supported_limits = !capture_far.is_some_and(|far| far > MAX_FAR)
+    let earth_renderer = std::env::var("FRONTIER_HIGHLANDS").as_deref() == Ok("1")
+        && frontier_world::volume_fbm::earth::enabled();
+    let native_limit = if earth_renderer { crate::highlands::range_limit() } else { crate::native_lattice::MAX_FAR };
+    let rolling_limit = if earth_renderer { native_limit } else { MAX_FAR };
+    let supported_limits = !capture_far.is_some_and(|far| far > rolling_limit)
         && !(explicit_naadf_radius
             && visual.naadf_enabled
             && visual.naadf_radius_voxels > MAX_NAADF_RADIUS);
@@ -1299,7 +1303,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
         && !sampled_detail_requested
         && !visual.exact_vegetation
         && frontier_world::voxel_size() == frontier_world::VOXEL_SIZE
-        && capture_far.is_none_or(|far| far <= crate::native_lattice::MAX_FAR)
+        && capture_far.is_none_or(|far| far <= native_limit)
     {
         visual.native_lattice = true;
         visual.native_detail = true;
@@ -1400,9 +1404,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
         if !rolling_terrain
             || params.recipe != frontier_world::FbmRecipe::Eroded
             || frontier_world::voxel_size() != frontier_world::VOXEL_SIZE
-            || capture_far.is_some_and(|far| far > crate::native_lattice::MAX_FAR)
+            || capture_far.is_some_and(|far| far > native_limit)
         {
-            let maximum = crate::native_lattice::MAX_FAR;
+            let maximum = native_limit;
             return Err(format!("--native-lattice requires rolling Eroded terrain, 6.25 cm voxels and a horizon of up to {maximum:.0} m").into());
         }
         if visual.terrain_detail || visual.terrain_mid_detail || visual.terrain_far_detail {

@@ -27,7 +27,13 @@ struct Output { @location(0) color:vec4f, @builtin(frag_depth) depth:f32 }
     let moon=camera.weather.y;
     let rain=camera.weather.z;
     if rain>0. && camera.eye.y>=-1440. {
-        let path=select(range,far,range<0.);
+        // Integrate rain only below the cloud deck, up to the first hit.
+        let stop=select(range,far,range<0.);
+        let dy=ray.y/scale;
+        let gap=(42500.-camera.eye.y)*.0625;
+        let entry=max(0.,-gap)/max(-dy,.000001);
+        let exit=select(stop,min(stop,gap/max(dy,.000001)),dy>0.);
+        let path=max(0.,exit-entry);
         rgb=mix(rgb,vec3f(.19,.245,.31),1.-exp(-.00176*path*rain));
     }
     if day<1. {

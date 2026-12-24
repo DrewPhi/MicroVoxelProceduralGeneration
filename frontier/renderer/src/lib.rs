@@ -444,6 +444,15 @@ impl Gpu {
         } else {
             wgpu::Features::empty()
         };
+        let shell_features = if std::env::var_os("FRONTIER_CURVED_FLIGHT").is_some() {
+            let required = wgpu::Features::SHADER_F64 | wgpu::Features::SHADER_INT64;
+            if !adapter.features().contains(required) {
+                return Err("Curved flight requires GPU float64 and int64 shader support".into());
+            }
+            required
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -452,7 +461,7 @@ impl Gpu {
                         & (wgpu::Features::TIMESTAMP_QUERY
                             | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
                             | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
-                            | indirect_features),
+                            | shell_features | indirect_features),
                     required_limits: wgpu::Limits {
                         max_buffer_size: adapter.limits().max_buffer_size,
                         max_storage_buffer_binding_size: adapter
@@ -914,15 +923,15 @@ impl Gpu {
         }
     }
     fn update_airborne_water(&mut self, cells: &[Cell], camera: Camera) {
-        self.update_water_geometry(cells, &[], camera);
+        self.update_water_geometry(cells, &[], &[], camera);
     }
 
-    fn update_water_geometry(&mut self, cells: &[Cell], runs: &[spillway::WaterRun], camera: Camera) {
+    fn update_water_geometry(&mut self, cells: &[Cell], optics: &[u8], runs: &[spillway::WaterRun], camera: Camera) {
         if (!cells.is_empty() || !runs.is_empty()) && self.airborne_water.as_ref().is_none_or(|display| display.samples != self.sample_count) {
             self.airborne_water = Some(water_voxel_gpu::Display::new(&self.device, self.scene_format, self.sample_count));
         }
         if let Some(display) = &mut self.airborne_water {
-            display.update(&self.device, &self.queue, cells, runs, camera);
+            display.update(&self.device, &self.queue, cells, optics, runs, camera);
         }
     }
 
@@ -4044,7 +4053,10 @@ impl Viewer {
                     combined = [jet, local].concat();
                     combined.as_slice()
                 };
-                gpu.update_water_geometry(cells, water.voxels.runs(), display_camera);
+                let optics = if self.world.highlands_spring.is_some() {
+                    water.motion.stream.optics.as_slice()
+                } else { &[] };
+                gpu.update_water_geometry(cells, optics, water.voxels.runs(), display_camera);
             } else {
                 gpu.update_airborne_water(&[], display_camera);
             }
@@ -5050,7 +5062,7 @@ pub fn run() -> Result<()> {
     );
     if highlands && (!rolling_terrain || !visual.native_lattice
         || voxel_size() != frontier_world::VOXEL_SIZE || seed > u64::from(u32::MAX)
-        || msaa != 1 || capture_far.is_none_or(|d| d > 6000.)
+        || msaa != 1 || capture_far.is_none_or(|d| d > crate::highlands::range_limit())
         || (shared_world::enabled() && seed!=8) || formation_site.is_some()
         || std::env::var("FRONTIER_KARST").as_deref()==Ok("1")) {
         return Err("Use tools/play_highlands.sh with a 32-bit seed and no karst or formation fixture".into());
@@ -5136,9 +5148,11 @@ pub fn run() -> Result<()> {
         World::empty(seed)
     } else if highlands {
         if flight_parked || shared_world::enabled() {
-            let site = aircraft::highlands_runway();
+            let site = if flight_aircraft == aircraft_model::ModelKind::Sr71 {
+                aircraft::jet_runway(seed, start_xz)
+            } else { aircraft::highlands_runway() };
             let [x, z] = site.center_m();
-            eprintln!("Highlands runway: 520 × 24 m at ({x}, {z}), elevation {} m", site.height_m());
+            eprintln!("Highlands runway: {} at ({x}, {z}), elevation {} m, seed {seed}", if site.paved {"4200 × 60 m"} else {"520 × 24 m"}, site.height_m());
             highlands::airfield(seed, site)
         } else {
             highlands::world(seed)
@@ -5839,7 +5853,40 @@ pub fn run() -> Result<()> {
             let mining = mining::Mining::new(true);
             gpu.update_mining(Some(&mining), display, width as f32 / height as f32, true, Instant::now());
         }
+        // Time only visibility, including uploads and queue completion.
+        // Never charge PNG encoding, readback or aircraft setup to terrain.
+        if let (Some(scene), Ok(value)) = (&gpu.highlands, std::env::var("FRONTIER_RANGE_BENCH")) {
+            let frames = value.parse::<usize>()?;
+            if !(1..=200).contains(&frames) {
+                return Err("FRONTIER_RANGE_BENCH must be 1..=200".into());
+            }
+            gpu.device.poll(wgpu::Maintain::Wait);
+            let step = std::env::var("FRONTIER_RANGE_STEP_M").unwrap_or_default();
+            let step = if step.is_empty() { 0. } else { step.parse::<f64>()? };
+            if !step.is_finite() || step.abs() > 1000. {
+                return Err("Invalid survey step".into());
+            }
+            let turn = std::env::var("FRONTIER_RANGE_TURN_DEG")
+                .map_or(Ok(0.), |v| v.parse::<f32>())?;
+            if !turn.is_finite() || turn.abs() > 180. {
+                return Err("Invalid survey turn".into());
+            }
+            let mut pose = display;
+            for frame in 0..frames {
+                pose.position.x = display.position.x + step * frame as f64;
+                pose.yaw = display.yaw + turn.to_radians() * frame as f32;
+                let start = Instant::now();
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                scene.encode(&gpu, &mut encoder, pose, [width, height], None)?;
+                gpu.queue.submit([encoder.finish()]);
+                gpu.device.poll(wgpu::Maintain::Wait);
+                eprintln!("visibility frame={frame} ms={:.3}", start.elapsed().as_secs_f64() * 1000.);
+            }
+        }
         gpu.capture(&world, &display, &path, width, height)?;
+        if let (Some(scene), Some(file)) = (&gpu.highlands, std::env::var_os("FRONTIER_RANGE_HITS")) {
+            scene.save_hits(&gpu, std::path::Path::new(&file))?;
+        }
         let metadata_path = path.with_extension("capture.json");
         let mut metadata = std::fs::read_to_string(&metadata_path)?;
         metadata.pop(); // capture writes exactly one JSON object.

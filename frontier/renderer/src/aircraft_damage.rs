@@ -19,6 +19,7 @@ pub fn intact(kind: ModelKind) -> u64 {
     match kind {
         ModelKind::Da62 => (1 << COUNT) - 1,
         ModelKind::Skyhawk => INTACT,
+        ModelKind::Sr71 => 1 | (1 << NOSE) | (7 << GEAR_FIRST) | (3 << ENGINES),
         ModelKind::Scout => INTACT & !(1 << (DOOR_FIRST + 1)),
     }
 }
@@ -69,6 +70,7 @@ pub fn wing_flex(kind: ModelKind, structure: &Structure<COUNT>, active: u64) -> 
 fn wing_span(kind: ModelKind) -> f32 {
     match kind {
         ModelKind::Da62 => da62::SPAN,
+        ModelKind::Sr71 => 8.47,
         ModelKind::Scout => scout::SPAN,
         ModelKind::Skyhawk => WING.span,
     }
@@ -139,6 +141,14 @@ pub(super) fn owner_at(kind: ModelKind, part: Part, p: Vec3) -> usize {
     match kind {
         ModelKind::Da62 => da62_owner(part, p),
         ModelKind::Skyhawk => owner(part, (p / EDGE).floor().as_ivec3()),
+        ModelKind::Sr71 => match part {
+            Part::LeftWheel | Part::LeftStrut => GEAR_FIRST+1,
+            Part::RightWheel | Part::RightStrut => GEAR_FIRST,
+            Part::NoseWheel | Part::NoseGear => GEAR_FIRST+2,
+            _ if p.z>14. => NOSE,
+            _ if p.x.abs()>3.6 && p.x.abs()<6.2 => ENGINES+usize::from(p.x<0.),
+            _ => 0,
+        },
         ModelKind::Scout => scout_owner(part, p),
     }
 }
@@ -460,7 +470,9 @@ pub fn asset_for(kind: ModelKind) -> &'static Asset {
     static ASSET: OnceLock<Asset> = OnceLock::new();
     static DIAMOND: OnceLock<Asset> = OnceLock::new();
     static SCOUT: OnceLock<Asset> = OnceLock::new();
+    static JET: OnceLock<Asset> = OnceLock::new();
     let cache = match kind {
+        ModelKind::Sr71 => &JET,
         ModelKind::Skyhawk => &ASSET,
         ModelKind::Da62 => &DIAMOND,
         ModelKind::Scout => &SCOUT,

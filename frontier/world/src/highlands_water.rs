@@ -2,7 +2,7 @@
 //! native terrain edits. The free fall between them belongs to the live solver.
 use crate::{highlands, Cell, Material, World};
 mod watershed;
-pub use watershed::{generate_watershed, Watershed};
+pub use watershed::{generate_watershed, wet_watershed, Watershed};
 
 const MAX_EDITS: usize = 50_000;
 const HEAD: i64 = 55;
@@ -162,11 +162,18 @@ impl Spring {
 /// original field so reloading an edited spring keeps exactly the same lip.
 /// Apply the edits once on creation, then replay player changes over them.
 pub fn generate(world: &World, center: [i64; 2]) -> Option<Spring> {
+    search(world, center, 65536)
+}
+
+fn search(world: &World, center: [i64; 2], last: i64) -> Option<Spring> {
     if !world.is_highlands() || center.iter().any(|v| v.unsigned_abs() > 8_000_000) {
         return None;
     }
     let mut candidates = Vec::new();
     for distance in [0, 96, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536] {
+        if distance > last {
+            break;
+        }
         for (x, z) in [
             (0, 1),
             (1, 0),
@@ -185,7 +192,7 @@ pub fn generate(world: &World, center: [i64; 2]) -> Option<Spring> {
                 break;
             }
         }
-        if candidates.len() >= 8 || distance == 65536 {
+        if candidates.len() >= 8 || distance == last {
             candidates.sort_by_key(|c| c.0);
             for (_, spring) in candidates.drain(..) {
                 if let Some(site) = spring.carve(world) {

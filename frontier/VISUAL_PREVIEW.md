@@ -432,3 +432,30 @@ Final preview captures (generated locally, ignored by Git):
 
 These show the current Regional landforms with conservative meadow cover.
 Bare rock requires steep slopes; altitude alone no longer paints a hill gray.
+
+### SR-71A inspection
+
+Use the local release build from the Frontier directory.
+
+```bash
+./target/release/frontier --model-preview --aircraft sr71 --engine --power 1 --right-power 1 --gear 1 --yaw 140 --pitch 14 --target 0,0,-2
+./target/release/frontier --model-preview --aircraft sr71 --view controls
+./target/release/frontier --model-preview --aircraft sr71 --view rear-seat
+```
+
+The aircraft MCP server accepts `"aircraft":"sr71"` for inspection and rendering.
+Restart an existing MCP connection to refresh its aircraft list. The studio
+poses the same geometry as the game. Its power controls select steady engine
+output immediately. In flight, each engine spools up and down separately.
+
+Use `left_door` for the pilot canopy and `right_door` for the rear canopy.
+Use `door` to move both. The external shell uses the 6.25 cm lattice with
+fine fittings. The canopies and cabin hardware use sub-cell geometry. The
+inspector reports null for the interior voxel pitch because these surfaces
+do not use a uniform second grid. Part bounds refer to the rest pose.
+
+The model uses the [NASA aircraft dimensions](https://www.nasa.gov/wp-content/uploads/2021/09/495839main_fs-030_sr-71.pdf),
+the [SR-71 inlet schedule](https://www.enginehistory.org/Convention/2014/SR-71Inlts/SR-71Inlts.shtml)
+and the [Smithsonian aircraft](https://www.si.edu/object/nasm_A19920072000)
+as references. The rear scope displays range and bearing to the departure
+point. It does not simulate reconnaissance sensors.

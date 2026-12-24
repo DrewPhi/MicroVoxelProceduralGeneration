@@ -175,6 +175,7 @@ fn deflect(v: Vec3, point: Vec3, radii: Vec3) -> Vec3 {
 fn velocity(p: Vec3, flow: &Airflow<'_>, direction: Vec3, time: f32) -> Vec3 {
     let mut v = flow.relative_air - flow.angular_velocity.cross(p - flow.center_of_gravity);
     let (mounts, radius, span, tail_span) = match flow.kind {
+        ModelKind::Sr71 => return v,
         ModelKind::Da62 => (
             [da62::PROP, da62::PROP.with_x(-da62::ENGINE)],
             0.92,
@@ -197,6 +198,7 @@ fn velocity(p: Vec3, flow: &Airflow<'_>, direction: Vec3, time: f32) -> Vec3 {
     let surface = |tail: bool, u: f32| {
         let [lead, chord, y] = match flow.kind {
             ModelKind::Da62 => da62::surface(tail, u),
+            ModelKind::Sr71 => unreachable!(),
             ModelKind::Scout => scout::surface(tail, u),
             ModelKind::Skyhawk => {
                 return if tail { airframe::TAIL } else { airframe::WING }.section(u)

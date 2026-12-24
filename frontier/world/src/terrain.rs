@@ -856,7 +856,7 @@ impl FbmTerrain {
     /// endpoints. Certified callers must use outward-rounded interval arithmetic.
     /// Quantized tops also need a native voxel of downward rounding allowance.
     pub fn seeded_height_bounds(&self, min: [f64; 2], max: [f64; 2]) -> [f64; 2] {
-        if self.is_highlands() { return crate::highlands::HEIGHT_RANGE; }
+        if self.is_highlands() { return crate::highlands::height_range(); }
         let mut range = seeded_world::height_bounds(self.seed, self.params, min, max);
         if let Some(runway) = self.runway.filter(|r| r.intersects(min, max)) {
             let h = runway.height_m();

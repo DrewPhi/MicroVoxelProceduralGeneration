@@ -71,7 +71,7 @@ fn main() {
                 rain += a * b * wet;
             }
         }
-        temp -= 0.00125 * (height - 20.).max(0.);
+        temp -= 0.0004 * (height - 20.).max(0.);
         println!(
             "{seed},{x},{z},{height:.2},{temp:.4},{rain:.4},{}",
             zone(temp, rain, height)

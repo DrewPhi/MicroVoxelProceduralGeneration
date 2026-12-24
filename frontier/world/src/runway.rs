@@ -6,6 +6,7 @@ pub struct DirtRunway {
     center: [i64; 2],
     top: i64,
     along_x: bool,
+    pub paved: bool,
 }
 
 impl DirtRunway {
@@ -18,6 +19,7 @@ impl DirtRunway {
             center,
             top,
             along_x,
+            paved:false,
         }
     }
 
@@ -38,6 +40,7 @@ impl DirtRunway {
     }
 
     pub fn half_extents_m(self) -> [f64; 2] {
+        if self.paved { return if self.along_x {[2100.,30.]}else{[30.,2100.]}; }
         if self.along_x {
             [Self::HALF_LENGTH_M, Self::HALF_WIDTH_M]
         } else {
@@ -70,6 +73,15 @@ impl DirtRunway {
         let (along, across) = if self.along_x { (dx, dz) } else { (dz, dx) };
         let a = along.max(-1 - along);
         let b = across.max(-1 - across);
+        if self.paved {
+            let end = 33600 - a;
+            let paint = (444..452).contains(&b)
+                || (b < 6 && end > 850 && end % 800 < 480)
+                || ((160..700).contains(&end) && b < 384 && b % 64 < 32)
+                || ((4800..5520).contains(&end) && (160..288).contains(&b))
+                || ((1600..10400).contains(&end) && end % 2400 < 320 && (144..208).contains(&b));
+            return if c.y == self.top-1 && paint {Material::Sand} else {Material::Stone};
+        }
         if c.y == self.top - 1 && ((170..174).contains(&b)
             || (b < 3 && a % 320 < 160)
             || ((3808..4000).contains(&a) && b < 144 && b % 32 < 16))

@@ -160,6 +160,7 @@ fn sections(kind: ModelKind) -> &'static [Section; SECTIONS] {
     let cache = match kind {
         ModelKind::Skyhawk => &SECTIONS_CACHE,
         ModelKind::Da62 => &DIAMOND_SECTIONS,
+        ModelKind::Sr71 => unreachable!("delta uses integrated lift"),
         ModelKind::Scout => &SCOUT_SECTIONS,
     };
     cache.get_or_init(|| {
@@ -271,6 +272,8 @@ fn sections(kind: ModelKind) -> &'static [Section; SECTIONS] {
     })
 }
 
+#[path="jet_dynamics.rs"]
+mod jet;
 fn wrap(angle: f32) -> f32 {
     (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
 }
@@ -342,7 +345,7 @@ impl Dynamics {
         }
         Self {
             kind,
-            loading: if kind == ModelKind::Scout { Loading::scout() } else { Loading::diamond() },
+            loading: if kind==ModelKind::Sr71 {jet::loading()} else if kind == ModelKind::Scout { Loading::scout() } else { Loading::diamond() },
             attached: aircraft_damage::intact(kind),
             ..Self::default()
         }
@@ -382,6 +385,7 @@ impl Dynamics {
         let cg = self.loading.center;
         let omega = self.angular_velocity;
         let air = v - body_from_world * wind(origin + (body * cg).as_dvec3());
+        if self.kind==ModelKind::Sr71 {return jet::loads(self,air,rho,origin.y,control,dt);}
         self.relative_air = -air;
         self.airspeed = air.length();
         self.equivalent_airspeed = self.airspeed * (rho / SEA_LEVEL_DENSITY).sqrt();

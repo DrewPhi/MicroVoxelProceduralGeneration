@@ -1,0 +1,14 @@
+{
+  "earth": true,
+  "sun": [
+    124.0,
+    23.0
+  ],
+  "spawn": false,
+  "master_seed": 1335306987,
+  "width": 960,
+  "height": 540,
+  "format": "jpg",
+  "requested": 19,
+  "per_seed": 19
+}

@@ -10,6 +10,10 @@ use std::{cell::RefCell, collections::HashMap};
 /// Native flora in game coordinates, shared with the procedural renderer.
 pub trait HighlandsFlora: Send + Sync + std::fmt::Debug {
     fn voxel(&self, cell: Cell) -> Option<crate::vegetation::PlantVoxel>;
+    /// Ground plants may depend on edited support cells below the query.
+    fn voxel_in_world(&self, cell: Cell, _world: &crate::World) -> Option<crate::vegetation::PlantVoxel> {
+        self.voxel(cell)
+    }
     /// False certifies that the provider has no cells in the half-open box.
     fn may_intersect(&self, _region: crate::volume_summary::CellBounds) -> bool {
         true
@@ -26,8 +30,11 @@ pub trait HighlandsFlora: Send + Sync + std::fmt::Debug {
 
 pub const DATUM: i32 = 90 * 16;
 const FLOOR: i32 = -24064;
-const CEILING: i32 = 24576;
-pub const HEIGHT_RANGE: [f64; 2] = [(FLOOR + DATUM) as f64 / 16., (CEILING + DATUM) as f64 / 16.];
+fn ceiling() -> i32 { field::earth::top()*1024 }
+pub fn height_range() -> [f64;2] {
+    [HEIGHT_RANGE[0], (ceiling()+DATUM) as f64 /16.]
+}
+pub const HEIGHT_RANGE: [f64; 2] = [(FLOOR + DATUM) as f64 / 16., (24576 + DATUM) as f64 / 16.];
 
 pub fn recipe(seed: u64) -> Recipe {
     Recipe {
@@ -41,7 +48,7 @@ pub fn recipe(seed: u64) -> Recipe {
 struct Cache {
     seed: u64,
     field: Sampler,
-    tiles: HashMap<[i32; 2], [i8; 48]>,
+    tiles: HashMap<[i32; 2], [i8; field::earth::TOP as usize + 24]>,
     columns: HashMap<[i32; 2], Box<[i32]>>,
 }
 thread_local! {
@@ -68,7 +75,7 @@ pub fn material(seed: u64, c: Cell) -> Material {
     if y < i64::from(FLOOR) {
         return Material::Stone;
     }
-    if y >= i64::from(CEILING) {
+    if y >= i64::from(ceiling()) {
         return Material::Air;
     }
     let point = [c.x as i32, y as i32, c.z as i32];
@@ -89,8 +96,8 @@ pub(crate) fn uniform(seed: u64, b: crate::volume_summary::CellBounds) -> Option
     let y0 = b.min.y.saturating_sub(i64::from(DATUM));
     let y1 = b.max.y.saturating_sub(i64::from(DATUM));
     if y1 <= i64::from(FLOOR) { return Some(Material::Stone); }
-    if y0 >= i64::from(CEILING) { return Some(Material::Air); }
-    if y0 < i64::from(FLOOR) || y1 > i64::from(CEILING) { return None; }
+    if y0 >= i64::from(ceiling()) { return Some(Material::Air); }
+    if y0 < i64::from(FLOOR) || y1 > i64::from(ceiling()) { return None; }
 
     let lo = [b.min.x, y0, b.min.z];
     let hi = [b.max.x, y1, b.max.z];
@@ -180,6 +187,7 @@ impl Cache {
             let tags = self.tiles.entry([u, v]).or_insert_with(|| {
                 let bound = field::bound(10);
                 std::array::from_fn(|j| {
+                    if j >= (field::earth::top()+24) as usize {return -1; }
                     let mut lo = i32::MAX;
                     let mut hi = i32::MIN;
                     for i in 0..8 {
@@ -199,7 +207,7 @@ impl Cache {
                 })
             });
             let mut edges = Vec::new();
-            for (j, &tag) in tags.iter().enumerate() {
+            for (j, &tag) in tags.iter().take((field::earth::top()+24) as usize).enumerate() {
                 let y = (j as i32 - 24) * 1024;
                 let start = y.max(FLOOR);
                 if tag != 0 {
@@ -210,7 +218,7 @@ impl Cache {
                     }
                 }
             }
-            emit(&mut edges, CEILING, false);
+            emit(&mut edges, ceiling(), false);
             edges.into_boxed_slice()
         })
     }
@@ -308,12 +316,12 @@ mod tests {
             let world = World::highlands(seed);
             let mut sampler = Sampler::new(recipe(seed));
             let mut exact = Vec::new();
-            for y in FLOOR..CEILING {
+            for y in FLOOR..ceiling() {
                 let solid = sampler.partial([x, y, z], field::LAST) > 0;
                 assert_eq!(sampler.highlands_solid([x, y, z]), solid);
                 emit(&mut exact, y, solid);
             }
-            emit(&mut exact, CEILING, false);
+            emit(&mut exact, ceiling(), false);
             let edges = cached(seed, |cache| cache.profile(x, z).to_vec());
             assert_eq!(edges, exact, "{seed} {x} {z}");
             let (x, z) = (i64::from(x), i64::from(z));
@@ -345,7 +353,7 @@ mod tests {
             (93, -1135 * 16, 546 * 16, 0),
             (554, 25600, 32768, column(554, 25600, 32768).ground_top),
             (44, 53204, -94419, 3186),
-            (8, 0, -5500 * 16, i64::from(CEILING + DATUM) + 20),
+            (8, 0, -5500 * 16, i64::from(ceiling() + DATUM) + 20),
         ] {
             let mut world = World::highlands(seed);
             let b = CellBounds {

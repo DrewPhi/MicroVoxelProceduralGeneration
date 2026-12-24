@@ -264,6 +264,8 @@ pub(crate) mod da62;
 
 #[path = "aircraft_scout.rs"]
 pub(crate) mod scout;
+#[path="aircraft_sr71.rs"]
+pub(crate) mod sr71;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ModelKind {
@@ -271,6 +273,7 @@ pub(crate) enum ModelKind {
     Skyhawk,
     Da62,
     Scout,
+    Sr71,
 }
 
 impl ModelKind {
@@ -279,6 +282,7 @@ impl ModelKind {
             Self::Skyhawk => geometry(),
             Self::Da62 => da62::geometry(),
             Self::Scout => scout::geometry(),
+            Self::Sr71 => sr71::geometry(),
         }
     }
 
@@ -287,6 +291,7 @@ impl ModelKind {
             Self::Skyhawk => joints(pose, rig),
             Self::Da62 => da62::joints(pose, rig),
             Self::Scout => scout::joints(pose, rig),
+            Self::Sr71 => sr71::joints(pose, rig),
         }
     }
 
@@ -295,6 +300,7 @@ impl ModelKind {
             "skyhawk" => Some(Self::Skyhawk),
             "da62" => Some(Self::Da62),
             "scout" => Some(Self::Scout),
+            "sr71" | "sr-71" | "blackbird" => Some(Self::Sr71),
             _ => None,
         }
     }
@@ -304,11 +310,21 @@ impl ModelKind {
             Self::Skyhawk => "Skyhawk",
             Self::Da62 => "DA62",
             Self::Scout => "Turboprop Scout",
+            Self::Sr71 => "SR-71 Blackbird",
         }
     }
 
     pub(crate) fn part_name(self, part: Part) -> &'static str {
         match (self, part) {
+            (Self::Sr71, Part::LeftDoor) => "pilot-canopy",
+            (Self::Sr71, Part::RightDoor) => "rso-canopy",
+            (Self::Sr71, Part::Elevator) => "inlet-spikes",
+            (Self::Sr71, Part::RearDoor) => "starboard-fin",
+            (Self::Sr71, Part::Rudder) => "port-fin",
+            (Self::Sr71, Part::FlapSelector) => "gear-lever",
+            (Self::Sr71, Part::Yoke) => "pilot-stick",
+            (Self::Sr71, Part::Throttle) => "left-power-lever",
+            (Self::Sr71, Part::Mixture) => "right-power-lever",
             (Self::Scout, Part::LeftDoor) => "canopy",
             (Self::Scout, Part::Yoke) => "pilot-stick",
             (Self::Da62, Part::Prop) => "left-propeller",
@@ -876,7 +892,8 @@ pub(crate) fn pick_cockpit_control(
         ),
     ];
     let scout = scout::controls();
-    let controls: &[_] = if pose.kind == ModelKind::Scout { &scout } else { &diamond };
+    let jet = sr71::controls();
+    let controls: &[_] = if pose.kind == ModelKind::Sr71 { &jet } else if pose.kind == ModelKind::Scout { &scout } else { &diamond };
     controls.iter().copied()
     .filter_map(|(control, part, center, radius)| {
         let offset = joints[part as usize].transform_point3(center) - origin;
@@ -905,7 +922,7 @@ pub(super) fn fragment_part(
         let p = Vec3::from_array(v.position);
         let moved = transform.transform_point3(p);
         let wing = match kind {
-            ModelKind::Da62 | ModelKind::Scout => (1..17).contains(
+            ModelKind::Sr71 | ModelKind::Da62 | ModelKind::Scout => (1..17).contains(
                 &crate::aircraft_damage::owner_at(kind, part, p)
             ),
             ModelKind::Skyhawk => match part {
@@ -1096,6 +1113,7 @@ pub(crate) fn inspect(kind: ModelKind) -> String {
         })
         .collect::<Vec<_>>();
     let extra = match kind {
+        ModelKind::Sr71 => r#","reference_dimensions_m":[16.94,5.63,32.73],"seats":2,"engines":2"#.to_owned(),
         ModelKind::Skyhawk => format!(r#","cockpit_clearance":{}"#, cockpit::clearance_json()),
         ModelKind::Scout => format!(r#","reference_dimensions_m":[12.75,3.76,8.75],"seats":1,"engines":1,"glazed_groups":{}"#, mesh.panes.iter().filter(|p| !p.prop_disc).count()),
         ModelKind::Da62 => format!(
@@ -1103,8 +1121,9 @@ pub(crate) fn inspect(kind: ModelKind) -> String {
             mesh.panes.len()
         ),
     };
+    let detail = if kind == ModelKind::Sr71 { "null" } else { "0.0078125" };
     format!(
-        r#"{{"model":"{}","voxel_size_m":0.0625,"cockpit_detail_voxel_size_m":0.0078125,"axes":"+X port, +Y up, +Z nose","triangles":{},"parts":[{}]{}}}"#,
+        r#"{{"model":"{}","voxel_size_m":0.0625,"cockpit_detail_voxel_size_m":{detail},"axes":"+X port, +Y up, +Z nose","triangles":{},"parts":[{}]{}}}"#,
         kind.name().to_ascii_lowercase(),
         mesh.vertices.len() / 3,
         parts.join(","),
@@ -1179,7 +1198,7 @@ impl Model {
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("voxel aircraft and avionics"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("aircraft_model.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("aircraft_model.wgsl"), "\n", include_str!("sr71_panel.wgsl")).into()),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("aircraft pose and instruments"),
@@ -1701,8 +1720,8 @@ impl Model {
                 plane.wing_flex[1],
             ],
             motion: [
-                if self.kind == ModelKind::Da62 {
-                    plane.right_power
+                if self.kind == ModelKind::Da62 || self.kind == ModelKind::Sr71 {
+                    if self.kind == ModelKind::Sr71 { plane.jet_output[1] } else { plane.right_power }
                 } else if self.kind == ModelKind::Scout {
                     scout::prop_speed_fraction(meters.throttle) * f32::from(plane.engine_running)
                 } else {
@@ -1710,13 +1729,13 @@ impl Model {
                 },
                 if self.kind == ModelKind::Da62 {
                     plane.controls.z
-                } else {
+                } else if self.kind == ModelKind::Sr71 { plane.jet_output[0] } else {
                     meters.throttle
                 },
-                meters.flaps_degrees,
-                meters.pitch_trim,
+                if self.kind == ModelKind::Sr71 { meters.angle_of_attack } else { meters.flaps_degrees },
+                if self.kind == ModelKind::Sr71 { f32::from(plane.right_engine_running) } else { meters.pitch_trim },
             ],
-            wind: meters.wind.extend(0.).to_array(),
+            wind: meters.wind.extend(meters.true_speed_mps).to_array(),
             weather_display: self.weather_display,
             weather_profile: self.weather_profile,
             screen_pages: [
@@ -1735,7 +1754,7 @@ impl Model {
             joints: joints.map(|joint| joint.to_cols_array_2d()),
             sun: (axes.transpose() * sun).extend(time).to_array(),
             eye: eye
-                .extend(match self.kind { ModelKind::Skyhawk => 0., ModelKind::Da62 => 1., ModelKind::Scout => 2. })
+                .extend(match self.kind { ModelKind::Skyhawk => 0., ModelKind::Da62 => 1., ModelKind::Scout => 2., ModelKind::Sr71 => 3. })
                 .to_array(),
             flight: [
                 meters.speed_mps * 3.6,
@@ -1753,7 +1772,7 @@ impl Model {
                 plane.radio_khz as f32,
                 if plane.hold { 1. } else { 0. },
                 if meters.stall_warning { 1. } else { 0. },
-                if self.kind == ModelKind::Da62 {
+                if self.kind == ModelKind::Da62 || self.kind == ModelKind::Sr71 {
                     if rig.gear > 0.98 {
                         0.
                     } else if rig.gear > 0.03 || meters.gear_status == Some("Gear damaged") {
@@ -1882,7 +1901,7 @@ impl Model {
 mod shader_tests {
     #[test]
     fn aircraft_avionics_and_airflow_shader_validates() {
-        let source = include_str!("aircraft_model.wgsl");
+        let source = concat!(include_str!("aircraft_model.wgsl"), "\n", include_str!("sr71_panel.wgsl"));
         let module = naga::front::wgsl::parse_str(source)
             .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
         naga::valid::Validator::new(

@@ -7,6 +7,8 @@ use std::cell::RefCell;
 use wgpu::util::DeviceExt;
 #[path = "bin/volume_fbm/habitat.rs"]
 mod habitat;
+#[path = "highlands_shoots.rs"]
+mod highlands_shoots;
 include!("bin/volume_fbm/grid.rs");
 
 struct Frame {
@@ -157,7 +159,14 @@ impl CrownCache {
     }
 }
 
+#[path = "long_range.rs"]
+mod long_range;
+pub(crate) fn range_limit() -> f32 {
+    if field::earth::enabled() { 800_000. } else { 6000. }
+}
+
 struct State {
+    pages: long_range::Cache,
     crowns: CrownCache,
     sky: Sky,
     origin: IVec3,
@@ -173,6 +182,8 @@ struct State {
     projection_epoch: i32,
 }
 pub(super) struct Highlands {
+    paged: bool,
+    audit_hits: bool,
     seed: u64,
     camera: wgpu::Buffer,
     trace: wgpu::ComputePipeline,
@@ -194,6 +205,7 @@ struct Landscape {
     expand: wgpu::ComputePipeline,
     roof: wgpu::ComputePipeline,
     light: wgpu::ComputePipeline,
+    resolve: Option<wgpu::ComputePipeline>,
 }
 fn buffer(d: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
     d.create_buffer(&wgpu::BufferDescriptor {
@@ -234,7 +246,10 @@ impl Highlands {
         let device = d.clone();
         let recipe = highlands::recipe(world.seed());
         let generated = !world.is_empty_source();
-        let pending = if !generated {
+        let paged = generated && (initial.far > 6000.
+            || std::env::var_os("FRONTIER_FORCE_PAGES").is_some());
+        let audit_hits = generated && std::env::var_os("FRONTIER_RANGE_HITS").is_some();
+        let pending = if !generated || paged {
             None
         } else {
             std::thread::Builder::new()
@@ -248,12 +263,15 @@ impl Highlands {
         };
         let uniform = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
         let camera = buffer(d, std::mem::size_of::<View>() as u64, uniform);
-        let src = format!(
-            "const ATLAS_VARIANTS:u32={}u;\n{}\n{}",
-            habitat::ATLAS_VARIANTS,
+        let mut src = format!(
+            "const TOP:i32={}; const ATLAS_VARIANTS:u32={}u;\n{}\n{}",
+            field::earth::top(), habitat::ATLAS_VARIANTS,
             include_str!("bin/volume_fbm/trace.wgsl"),
             include_str!("ocean_field.wgsl")
         );
+        if long_range::curved() {
+            src.push_str(include_str!("curved_flight.wgsl"));
+        }
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Highlands field"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -262,6 +280,9 @@ impl Highlands {
             let constants = [
                 ("EARTH", f64::from(field::earth::enabled())),
                 ("GAME_EDITS", 1.),
+                ("PAGED", f64::from(paged)),
+                ("SPHERICAL", f64::from(paged && long_range::curved())),
+                ("AUDIT_HITS", f64::from(audit_hits)),
                 ("TREES", 1.),
                 ("WIDTH", 4.),
                 ("OCEAN", 1.),
@@ -301,6 +322,11 @@ impl Highlands {
             bind_group_layouts: &[&trace.get_bind_group_layout(0)],
             push_constant_ranges: &[],
         });
+        let trace = if paged && long_range::curved() {
+            make("curvedTrace", false, Some(&layout))
+        } else {
+            trace
+        };
         let present = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Highlands scene depth"),
             source: wgpu::ShaderSource::Wgsl(include_str!("highlands.wgsl").into()),
@@ -337,6 +363,8 @@ impl Highlands {
         });
         Self {
             seed: world.seed(),
+            paged,
+            audit_hits,
             camera,
             trace,
             display,
@@ -370,10 +398,12 @@ impl Highlands {
                     beam: make("beam", false, Some(&layout)),
                     expand: make("expand", false, Some(&layout)),
                     roof: make("roofMap", false, Some(&layout)),
+                    resolve: paged.then(|| make("resolveFlight",false,Some(&layout))),
                     light: make("illuminate", false, Some(&layout)),
                 }
             }),
             state: RefCell::new(State {
+                pages: Default::default(),
                 crowns: CrownCache {
                     tops: [[0; 4]; 128],
                     pending: None,
@@ -412,6 +442,7 @@ impl Highlands {
     /// and projection history must start fresh, even at identical coordinates.
     pub(super) fn survey_seed(&mut self, world: &World) {
         self.seed = world.seed();
+        self.state.get_mut().pages = Default::default();
         let s = self.state.get_mut();
         s.origin = IVec3::splat(i32::MAX / 4);
         s.stream = Stream { data: None, pending: None };
@@ -487,18 +518,25 @@ impl Highlands {
         // Validate all requested frame buffers before allocation. A binding
         // limit should produce an actionable error, never a device panic.
         let limit = u64::from(d.limits().max_storage_buffer_binding_size).min(d.limits().max_buffer_size);
-        if n * 8 > limit || (generated && n * 16 + 16 > limit) {
+        if n * 8 > limit || (generated && n * 16 + 144 > limit) {
             return Err(format!("native volume frame {width}x{height} exceeds the device storage limit ({limit} bytes per binding)").into());
         }
-        let history = generated && n * 32 <= limit;
+        // Paged flight writes its current winner to work.jobs. It
+        // neither resumes beams nor records temporal dry-hit history.
+        // Keep the additional three words of vec2 only for an audit.
+        let history = generated && (!self.paged || self.audit_hits) && n * 32 <= limit;
+        if self.audit_hits && !history {
+            return Err("Flight hit audit needs 32 bytes per pixel".into());
+        }
         if s.frame.as_ref().is_none_or(|f| f.size != size) {
             // A new buffer contains neither dry hits nor valid beam metadata.
             s.last = None;
             s.recorded = false;
             s.projection_epoch = 0;
-            let pixels = buffer(d, n * if history { 32 } else { 8 }, storage);
+            let pixels = buffer(d, n * if history { 32 } else { 8 },
+                storage | wgpu::BufferUsages::COPY_SRC);
             let work =
-                generated.then(|| buffer(d, 16 + n * 16, storage | wgpu::BufferUsages::COPY_DST));
+                generated.then(|| buffer(d, 144 + n * 16, storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC));
             s.frame = Some(Frame {
                 size,
                 display: bind(
@@ -510,7 +548,8 @@ impl Highlands {
                 beams: generated.then(|| {
                     buffer(
                         d,
-                        u64::from(width.div_ceil(4) * height.div_ceil(4)) * 48,
+                        // The shared pipeline layout includes a beam binding.
+                        if self.paged { 48 } else { u64::from(width.div_ceil(4) * height.div_ceil(4)) * 48 },
                         storage,
                     )
                 }),
@@ -521,15 +560,19 @@ impl Highlands {
         let cell = (camera.position * 16.).floor().as_ivec3() - IVec3::Y * highlands::DATUM;
         let origin = s.origin;
         let mut refresh = None;
-        if generated {
+        let paged = self.paged;
+        if generated && (camera.far > range_limit() || (!paged && camera.far > 6000.)) {
+            return Err("Reinitialize Highlands to change the traversal range".into());
+        }
+        if generated && !paged {
             if let Some((next, upload)) =
                 s.stream
                     .update(d, cell >> 10u32, origin, highlands::recipe(self.seed), true)?
             {
                 let map = &s.stream.data.as_ref().unwrap().map;
-                let n = SIDE * SIDE * LAYERS;
+                let n = SIDE * SIDE * layers();
                 let bytes =
-                    (n + 2 + 98 * map[n + 1] as usize + SIDE * SIDE * (LAYERS + 1)) as u64 * 4;
+                    (n + 2 + (98 + 2 * usize::from(field::earth::enabled())) * map[n + 1] as usize + SIDE * SIDE * (layers() + 1)) as u64 * 4;
                 refresh = Some(map[n]);
                 if bytes > u64::from(d.limits().max_storage_buffer_binding_size) {
                     return Err("Highlands terrain cache exceeds GPU binding limit".into());
@@ -550,7 +593,7 @@ impl Highlands {
                 s.bind = None;
             }
         }
-        if s.bind.is_none() {
+        if !paged && s.bind.is_none() {
             // Edits, a new stream window and viewport changes all invalidate hits.
             s.last = None;
             s.recorded = false;
@@ -640,6 +683,11 @@ impl Highlands {
                 .to_array(),
             crowns: s.crowns.tops,
         };
+        if paged {
+            view.eye[3] = camera.far * 16.;
+            gpu.queue.write_buffer(&self.camera, 0, bytemuck::bytes_of(&view));
+            return self.encode_pages(gpu, &mut s, view, timestamp_writes);
+        }
         // Record only the second identical projection. Moving players pay
         // no extra history writes. No reprojection or color history.
         let key: ([f32; 16], i32) = (
@@ -655,7 +703,7 @@ impl Highlands {
         if s.projection_epoch < i32::MAX >> 3 {
             view.origin[3] |= s.projection_epoch << 3;
         }
-        let same = history && s.last == Some(key);
+        let same = history && !self.audit_hits && s.last == Some(key);
         let reuse = same && s.recorded;
         if reuse {
             view.origin[3] |= 1;
@@ -691,7 +739,7 @@ impl Highlands {
         }
         if refresh.is_some() || relight {
             p.set_pipeline(&terrain.light);
-            p.dispatch_workgroups(29, 57, 13);
+            p.dispatch_workgroups(29, 57, (layers() as u32).div_ceil(4));
         }
         if (cell.y + highlands::DATUM).abs() <= 256 {
             p.set_pipeline(&terrain.water_tile);
@@ -746,10 +794,27 @@ pub(super) fn airfield(seed: u64, strip: frontier_world::DirtRunway) -> World {
 }
 impl Flora {
     fn altitude() -> std::ops::Range<i64> {
-        -1536..if field::earth::enabled() { 9216 } else { 4096 }
+        -1536..if field::earth::enabled() { 32768 } else { 4096 }
     }
 
     fn lookup(&self, cell: frontier_world::Cell) -> Option<(habitat::Site, IVec3)> {
+        self.at_site(cell, |site, p, _, _| Some((site?, p)))
+    }
+    fn plant(
+        &self,
+        cell: frontier_world::Cell,
+        world: Option<&World>,
+    ) -> Option<frontier_world::vegetation::PlantVoxel> {
+        self.at_site(cell, |site, p, a, sampler| match site {
+            Some(site) => Self::sample(site, p, cell),
+            None => highlands_shoots::shoot(a, sampler, p, cell, world),
+        })
+    }
+    fn at_site<T>(
+        &self,
+        cell: frontier_world::Cell,
+        sample: impl FnOnce(Option<habitat::Site>, IVec3, &habitat::Audit<'_>, &mut field::Sampler) -> Option<T>,
+    ) -> Option<T> {
         let y = cell.y.checked_sub(i64::from(highlands::DATUM))?;
         if !Self::altitude().contains(&y) {
             return None;
@@ -779,7 +844,8 @@ impl Flora {
                 climate: &l.climate,
                 atlas: atlas(),
             };
-            Some((*v.lookup(p, &mut l.sampler, &mut l.cursor)?, p))
+            let site = v.lookup(p, &mut l.sampler, &mut l.cursor).copied();
+            sample(site, p, &v, &mut l.sampler)
         })
     }
     fn sample(
@@ -812,8 +878,10 @@ impl highlands::HighlandsFlora for Flora {
         region.max.y > datum + Self::altitude().start && region.min.y < datum + Self::altitude().end
     }
     fn voxel(&self, cell: frontier_world::Cell) -> Option<frontier_world::vegetation::PlantVoxel> {
-        let (site, p) = self.lookup(cell)?;
-        Self::sample(site, p, cell)
+        self.plant(cell, None)
+    }
+    fn voxel_in_world(&self, cell: frontier_world::Cell, world: &World) -> Option<frontier_world::vegetation::PlantVoxel> {
+        self.plant(cell, Some(world))
     }
     fn tree_root(&self, cell: frontier_world::Cell) -> Option<frontier_world::Cell> {
         let (site, _) = self.lookup(cell)?;

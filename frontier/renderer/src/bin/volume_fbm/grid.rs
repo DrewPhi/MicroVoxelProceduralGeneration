@@ -16,7 +16,7 @@ struct View {
 }
 
 const SIDE: usize = 225;
-const LAYERS: usize = 49;
+fn layers() -> usize { (field::earth::top()+25) as usize }
 // At multiples of 1024 every coarse contribution is exactly divisible by
 // 1024. Dyadic subdivision preserves the affine interpolant on each simplex.
 struct Grid {
@@ -27,7 +27,7 @@ struct Grid {
 }
 fn grid_index(r: IVec3) -> Option<usize> {
     let r = r.as_uvec3();
-    if r.x < SIDE as u32 && r.z < SIDE as u32 && r.y < LAYERS as u32 {
+    if r.x < SIDE as u32 && r.z < SIDE as u32 && r.y < layers() as u32 {
         Some(r.x as usize + SIDE * (r.z as usize + SIDE * r.y as usize))
     } else {
         None
@@ -91,11 +91,69 @@ fn fill_controls<T: Send>(
         }
     });
 }
+// Cold Earth pages have no overlap to copy. Partition by horizontal
+// stripe so a worker can reuse exact x-edge values through the full
+// vertical column, while the grid stays in GPU plane order.
+type EarthEdge = [i16; field::earth::TOP as usize + 25];
+fn fill_earth_columns(origin: IVec3, recipe: field::Recipe, dst: &mut [u32]) -> Vec<EarthEdge> {
+    let workers = std::thread::available_parallelism().map_or(1,usize::from).min(SIDE);
+    let mut stripes: Vec<Vec<_>> = (0..workers).map(|_|Vec::new()).collect();
+    for plane in dst.chunks_exact_mut(SIDE*SIDE) {
+        for (z,row) in plane.chunks_exact_mut(SIDE).enumerate() {
+            stripes[z%workers].push(row);
+        }
+    }
+    // The stencil needs one more raw control on each side. Compute
+    // each of those columns once as well, without padding every plane.
+    let mut halo = vec![[0; field::earth::TOP as usize + 25]; 4 * SIDE];
+    let batch = halo.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut edges = halo.chunks_mut(batch);
+        for (worker, mut rows) in stripes.into_iter().enumerate() {
+            let edge = edges.next().unwrap_or_default();
+            scope.spawn(move || {
+                let column = |x,z| field::earth::raw_column(recipe, origin.x+x, origin.z+z);
+                for (k, col) in edge.iter_mut().enumerate() {
+                    let i = worker*batch + k;
+                    let a = (i%SIDE) as i32;
+                    let b = if (i/SIDE)%2==0 { -1 } else { SIDE as i32 };
+                    *col = if i<2*SIDE {column(b,a)} else {column(a,b)};
+                }
+                let depth = rows.len()/layers();
+                for (j,z) in (worker..SIDE).step_by(workers).enumerate() {
+                    for x in 0..SIDE {
+                        let col = column(x as i32,z as i32);
+                        for (y,v) in col.into_iter().enumerate() {
+                            rows[j+y*depth][x] = v as u16 as u32;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    halo
+}
+
 fn build(
     origin: IVec3,
     recipe: field::Recipe,
     cached: bool,
     previous: Option<(IVec3, &Grid)>,
+) -> Grid {
+    build_with_map(origin, recipe, cached, previous, |mixed, _| {
+        cache_map(mixed, origin, previous, recipe.highlands)
+    })
+}
+
+// Immutable flight pages have a different directory. Let them consume
+// the sorted mixed tile list directly instead of allocating a temporary
+// dense map with one entry per control, only to throw it away.
+fn build_with_map(
+    origin: IVec3,
+    recipe: field::Recipe,
+    cached: bool,
+    previous: Option<(IVec3, &Grid)>,
+    directory: impl FnOnce(Vec<u32>, &mut [u32]) -> Vec<u32>,
 ) -> Grid {
     // Copy only the density. Acceleration tags depend on local alignment.
     let copy_density = |dst: &mut [u32], g: &Grid, i: usize| {
@@ -105,11 +163,12 @@ fn build(
     };
     // Climate follows the density buffer on the GPU. Reserve both
     // upfront to avoid a full grid copy when appending the first sample.
+    let landscape = recipe.wild && recipe.highlands && field::earth::enabled();
     let controls = || {
-        let len = SIDE * SIDE * LAYERS;
+        let len = SIDE * SIDE * layers();
         let mut v = Vec::with_capacity(
             len + if recipe.wild {
-                habitat::CLIMATE_SIDE.pow(2)
+                habitat::CLIMATE_SIDE.pow(2) + if landscape { SIDE * SIDE } else { 0 }
             } else {
                 0
             },
@@ -118,28 +177,60 @@ fn build(
         v
     };
     let mut a = controls();
-    // Only the one-cell border of the overlap feeds a new foundation
-    // stencil. Its interior stays zero in this temporary raw buffer.
-    fill_controls(
-        origin,
-        &mut a,
-        previous,
-        usize::from(recipe.highlands),
-        |dst, g, i| {
-            if !recipe.highlands {
-                copy_density(dst, g, i);
-            }
-        },
-        |q| {
-            let d = recipe.raw(q.to_array()) - field::TREND * q.y;
-            i16::try_from(d).unwrap() as u16 as u32
-        },
-    );
+    let mut halo = None;
+    if landscape && previous.is_none() && origin.y == -24 {
+        halo = Some(fill_earth_columns(origin,recipe,&mut a));
+    } else {
+        // Use the raw grid's overlap policy. Reused columns never need this
+        // certificate. The sentinel disables skipping if a column is missing.
+        let mut air = Vec::new();
+        if landscape {
+            air.resize(SIDE * SIDE, field::earth::TOP as u8);
+            fill_controls(origin, &mut air, previous, 1, |_,_,_| {}, |q| {
+                field::earth::air_from(recipe.seed, q.x, q.z) as u8
+            });
+        }
+        // Only the one-cell border of the overlap feeds a new foundation
+        // stencil. Its interior stays zero in this temporary raw buffer.
+        fill_controls(
+            origin,
+            &mut a,
+            previous,
+            usize::from(recipe.highlands),
+            |dst, g, i| {
+                if !recipe.highlands {
+                    copy_density(dst, g, i);
+                }
+            },
+            |q| {
+                if landscape && (0..field::earth::TOP).contains(&q.y) {
+                    let local = q - origin;
+                    let index = local.x as usize + SIDE * local.z as usize;
+                    if q.y >= i32::from(air[index]) {
+                        return (-576i16) as u16 as u32;
+                    }
+                }
+                let d = recipe.raw(q.to_array()) - field::TREND * q.y;
+                i16::try_from(d).unwrap() as u16 as u32
+            },
+        );
+    }
     let mut foundation = None;
     if recipe.highlands {
         let raw_at = |p: [i32; 3]| {
             if let Some(i) = grid_index(IVec3::from_array(p) - origin) {
                 return i32::from(a[i] as i16);
+            }
+            if let Some(edge) = &halo {
+                let q = IVec3::from_array(p) - origin;
+                if (0..layers() as i32).contains(&q.y) {
+                    // A face neighbour crosses at most one boundary.
+                    let i = if q.x < 0 { q.z as usize }
+                        else if q.x >= SIDE as i32 { SIDE + q.z as usize }
+                        else if q.z < 0 { 2*SIDE + q.x as usize }
+                        else { 3*SIDE + q.x as usize };
+                    return i32::from(edge[i][q.y as usize]);
+                }
             }
             recipe.raw(p) - field::TREND * p[1]
         };
@@ -152,7 +243,19 @@ fn build(
             |dst, g, i| {
                 dst.copy_from_slice(&g.foundation.as_ref().unwrap()[i..i + dst.len()]);
             },
-            |q| field::foundation(q.to_array(), raw_at) as i16,
+            |q| {
+                let local = q-origin;
+                let inner = (local - IVec3::ONE).as_uvec3();
+                if inner.x < SIDE as u32-2 && inner.z < SIDE as u32-2 && inner.y < layers() as u32-2 {
+                    let i = (local.x as usize)+SIDE*(local.z as usize+SIDE*local.y as usize);
+                    let v = |j:usize| i32::from(a[j] as i16);
+                    let neighbours = v(i-1)+v(i+1)+v(i-SIDE)+v(i+SIDE)
+                        +v(i-SIDE*SIDE)+v(i+SIDE*SIDE);
+                    field::foundation_stencil(v(i),neighbours) as i16
+                } else {
+                    field::foundation(q.to_array(), raw_at) as i16
+                }
+            },
         );
         let at = |p: [i32; 3]| {
             if let Some(i) = grid_index(IVec3::from_array(p) - origin) {
@@ -162,23 +265,25 @@ fn build(
             // including when this position was inside the old window.
             field::foundation(p, |v| recipe.raw(v) - field::TREND * v[1])
         };
-        let mut result = controls();
-        fill_controls(origin, &mut result, previous, 0, copy_density, |q| {
-            field::supported(q.to_array(), at) as u16 as u32
+        // After the foundation pass the raw buffer is dead. Every output
+        // word is replaced, including overlap copied from the old grid.
+        fill_controls(origin, &mut a, previous, 0, copy_density, |q| {
+            recipe.support(q.to_array(), at) as u16 as u32
         });
         foundation = Some(smooth);
-        a = result;
     }
 
     // Two bits encode whether either sign is possible at a column of
     // four corners. Share each column between the two adjacent tiles.
     let mut mixed = Vec::new();
     let mut signs = [0u8; SIDE];
+    let tail = field::bound(10);
+    let air_limit = -tail - if landscape { 9984 } else { 0 };
     let classify = |v: u32| {
         let d = i32::from(v as i16) * 1024;
-        u8::from(d > -field::bound(10)) | (u8::from(d <= field::bound(10)) << 1)
+        u8::from(d > air_limit) | (u8::from(d <= tail) << 1)
     };
-    for y in 0..LAYERS - 1 {
+    for y in 0..layers() - 1 {
         for z in 0..SIDE - 1 {
             let base = SIDE * (z + SIDE * y);
             let block = &a[base..base + SIDE * SIDE + 2 * SIDE];
@@ -196,7 +301,7 @@ fn build(
                     // may still contain its crown. Keep these out of
                     // empty ancestors without allocating a rock brick.
                     let canopy = recipe.highlands
-                        && (23..=if field::earth::enabled(){32}else{27}).contains(&y)
+                        && (23..=if field::earth::enabled(){55}else{27}).contains(&y)
                         && a[i - SIDE * SIDE] >> 16 == 0
                         // At the bottom of the highest 16 m layer, the
                         // quarter-knot is a convex combination of these
@@ -215,7 +320,7 @@ fn build(
     // Store the largest aligned, entirely empty ancestor on every leaf.
     for level in (1..=4).rev() {
         let n = 1usize << level;
-        for y in (0..LAYERS - 1).step_by(n) {
+        for y in (0..layers() - 1).step_by(n) {
             for z in (0..SIDE - 1).step_by(n) {
                 for x in (0..SIDE - 1).step_by(n) {
                     let i = x + z * SIDE + y * SIDE * SIDE;
@@ -242,12 +347,22 @@ fn build(
         }
     }
     let map = if cached {
-        cache_map(mixed, origin, previous, recipe.highlands)
+        directory(mixed, &mut a)
     } else {
         vec![]
     };
     if recipe.wild {
         habitat::climate(origin, &mut a, recipe.seed);
+    }
+    // The 64 m process field is independent of the supported density.
+    // Keep the original 16-bit climate channels for CPU and GPU ecology.
+    if landscape {
+        for z in 0..SIDE as i32 {
+            for x in 0..SIDE as i32 {
+                let v = field::earth::landscape(recipe.seed, origin.x + x, origin.z + z);
+                a.push(u32::from_le_bytes(v.map(|w| (255. * w).round() as u8)));
+            }
+        }
     }
     Grid {
         density: a,
@@ -347,7 +462,7 @@ fn cache_map(
     previous: Option<(IVec3, &Grid)>,
     curved: bool,
 ) -> Vec<u32> {
-    let len = SIDE * SIDE * LAYERS;
+    let len = SIDE * SIDE * layers();
     let mut map = vec![u32::MAX; len];
     let mut occupied = vec![false; previous.map_or(0, |(_, g)| g.map[len + 1] as usize)];
     let mut new = mixed;

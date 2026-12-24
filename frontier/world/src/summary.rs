@@ -72,7 +72,7 @@ impl TerrainSummary {
 pub fn fbm_height_envelope(terrain: &FbmTerrain) -> [f64; 2] {
     let p = terrain.params();
     let range = match p.recipe {
-        FbmRecipe::Highlands => crate::highlands::HEIGHT_RANGE,
+        FbmRecipe::Highlands => crate::highlands::height_range(),
         FbmRecipe::SeededWorld => [
             (-402.0 * p.amplitude / 1000.0).next_down() - voxel_size(),
             (1663.0 * p.amplitude / 1000.0).next_up(),

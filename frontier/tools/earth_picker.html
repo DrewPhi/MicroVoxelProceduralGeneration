@@ -1,0 +1,125 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Explore Earth</title>
+<style>
+body{max-width:clamp(820px,calc(200vh - 630px),1230px);margin:3vh auto;padding:0 2vw;background:#10191d;color:#e0eeef;font:16px/1.45 system-ui}
+nav,header{display:flex;align-items:center;gap:1em;flex-wrap:wrap}
+a,small,output{color:#a2e3d3}label{display:block;font-size:14px;color:#bdced4}
+main{display:grid;grid-template-columns:1fr 1fr;gap:1em;margin:1em auto}
+canvas{width:100%;display:block;aspect-ratio:1;cursor:crosshair;touch-action:pinch-zoom;margin-top:.4em}
+select,button{font:inherit;border:1px solid #4f6a72;padding:.4em;background:#16262c;color:inherit;border-radius:.35em}
+code{display:block;padding:.85em;background:#071115;overflow-wrap:anywhere;user-select:all}
+p{color:#b7c9d0}output{font-variant-numeric:tabular-nums}
+@media(max-width:640px){main{grid-template-columns:1fr}}
+</style>
+<nav><a href="index.html">Atlas</a><select id="region" aria-label="Region"></select>
+<select id="find" aria-label="Find a habitat"><option value="">Find habitat…</option></select>
+<a id="flights">Camera comparisons</a><small id="seed"></small></nav>
+<p>Choose a spot on either map. Drag from the starting point to aim the camera.
+Each square spans 32 km. Positive Z points down.</p>
+<main>
+<label>Relief · metres above sea level<canvas id="relief"></canvas></label>
+<label>Potential habitat<canvas id="climate"></canvas></label>
+</main>
+<header><output id="info"></output>
+<select id="lift" aria-label="Altitude above local surface">
+<option value="120">+120 m</option><option selected value="350">+350 m</option>
+<option value="1000">+1 km</option></select><button id="copy">Copy launch command</button></header>
+<p><code id="cmd"></code></p>
+<small id="note"></small>
+<script>
+const data=/*CONFIG*/;
+const el=id=>document.getElementById(id);
+const regions=el("region"), maps=[el("relief"),el("climate")];
+for(const name of data.regions)regions.add(new Option(name,name,false,name===data.region));
+regions.onchange=()=>location.assign(regions.value+".html");
+el("seed").textContent="Seed "+data.seed;
+el("flights").href="flights/index.html#"+data.region;
+const image=new Image();
+image.onload=()=>{
+  const n=image.width, step=32000/(n-1), mid=(n-1)/2;
+  const tmp=document.createElement("canvas");
+  tmp.width=tmp.height=n;
+  const ctx=tmp.getContext("2d");
+  ctx.drawImage(image,0,0);
+  const raw=ctx.getImageData(0,0,n,n).data;
+  const idx=(x,y)=>4*(n*y+x);
+  const h=(x,y)=>data.base+(256*raw[idx(x,y)]+raw[idx(x,y)+1])/10;
+  const zone=(x,y)=>raw[idx(x,y)+2];
+  const colors=Object.values(data.zones).map(c=>c.slice(1).match(/../g).map(s=>parseInt(s,16)));
+  const layers=maps.map((map,k)=>{
+    map.width=map.height=n;
+    const c=map.getContext("2d"), frame=c.createImageData(n,n);
+    for(let j=0;j<n;j++)for(let i=0;i<n;i++){
+      const alt=h(i,j), f=Math.min(1,Math.max(0,alt/2200));
+      const light=Math.max(.45,Math.min(1.55,1+(alt-h(Math.max(0,i-1),Math.max(0,j-1)))/step*.48));
+      const rgb=k?colors[zone(i,j)]:(alt<=0?[18,53+57*Math.exp(alt/100),88+51*Math.exp(alt/100)]:
+          [90+163*f,135+105*f,91+143*f].map(v=>v*light));
+      frame.data.set([...rgb,255],idx(i,j));
+    }
+    return {c,frame};
+  });
+  let x=Math.round(mid),y=x,dx=1,dy=0;
+  function render(){
+    for(const {c,frame} of layers){
+      c.putImageData(frame,0,0);
+      c.beginPath();c.arc(x+.5,y+.5,n*.012,0,Math.PI*2);
+      c.moveTo(x+.5,y+.5);c.lineTo(x+.5+n*.05*dx,y+.5+n*.05*dy);
+      c.strokeStyle="#000";c.lineWidth=n*.008;c.stroke();
+      c.strokeStyle="#fff";c.lineWidth=n*.004;c.stroke();
+    }
+    const X=Math.round(data.x+(x-mid)*step), Z=Math.round(data.z+(y-mid)*step);
+    const alt=h(x,y), Y=Math.ceil(Math.max(0,alt))+Number(el("lift").value);
+    const target=[X+Math.round(dx*100),Y-32,Z+Math.round(dy*100)];
+    el("info").textContent=Object.keys(data.zones)[zone(x,y)]+" · "+alt.toFixed(1)+" m · X "+X+" · Z "+Z;
+    el("cmd").textContent="./tools/play_earth.sh --seed "+data.seed+" --eye "+[X,Y,Z]+" --target "+target;
+    el("note").textContent="Run from the frontier directory. The "+step.toFixed(0)+" m survey estimates surface height. Local cliffs and overhangs can differ.";
+    el("copy").textContent="Copy launch command";
+  }
+  for(const map of maps){
+    function point(e){
+      const box=map.getBoundingClientRect();
+      const cell=v=>Math.max(0,Math.min(n-1,Math.floor(n*v)));
+      return [cell((e.clientX-box.left)/box.width),cell((e.clientY-box.top)/box.height)];
+    }
+    map.onpointerdown=e=>{
+      map.setPointerCapture(e.pointerId);
+      [x,y]=point(e); el("find").value=""; render();
+    };
+    map.onpointermove=e=>{
+      if(!map.hasPointerCapture(e.pointerId))return;
+      const [u,v]=point(e), length=Math.hypot(u-x,v-y);
+      if(length>2){dx=(u-x)/length;dy=(v-y)/length;render();}
+    };
+  }
+  // Prefer the centre of a broad patch of the selected climate.
+  // A two-pass city-block transform measures distance to any other zone.
+  const find=el("find"), names=Object.keys(data.zones);
+  const distance=new Uint16Array(n*n), best=new Array(names.length).fill(-1);
+  for(let j=0;j<n;j++)for(let i=0;i<n;i++){
+    const a=j*n+i, k=zone(i,j);
+    distance[a]=1+Math.min(i && zone(i-1,j)===k?distance[a-1]:0,
+                           j && zone(i,j-1)===k?distance[a-n]:0);
+  }
+  for(let j=n-1;j>=0;j--)for(let i=n-1;i>=0;i--){
+    const a=j*n+i, k=zone(i,j);
+    distance[a]=Math.min(distance[a],1+(i+1<n && zone(i+1,j)===k?distance[a+1]:0),
+                                    1+(j+1<n && zone(i,j+1)===k?distance[a+n]:0));
+    if(best[k]===-1 || distance[a]>distance[best[k]])best[k]=a;
+  }
+  best.forEach((a,k)=>{if(a>=0)find.add(new Option(names[k],String(a)))});
+  find.onchange=()=>{
+    if(!find.value)return;
+    const point=Number(find.value);
+    x=point%n; y=Math.floor(point/n); render();
+  };
+  el("lift").onchange=render;
+  el("copy").onclick=async()=>{
+    try{await navigator.clipboard.writeText(el("cmd").textContent);el("copy").textContent="Copied";}
+    catch{getSelection().selectAllChildren(el("cmd"));el("copy").textContent="Press Ctrl+C";}
+  };
+  render();
+};
+image.src="data:image/png;base64,"+data.png;
+</script>

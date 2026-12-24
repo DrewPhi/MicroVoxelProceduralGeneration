@@ -57,7 +57,11 @@ case "$mode" in
         fi
         seed=$((10#$seed))
         if [[ ${FRONTIER_EARTH:-0} == 1 ]]; then
-            echo "Earth seed $seed. Explore with ./tools/play_earth.sh --seed $seed" >&2
+            if [[ $mode == waterfall ]]; then
+                echo "Earth spring. Reopen with ./tools/play_earth.sh waterfall --seed $seed" >&2
+            else
+                echo "Earth seed $seed. Explore with ./tools/play_earth.sh --seed $seed" >&2
+            fi
         else
             echo "Highlands seed $seed. Reopen with ./tools/play_highlands.sh $mode --seed $seed" >&2
         fi

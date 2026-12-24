@@ -9,6 +9,160 @@ cargo build --release --locked -p frontier-tools --bin frontier
 ./tools/play_earth.sh --seed 452910505
 ```
 
+## Caves, caverns and ravines
+
+```bash
+./tools/play_earth.sh cave
+./tools/play_earth.sh arch
+./tools/play_earth.sh cave --seed 44
+./tools/play_earth.sh cavern --seed 44
+./tools/play_earth.sh ravine --seed 44
+```
+
+With the same seed, `cave` looks in through an entrance and `cavern`
+looks out from under its roof. Try `arch` for a straight flight through a
+ridge. It seeks open sky at both ends and checks five parallel rays
+through the rock, one on centre and four offset by two metres.
+`ravine` looks along a low reach between steep banks. Omit the seed to
+try another world. The previous fixed ravine camera is available as
+`gorge`.
+
+The launcher builds a small Rust scout on first use. For an arch it
+first ranks regions by variation in the existing rock altitude bound.
+All four modes inspect the 3D field in up to 72 regions, check the
+approach against native rock and place the camera in flight mode.
+The search can miss suitable places.
+If no through route is found, try `cave` on the same seed.
+Its visibility checks apply to rock. They do not guarantee headroom for a
+player or exclude plants. A named view never alters the seed or terrain.
+
+The same bending fracture systems that separate karst towers can now
+open up along two inclined soluble beds. Their spacing depends on local
+uplift and strain. Crossings favour higher vaults. Erosion weakens as
+the rock cover increases. Side valleys expose some tubes, while others
+remain entirely buried. In warm, seasonally dry sedimentary beds, gullies
+fork along joints and widen in weaker layers. These are procedural
+erosion rules evaluated in the 3D density field. They do not run a
+groundwater or flash flood simulation.
+
+For a repeatable flight through the high window in the survey, start
+here and fly straight ahead. These are camera coordinates only.
+
+```bash
+./tools/play_earth.sh --seed 1720973128 --eye -16978,1818,-17024 --target -17098,1818,-17024 --sun-azimuth 339 --sun-elevation 21
+```
+
+### Surveying another set of worlds
+
+The section tool accepts one row of `seed x z` per region. Coordinates
+are 64 m units. For the repeatable 48-region survey used in this revision,
+run the following from the frontier directory.
+
+```bash
+rustc -O --edition 2021 tools/earth_sections.rs -o target/release/earth_sections
+python3 - <<'PY' > target/earth-centres.txt
+import random
+rng = random.Random(79078056125)
+for _ in range(48):
+    print(rng.getrandbits(32), rng.randint(-1380, 1380), rng.randint(-1380, 1380))
+PY
+target/release/earth_sections 64 < target/earth-centres.txt > target/earth-sections.bin
+python3 tools/earth_passages.py target/earth-sections.bin
+```
+
+Each 4.096 km square contains 4,096 columns. At 64 m spacing between
+26 m and 3,162 m elevation, the survey follows face-connected air
+controls at or below −48 signed density. It counts columns with an
+overhead rock control of at least +48 and a route through that air to
+a column clear to the top of the sample. The count rose from 20 columns
+in 5 regions to 764 in 21 across the same 196,608 columns. Those counts
+measure the prevalence of large openings. A single cave may cover many
+columns. Narrow tunnels can fall between samples.
+
+## Relief, coast and climate revision
+
+Try `horn` for the snow divide, `arete` to fly along its crest, `cliffs`
+for a drowned valley and `estuary` for a branching tidal inlet. For a
+closer view try `flowers`, `glade`, `understory` or `treetops`. The launch
+names select a seed, eye, aim and sunlight. No terrain code reads these
+names. To see the wider mountain panorama use the existing long range
+option with `./tools/play_earth.sh horn --capture-far 24000`.
+
+The same seed can give different relief and habitats after this revision.
+The pictures and surveys linked in older sections record earlier versions.
+The standard game and saved Highlands worlds remain separate.
+
+* Broad air masses establish a growing season across several ranges.
+  Upwind water supplies humidity, mountain barriers reduce it and local
+  drainage modifies what reaches the roots. The climate map shows
+  potential habitat. Actual cover also depends on the exposed rock,
+  grade, snow and plant placement.
+* Tilted folds produce a short steep face and a longer back slope. Glacial
+  bowls cut into divides from competing directions. In drier provinces
+  differential erosion exposes beds of varying resistance. Fractures
+  and local runoff steer small side valleys.
+* Sediment builds banks outside the active bed. Access to a downstream
+  submerged receiver controls tidal widening. The drainage graph sees
+  a bounded neighbourhood. A low flooded basin can still be isolated
+  from the sea. An inland channel need not carry live water.
+
+### Follow a spring
+
+`./tools/play_earth.sh waterfall --seed 44` visits a local stream. For a
+view of the outlet, use `./tools/play_earth.sh spillway` on seed 12.
+The unsaved tour surveys wet terrain for a ledge with both a low rim and
+lower ground downstream. Two headwaters, two pools and their spillways
+feed the lip on this seed. The search follows native rock columns, with
+a cost for cutting, filling and turning. A channel must
+descend or stay level. Its wet layers overlap through every step.
+
+Local beds and standing water use native edits with a current field.
+The existing live solver handles the falling jet. Unsupported banks,
+excessive carving or a lack of downhill terrain can leave a closed
+pool. Tree and undergrowth removal count towards the excavation limit,
+so adding flora can change the selected location. This change affects
+the local waterfall tour only. It does not
+simulate discharge across the whole atlas.
+
+### What changed across the atlas
+
+The paired atlas uses 32 fixed squares of 32 km per side. Each pair
+samples the same 321 × 321 positions at 100 m spacing, including ocean.
+Land slope is the angle of the gradient of the upper surface at this
+spacing. This survey measures broad relief and misses small cliffs.
+
+| Measure | Before | Revised |
+|---|---:|---:|
+| Land share | 81.17% | 76.51% |
+| Land below 5° | 57.3% | 48.6% |
+| Land steeper than 30° | 8.7% | 9.0% |
+| Regions with both hot desert and low tundra | 27 | 4 |
+| Regions with both hot desert and rainforest | 27 | 14 |
+| Mean potential zones per region, including sea | 13.59 | 9.88 |
+
+All 14 classes occur across the sample. The regional counts flag abrupt
+climate combinations, even when only one sample belongs to a class.
+They do not measure how often two classes share a boundary.
+
+To compare against a previous 50 m atlas, use fresh output directories.
+These commands expect a built `climate_survey` example and two game
+binaries. The camera finder uses relief from both surveys to avoid
+placing a camera inside a cliff. Its subjects are selected for interest.
+
+```bash
+python3 tools/earth_change.py output/revision/maps --atlas output/random-atlas --paired output/revision/oldmaps
+python3 tools/earth_scenery.py output/revision/maps output/revision/routes --per-type 4
+python3 tools/flyover.py output/revision/before --binary "$OLD_GAME" --replay output/revision/routes/frames.jsonl --keep-similar
+python3 tools/flyover.py output/revision/after --replay output/revision/routes/frames.jsonl --keep-similar
+```
+
+## Earlier regional surveys
+
+Start with `./tools/play_earth.sh plains` to fly towards the measured
+lowland. Try `rolling`, `prairie`, `foothills`, `meadow`, `steppe` or
+`plateau` for quieter terrain and `alpine`, `karst` or `summit` for
+active mountain regions. These are ordinary coordinates on Earth seeds.
+
 Choose a starting view by name. These are camera and light presets on ordinary seeds.
 The following six links show the initial 6.8 captures at 1280 × 720.
 For the additional [climate views](https://drewphi.github.io/microvoxel-gallery/climates.html),
@@ -25,13 +179,387 @@ The original Highlands launcher, Studio and the authored projects retain
 their existing defaults. Earth uses the same 6.25 cm cells, 6 km range and
 exact volume traversal. Regional data is evaluated in world coordinates.
 
+## Geological provinces and relief surveys
+
+The Earth preview regenerates existing seeds. The camera labels and earlier
+capture links below describe the builds that made those images. A saved
+flight still uses the same positions, but the ground underneath has changed.
+
+The generator computes continuous fields at the 3D control knots. A broad
+continental platform can raise an entire plain. Regional tectonic forcing
+uses a cubed smooth response to concentrate uplift across connected folds.
+Rock age, resistance and moisture determine how much dormant relief survives
+exponential weathering. The age is a relative geological proxy. No calendar
+or history of plate motion is stored. The short wavelengths of the coarse
+fBM decay faster on old ground. The renderer and collision sampler still
+share the native detail tail, at all distances.
+
+Each contributing runoff path carries a sediment load for the same bounded
+number of steps as discharge. As the gradient decreases, material settles
+on low banks and protects them against incision. The inner bed retains a
+clear passage. Near sea level, discharge and rock structure can reopen an
+estuary on a stable platform. These are static erosion and deposition
+estimates. Their volumetric effect is bounded and they do not constitute a
+mass-conserving river simulation.
+
+### Reproduce the measurements
+
+The following commands run serially. The first survey repeats the 36
+unselected regions. The second samples a separate set of 12 regions.
+Each directory must be new. All random centres are chosen before sampling,
+including centres over water.
+
+```bash
+cargo build --release --locked -p frontier-world --example climate_survey
+python3 tools/earth_relief.py output/regions
+python3 tools/earth_relief.py output/independent --count 12 --stream earth-independent-2
+python3 tools/fit_relief.py output/mapzen --fetch
+```
+
+The calibration command needs Python, NumPy, Pillow for the initial download,
+and rustc. Omit `--fetch` when reusing local reference grids. It works on
+a temporary copy of the world crate, compares five starting models and
+performs a coordinate search. Each candidate runs in a new process with
+independent terrain caches. It prints the best observed vector. It never
+applies edits to the source tree.
+
+Six [Mapzen Terrain Tiles](https://registry.opendata.aws/terrain-tiles/)
+provide local examples of Kansas, Iowa, Kentucky, Vermont, Colorado and
+Austria. See the [terrain data credits](https://github.com/tilezen/joerd/blob/master/docs/attribution.md).
+The samples have weights of 15, 15, 25, 20, 15 and 10 percent respectively.
+These weights express a landscape preference and do not estimate the global
+frequency of any biome. Elevations in each 10 km square use 100 m spacing.
+Resampling the real data and using the uppermost voxel in each game column
+can give different results near cliffs and overhangs.
+
+Fitting uses 96 separate one-kilometre squares from the earth-training1
+stream. The loss combines approximate one-dimensional Wasserstein distances
+for slope, local relief, elevation and the fraction of gentle 500 m squares.
+Their normalizing scales are 10 degrees, 200 m, 1000 m and one. Their
+weights are 0.35, 0.30, 0.10 and 0.25. A gentle square has all 25 cells
+dry with slope below 8 degrees. Local relief measures maximum minus minimum
+of 121 sampled heights in a fully dry 1 km square. Slope averages opposing
+edge gradients and requires all four corners to be dry. The thresholds
+describe survey results. They never select geometry or set quotas.
+
+### Results from the province pass
+
+| Survey measure | Original 36 | Same 36 with provinces | 12 other seeds |
+|---|---:|---:|---:|
+| Median slope on dry ground | 25.54° | 3.45° | 4.25° |
+| Dry cells below 3° | 4.87% | 45.79% | 40.62% |
+| Dry cells at or above 20° | 60.55% | 18.08% | 18.34% |
+| Median local relief | 589 m | 66 m | 85 m |
+| Dry 1 km squares under 30 m relief | 1 / 2136 | 559 / 2477 | 170 / 944 |
+| Gentle 500 m squares, including water in denominator | 1.94% | 40.42% | 37.25% |
+| Maximum sampled elevation | 2895 m | 2925 m | 2587 m |
+| Weighted distribution distance | 1.554 | 0.298 | 0.233 |
+
+Absolute elevation is the weak point. The scaled elevation distance rose
+from 0.50 to 0.66 in the matched set. The two high-altitude references
+carry substantial weight. These are measurements on a small regional
+sample, with correlated cells. They do not certify global Earth realism.
+Only the separate training stream enters the coordinate search. Both
+survey sets were viewed during visual iteration.
+
+In region 05, a finer 25 m survey of the 4.9 km square starting at
+X −31131, Z −50388 on seed 3643886052 found elevations of 130.81 to
+158.44 m. Smaller features can still occur between samples. Use
+`tools/flyover.py --keep-similar` when replaying fixed camera grids
+to retain similar ocean views without relaxing obstruction checks.
+
+## Rock, water and vegetation
+
+Start with `./tools/play_earth.sh karst`. To change the view, use one of
+these names in place of `karst`. The seed, starting camera and lighting
+are the only differences between these launches.
+
+| Preset | Landscape |
+| --- | --- |
+| `karst`, `grove` | A tropical divide at sunset and a lower approach through the forest |
+| `caldera`, `crater` | A snow-rimmed hollow and flooded coastal depressions |
+| `cirque`, `highpass`, `sound` | A high ridge, snow pass and a drowned valley |
+| `mesa`, `erg`, `salt` | Bedded cliffs, wind-shaped sand and pale salt flats |
+| `shingle`, `mineral`, `heath` | Black shore, stained shallows and a cold coastal heath |
+| `reef`, `delta` | Broken shoals and sediment bars |
+
+The generator uses the same 3D rock field for flight, excavation and
+collision. These processes alter its density before the support check.
+They do not choose a biome ID or place a premade landmark.
+
+| Condition | Effect in the volume |
+| --- | --- |
+| Warm rain on soluble rock | Intersecting joints weather faster than resistant cores, opening low valleys among towers. |
+| Dry, tilted sedimentary beds | A hard cap survives above branching ravines. Sand in sheltered basins masks the ledges and builds asymmetric, wind-aligned ridges. |
+| Cold, uplifted rock | Adjacent hollows retreat towards a divide, leaving narrow ridges and notches. Ice-fed valleys can be cut below the sea. |
+| A weak roof within a volcanic province | Material subsides above a shallow pocket. Some bowls breach on one side or flood at sea level. |
+| Clear, warm, shallow shelves | Carbonate builds up unevenly towards the surface. Freshwater, deep channels and basalt interrupt growth. |
+| Slow, high-discharge reaches | A secondary bed can split from a bend and return downstream. Material accumulates outside the incised beds. |
+
+The [Li River panorama](https://commons.wikimedia.org/wiki/File:1_pano_xinping_yangshupo.jpg)
+and [Sossusvlei aerial photograph](https://community.naturephotographers.network/t/aerial-view-of-sossusvlei/33719)
+guided the spacing between rock masses and the contrasting slopes of
+sand ridges. These are visual references. Coordinates and source images
+play no part in the generator.
+
+The sea still fills low ground at a common datum. An isolated body of
+water in these surveys can be a flooded depression. River beds above
+sea level may be dry. The sediment, mineral, snow and ice rules represent
+a static history of a landscape. They do not simulate sediment transport,
+coral populations, volcanic eruptions or moving glacier fronts.
+
+The vegetation sampler uses moisture, local stand conditions, elevation
+and a deterministic maturity value. Branches and foliage grow into a
+finite set of reusable voxel forms. This gives related trees in a stand
+different silhouettes, with some repeated shapes. The fixed root cells
+can still be visible in open woods. In shader code, reserve level 10 for
+terrain controls. CPU habitat noise must use a hashed level on both paths.
+
+## Catchments and volcanic shores
+
+The following presets fly over ordinary Earth seeds. They supply a camera,
+seed and, in some cases, a sun angle. They have no special terrain rules.
+
+| Launch with `./tools/play_earth.sh` | What to look for |
+| --- | --- |
+| `riverbend`, `glen` | A flowering river valley and red slopes in low sun |
+| `lagoon`, `vents` | Mineral staining where fracture and groundwater fields coincide |
+| `basalt`, `stacks` | Dark shingle, sea cliffs and resistant rock left offshore |
+| `trough`, `icefield` | Snow-fed valleys, debris margins and blue ice |
+| `isles`, `rainshadow`, `barrens` | Forested inlets, cold coasts and dry land |
+
+Rain and the water equivalent of snowfall accumulate along the drainage
+network. Elevation samples upwind of each node modify the precipitation
+budget before routing. Below 295 m, correlated variation in the resistance
+of lowland deposits deflects runoff. The effect fades to zero at sea level.
+A basin may escape across a single erodible saddle if there is a lower
+outlet. The proposals use the same pre-breach levels and are applied
+together before routing by steepest descent. Deep basins
+can remain closed. The number of contributing upstream steps is bounded
+so that every tile can be generated independently.
+
+Near sea level, small streams cut narrower banks and shallower beds.
+Large catchments retain open mouths and glacial troughs can extend out
+to sea. This reduces parallel fingers of flooded terrain along low coasts.
+
+A cold catchment can widen a trough below the current snowline. The ice
+material also checks altitude, slope, sky exposure and local warmth. Melt
+and sediment are visual approximations. Thermal provinces, fracture
+intersections and recharge affect rock and vent depressions. Mineral
+colour follows exposed banks and shallow water. The basalt surface
+fractures are a material pattern on native rock. They do not generate
+individually removable polygonal columns. The thermal and glacier fields
+are static. There is no heat solver or time-dependent glacier flow.
+
+The GPU receives a 225 × 225 slab of four 8-bit weights, packed after
+the existing climate data. Its 202,500 bytes describe materials. World
+occupancy still uses signed 3D samples and the same native detail tail.
+Flora placement thresholds must match in habitat.rs and trace.wgsl.
+
+### Find and film new locations
+
+From this directory, use a fresh output path on each run. Prospecting
+and planning run on the CPU. The survey and film require the game GPU.
+
+```bash
+cargo build --release --locked -p frontier-world --example climate_survey --example earth_prospect
+cargo build --release --locked -p frontier-tools --bin frontier
+python3 tools/earth_expedition.py output/plan --seed 7743 --regions 64 --views 2
+python3 tools/flyover.py output/flight --replay output/plan/frames.jsonl --sun 237 22
+python3 tools/earth_film.py output/tour.mp4 --sequence output/flight 0,1,2
+```
+
+The scout samples a regular subset and oversamples rare combinations.
+Survey labels rank candidates. A warm and wet candidate may be a bare
+cliff, and a high recharge value does not guarantee a flooded pool.
+Comparisons can use a saved older launcher with `--binary` and replay
+the same flight file. To produce a portable slider gallery, run
+`python3 tools/compare_flyovers.py output/review.html --panel Views output/old output/flight`.
+A clip uses the same world seed and lighting as its survey. The camera
+moves along a short arc, raised as a whole for clearance. Use
+`--orbit 1250` to keep a point 1,250 metres ahead in the centre while
+moving sideways around it. Use `--connect` for a sequence of two or more
+views on the same seed. The camera passes through them in the given order,
+taking `--duration` seconds per segment. Keep the waypoints close enough
+that the approach and turns are clear. Movie time is
+independent of capture time. Do not use encoded frame rate as a benchmark.
+
+### Historical inland route
+
+Start at `./tools/play_earth.sh inland` on seed 1335306987 and head
+southwest. Turn west and then north. The preset `narrows` starts near
+the final bend. The same sun angle is used throughout. This route predates
+the geological age field and now crosses much gentler terrain.
+
+The 19 recorded cameras span one continuous flight. They are stored in
+`reference/earth68/inland`. Reproduce the individual views and the
+90-second flight with these commands.
+
+```bash
+python3 tools/flyover.py output/inland-views --replay reference/earth68/inland/frames.jsonl
+python3 tools/earth_film.py output/inland.mp4 --width 1920 --crf 22 --duration 5 --connect --sequence reference/earth68/inland 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18
+```
+
+### Intermediate measurements before the landform pass
+
+With the previous 81-layer Earth build frozen, measure 160 seed regions
+using the prospect sampler starting at 680. The 7,840 systematic sites
+exclude the extra samples targeting rare features. Thirteen sites combined
+recharge above 0.18 with ground within 23 m of sea level. This is a
+candidate rate in a spatially correlated sample, not a count of springs.
+
+Of 36,013 above-datum routing nodes in the central 16 × 16 nodes per
+region, disabling and enabling the breach pass gave 429 and 331 sinks
+respectively. Nodes reaching a marine outlet in 16 steps rose from
+9,859 to 10,671. For a separate check, select outgoing reaches of the
+new network with positive source level below 110 m and discharge above
+6. Sample both builds at the same 17 positions per cubic centreline,
+including both ends. Of 1,410 reaches, 97.09% before and 98.23% after
+had ground below sea level at all 17 probes. Across the 23,970 probes
+the rates were 98.02% and 99.59%. These paths favour the new network,
+and the test cannot detect gaps between probes or verify elevated water.
+
+The same three 720p routes as the range study on the Radeon 760M,
+including presentation. These short flights vary in scene content.
+
+| Route | Median ms before / after | P95 ms before / after | Peak RSS MiB before / after |
+|---|---|---|---|
+| Needles | 12.80 / 14.20 | 14.99 / 16.82 | 212 / 214 |
+| Valley | 25.23 / 24.72 | 27.97 / 27.27 | 211 / 214 |
+| Crest | 15.85 / 15.75 | 18.57 / 18.48 | 212 / 215 |
+
+Standalone 320 × 180 audits at stride 557 compared 104 rays above the
+old ceiling and 104 over a forested estuary. All matched native CPU
+traversal, including 12 plant hits. Both views had zero unresolved
+pixels. The survey captured 24 HD views, 36 low-sun views, 60 selected
+daylight views and 48 ordinary views with matching cameras. The ordinary
+panel took 27.73 s including seed changes. The previous 81-layer build
+took 28.35 s in an earlier run. This is offline throughput.
+
+### Conservative empty-air bound
+
+The smoothed noise lattice ranges from −1 to 127/128. Its partial
+derivative along any axis has magnitude at most 3, since adjacent
+interpolated corner values differ by at most 2 and the cubic smoothstep
+derivative peaks at 1.5. Work at y = 28 in 64 m knots. The whole interval
+from 0 through 55 moves by at most 28 × 0.14 in the province frame.
+For the warped fold coordinate, add the horizontal contribution from the
+bounded warp to its direct vertical contribution. Take the upper end
+of each increasing term, the smallest possible absolute fold argument
+and omit the negative part of the shoulder. This bounds the existing
+air-saturation test. No change is made to the support stencil or guard
+layer. On 160 survey regions this avoided 78,568,770 of 146,800,640
+nonnegative raw evaluations. Cache overlap uses its own reuse rule.
+
+All 180 encoded images and pose logs were byte identical before and
+after enabling this bound. The five panels together took 118.18 s
+before and 111.92 s after including setup and JPEG encoding.
+
+## Mountain ranges
+
+The range revision changes unsaved Earth seeds. Historical galleries and
+timings below describe earlier builds. Run the same survey against two
+binaries when comparing versions.
+
+* Uplift varies across a seed-rotated province. Fold axes bend through
+  depth. A slowly varying vertical coordinate in the broad field lets
+  the shoulders extend for kilometres. Oblique fBM, tilted rock beds,
+  fractures and karst still vary in all three dimensions.
+* Warped headwaters follow an integrated square-root incision profile.
+  Cold, wet terrain widens cirques. Talus, salt marsh and wind-scoured
+  snow respond to local slope, temperature, moisture and exposure.
+* [Drainage](world/src/drainage.rs) surveys the mass at two depths at
+  jittered sites roughly 512 m apart. Each site selects its steepest
+  strictly descending neighbour or ends in a sink. Up to 16 upstream
+  steps contribute rainfall, with a halo around each 8.192 km cache
+  tile. The strongest incoming branch guides bends at confluences.
+  A common non-increasing reference bed joins reaches. Actual banks
+  vary in three dimensions. Flow changes channel width and nearby
+  humidity. No 2D map supplies authoritative occupancy.
+* This models erosion, with limits. The final surface can contain
+  rapids, local rises and dry channels. It does not run a planet-wide
+  fluid solver or fill upland rivers to a supplied water level. Sea
+  level floods lower channels. The live spring and edits are separate.
+* Earth uses 81 control layers from −24 through +56 in 64 m intervals.
+  The upper face is 3674 m above sea level. Two guard intervals leave
+  a nominal coarse envelope of 3546 m. The signed control range fits
+  the same 16-bit bricks. Original Highlands uses 49 layers. The Earth
+  top feeds world queries, traversal, lighting, plant roof searches
+  and the standalone viewer. Do not change the layer count without
+  checking the aligned 16-cell skip hierarchy and packed arithmetic.
+* At the 64 m control lattice a retained core must reach bedrock with
+  downward steps and at most two lateral detours. At every such edge
+  the 16 m interpolation stays above 4 × 28 − 96 = 16, enough for
+  the entire fine tail. The native tests also walk the actual cells
+  on two summit paths. Weak fringe points must touch a rooted core.
+  This can reject long cantilevers and does not prove that all fine
+  surface fragments are attached. Player edits remain independent.
+* The CPU sampler memoizes tagged 3D controls. Above the entire local
+  positive displacement budget, raw air saturates before evaluating
+  the fine structure. The render grid reuses its raw allocation for
+  supported density after the last foundation read.
+
+### Repeat the relief study
+
+```bash
+cargo build --release --locked -p frontier-world --example climate_survey
+python3 tools/mountain_survey.py
+cargo test --release --locked -p frontier-world --test earth_ranges -- --test-threads=1
+```
+
+The survey measures 97 × 97 upper-envelope samples with 64 m spacing,
+clipped at sea level, across each of four 6.144 km squares. For D(L),
+pool absolute elevation differences at separation L on the two horizontal
+axes and take their 90th percentile. Relief is P95 minus P5 in metres.
+The ratio D(128)/D(1024) helps detect excessive local steepness. It
+cannot diagnose caves or determine visual quality alone.
+
+| Seed | Previous relief | New relief | Previous ratio | New ratio |
+|---|---:|---:|---:|---:|
+| 3278674121 | 989 | 1752 | 20.5% | 16.9% |
+| 2471023367 | 778 | 891 | 19.1% | 18.7% |
+| 351464525 | 906 | 1005 | 25.1% | 25.0% |
+| 3254563416 | 970 | 2037 | 22.3% | 17.4% |
+
+The previous column uses the 49-layer range build. The six selected [Mapzen elevation](https://registry.opendata.aws/terrain-tiles/)
+regions span 13.2–21.5%. Their resolution, summit centring and geology
+vary. The four game regions were used for tuning.
+
+The lowland survey uses 20 × 31 points in each of 12 downstream
+corridors selected for strong flow. Use `python3 tools/mountain_survey.py
+--lowlands` to report how much terrain lies below sea level. The previous
+build measured 15.66%, the first broad channel pass 48.37% and the revised
+channel pass 30.74%. After the estuary changes the mean was 25.00%.
+The sample describes only those twelve corridors.
+
+### Paired flights
+
+Run `tools/verify_ranges.sh OLD_LAUNCHER NEW_LAUNCHER NEW_DIRECTORY`.
+Radeon 760M, 1280 × 720, 80 m/s, 209 measured intervals per flight after
+30 warmup frames. Times in milliseconds include presentation. Both
+builds render different terrain at identical camera positions. Workload
+changes are part of the result. These short flights do not establish
+sustained streaming performance.
+
+| Route | Median before / after | P95 before / after | P99 before / after |
+|---|---|---|---|
+| Needles | 21.79 / 12.81 | 24.58 / 15.13 | 25.36 / 15.35 |
+| Valley | 26.72 / 25.85 | 29.59 / 28.65 | 30.45 / 29.48 |
+| Crest | 20.95 / 15.91 | 24.15 / 18.34 | 25.27 / 18.92 |
+
+Peak process RSS increased from 186–188 MiB to 210–212 MiB. Capturing
+48 separate seeds at 640 × 360 took 28.35 s compared with 22.17 s before.
+This includes rebuilding the landscape for each view. At a camera elevation
+of 2436 m above sea level, all 58 sampled rays in the 320 × 180 audit
+agreed with native CPU traversal. The audit visited 6,610,523 CPU cells.
+
 ## What determines the view
 
 * The [volume source](world/src/volume_fbm.rs) adds the
   [Earth controls](world/src/earth.rs) to the 64 m knots. A seed rotates the
   folding axes. Three-dimensional shelf, belt and fracture fields change
   local relief, slope and variation with depth. All fine octaves, the
-  conservative unresolved tail, support stencil and density queries remain
+  conservative unresolved tail and density queries remain
   in the original representation. Vertical profiles can cross rock repeatedly.
 * A warped trough field cuts high valleys and widens in low coastal terrain.
   The sea occupies low cuts. These are analytical formations. The game
@@ -257,7 +785,7 @@ no seasonal clock. The atmosphere uses more valley mist under humid cloud.
 [84 fixed views](https://drewphi.github.io/microvoxel-gallery/wild-survey.html)
 
 Run `./tools/play_earth.sh bloom` or substitute `autumn`, `scarlet`,
-`heather`, `poppy`, `lupine`, `spires`, `needles`, `ravine`, `basin`,
+`heather`, `poppy`, `lupine`, `spires`, `needles`, `gorge`, `basin`,
 `channels` or `canopy`. The highlights were selected deliberately.
 The gallery sliders include 17 original comparison views and 12 additional
 locations chosen after looking at the survey.
@@ -299,3 +827,42 @@ sets of game images have now been inspected during development.
 
 The same stationary protocol includes presentation and changing scene
 content. These timings do not cover streaming or destruction.
+
+## SR-71 terrain survey
+
+From the frontier directory, launch a fresh Earth world or repeat a seed.
+
+```bash
+./tools/play_sr71.sh
+./tools/play_sr71.sh --seed 8 --flight-view pilot
+```
+
+The launcher prints the seed, runway center and elevation. The survey samples
+both axes near the origin and at seeded alternatives within 58 km per axis,
+looking for low relief, dry ground and gentle departure corridors. It grades a
+4,200 × 60 m strip at the chosen site, raising the surface above water where
+necessary. Use `--start-xz X,Z` to change the search center. The session is
+unsaved. A runway occupies real, editable cells in this session.
+
+Click to capture input. Hold Shift to reach full power. Around 170 kt on
+the speed indicator, hold S to raise the nose toward 10–12 degrees, then
+release. Press G once clear to retract the gear. Use W/S for pitch, A/D
+for roll, Q/E for steering and rudder, Ctrl to reduce power and Space for
+wheel brakes. C switches between cockpit and chase. L toggles free look.
+H captures heading and altitude. Manual control cancels hold. Check ahead
+for mountains before engaging it.
+
+The top strip reads equivalent knots, altitude in feet and Mach in hundredths.
+The lower instruments include angle of attack in degrees, vertical speed in
+hundreds of feet per minute, attitude, heading with a home pointer, airspeed,
+altitude and paired engine indications. RPM and exhaust temperature are
+power-based estimates. The jet uses simplified aerodynamic and thrust curves,
+with no fuel burn, detailed inlet simulation or component breakup.
+
+While stopped, O opens both canopies and V steps out or boards beside the
+pilot station. Use 7 and 8 to toggle the individual engines. In the pilot
+view, use L to look left and down and Tab to use the cockpit cursor. Drag
+the paired throttle handles separately. The small handle left of the panel
+controls the landing gear. Reheat begins above 83% simulated engine output.
+The HLD and AOA lamps indicate hold and stall warning. See
+[Aircraft Studio](VISUAL_PREVIEW.md#sr-71a-inspection) to pose or inspect the aircraft.
