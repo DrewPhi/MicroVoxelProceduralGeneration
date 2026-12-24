@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 frontier-world = { path = "../world" }
 frontier-runtime = { path = "../runtime" }
+voxel-bench = { path = "../bench" }
 wgpu = "=24.0.5"
 winit = { version = "=0.30.13", default-features = false, features = ["x11", "rwh_06"] }
 glam = "=0.29.3"

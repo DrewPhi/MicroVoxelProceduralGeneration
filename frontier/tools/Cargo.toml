@@ -8,10 +8,14 @@ default-run = "frontier"
 name = "frontier"
 path = "src/main.rs"
 
+[[bin]]
+name = "voxel-bench"
+path = "src/bin/voxel_bench.rs"
+
 [dependencies]
 frontier-renderer = { path = "../renderer" }
-
 frontier-world = { path = "../world" }
+voxel-bench = { path = "../bench" }
 
 [dev-dependencies]
 glam = "=0.29.3"

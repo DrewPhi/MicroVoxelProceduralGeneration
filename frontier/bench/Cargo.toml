@@ -1,0 +1,10 @@
+[package]
+name = "voxel-bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+frontier-world = { path = "../world" }
+frontier-runtime = { path = "../runtime" }
+frontier-reference = { path = "../reference" }
+png = "=0.17.16"
