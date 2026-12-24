@@ -804,7 +804,7 @@ mod tests {
     fn constructing_either_basin_releases_a_previously_grounded_mast_cap() {
         for discrete in [false, true] {
             let mut w = World::fbm(19, Default::default()).unwrap();
-            let mut camera = Camera { position: glam::DVec3::ZERO, ..Camera::fixture() };
+            let mut camera = Camera { exact: None, position: glam::DVec3::ZERO, ..Camera::fixture() };
             let ground = w.ground_height_m(0., 0.) / voxel_size();
             let roof = if discrete {
                 ground.ceil() as i64 + 2 + 40

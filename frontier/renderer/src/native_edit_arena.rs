@@ -336,7 +336,7 @@ mod tests {
         .with_native_detail();
         let initial = World::from_fbm_terrain(terrain).with_vegetation().with_module_flora(true);
         let mut world = initial.clone();
-        let mut camera = Camera {
+        let mut camera = Camera { exact: None,
             position: DVec3::new(-4680., 2000., -16325.),
             yaw: 0.,
             pitch: -0.25,

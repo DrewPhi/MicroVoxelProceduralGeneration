@@ -2741,7 +2741,7 @@ mod tests {
             ..Default::default()
         }).unwrap().with_native_detail();
         let mut world = World::from_fbm_terrain(terrain);
-        let mut camera = Camera {
+        let mut camera = Camera { exact: None,
             position: DVec3::new(-4680., 2000., -16325.),
             yaw: 0.,
             pitch: -0.25,
@@ -2819,7 +2819,7 @@ mod tests {
             ..Default::default()
         }).unwrap().with_native_detail();
         let world = World::from_fbm_terrain(source).with_module_flora(true);
-        let mut camera = Camera {
+        let mut camera = Camera { exact: None,
             position: DVec3::new(29980.4125, 28.5125, -12747.8625),
             yaw: 0., pitch: 0., roll: 0., far: 1600., fov_y: 60.,
         };
@@ -2976,7 +2976,7 @@ mod tests {
             eye.y = source.ground_height_m(eye.x, eye.z).max(target.y) + 22.4;
         }
         let direction = (target - eye).normalize();
-        let camera = Camera {
+        let camera = Camera { exact: None,
             position: eye,
             yaw: direction.x.atan2(direction.z) as f32,
             pitch: direction.y.asin() as f32,

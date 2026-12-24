@@ -991,7 +991,7 @@ mod tests {
             },
             2,
         );
-        let camera = Camera {
+        let camera = Camera { exact: None,
             position: DVec3::new(-5., -5., -5.),
             yaw: 0.,
             pitch: 0.,

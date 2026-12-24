@@ -130,7 +130,7 @@ fn sleeping_native_bodies_skip_water_probes() {
             19,
         ));
     }
-    let camera = Camera {
+    let camera = Camera { exact: None,
         position: DVec3::new(3., 52., 3.),
         ..camera
     };

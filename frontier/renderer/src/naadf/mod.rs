@@ -2245,7 +2245,7 @@ fn ray_scissor(camera: Camera, bounds: [[f64; 3]; 2], w: u32, h: u32) -> Option<
 
 #[test]
 fn scissor_covers_visible_box_and_uses_full_view_when_inside() {
-    let camera = Camera {
+    let camera = Camera { exact: None,
         position: DVec3::ZERO,
         yaw: 0.,
         pitch: 0.,

@@ -712,7 +712,7 @@ mod tests {
     fn gpu_first_hit_follows_canonical_voxels_and_live_edits() {
         let gpu = test_gpu();
         let origin = [0, 1024, 0];
-        let camera = Camera {
+        let camera = Camera { exact: None,
             position: DVec3::new(0., 64., 0.),
             yaw: 0.,
             pitch: 0.,
@@ -889,7 +889,7 @@ mod tests {
             .filter(|v| v.cell.y == 20 && v.material == Material::Wood)
             .map(|v| plant.world_cell(v.cell))
             .collect();
-        let camera = Camera {
+        let camera = Camera { exact: None,
             position: DVec3::from_array(
                 Cell {
                     x,

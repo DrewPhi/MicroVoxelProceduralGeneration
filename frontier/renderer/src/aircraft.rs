@@ -730,7 +730,7 @@ impl Aircraft {
             plane.controls.z = 0.40;
         }
         if let Some(y) = runway_height(world, *camera, kind) {
-            let level = Camera {
+            let level = Camera { exact: None,
                 position: DVec3::new(camera.position.x, y, camera.position.z),
                 pitch: 0.,
                 roll: 0.,
@@ -1203,7 +1203,7 @@ impl Aircraft {
             self.door = 1.;
             return Some((
                 pose,
-                Camera {
+                Camera { exact: None,
                     position: eye,
                     yaw: toward.x.atan2(toward.z) as f32,
                     pitch: -0.10,
@@ -1249,7 +1249,7 @@ impl Aircraft {
     pub(crate) fn toggle_view(&mut self, camera: &mut Camera, world: &World) {
         self.set_looking(false);
         if let Some(pilot) = self.pilot.take() {
-            *camera = Camera {
+            *camera = Camera { exact: None,
                 far: camera.far,
                 fov_y: camera.fov_y,
                 ..pilot
@@ -1261,7 +1261,7 @@ impl Aircraft {
     pub(super) fn toggle_camera_motion(&mut self, camera: &mut Camera, world: &World) {
         self.feedback.camera_motion = !self.feedback.camera_motion;
         if let Some(pose) = self.pilot {
-            *camera = Camera {
+            *camera = Camera { exact: None,
                 far: camera.far,
                 fov_y: camera.fov_y,
                 ..pose
@@ -1377,7 +1377,7 @@ impl Aircraft {
         density_ratio: f32,
     ) -> bool {
         let chase = if let Some(pilot) = self.pilot.take() {
-            *camera = Camera {
+            *camera = Camera { exact: None,
                 far: camera.far,
                 fov_y: camera.fov_y,
                 ..pilot
@@ -2774,7 +2774,7 @@ mod tests {
     #[test]
     fn rudder_steers_independently_of_bank_and_boarding_checks_walls() {
         let (mut world, camera) = runway();
-        let mut pose = Camera {
+        let mut pose = Camera { exact: None,
             position: camera.position + DVec3::Y * 120.,
             ..camera
         };
@@ -2925,7 +2925,7 @@ mod tests {
     fn stalled_turn_autorotates_with_rudder_neutral_then_recovers() {
         let (world, start) = runway();
         for direction in [-1., 1.] {
-            let mut camera = Camera {
+            let mut camera = Camera { exact: None,
                 position: DVec3::Y * 1600.,
                 ..start
             };

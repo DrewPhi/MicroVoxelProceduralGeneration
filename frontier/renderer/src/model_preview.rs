@@ -117,6 +117,7 @@ impl Studio {
             roll: 0.,
             fov_y: FOV,
             far: FAR,
+            exact: None,
         };
         if self.view >= 6 {
             camera.fov_y = self.interior_fov;
@@ -199,6 +200,7 @@ impl Studio {
                 roll: 0.,
                 fov_y: FOV,
                 far: FAR,
+                exact: None,
             },
             instruments: Instruments {
                 twin: None,

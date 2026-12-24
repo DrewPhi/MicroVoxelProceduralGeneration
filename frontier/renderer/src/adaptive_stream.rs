@@ -535,7 +535,7 @@ pub(super) fn turn_preload_enabled() -> bool {
 }
 
 fn turn_side_views(camera: &Camera) -> [Camera; 2] {
-    [-25_f32, 25.0].map(|angle| Camera {
+    [-25_f32, 25.0].map(|angle| Camera { exact: None,
         yaw: camera.yaw + angle.to_radians(),
         ..*camera
     })

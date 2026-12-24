@@ -319,6 +319,7 @@ pub(super) fn clearance_json() -> String {
         roll: 0.,
         fov_y: 60.,
         far: 5.,
+        exact: None,
     };
     let projection = camera.matrix(glam::DVec3::ZERO, 4. / 3.);
     let mut floor = f32::INFINITY;

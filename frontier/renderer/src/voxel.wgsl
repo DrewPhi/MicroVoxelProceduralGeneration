@@ -67,7 +67,7 @@ fn terrain_tint(cell:vec3<u32>, grain:f32) -> vec3<f32> {
                      1.+broad*0.15+local*0.08+speckle,
                      1.+broad*0.07+local*0.06+speckle);
 }
-struct Camera { view_projection: mat4x4<f32>, eye:vec4<f32>, paint_origin:vec4<u32>, formation_sun:vec4f };
+struct Camera { view_projection: mat4x4<f32>, eye:vec4<f32>, paint_origin:vec4<u32>, formation_sun:vec4f, forward:vec4f, depth_params:vec4f };
 @group(0) @binding(0) var<uniform> camera: Camera;
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -83,7 +83,11 @@ struct VertexOut {
     out.local = position;
     return out;
 }
-@fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+struct MainOut {
+    @location(0) color:vec4<f32>,
+    @builtin(frag_depth) depth:f32,
+};
+@fragment fn fs_main(in: VertexOut) -> MainOut {
     // Identical material/light transfer to terrain, per fragment so the collar's
     // interpolated endpoint normals share the terrain page's exact lighting.
     var light = terrain_lighting(in.normal);
@@ -101,7 +105,12 @@ struct VertexOut {
         let distance=length((vec3<f32>(local_cell)+0.5)/VOXELS_PER_METER-camera.eye.xyz);
         tint=terrain_tint(cell,1.-smoothstep(12.,40.,distance));
     }
-    return vec4<f32>(in.color * tint * light, 1.0);
+    // Reconstruct depth from interpolated view-space distance rather than the
+    // f32 clip-space z/w ratio, whose intermediate rounding is amplified by the
+    // near plane. A - B/z rounds the normalized depth only once.
+    let view_z=max(dot(camera.forward.xyz,in.local-camera.eye.xyz),1e-6);
+    let depth=clamp(camera.depth_params.x-camera.depth_params.y/view_z,0.,1.);
+    return MainOut(vec4<f32>(in.color * tint * light, 1.0), depth);
 }
 
 struct TerrainCamera { matrix:mat4x4<f32>, centers:array<vec4<f32>,11>,cutout:vec4<f32>,eye:vec4<f32>,volume:vec4<f32>,morph_centers:array<vec4<f32>,11>,paint_origin:vec4<u32> };

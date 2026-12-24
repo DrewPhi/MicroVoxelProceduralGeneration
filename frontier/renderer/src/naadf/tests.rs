@@ -9,7 +9,7 @@ fn manual_estimate_ceiling_respects_available_ram() {
 }
 #[test]
 fn camera_basis_matches_raster_projection_without_world_origin_cancellation() {
-    let mut camera = Camera {
+    let mut camera = Camera { exact: None,
         position: DVec3::new(-1e9, 300., 1e9),
         yaw: 1.2,
         pitch: -0.3,
@@ -335,7 +335,7 @@ fn gpu_matches_canonical_rays_for_source(
             let height = world.height_m(0., 0.);
             DVec3::new(0., height + 1.7, 0.)
         };
-        let mut camera = Camera {
+        let mut camera = Camera { exact: None,
             position: eye,
             far: 100.,
             fov_y: 60.,

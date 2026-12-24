@@ -13,6 +13,7 @@ mod appearance_map;
 mod appearance_method;
 mod appearance_visibility;
 mod atmosphere;
+pub mod bench_adapter;
 pub mod brick_ray;
 mod build_memory;
 mod celestial;
@@ -96,7 +97,7 @@ mod woodland_volume;
 mod world_weather;
 
 use frontier_world::{voxel_size, Cell, Material, World};
-use glam::{DVec3, Mat4, Vec2, Vec3};
+use glam::{DMat4, DVec3, DVec4, Mat4, Vec2, Vec3};
 use std::{
     collections::HashSet,
     error::Error,
@@ -117,7 +118,7 @@ pub const SEED: u64 = 7;
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
 const SHADER: &str = include_str!("voxel.wgsl");
-const NATIVE_CAMERA_BYTES: u64 = 112;
+const NATIVE_CAMERA_BYTES: u64 = 144;
 /// Specialize the shared cell/meter conversions once per shader module.
 fn voxel_shader<'a>(source: impl Into<std::borrow::Cow<'a, str>>) -> std::borrow::Cow<'a, str> {
     let source = terrain_light::specialize_shader(source.into());
@@ -237,6 +238,16 @@ impl DrawEncodeFrames {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+struct ExactCamera {
+    forward: DVec3,
+    right: DVec3,
+    up: DVec3,
+    fov_y_radians: f64,
+    near: f64,
+    far: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct Camera {
     position: DVec3,
     yaw: f32,
@@ -244,6 +255,7 @@ struct Camera {
     roll: f32,
     far: f32,
     fov_y: f32,
+    exact: Option<ExactCamera>,
 }
 impl Camera {
     fn fixture() -> Self {
@@ -256,6 +268,7 @@ impl Camera {
             yaw: direction.x.atan2(direction.z) as f32,
             pitch: direction.y.asin() as f32,
             roll: 0.,
+            exact: None,
         }
     }
     /// Headless comparisons must apply the requested eye before planning coverage.
@@ -268,6 +281,9 @@ impl Camera {
         }
     }
     fn direction(&self) -> Vec3 {
+        if let Some(exact) = self.exact {
+            return exact.forward.as_vec3();
+        }
         Vec3::new(
             self.yaw.sin() * self.pitch.cos(),
             self.pitch.sin(),
@@ -275,6 +291,28 @@ impl Camera {
         )
     }
     fn matrix(&self, origin: DVec3, aspect: f32) -> Mat4 {
+        if let Some(exact) = self.exact {
+            let eye = self.position - origin;
+            let view = DMat4::from_cols(
+                DVec4::new(exact.right.x, exact.up.x, -exact.forward.x, 0.),
+                DVec4::new(exact.right.y, exact.up.y, -exact.forward.y, 0.),
+                DVec4::new(exact.right.z, exact.up.z, -exact.forward.z, 0.),
+                DVec4::new(
+                    -exact.right.dot(eye),
+                    -exact.up.dot(eye),
+                    exact.forward.dot(eye),
+                    1.,
+                ),
+            );
+            let projection = DMat4::perspective_rh(
+                exact.fov_y_radians,
+                aspect as f64,
+                exact.near,
+                exact.far,
+            );
+            let clip = projection * view;
+            return Mat4::from_cols_array(&clip.to_cols_array().map(|v| v as f32));
+        }
         let eye = (self.position - origin).as_vec3();
         Mat4::perspective_rh(self.fov_y.to_radians(), aspect, 0.025, self.far)
             * Mat4::look_to_rh(eye, self.direction(), self.view_up())
@@ -289,6 +327,9 @@ impl Camera {
     }
 
     fn view_up(&self) -> Vec3 {
+        if let Some(exact) = self.exact {
+            return exact.up.as_vec3();
+        }
         // Derive the zero-roll frame from heading even with the nose vertical.
         let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
         let (sin_pitch, cos_pitch) = self.pitch.sin_cos();
@@ -577,16 +618,26 @@ impl Gpu {
             multiview: None,
             cache: None,
         });
-        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let vertex_capacity = ((vertex_bytes + vertex_bytes / 8 + 3) & !3).max(4);
+        let index_capacity = ((index_bytes + index_bytes / 8 + 3) & !3).max(4);
+        let vertices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fixture vertices"),
-            contents: bytemuck::cast_slice(&mesh.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
+            size: vertex_capacity,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let indices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fixture indices"),
-            contents: bytemuck::cast_slice(&mesh.indices),
-            usage: wgpu::BufferUsages::INDEX,
+            size: index_capacity,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
+        if !mesh.vertices.is_empty() {
+            queue.write_buffer(&vertices, 0, bytemuck::cast_slice(&mesh.vertices));
+        }
+        if !mesh.indices.is_empty() {
+            queue.write_buffer(&indices, 0, bytemuck::cast_slice(&mesh.indices));
+        }
         let naadf_gpu_stages = naadf::gpu_stages::Profiler::new(&device, &queue);
         Ok(Self {
             naadf_gpu_stages,
@@ -757,20 +808,36 @@ impl Gpu {
         self.pages = Some(pages);
     }
     fn replace_mesh(&mut self, mesh: &mesh::Mesh) {
-        self.vertices = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let vertex_bytes = mesh.vertices.len() as u64 * std::mem::size_of::<mesh::Vertex>() as u64;
+        let index_bytes = mesh.indices.len() as u64 * std::mem::size_of::<u32>() as u64;
+        if vertex_bytes > self.vertices.size() {
+            let capacity = (vertex_bytes + vertex_bytes / 4)
+                .max(self.vertices.size().saturating_mul(2));
+            self.vertices = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("edited vertices"),
-                contents: bytemuck::cast_slice(&mesh.vertices),
-                usage: wgpu::BufferUsages::VERTEX,
+                size: (capacity + 3) & !3,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             });
-        self.indices = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        }
+        if index_bytes > self.indices.size() {
+            let capacity = (index_bytes + index_bytes / 4)
+                .max(self.indices.size().saturating_mul(2));
+            self.indices = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("edited indices"),
-                contents: bytemuck::cast_slice(&mesh.indices),
-                usage: wgpu::BufferUsages::INDEX,
+                size: (capacity + 3) & !3,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             });
+        }
+        if !mesh.vertices.is_empty() {
+            self.queue
+                .write_buffer(&self.vertices, 0, bytemuck::cast_slice(&mesh.vertices));
+        }
+        if !mesh.indices.is_empty() {
+            self.queue
+                .write_buffer(&self.indices, 0, bytemuck::cast_slice(&mesh.indices));
+        }
         self.index_count = mesh.indices.len() as u32;
         self.origin = DVec3::new(
             mesh.origin.x as f64,
@@ -1008,33 +1075,25 @@ impl Gpu {
             let sun = self.visual_settings.as_ref().map_or(Vec3::Y, |settings| settings.light_direction());
             water.prepare(&self.queue, *camera, width as f32 / height as f32, sun);
         }
-        self.queue.write_buffer(
-            &self.uniform,
-            0,
-            bytemuck::cast_slice(
-                &camera
-                    .matrix(self.origin, width as f32 / height as f32)
-                    .to_cols_array(),
-            ),
-        );
-        self.queue.write_buffer(
-            &self.uniform,
-            64,
-            bytemuck::cast_slice(
-                &(camera.position - self.origin)
-                    .as_vec3()
-                    .extend(if self.volume_owner { 1. } else { 0. })
-                    .to_array(),
-            ),
-        );
+        let mut camera_bytes = [0u8; NATIVE_CAMERA_BYTES as usize];
+        camera_bytes[0..64].copy_from_slice(bytemuck::cast_slice(
+            &camera
+                .matrix(self.origin, width as f32 / height as f32)
+                .to_cols_array(),
+        ));
+        camera_bytes[64..80].copy_from_slice(bytemuck::cast_slice(
+            &(camera.position - self.origin)
+                .as_vec3()
+                .extend(if self.volume_owner { 1. } else { 0. })
+                .to_array(),
+        ));
         let paint_origin = [
             (self.origin.x / frontier_world::voxel_size()).round() as i64 as u32,
             (self.origin.y / frontier_world::voxel_size()).round() as i64 as u32,
             (self.origin.z / frontier_world::voxel_size()).round() as i64 as u32,
             0u32,
         ];
-        self.queue
-            .write_buffer(&self.uniform, 80, bytemuck::cast_slice(&paint_origin));
+        camera_bytes[80..96].copy_from_slice(bytemuck::cast_slice(&paint_origin));
         let formation_light = self.visual_settings.as_ref().map_or([0.; 4], |s| {
             s.terrain_light_direction()
                 .extend(if self.formation_mesh.revision.is_some() {
@@ -1044,8 +1103,24 @@ impl Gpu {
                 })
                 .to_array()
         });
-        self.queue
-            .write_buffer(&self.uniform, 96, bytemuck::cast_slice(&formation_light));
+        camera_bytes[96..112].copy_from_slice(bytemuck::cast_slice(&formation_light));
+        let view_forward = camera.direction().normalize().to_array();
+        camera_bytes[112..128].copy_from_slice(bytemuck::cast_slice(&[
+            view_forward[0],
+            view_forward[1],
+            view_forward[2],
+            0.0f32,
+        ]));
+        let (near, far) = camera
+            .exact
+            .map_or((0.025f64, f64::from(camera.far)), |exact| {
+                (exact.near, exact.far)
+            });
+        let projection_a = (far / (far - near)) as f32;
+        let projection_b = (near * far / (far - near)) as f32;
+        camera_bytes[128..144]
+            .copy_from_slice(bytemuck::cast_slice(&[projection_a, projection_b, 0.0f32, 0.0f32]));
+        self.queue.write_buffer(&self.uniform, 0, &camera_bytes);
         if let Some(brick) = &self.brick {
             brick.update_camera_mode(
                 &self.queue,
@@ -4635,6 +4710,7 @@ pub fn run() -> Result<()> {
             fov_y: 60.,
             yaw: direction.x.atan2(direction.z) as f32,
             pitch: direction.y.asin() as f32,
+            exact: None,
         };
         capture_pose(
             &mut camera,
@@ -4732,6 +4808,7 @@ pub fn run() -> Result<()> {
             pitch: direction.y.asin() as f32,
             far: (terrain::half_extent(view_levels) * 3.) as f32,
             fov_y: 60.,
+            exact: None,
         };
         capture_pose(
             &mut camera,
@@ -4799,6 +4876,7 @@ pub fn run() -> Result<()> {
             fov_y: 60.,
             yaw: direction.x.atan2(direction.z) as f32,
             pitch: direction.y.asin() as f32,
+            exact: None,
         };
         mesh
     } else {

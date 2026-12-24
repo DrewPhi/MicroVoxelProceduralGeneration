@@ -35,7 +35,7 @@ fn fixture() -> (World, Camera) {
     let world = World::from_fbm_terrain(terrain)
         .with_vegetation()
         .with_module_flora(true);
-    let mut camera = Camera {
+    let mut camera = Camera { exact: None,
         far: 6000.,
         fov_y: 60.,
         ..Camera::fixture()

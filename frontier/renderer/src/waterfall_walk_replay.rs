@@ -45,7 +45,7 @@ fn walk_from_bank_under_the_falling_water() {
         let world = World::from_fbm_terrain(terrain).with_module_flora(true);
         let [x,z] = walk.goals[0];
         let mut eye = DVec3::new(x, world.ground_height_m(x,z)+walking::EYE_HEIGHT+0.125,z);
-        let mut camera = Camera { position:eye,yaw:0.,pitch:0.,roll:0.,far:6000.,fov_y:60. };
+        let mut camera = Camera { exact: None, position:eye,yaw:0.,pitch:0.,roll:0.,far:6000.,fov_y:60. };
         let mut walker = walking::WalkingCamera::default();
         let out = directory.as_ref().map(|d|d.join(walk.seed.to_string()));
         let mut gpu = out.as_ref().map(|d| {

@@ -1025,7 +1025,7 @@ mod tests {
                 })
                 .center_m(),
         );
-        let camera = Camera {
+        let camera = Camera { exact: None,
             position: eye,
             yaw: -std::f32::consts::FRAC_PI_2,
             pitch: 0.,
@@ -1266,7 +1266,7 @@ mod tests {
                 })
             })
             .expect("woodland fixture has a visible trunk") };
-        let camera = Camera {
+        let camera = Camera { exact: None,
             position: eye,
             yaw: look.x.atan2(look.z) as f32,
             pitch: look.y.asin() as f32,

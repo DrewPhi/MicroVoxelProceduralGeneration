@@ -314,7 +314,7 @@ fn native_tree_last_hand_strike_falls_and_rests() {
     let tilt_direction = tree.direction;
     let aim = start + (tilt_direction * (tree.center_local.y * 0.3)).as_dvec3();
     let eye = aim + (Vec3::Y.cross(tree.direction) * 23. + Vec3::Y * 4.).as_dvec3();
-    let mut observer = Camera {
+    let mut observer = Camera { exact: None,
         fov_y: 54.,
         far: 64.,
         ..camera

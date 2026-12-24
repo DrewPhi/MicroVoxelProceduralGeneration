@@ -66,7 +66,7 @@ fn river_and_excavated_water_interfaces_match_native_dda() {
         }
     }
     world.replay_terrain_edits(edits);
-    let camera = Camera {
+    let camera = Camera { exact: None,
         position: eye,
         yaw: 0.,
         pitch: 0.,
@@ -289,7 +289,7 @@ fn displaced_voxels_match_both_gpu_interfaces() {
     let edge = frontier_world::voxel_size();
     let p = DVec3::new(x, head as f64 * edge, z);
     let eye = p + DVec3::new(0.375, 2.5, 0.375);
-    let mut camera = Camera {
+    let mut camera = Camera { exact: None,
         position: eye,
         far: 300.,
         ..Camera::fixture()

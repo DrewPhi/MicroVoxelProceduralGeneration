@@ -1141,7 +1141,7 @@ mod tests {
             let cell = offset(root, IVec3::Z * z);
             (cell, if z == 0 { material } else { Material::Stone })
         }));
-        let camera = Camera {
+        let camera = Camera { exact: None,
             position: center(root) - DVec3::Z * 1.2,
             yaw: 0.,
             pitch: 0.,
@@ -1185,7 +1185,7 @@ mod tests {
             let x = root.x + 2 * (swing % 8);
             let z = root.z + 2 * ((swing / 8) % 4);
             let target = Cell { x, z, y: world.column(x,z).ground_height_cells() - 1 };
-            let camera = Camera {
+            let camera = Camera { exact: None,
                 position: center(target) + eye_offset,
                 yaw: look.x.atan2(look.z) as f32, pitch: look.y.asin() as f32,
                 ..Camera::fixture()
@@ -1362,7 +1362,7 @@ mod tests {
         let original = world.clone();
         let top = |x, z| original.column(x, z).ground_height_cells() - 1;
         let mut mining = Mining::new(true);
-        let mut camera = Camera {
+        let mut camera = Camera { exact: None,
             position: DVec3::ZERO,
             yaw: 0.,
             // Look down the excavation so the beak continues reaching its floor.
