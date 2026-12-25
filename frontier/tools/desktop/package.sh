@@ -42,7 +42,7 @@ case "$PACKAGE" in
     cp ../LICENSE "$root/usr/share/doc/microvoxel/copyright"
     cat > "$root/DEBIAN/control" <<'EOF'
 Package: microvoxel
-Version: 6.8.0~preview1
+Version: 6.8.0~preview2
 Architecture: amd64
 Maintainer: DrewPhi <DrewPhi@users.noreply.github.com>
 Depends: libc6 (>= 2.35), libgcc-s1, libx11-6, libx11-xcb1, libxkbcommon-x11-0, libxrandr2, libxi6, libxcursor1, libvulkan1

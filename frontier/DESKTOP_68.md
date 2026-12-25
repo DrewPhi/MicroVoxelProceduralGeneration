@@ -14,7 +14,7 @@ separate. Worlds are unsaved. The launcher writes a game log to
 directory. The game needs a compatible desktop GPU and driver. Linux
 requires X11 or XWayland. Aircraft audio currently uses PulseAudio on Linux.
 
-* Wilderness begins near the ground. Click to capture the pointer.
+* Wilderness begins in free flight above the terrain. Click to capture the pointer.
   Move with WASD, press F to walk or fly, and Escape to release the cursor.
 * Runway chooses a seeded, graded airfield for every aircraft. Start
   beside the aircraft or choose cockpit or chase. Use V to board or
@@ -31,7 +31,9 @@ requires X11 or XWayland. Aircraft audio currently uses PulseAudio on Linux.
 Use `./eval quick renderer destruction tools`. On Linux with X11, xprop,
 xwininfo and ImageMagick, `./eval visual --desktop` opens and captures the
 menu and checks native Earth captures with launcher arguments. This run
-needs a display and a GPU. `--launcher-check` in the packaged executable
+needs a display and a GPU. For a downloaded Linux package, extract it
+and run `./eval visual --desktop-package /path/to/MicroVoxel` to verify the
+no-argument entry point and render the same captures without rebuilding. `--launcher-check` in the packaged executable
 checks the embedded artwork, GUI layout and game argument combinations
 without requesting a GPU. It cannot prove graphics compatibility.
 

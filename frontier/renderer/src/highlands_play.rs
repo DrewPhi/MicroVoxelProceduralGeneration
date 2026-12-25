@@ -225,10 +225,34 @@ pub(crate) fn prepare(
             )
         };
         if eye.is_none() {
-            pose = (
-                Some(overlook(world, focus, close || crate::mining::bombs_enabled() || std::env::var_os("FRONTIER_DESKTOP").is_some()).to_array()),
-                target.or(Some(focus.to_array())),
-            );
+            let desktop = std::env::var_os("FRONTIER_DESKTOP").is_some();
+            let (start, aim) = if desktop && !close {
+                // Choose a downhill view instead of pointing into the spring
+                // or an uphill snow bank. Only sample 24 columns at launch.
+                let c = Cell::from_meters(focus.to_array());
+                let top = highlands::column(seed, c.x, c.z).visible_top as f64 / 16.;
+                let start = DVec3::new(focus.x, top.max(focus.y) + 40., focus.z);
+                let mut best = f64::INFINITY;
+                let mut view = DVec3::Z;
+                for i in 0..8 {
+                    let angle = i as f64 * std::f64::consts::FRAC_PI_4;
+                    let dir = DVec3::new(angle.cos(), -0.24, angle.sin());
+                    let mut slope = f64::NEG_INFINITY;
+                    for distance in [80., 320., 1000.] {
+                        let c = Cell::from_meters((start + dir * distance).to_array());
+                        let top = highlands::column(seed, c.x, c.z).visible_top.max(0);
+                        slope = slope.max((top as f64 / 16. - start.y) / distance);
+                    }
+                    if slope < best {
+                        best = slope;
+                        view = dir;
+                    }
+                }
+                (start, start + view * 100.)
+            } else {
+                (overlook(world, focus, close || crate::mining::bombs_enabled()), focus)
+            };
+            pose = (Some(start.to_array()), target.or(Some(aim.to_array())));
         }
     }
     if let Some(p) = pose.0 {

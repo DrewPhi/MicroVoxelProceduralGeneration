@@ -140,7 +140,7 @@ impl Launch {
             }
         } else {
             cmd.env("FRONTIER_HIGHLANDS_EXPLORE", "random")
-                .args(["--walk", "off"]);
+                .args(["--walk", "off", "--sun-azimuth", "298", "--sun-elevation", "24"]);
         }
         match self.tool {
             1 => {
