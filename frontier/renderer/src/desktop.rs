@@ -600,18 +600,21 @@ mod tests {
 // Use the exact same process builder as Go when checking native screenshots.
 pub(super) fn capture(dir: PathBuf) -> Result<()> {
     check()?;
-    for (name, spawn, seat) in [("wilderness", 0, 0), ("walkup", 1, 0), ("pilot", 1, 1), ("runway", 1, 1), ("runway8", 1, 1), ("runway12345", 1, 1)] {
+    // Survey from outside the parked plane to keep the cockpit out of view.
+    for (name, spawn, seat, seed) in [
+        ("wilderness", 0, 0, 44),
+        ("walkup", 1, 0, 44),
+        ("pilot", 1, 1, 44),
+        ("runway", 1, 0, 44),
+        ("runway8", 1, 0, 8),
+        ("runway12345", 1, 0, 12345),
+    ] {
         let menu = Launch {
             spawn,
             seat,
             ..Default::default()
         };
         let png = dir.join(format!("{name}.png"));
-        let seed = match name {
-            "runway8" => 8,
-            "runway12345" => 12345,
-            _ => 44,
-        };
         let mut cmd = menu.game(seed)?;
         if name.starts_with("runway") {
             cmd.env("FRONTIER_DESKTOP_SURVEY", "1");

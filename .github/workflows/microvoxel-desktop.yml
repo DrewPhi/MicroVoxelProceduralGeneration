@@ -70,6 +70,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     concurrency: microvoxel-desktop-publish
     steps:
       - uses: actions/checkout@v4
@@ -94,6 +95,15 @@ jobs:
           sha256sum "${files[@]}" LICENSE.txt > SHA256SUMS
           current() { gh api "repos/$GITHUB_REPOSITORY/branches/6.8-changes" --jq .commit.sha; }
           if [[ "$(current)" != "$GITHUB_SHA" ]]; then exit 0; fi
+          # Require the CPU checks for this exact commit, even on reruns.
+          for attempt in {1..60}; do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/frontier-ci.yml/runs?head_sha=$GITHUB_SHA&event=push" \
+              --jq '.workflow_runs[0].conclusion // "pending"')
+            if [[ "$state" == success ]]; then break; fi
+            if [[ "$state" != pending ]]; then echo "Frontier CI: $state"; exit 1; fi
+            sleep 10
+          done
+          test "$state" = success
           tag="earth-6.8-build-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
           gh release create "$tag" --draft --target "$GITHUB_SHA" \
             --title "MicroVoxel Earth 6.8 · Desktop preview $GITHUB_RUN_NUMBER" \

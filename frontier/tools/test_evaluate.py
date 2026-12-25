@@ -311,7 +311,7 @@ printf '%s\\n' "$@"
                 filters = args[args.index("--include-ignored") + 1:]
                 self.assertTrue(filters)
                 if package == "frontier-renderer":
-                    self.assertEqual(filters, ("highlands_clearance_",))
+                    self.assertEqual(filters, ("highlands_clearance_", "desktop_runway_surface", "--show-output"))
             if "highlands_clearance_" in args:
                 seen.add((package, kwargs.get("earth", False)))
         self.assertEqual(seen, {(pkg, earth)
