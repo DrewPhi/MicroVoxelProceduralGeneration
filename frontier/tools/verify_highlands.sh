@@ -6,12 +6,13 @@ export FRONTIER_PHYSICS_64=1 RUST_TEST_THREADS=1
 unset FRONTIER_WORLD_SAVE FRONTIER_PROJECT FRONTIER_HIGHLANDS FRONTIER_LASER_TRIAL
 unset FRONTIER_HIGHLANDS_GROVE FRONTIER_GROVE_TRIAL FRONTIER_HIGHLANDS_BIN
 mkdir -p output/engine
-exec 9>output/engine/serial.lock
+[[ /proc/self/fd/9 -ef output/engine/serial.lock ]] || exec 9>output/engine/serial.lock
 flock 9
 dir=$(mktemp -d output/engine/highlands.XXXXXXXX)
 echo "Reports in $dir"
 if [[ ${1:-} != --built ]]; then
     cargo test --release --locked -p frontier-world --lib -- highlands only_source_contract --test-threads=1
+    cargo test --release --locked -p frontier-habitat --lib -- --test-threads=1
     cargo test --release --locked -p frontier-runtime --lib highlands_project -- --test-threads=1
     cargo test -j 1 --release --locked --config profile.release.package.frontier-renderer.opt-level=0 -p frontier-renderer --lib -- highlands rigid_rotation --test-threads=1
     cargo build --release --locked -p frontier-tools --bin frontier

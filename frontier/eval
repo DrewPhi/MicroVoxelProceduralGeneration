@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+# The shared laptop installation keeps Cargo outside both the repo and PATH.
+if ! command -v cargo >/dev/null && [[ -d ../../.toolchains/rustup ]]; then
+    export RUSTUP_HOME="$(realpath ../../.toolchains/rustup)"
+    export CARGO_HOME="$(realpath ../../.toolchains/cargo)"
+    channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+    export PATH="$RUSTUP_HOME/toolchains/$channel-x86_64-unknown-linux-gnu/bin:$PATH"
+    export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+fi
+if (( $# == 0 )); then set -- quick; fi
+exec python3 tools/evaluate.py "$@"

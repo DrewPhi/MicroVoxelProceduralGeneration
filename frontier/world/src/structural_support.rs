@@ -98,7 +98,7 @@ fn sides(x: i64, z: i64) -> impl Iterator<Item = Column> {
     .flatten()
 }
 
-fn neighbors(c: Cell) -> impl Iterator<Item = Cell> {
+pub(super) fn neighbors(c: Cell) -> impl Iterator<Item = Cell> {
     sides(c.x, c.z).map(move |(x, z)| Cell { x, z, ..c }).chain(
         [c.y.checked_sub(1), c.y.checked_add(1)]
             .into_iter()
@@ -252,7 +252,7 @@ impl SupportSearch {
         seed: &HashSet<Span>,
         excluded: &impl Fn(crate::tree_felling::Key, Cell) -> bool,
     ) -> bool {
-        if !world.vegetation_enabled() {
+        if !world.vegetation_enabled() && world.highlands_flora.is_none() {
             return false;
         }
         let mut modules = HashMap::new();

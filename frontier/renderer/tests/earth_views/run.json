@@ -1,0 +1,13 @@
+{
+  "description": "Fixed Earth cameras for native vegetation, coastal relief, and the three short evaluation flights. Repeat with ./eval visual --replay renderer/tests/earth_views/frames.jsonl.",
+  "earth": true,
+  "spawn": false,
+  "sun": [298, 24],
+  "far": 6000,
+  "width": 1280,
+  "height": 720,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 1,
+  "requested": 12
+}

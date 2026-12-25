@@ -1654,11 +1654,12 @@ impl World {
             return if m.is_blocking() { m } else { Material::Air };
         }
         let terrain = self.source(c);
-        if self.highlands_flora.is_some() {
-            if matches!(terrain, Material::Air | Material::Water) {
-                if let Some(v) = self.vegetation_voxel(c).filter(|v| v.material.is_blocking()) {
-                    return v.material;
-                }
+        if let Some(flora) = &self.highlands_flora {
+            if matches!(terrain, Material::Air | Material::Water)
+                && !self.fbm_terrain().and_then(|t| t.dirt_runway())
+                    .is_some_and(|r| r.contains_column(c.x, c.z))
+            {
+                return flora.blocking_material(c, self).unwrap_or(terrain);
             }
         }
         if terrain != Material::Air {

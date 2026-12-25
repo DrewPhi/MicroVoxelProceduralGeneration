@@ -2,9 +2,9 @@ name: Frontier CI
 
 on:
   push:
-    branches: [main, frontier-voxel-engine]
+    branches: [main, frontier-voxel-engine, 6.8-changes]
   pull_request:
-    branches: [main, frontier-voxel-engine]
+    branches: [main, frontier-voxel-engine, 6.8-changes]
   workflow_dispatch:
 
 permissions:
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   check:
-    name: Format, CPU tests, and release build
+    name: Frontier CPU checks
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -25,6 +25,8 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
+      RUST_TEST_THREADS: 1
+      QUICK_BRANCH: ${{ (github.base_ref || github.ref_name) == '6.8-changes' && github.event_name != 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -32,7 +34,7 @@ jobs:
           python-version: '3.12'
       - name: Install comparison test dependencies
         run: python -m pip install numpy==1.26.4 Pillow==10.3.0
-      - name: Test reference comparison and adaptive acceptance classification
+      - name: Test evaluation and reference tools
         run: python -m unittest discover -s tools -p "test_*.py" -v
       - name: Install the workspace's pinned Rust toolchain
         # Running inside frontier makes rustup read rust-toolchain.toml and
@@ -52,16 +54,25 @@ jobs:
           key: frontier-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('frontier/rust-toolchain.toml') }}-${{ hashFiles('frontier/Cargo.lock') }}
           restore-keys: |
             frontier-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('frontier/rust-toolchain.toml') }}-
+      - name: Check the active launcher and native Earth fixtures
+        if: env.QUICK_BRANCH == 'true'
+        run: |
+          cargo check --locked -p frontier-tools --bin frontier
+          ./eval quick earth
       - name: Check formatting
+        if: env.QUICK_BRANCH != 'true'
         run: cargo fmt --all -- --check
       - name: Test workspace (including CPU WGSL validation)
+        if: env.QUICK_BRANCH != 'true'
         # Naga tests validate renderer and experimental compute WGSL.
         # Manual hardware experiments are explicitly ignored in CPU CI.
         # This gate does not establish GPU execution parity or visual quality.
         run: cargo test --locked --workspace
       - name: Build release workspace
+        if: env.QUICK_BRANCH != 'true'
         run: cargo build --locked --release
       - name: Smoke test the CPU reference CLI
+        if: env.QUICK_BRANCH != 'true'
         run: >-
           ./target/release/frontier-reference
           --width 64 --height 36 --spp 16

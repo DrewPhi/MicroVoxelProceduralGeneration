@@ -223,18 +223,17 @@ impl crate::Viewer {
 
 /// One short-range visibility test for both ends of a hand transfer.
 /// The rendered hull and blades use their transformed native grids.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct Reach<'a> {
     boat: Option<&'a Mining>,
-    aircraft: Option<(
-        crate::aircraft_model::ModelKind,
-        u64,
-        glam::DVec3,
-        glam::Mat3,
-    )>,
+    aircraft: Option<(crate::aircraft::hull::Hull, glam::DVec3, glam::Mat3)>,
 }
 
 impl<'a> Reach<'a> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.boat.is_none() && self.aircraft.is_none()
+    }
+
     pub(crate) fn near(
         eye: glam::DVec3,
         boat: Option<&'a (Boat, Mining)>,
@@ -242,45 +241,46 @@ impl<'a> Reach<'a> {
     ) -> Self {
         Self {
             boat: boat
-                .filter(|(b, _)| eye.distance_squared(b.position()) < 64.)
+                .filter(|(_, m)| m.detached.iter().any(|b| {
+                    b.within(eye, crate::EDIT_REACH + 2. * frontier_world::voxel_size())
+                }))
                 .map(|(_, m)| m),
-            aircraft: parked
-                .filter(|(_, view)| eye.distance_squared(view.position) < 144.)
-                .map(|(plane, pose)| {
-                    (
-                        plane.kind(),
-                        plane.attached(),
-                        pose.position,
-                        crate::aircraft::axes(*pose).transpose(),
-                    )
-                }),
+            aircraft: parked.map(|(plane, pose)| (
+                crate::aircraft::hull::Hull::new(plane, *pose),
+                pose.position,
+                crate::aircraft::axes(*pose).transpose(),
+            )),
         }
     }
 
-    pub(crate) fn parked_solid(self, cell: frontier_world::Cell) -> bool {
-        self.aircraft.is_some_and(|(kind, mask, origin, inverse)| {
-            let local = inverse * (glam::DVec3::from_array(cell.center_m()) - origin).as_vec3();
-            crate::aircraft::parked_solid(kind, local)
-                && crate::aircraft::parked_impacts::present(kind, mask, local)
+    pub(crate) fn parked_solid(&self, cell: frontier_world::Cell) -> bool {
+        self.aircraft.as_ref().is_some_and(|(hull, origin, inverse)| {
+            hull.contains(*inverse * (glam::DVec3::from_array(cell.center_m()) - *origin).as_vec3())
         })
     }
 
-    pub(crate) fn blocked(self, eye: glam::DVec3, dir: glam::Vec3, distance: f64) -> bool {
+    pub(crate) fn overlaps(&self, cell: frontier_world::Cell) -> bool {
+        self.boat.is_some_and(|m| m.detached.iter().any(|b| b.overlaps_voxel(cell)))
+            || self.aircraft.as_ref().is_some_and(|(hull, origin, inverse)| {
+                let center = (glam::DVec3::from_array(cell.center_m()) - *origin).as_vec3();
+                hull.blocks_edit(*inverse, center, center, frontier_world::voxel_size() as f32)
+            })
+    }
+
+    pub(crate) fn parked_blocks(&self, eye: glam::DVec3, dir: glam::Vec3, distance: f64) -> bool {
+        self.aircraft.as_ref().is_some_and(|(hull, origin, inverse)| {
+            let start = (eye - *origin).as_vec3();
+            let end = start + dir.normalize_or_zero() * distance as f32;
+            hull.blocks_edit(*inverse, start, end, 0.)
+        })
+    }
+
+    pub(crate) fn blocked(&self, eye: glam::DVec3, dir: glam::Vec3, distance: f64) -> bool {
         self.boat.is_some_and(|m| {
             m.detached
                 .iter()
                 .any(|b| b.ray(eye, dir, distance).is_some())
-        }) || self.aircraft.is_some()
-            && frontier_world::raycast_cells(
-                eye.to_array(),
-                dir.as_dvec3().to_array(),
-                distance,
-                |c| {
-                    self.parked_solid(c)
-                        .then_some(frontier_world::Material::Stone)
-                },
-            )
-            .is_some()
+        }) || self.parked_blocks(eye, dir, distance)
     }
 }
 

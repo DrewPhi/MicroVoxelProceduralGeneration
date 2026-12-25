@@ -77,7 +77,7 @@ impl VolumeSummary {
         self.material_cells
             .iter()
             .position(|&count| count == n)
-            .map(material)
+            .map(|i| Material::ALL[i])
     }
     /// Merge exactly eight equal, nonoverlapping octants of one source revision.
     /// Face counts stay canonical because extraction sampled the world halo.
@@ -130,7 +130,7 @@ impl VolumeSummary {
             if let Some(bounds) = c.occupied_bounds {
                 out.occupied_bounds = Some(out.occupied_bounds.map_or(bounds, |b| b.union(bounds)))
             }
-            for m in 0..10 {
+            for m in 0..Material::ALL.len() {
                 out.material_cells[m] = out.material_cells[m]
                     .checked_add(c.material_cells[m])
                     .ok_or("volume material count overflow")?;
@@ -165,36 +165,6 @@ fn dimensions(b: CellBounds) -> Result<[usize; 3], String> {
             .ok_or("invalid volume summary region")?
     }
     Ok(dims)
-}
-fn material(index: usize) -> Material {
-    [
-        Material::Air,
-        Material::Grass,
-        Material::Soil,
-        Material::Stone,
-        Material::Wood,
-        Material::Leaf,
-        Material::Flower,
-        Material::Water,
-        Material::Sand,
-        Material::Snow,
-        Material::Ice,
-    ][index]
-}
-fn material_index(m: Material) -> usize {
-    match m {
-        Material::Air => 0,
-        Material::Grass => 1,
-        Material::Soil => 2,
-        Material::Stone => 3,
-        Material::Wood => 4,
-        Material::Leaf => 5,
-        Material::Flower => 6,
-        Material::Water => 7,
-        Material::Sand => 8,
-        Material::Snow => 9,
-        Material::Ice => 10,
-    }
 }
 fn occupancy(counts: [u64; Material::ALL.len()]) -> Occupancy {
     if counts[1..].iter().all(|&n| n == 0) {
@@ -293,7 +263,7 @@ fn sample_with_proof(
         max: Cell { x: b.x + 1, y: b.y + 1, z: b.z + 1 },
     }) {
         if cancelled() { return Err("volume summary cancelled".into()); }
-        out.material_cells[material_index(m)] = count as u64;
+        out.material_cells[m as usize] = count as u64;
         out.occupancy = occupancy(out.material_cells);
         out.occupied_bounds = (m != Material::Air).then_some(region);
         return Ok(out);
@@ -322,7 +292,7 @@ fn sample_with_proof(
             let mut air_below = false;
             for y in 1..=dims[1] {
                 let m = at(x, y, z);
-                let mi = material_index(m);
+                let mi = m as usize;
                 out.material_cells[mi] += 1;
                 if m == Material::Air {
                     air_below = true;

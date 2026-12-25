@@ -1,7 +1,7 @@
 //! A bounded native catchment around a surveyed waterfall. The drainage
 //! graph only chooses routes. It never replaces the 3D density or the native
 //! voxel occupancy used for carving, collision, edits and rendering.
-use super::{generate, Spring};
+use super::{Clearance, Spring};
 use crate::{highlands, terrain::SurfaceFlow, voxel_size, Cell, Material, World};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -19,6 +19,7 @@ pub struct Watershed {
     pub outflow: Vec<Cell>,
     // Per native column: inclusive bed+1 and stage, then velocity in cm/s.
     flow: HashMap<[i32; 2], [i16; 4]>,
+    clearance: Clearance,
 }
 
 impl Watershed {
@@ -78,7 +79,12 @@ impl Watershed {
         }
     }
 
-    fn new(spring: Spring) -> Self {
+    fn finish(mut self, world: &World) -> Self {
+        self.clearance.apply(world, &mut self.spring);
+        self
+    }
+
+    fn new((spring, clearance): (Spring, Clearance)) -> Self {
         let mut flow = HashMap::new();
         for &(c, m) in &spring.edits {
             if m != Material::Water {
@@ -104,6 +110,7 @@ impl Watershed {
             spillways: Vec::new(),
             outflow: Vec::new(),
             flow,
+            clearance,
         }
     }
 }
@@ -111,12 +118,17 @@ impl Watershed {
 /// Build one local, bounded catchment. The compact waterfall remains usable
 /// if the surrounding terrain cannot support an upstream catchment.
 pub fn generate_watershed(world: &World, center: [i64; 2]) -> Option<Watershed> {
-    extend_spring(world, generate(world, center)?)
+    let site = super::search(world, center, 65536)?;
+    Some(extend_spring(world, site)?.finish(world))
 }
 
 /// Stay within 128 m of a viable climate sample. A long search in one
 /// direction can cross a drainage divide and emerge in the rain shadow.
 pub fn wet_watershed(world: &World) -> Option<Watershed> {
+    Some(survey_watershed(world)?.finish(world))
+}
+
+fn survey_watershed(world: &World) -> Option<Watershed> {
     let seed = world.seed();
     let mut choices = Vec::new();
     for [x, z] in crate::volume_fbm::earth::spring_candidates(seed as u32)
@@ -205,7 +217,7 @@ fn add_outlet(world: &World, network: &mut Watershed) -> bool {
     false
 }
 
-fn extend_spring(world: &World, spring: Spring) -> Option<Watershed> {
+fn extend_spring(world: &World, spring: (Spring, Clearance)) -> Option<Watershed> {
     let mut network = Watershed::new(spring);
     let extend = |network: &mut Watershed, pitch| {
         Plan::survey(world.seed(), network.spring.source, pitch)
@@ -631,6 +643,7 @@ impl Plan {
         // Stepped reaches must overlap in at least two complete native
         // layers. Preserve their free surfaces and deepen only the bed.
         let mut cuts = Vec::new();
+        let mut clearance = Clearance::default();
         let mut flows = Vec::with_capacity(bed.len());
         for (&key, &wet) in &bed {
             let mut floor = wet.top - wet.depth;
@@ -669,12 +682,7 @@ impl Plan {
             for y in wet.top + 1..=wet.top + 36 {
                 let c = at(y);
                 let rock = highlands::material(seed, c) == Material::Stone;
-                if rock
-                    || world
-                        .highlands_flora
-                        .as_ref()
-                        .is_some_and(|f| f.voxel(c).is_some())
-                {
+                if rock || clearance.cut_plant(world, c) {
                     cuts.push((c, Material::Air));
                 }
                 if y >= wet.top + 12 && !rock {
@@ -715,6 +723,8 @@ impl Plan {
         network
             .flow
             .retain(|&[x, z], _| keep(&[x.into(), z.into()]));
+        network.clearance.0.retain(|(p, _)| keep(&[p.x, p.z]));
+        network.clearance.0.extend(clearance.0);
         network.spring.edits.extend(cuts);
         network.flow.extend(flows);
         network.lakes.extend(self.lakes);

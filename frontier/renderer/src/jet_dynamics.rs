@@ -1,9 +1,9 @@
 //! Reduced-order delta wing with a rate-damped pitch channel. SI, body +Z forward.
 use super::{smooth, Deflection, Dynamics, Forces, Loading, GRAVITY, SEA_LEVEL_DENSITY};
-use crate::aircraft_model::sr71::{EXHAUST_SPEED, MASS};
+use crate::aircraft_model::sr71::{EXHAUST_SPEED, INERTIA_PER_MASS, MASS};
 use glam::{Mat3, Vec3};
 pub(super) fn loading() -> Loading {
-    let inertia = Mat3::from_diagonal(MASS * Vec3::new(46., 55., 13.));
+    let inertia = Mat3::from_diagonal(MASS * INERTIA_PER_MASS);
     Loading {
         mass: MASS,
         center: Vec3::ZERO,

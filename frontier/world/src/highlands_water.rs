@@ -73,8 +73,46 @@ fn survey(world: &World, [x, z]: [i64; 2]) -> Option<(i64, Spring)> {
     ))
 }
 
+// Earth surveys the unplanted volume. A flower in a prospective
+// channel must not spend the rock budget, divert a river or relocate a
+// waterfall. Record the spans of open air and clear only the actual
+// native plant cells once the final channel and banks have been chosen.
+// Classic Highlands keeps its original inline tests for checkpoint replay.
+#[derive(Clone, Debug, Default)]
+struct Clearance(Vec<(Cell, i64)>);
+
+impl Clearance {
+    fn cut_plant(&mut self, world: &World, p: Cell) -> bool {
+        let Some(flora) = &world.highlands_flora else { return false };
+        if !crate::volume_fbm::earth::enabled() {
+            return flora.voxel(p).is_some();
+        }
+        if let Some((start, end)) = self.0.last_mut() {
+            if start.x == p.x && start.z == p.z && *end + 1 == p.y {
+                *end = p.y;
+                return false;
+            }
+        }
+        self.0.push((p, p.y));
+        false
+    }
+
+    fn apply(&mut self, world: &World, spring: &mut Spring) {
+        let Some(flora) = &world.highlands_flora else { return };
+        for (start, end) in std::mem::take(&mut self.0) {
+            for y in start.y..=end {
+                let p = Cell { y, ..start };
+                if flora.voxel(p).is_some() {
+                    spring.edits.push((p, Material::Air));
+                }
+            }
+        }
+    }
+}
+
 impl Spring {
-    fn carve(mut self, world: &World) -> Option<Self> {
+    fn carve(mut self, world: &World) -> Option<(Self, Clearance)> {
+        let mut clearance = Clearance::default();
         let seed = world.seed();
         let phase = if seed & 1 == 0 { 1 } else { -1 };
         for dz in -HEAD - 12..=POOL + 22 {
@@ -137,10 +175,7 @@ impl Spring {
                     for y in stage + 1..=ceiling {
                         let p = cell(y);
                         if highlands::material(seed, p) != Material::Air
-                            || world
-                                .highlands_flora
-                                .as_ref()
-                                .is_some_and(|f| f.voxel(p).is_some())
+                            || clearance.cut_plant(world, p)
                         {
                             self.edits.push((p, Material::Air));
                         }
@@ -154,7 +189,7 @@ impl Spring {
                 }
             }
         }
-        Some(self)
+        Some((self, clearance))
     }
 }
 
@@ -162,10 +197,12 @@ impl Spring {
 /// original field so reloading an edited spring keeps exactly the same lip.
 /// Apply the edits once on creation, then replay player changes over them.
 pub fn generate(world: &World, center: [i64; 2]) -> Option<Spring> {
-    search(world, center, 65536)
+    let (mut spring, mut clearance) = search(world, center, 65536)?;
+    clearance.apply(world, &mut spring);
+    Some(spring)
 }
 
-fn search(world: &World, center: [i64; 2], last: i64) -> Option<Spring> {
+fn search(world: &World, center: [i64; 2], last: i64) -> Option<(Spring, Clearance)> {
     if !world.is_highlands() || center.iter().any(|v| v.unsigned_abs() > 8_000_000) {
         return None;
     }

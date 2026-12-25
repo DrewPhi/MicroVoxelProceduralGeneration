@@ -265,7 +265,7 @@ The neighbor lookup reads **unfiltered** values. Recursively calling the final q
 
 ## 5. Close the vegetation, material and lighting dependencies
 
-The relevant consumers are in [trace.wgsl](../renderer/src/bin/volume_fbm/trace.wgsl), [habitat.rs](../renderer/src/bin/volume_fbm/habitat.rs) and [climate.rs](../renderer/src/bin/volume_fbm/climate.rs). For initial parity keep the shader's float comparisons, packing and arithmetic on the same backend wherever possible. A CPU terrain hit alone does not establish RGB or plant parity.
+The relevant consumers are in [trace.wgsl](../renderer/src/bin/volume_fbm/trace.wgsl), [habitat.rs](../habitat/src/habitat.rs) and [climate.rs](../habitat/src/climate.rs). For initial parity keep the shader's float comparisons, packing and arithmetic on the same backend wherever possible. A CPU terrain hit alone does not establish RGB or plant parity.
 
 ### Climate and site occupancy
 

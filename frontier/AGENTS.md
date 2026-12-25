@@ -1,6 +1,24 @@
 # Frontier agent instructions (read before implementing issues)
 
-This file governs all work under `frontier/` on branch `frontier-voxel-engine`.
+Read [MicroVoxel engine principles](MICROVOXEL_PRINCIPLES.md) before engine
+research, implementation or review. These are the standing design constraints
+for 6.8 and successor work. Historical implementation choices and benchmark
+targets do not override them.
+
+## 6.8-changes
+
+Use [Evaluation](EVALUATION.md) from `frontier/`. Start with `./eval` or
+select affected CPU checks explicitly. Run `./eval visual` when pictures
+inform the next edit and `./eval perf` for timing. Keep GPU measurements
+serial and separate from capture. Save broad regression runs for integration.
+Preserve native voxel detail, full volumetric terrain and existing fixtures.
+The current Earth launchers use no LOD or terrain mesh. For paired images
+replay a fixed manifest. Reports from older experiments describe other
+rendering paths.
+
+## Original frontier-voxel-engine branch
+
+The remaining instructions govern work under `frontier/` on branch `frontier-voxel-engine`.
 
 ## 0. Do not prematurely implement everything
 Start with [ARCHITECTURE.md](ARCHITECTURE.md) and [master issue #24](https://github.com/DrewPhi/MicroVoxelProceduralGeneration/issues/24). Follow the staged [FV] issues and architecture gates G0, G1, G2, G3, G4. A renderer being elegant, new, or published does not prove it is the best choice for the target game. Use matched reference scenes and hardware timings. Do not claim the project is guaranteed 'state of the art' without measurements.

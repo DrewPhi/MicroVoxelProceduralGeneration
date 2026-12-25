@@ -208,6 +208,14 @@ fn identity(world: &World) -> Vec<u8> {
         world.fbm_terrain().is_some() as u8,
     ]);
     if let Some(t) = world.fbm_terrain() {
+        // Keep the old Highlands byte sequence intact. Earth used to
+        // alias it, even though the same seed generates different rock
+        // and flora. Include the Earth revision before any optional
+        // spring or runway, including when loading a bare landscape.
+        if t.is_highlands() && frontier_world::volume_fbm::earth::enabled() {
+            bytes.extend(b"Earth");
+            bytes.extend(t.source_version().to_le_bytes());
+        }
         if let Some(points) = world.highlands_spring {
             if world.highlands_watershed.is_some() { bytes.extend(b"HighlandsWatershed01"); }
             bytes.extend(b"HighlandsSpring01");
@@ -771,6 +779,20 @@ mod tests {
     }
     use super::*;
     use frontier_world::{FbmParams, FbmRecipe, FbmTerrain};
+
+    #[test]
+    fn highlands_save_identity_includes_the_earth_source() {
+        let world = World::highlands(44);
+        let id = identity(&world);
+        let mut tag = b"Earth".to_vec();
+        tag.extend(frontier_world::highlands::EARTH_SOURCE_VERSION.to_le_bytes());
+        // Magic, seed, voxel pitch and the three world settings.
+        let header = MAGIC.len() + 8 + 8 + 3;
+        assert_eq!(
+            id[header..].starts_with(&tag),
+            frontier_world::volume_fbm::earth::enabled()
+        );
+    }
 
     #[test]
     fn torn_play_slot_recovers_verified_previous_generation() {

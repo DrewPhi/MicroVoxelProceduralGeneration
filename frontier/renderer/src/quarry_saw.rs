@@ -128,10 +128,10 @@ impl Mining {
         if self.held.is_some() || self.stroke.is_some() || !self.accepts_input {
             return 0;
         }
-        let dir = camera.direction();
+        let (eye, dir) = crate::highlands::pick_ray(world, camera);
         let Some(hit) = frontier_world::raycast_solid(
             world,
-            camera.position.to_array(),
+            eye.to_array(),
             dir.as_dvec3().to_array(),
             REACH,
         ) else {
@@ -139,11 +139,11 @@ impl Mining {
         };
         if self
             .contacts
-            .near(&self.detached, camera.position, hit.distance as f32 + 0.001)
+            .near(&self.detached, eye, hit.distance as f32 + 0.001)
             .into_iter()
             .any(|i| {
                 self.detached[i]
-                    .ray(camera.position, dir, hit.distance)
+                    .ray(eye, dir, hit.distance)
                     .is_some()
             })
         {
@@ -154,7 +154,7 @@ impl Mining {
         if count == 0 {
             return 0;
         }
-        self.quarry.pulse = Some((camera.position + dir.as_dvec3() * hit.distance, 0.18));
+        self.quarry.pulse = Some((eye + dir.as_dvec3().normalize() * hit.distance, 0.18));
         self.impacts += 1;
         self.remove_terrain(world, cells, Vec3::ZERO);
         self.aim_signature = None;

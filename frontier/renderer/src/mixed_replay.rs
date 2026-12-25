@@ -169,6 +169,7 @@ impl State {
                 Some(&self.water.motion),
                 None,
                 Some(air),
+                None,
             );
             if self.mining.pending() {
                 self.mining.finish_pending(&mut self.world).unwrap();

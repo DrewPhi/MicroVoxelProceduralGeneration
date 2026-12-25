@@ -50,7 +50,21 @@ impl FallingBody {
         )
     }
 
+    pub(crate) fn within(&self, point: DVec3, reach: f64) -> bool {
+        point.distance_squared(self.center) <= (reach + f64::from(self.radius)).powi(2)
+    }
+
+    pub(crate) fn overlaps_voxel(&self, cell: Cell) -> bool {
+        let center = DVec3::from_array(cell.center_m());
+        self.within(center, voxel_size()) && self.lattice_overlap(
+            Pose { center, orientation: Quat::IDENTITY },
+            voxel_size() as f32,
+            std::iter::once(Vec3::ZERO),
+        ).is_some()
+    }
+
     pub(crate) fn ray(&self, eye: DVec3, dir: Vec3, limit: f64) -> Option<RayHit> {
+        if !self.within(eye, limit) { return None; }
         let (origin, rotation) = self.model_pose();
         let inv = rotation.conjugate();
         let local = (inv * (eye - origin).as_vec3()).as_dvec3() + DVec3::splat(voxel_size() * 0.5);

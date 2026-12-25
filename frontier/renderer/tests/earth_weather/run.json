@@ -1,0 +1,13 @@
+{
+  "description": "Cloud cover and cloud shadows over the same forest, high cliffs and coast, with five views crossing the cloud layer. Use ./eval visual --replay renderer/tests/earth_weather/frames.jsonl.",
+  "earth": true,
+  "spawn": false,
+  "sun": [298, 24],
+  "far": 6000,
+  "width": 1280,
+  "height": 720,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 1,
+  "requested": 12
+}

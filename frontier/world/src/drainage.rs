@@ -198,15 +198,40 @@ pub(super) struct Cut {
     spring: f32,
 }
 impl Cut {
+    pub(super) const CLEAR: Self = Self {
+        ceiling: 1e6,
+        fill: 0.,
+        current: 0.,
+        tidal_bed: 1e6,
+        wet: 0.,
+        glacier: 0.,
+        basalt: 0.,
+        spring: 0.,
+    };
+
     pub(super) fn fields(self) -> [f32; 4] {
         [self.basalt, self.spring, self.glacier, self.wet]
     }
-    pub(super) fn erode(self, meters: f64, joint: f64, youth: f64) -> f64 {
-        let bank = self.ceiling as f64;
-        let ice = self.glacier as f64;
+    fn bank(self, joint: f64) -> f64 {
         // Bounded volumetric irregularities along the bank. The inner
         // channel is protected from lateral noise near the waterline.
-        let limit = bank + joint * 24. * ramp(0., 160., bank);
+        let bank = self.ceiling as f64;
+        bank + joint * 24. * ramp(0., 160., bank)
+    }
+    /// Remaining incision potential after the young-rock and tidal pass.
+    /// A catchment can keep eroding even after regional uplift subsides.
+    /// Only a real reach below this point can lower the surface. Retain
+    /// deposited bars and the broad profile of glacial valleys.
+    pub(super) fn inland_incision(self, elevation: f64, joint: f64) -> f64 {
+        let depth = (elevation - self.bank(joint)).max(0.);
+        let current = f64::from(self.current);
+        let transport = 0.12 + 0.20 * f64::from(self.wet) + 0.12 * current;
+        let sediment = f64::from(self.fill) * (1. - current);
+        depth * transport * (1. - 0.65 * sediment) * (1. - 0.60 * f64::from(self.glacier))
+    }
+    pub(super) fn erode(self, meters: f64, joint: f64, youth: f64) -> f64 {
+        let limit = self.bank(joint);
+        let ice = self.glacier as f64;
         // Keep steep rock shoulders on very deep reaches. A rational
         // falloff limits excavation across abrupt geological boundaries.
         let excess = (meters + 90. - limit).max(0.);
@@ -345,19 +370,7 @@ fn raster<const WIDTH: i32>(seed: u32, x: i32, z: i32, nodes: &[Node]) -> Tile {
             upstream[j] = i;
         }
     }
-    let mut out = vec![
-        Cut {
-            ceiling: 1e6,
-            fill: 0.,
-            current: 0.,
-            tidal_bed: 1e6,
-            wet: 0.,
-            glacier: 0.,
-            basalt: 0.,
-            spring: 0.
-        };
-        (WIDTH * WIDTH) as usize
-    ];
+    let mut out = vec![Cut::CLEAR; (WIDTH * WIDTH) as usize];
     for (k, a) in nodes.iter().enumerate() {
         let b = nodes[a.next];
         // Incoming reaches already terminate at their shared sink. A
@@ -662,6 +675,27 @@ mod tests {
         assert!(tidal_reach(&nodes, 1) > 0.);
         nodes[ESTUARY].next = ESTUARY;
         assert_eq!(tidal_reach(&nodes, 1), 0.);
+    }
+
+    #[test]
+    fn inland_incision_follows_the_bed_and_preserves_sediment() {
+        let reach = Cut {
+            ceiling: 120., fill: 0., current: 0., tidal_bed: 1e6,
+            wet: 1., glacier: 0., basalt: 0., spring: 0.,
+        };
+        let trunk = Cut { current: 1., ..reach };
+        let bar = Cut { fill: 1., ..reach };
+        let ice = Cut { glacier: 1., ..reach };
+        let outside = Cut { ceiling: 1e6, ..reach };
+        for joint in [-1., 0., 1.] {
+            assert_eq!(outside.inland_incision(500., joint), 0.);
+            assert_eq!(trunk.inland_incision(reach.bank(joint), joint), 0.);
+            let channel = trunk.inland_incision(240., joint);
+            let wall = reach.inland_incision(240., joint);
+            assert!(wall > 0. && wall < channel && channel < 240. - reach.bank(joint));
+            assert!(bar.inland_incision(240., joint) < wall);
+            assert!(ice.inland_incision(240., joint) < wall);
+        }
     }
 
     #[test]

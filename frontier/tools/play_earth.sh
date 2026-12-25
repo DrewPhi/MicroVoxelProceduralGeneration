@@ -4,7 +4,7 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 export FRONTIER_EARTH=1 FRONTIER_HIGHLANDS_SAVE=off
 unset FRONTIER_PROJECT FRONTIER_STUDIO
-if ! grep -aq FRONTIER_EARTH target/release/frontier; then
+if ! grep -aq FRONTIER_EARTH "${FRONTIER_HIGHLANDS_BIN:-target/release/frontier}"; then
     echo 'Build the 6.8 release launcher first.' >&2
     exit 1
 fi

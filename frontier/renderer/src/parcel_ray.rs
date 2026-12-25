@@ -37,24 +37,27 @@ fn plane<const H: usize>(
     if scale == 0. || !distance.is_finite() || distance < 0. {
         return None;
     }
+    let scale = f64::from_bits(scale.to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE);
     let (x, y) = (delta[H] / scale, delta.y / scale);
     let len = (x * x + y * y).sqrt();
     let edge = voxel_size();
-    let axis = |mut c: i64, p: f64, d: f64| {
-        if d == 0. {
-            return Some((c, 0i64, f64::INFINITY, f64::INFINITY));
+    let axis = |mut c: i64, p: f64, raw: f64, d: f64| {
+        if raw == 0. {
+            return Some((c, 0i64, f64::INFINITY, 0.));
         }
-        let step = if d > 0. { 1 } else { -1 };
+        let step = if raw > 0. { 1 } else { -1 };
         if step < 0 && p == c as f64 * edge {
             c = c.checked_sub(1)?;
         }
         let boundary = if step > 0 { c.checked_add(1)? } else { c };
-        let t = ((boundary as f64 * edge - p) / d).max(0.);
-        Some((c, step, t, edge / d.abs()))
+        let first = (boundary as f64 * edge - p).abs();
+        let t = if d == 0. { f64::INFINITY } else { first / d.abs() };
+        Some((c, step, t, first))
     };
     let horizontal = if H == 0 { initial.x } else { initial.z };
-    let (mut u, du, mut next_u, dt_u) = axis(horizontal, start[H], x / len)?;
-    let (mut v, dv, mut next_v, dt_v) = axis(initial.y, start.y, y / len)?;
+    let (mut u, du, mut next_u, first_u) = axis(horizontal, start[H], delta[H], x)?;
+    let (mut v, dv, mut next_v, first_v) = axis(initial.y, start.y, delta.y, y)?;
+    let (mut count_u, mut count_v) = (0., 0.);
     let mut t = 0.;
     let mut normal = [0; 3];
     loop {
@@ -79,22 +82,25 @@ fn plane<const H: usize>(
                 normal,
             });
         }
-        t = next_u.min(next_v);
+        let event = next_u.min(next_v);
+        t = event * len;
         if t > distance || !t.is_finite() {
             return None;
         }
         normal = [0; 3];
         // Advance both coordinates on an exact tie. The lower index
         // owns the face normal (X before Y, Y before Z).
-        let cross_u = next_u == t;
+        let cross_u = next_u == event;
         if cross_u {
             u = u.checked_add(du)?;
-            next_u += dt_u;
+            count_u += 1.;
+            next_u = (first_u + count_u * edge) / x.abs();
             normal[H] = -du as i32;
         }
-        if next_v == t {
+        if next_v == event {
             v = v.checked_add(dv)?;
-            next_v += dt_v;
+            count_v += 1.;
+            next_v = (first_v + count_v * edge) / y.abs();
             if H == 2 || !cross_u {
                 normal = [0; 3];
                 normal[1] = -dv as i32;
@@ -113,7 +119,7 @@ mod tests {
             let start = DVec3::new(base, base - 1., -base) * edge;
             for axis in [0, 2] {
                 for x in [-4., -1., 0., 0.125, 1., 4.] {
-                    for y in [-7., -1.000000000001, -1., 0., 1., 4., 9.] {
+                    for y in [-7., -3., -1.000000000001, -1., 0., 1., 3., 4., 9.] {
                         let mut delta = DVec3::Y * y;
                         delta[axis] = x;
                         delta *= edge;

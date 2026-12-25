@@ -155,7 +155,7 @@ pub(crate) struct Atmosphere {
     sample_count: u32,
 }
 
-fn write_weather_snapshots(
+pub(crate) fn write_weather_snapshots(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     previous: &[[u8; 2]],

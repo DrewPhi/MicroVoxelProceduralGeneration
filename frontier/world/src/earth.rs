@@ -1,7 +1,7 @@
 //! Regional controls for the Earth experiment. All noise is volumetric.
-//! Only the low-frequency 64 m density knots change. The same bounded
-//! detail tail and exact occupancy tests apply on both paths. Earth uses
-//! a stricter face-connected support test before brick expansion.
+//! Earth uses a face-connected support test before expanding the 64 m
+//! knots and a separate bounded detail spectrum. Both paths classify
+//! the sign of the full density at native cell coordinates.
 #[path = "caverns.rs"]
 mod caverns;
 #[path = "drainage.rs"]
@@ -93,21 +93,22 @@ struct Province {
 }
 
 fn province(seed: u32, point: [f64; 3]) -> Province {
-    province_interval::<false>(seed, point)
+    province_interval::<false>(seed, point, 0.)
 }
 
 // The interval variant evaluates the same fields at y=28 with an
 // outward error bound covering every knot from 0 through 55. Each
 // axis of a smoothstep-interpolated lattice in [-1,1] has derivative
 // at most 2 * 1.5. The warp also moves the first coordinate of arc.
-fn province_interval<const BOUND: bool>(seed: u32, point: [f64; 3]) -> Province {
-    sample_province::<BOUND>(seed, point, |_, salt, p| noise(seed ^ salt, p))
+fn province_interval<const BOUND: bool>(seed: u32, point: [f64; 3], radius: f64) -> Province {
+    sample_province::<BOUND>(seed, point, radius, |_, salt, p| noise(seed ^ salt, p))
 }
 
 #[inline]
 fn sample_province<const BOUND: bool>(
     seed: u32,
     [x, y, z]: [f64; 3],
+    radius: f64,
     mut n: impl FnMut(usize, u32, [f64; 3]) -> f64,
 ) -> Province {
     // Anchor the deformation around the upper slopes (12 control intervals).
@@ -149,17 +150,25 @@ fn sample_province<const BOUND: bool>(
     } else {
         1.24 + 0.74 * ramp(-0.086, 0.086, arc * (0.47 + 0.71 * belt - 0.31 * warp))
     };
+    // A square of raw knots extends by at most du on both rotated
+    // axes, including slack for roundoff. Radius zero preserves the
+    // original point bound. Only the bound path ever widens a region.
+    let dx = if BOUND && radius > 0. {
+        radius + 0.00001
+    } else {
+        0.
+    };
+    let du = dx * (a.abs() + b.abs());
     let (shelf, belt, warp, arc, plate) = if BOUND {
-        // Round away from zero. Allow slack for transformed coordinates.
         let dy = 0.14 * 28. + 0.00001;
-        let dw = 3. * dy / 61.;
-        let da = 3. * (dy / 40. + dw * 14. / 34.);
+        let dw = 3. * dy / 61. + 3. * (du / 36. + du / 29.);
+        let da = 3. * (dy / 40. + dw * 14. / 34. + du / 34. + du / 93.);
         (
-            shelf + 3. * dy / 170.,
-            belt + 3. * dy / 112.,
+            shelf + 3. * dy / 170. + 3. * (du / 238. + du / 217.),
+            belt + 3. * dy / 112. + 3. * (dx / 95. + dx / 113.),
             warp + dw,
             (arc.abs() - da).max(0.),
-            plate + 3. * dy / 155.,
+            plate + 3. * dy / 155. + 3. * (du / 390. + du / 540.),
         )
     } else {
         (shelf, belt, warp, arc, plate)
@@ -196,7 +205,11 @@ fn sample_province<const BOUND: bool>(
     // Broad continental platforms can be high without being rugged.
     // Neither factor can decrease in the upward interval estimate.
     let craton = n(5, 0x4eb91, [u / 815., y / 210. + 0.31, v / 920.])
-        + if BOUND { 3. * 3.921 / 210. } else { 0. };
+        + if BOUND {
+            3. * 3.921 / 210. + 3. * (du / 815. + du / 920.)
+        } else {
+            0.
+        };
     // Subside entire margins together. Former mountain crests can form
     // island chains across drowned shelves. Both the foundation and the
     // erosion graph inherit this datum; the air bound stays monotone.
@@ -240,7 +253,15 @@ fn air_limit(base: f64, scale: f64) -> f64 {
 /// First nonnegative control layer guaranteed to take the saturated-air
 /// branch in rock(). TOP itself has a different guard value.
 pub fn air_from(seed: u32, x: i32, z: i32) -> i32 {
-    let p = province_interval::<true>(seed, [x.into(), 28., z.into()]);
+    air_from_square(seed, x, z, 0)
+}
+
+/// Upper bound on air_from for every raw column in the inclusive
+/// (x ± radius, z ± radius) square, measured in 64 m control intervals.
+/// Overestimation only retains extra terrain for exact traversal.
+#[inline]
+pub fn air_from_square(seed: u32, x: i32, z: i32, radius: u32) -> i32 {
+    let p = province_interval::<true>(seed, [x.into(), 28., z.into()], f64::from(radius));
     let hard = p.rough * (0.50 + 0.50 * p.fold);
     let scale = spectrum(p.youth, hard, p.rough);
     (((air_limit(p.base, scale) - 90. + 0.001) / 64.).floor() as i32 + 1).clamp(0, TOP)
@@ -314,7 +335,7 @@ pub fn raw_column(recipe: super::Recipe, x: i32, z: i32) -> [i16; TOP as usize +
         } else if y >= air {
             -576
         } else {
-            let province = sample_province::<false>(seed, q.map(f64::from), &mut sample);
+            let province = sample_province::<false>(seed, q.map(f64::from), 0., &mut sample);
             let v = rock_in(
                 q,
                 seed,
@@ -341,6 +362,16 @@ fn fluting(joint: f64, bed: f64, side: f64, shear: f64, ice: f64, water: f64) ->
     let ribs = ramp(-0.42, 0.38, 0.54 * bed - shear + 0.43 * side);
     let channel = notch.max(branch * ribs);
     wet * ((85. + 72. * ribs) * channel + 84. * ice * channel * (1. - channel))
+}
+
+// Old inland rock retains folded beds and drainage even after tectonic
+// uplift largely ceases. The coast and high, active belts have their own
+// shaping rules. Ease in from the edge of the lowland sediment blanket.
+const LOWLAND: f64 = 42.;
+fn weathering(elevation: f64, youth: f64) -> f64 {
+    ramp(LOWLAND, 178., elevation)
+        * (1. - ramp(780., 1380., elevation))
+        * (1. - ramp(0.08, 0.50, youth))
 }
 
 pub(super) fn rock<const POINT: bool>(
@@ -393,7 +424,6 @@ fn rock_in(
     if y * 64. + 90. > air_limit(base, scale) {
         return trend - 576;
     }
-    let gain = 1. + (2.6 + 3. * (1. - youth)) * (1. - rough).powi(2);
     let side = column(
         7,
         0x13a7f,
@@ -419,7 +449,8 @@ fn rock_in(
     let distance = (axis + 0.024 * side).abs();
     let floor = 1. - ramp(0.012, 0.107, distance);
     let bank = 1. - ramp(0.035, 0.31, distance);
-    let mut relief = base + spur + detail(youth) as f64 * scale / 3.;
+    let coarse = detail(youth) as f64;
+    let mut relief = base + spur + coarse * scale / 3.;
     // A single local air mass drives ice, weathering, wetlands and dunes.
     // Most deep knots and upper air do not require a climate lookup.
     let mut air = None;
@@ -541,6 +572,7 @@ fn rock_in(
         side,
         shear,
     };
+    let mut beds = 0.;
     if meters > -68. && meters < 1330. {
         let (heat, wet) = weather();
         let face = landforms::Outcrop {
@@ -556,8 +588,11 @@ fn rock_in(
         let cover = ramp(0.08, 0.36, -wet + 0.15 * heat)
             * (1. - ramp(0.17, 0.56, rough))
             * (1. - ramp(145., 350., elevation));
-        meters -= (0.02 + 0.98 * exposure)
-            * ((1. - cover) * face.badlands(elevation) + face.dissolution(elevation, formation));
+        let dry = face.badlands(elevation);
+        let erosion = (1. - cover) * dry + face.dissolution(elevation, formation);
+        meters -= (0.02 + 0.98 * exposure) * erosion;
+        // Exhumed folds can expose some of the otherwise insulated beds.
+        beds = erosion + 0.42 * cover * dry;
     }
     if rough < 0.71 && meters > -90. && meters < 258. {
         let (temp, wet) = weather();
@@ -638,6 +673,28 @@ fn rock_in(
         meters += low * (vent * (-103. + 4. * shear - meters) + rim * (6. + 2. * side));
     }
 
+    let mut gain = 1. + (2.6 + 3. * (1. - youth)) * (1. - rough).powi(2);
+    let elevation = meters + 90.;
+    let age = weathering(elevation, youth);
+    if age > 0. {
+        // An old divide exposes the resistant beds. Its sheltered flank
+        // and the alluvial floor keep their mantle. Reuse the volumetric
+        // side fracture and oblique coarse octaves to cut secondary gullies.
+        let divide = ramp(0.16, 0.95, fold + 0.28 * warp + 0.30 * shear);
+        let runoff = f64::from(runoff);
+        let rock = (0.22 + 0.78 * divide) * (1. - exposure) * (1. - 0.77 * runoff);
+        let joints = fluting(side, coarse / 2048., warp, shear, 0., runoff);
+        let hillslope = rock * (0.60 * beds + 0.76 * joints);
+        // At a confluence only the stronger cut survives. The rational
+        // limit leaves at least half the height above the lowland floor.
+        let depth = hillslope.max(reach.inland_incision(elevation, side));
+        let limit = (0.50 * (elevation - LOWLAND)).min(112.);
+        meters -= age * depth * limit / (depth + limit);
+        // Retain the exact native spectrum and relax its vertical
+        // compression only on exposed rock. Gain remains >= 1 so the
+        // original signed air budget and coarse skips still hold.
+        gain = 1. + (gain - 1.) * (1. - 0.48 * age * rock);
+    }
     let mass = (3. * meters * gain - trend as f64 * (gain - 1.)).round() as i32;
     let carved = if hard > 0.25 {
         let cut = karst(q, seed, mass.min(3488)) + (mass - 3488).max(0);
@@ -748,6 +805,16 @@ pub fn spring_candidates(seed: u32) -> Vec<[i64; 2]> {
 }
 
 pub fn climate(seed: u32, x: f64, z: f64) -> [f64; 2] {
+    climate_at::<false, true>(seed, x, z)
+}
+
+/// Isolated gameplay queries can reuse a ready drainage tile or evaluate
+/// the same samples in a small window. Avoid a full tile build on a miss.
+pub fn climate_point(seed: u32, x: f64, z: f64) -> [f64; 2] {
+    climate_at::<true, true>(seed, x, z)
+}
+
+fn climate_at<const POINT: bool, const RUNOFF: bool>(seed: u32, x: f64, z: f64) -> [f64; 2] {
     let mean = |x, z| province(seed, [x, 0., z]).base;
     let ground = mean(x, z);
     let local = ground.max(0.);
@@ -780,7 +847,13 @@ pub fn climate(seed: u32, x: f64, z: f64) -> [f64; 2] {
     // Weathered joints shed water on exposed crests. Sheltered alluvium
     // holds it for longer. Only modulate unsaturated air: a bog cannot
     // erase a continental desert and high mountains stay cold.
-    let drain = drainage::at(seed, x.round() as i32, z.round() as i32);
+    let drain = if !RUNOFF {
+        drainage::Cut::CLEAR
+    } else if POINT {
+        drainage::point(seed, x.round() as i32, z.round() as i32)
+    } else {
+        drainage::at(seed, x.round() as i32, z.round() as i32)
+    };
     let channel = drain.moisture();
     let exposure = noise(
         seed ^ 0x13a7f,
@@ -801,6 +874,53 @@ pub fn climate(seed: u32, x: f64, z: f64) -> [f64; 2] {
             * ramp(-0.03, 0.30, regional)
             * (1. - ramp(0.79, 1.07, regional));
     [warmth.clamp(0., 1.), humidity.clamp(0., 1.)]
+}
+
+/// Display-only surface estimate in metres above sea level. Coordinates
+/// are world-fixed 64 m knots. Resolve the same signed mass by bisection.
+/// Thin overhangs and disconnected roofs can be lost. Never use this for
+/// occupancy. At 256 m and wider footprints, avoid constructing drainage
+/// tiles out to 147 km. Wide channels can still be visible and will need
+/// their own representation before this can replace exact distant data.
+/// Return height above mean sea in metres and the positive span of the
+/// two signed controls bracketing the crossing. The latter retains the
+/// vertical compression of lowlands for distant water optics.
+pub fn horizon_control(recipe: super::Recipe, x: i32, z: i32, runoff: bool) -> (f32, u16) {
+    let seed = recipe.seed;
+    let cut = if runoff {
+        drainage::at(seed, x, z)
+    } else {
+        drainage::Cut::CLEAR
+    };
+    let (mut low, mut high) = (-10, TOP);
+    let (mut a, mut b) = (10 * TREND, -2 * TREND);
+    while high - low > 1 {
+        let y = (high + low) >> 1;
+        let p = [x, y, z];
+        let signed = rock_in(
+            p,
+            seed,
+            province(seed, p.map(f64::from)),
+            |youth| recipe.coarse(p, true, youth),
+            |_, salt, p| noise(seed ^ salt, p),
+            || cut,
+        ) - TREND * y;
+        if signed >= 0 {
+            low = y;
+            a = signed;
+        } else {
+            high = y;
+            b = signed;
+        }
+    }
+    let height = 90. + 64. * (low as f32 + a as f32 / (a - b) as f32);
+    (height, (a - b) as u16)
+}
+
+/// Same continental climate at distant controls, including coastal fetch,
+/// orographic lift and rain shadows. Omit local channel moisture.
+pub fn horizon_climate(seed: u32, x: i32, z: i32) -> [f64; 2] {
+    climate_at::<false, false>(seed, x.into(), z.into())
 }
 
 #[cfg(test)]

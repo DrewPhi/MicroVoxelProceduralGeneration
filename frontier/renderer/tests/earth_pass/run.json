@@ -1,0 +1,16 @@
+{
+  "description": "Twelve consecutive poses at 30 Hz in each of the three Earth streaming routes. The middle group turns one degree per frame while banked. Capture a reference4 gallery with ./eval visual before replaying its frames with native or temporal sampling.",
+  "earth": true,
+  "spawn": false,
+  "sun": [
+    298,
+    24
+  ],
+  "far": 6000,
+  "width": 1920,
+  "height": 1080,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 1,
+  "requested": 36
+}

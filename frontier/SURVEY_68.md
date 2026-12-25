@@ -1,7 +1,6 @@
 # 6.8 · Aerial survey
 
-Judge the pictures first. The classifier reads saved images and reports a
-diagnostic. It has no access to world parameters or the renderer.
+Start with `./eval visual` for a small Earth gallery. See [Evaluation](EVALUATION.md) for focused checks and timing runs.
 
 ## Capture
 
@@ -10,19 +9,19 @@ with Pillow and NumPy, and a working Vulkan adapter. No display is required.
 
 ```sh
 cargo build --release --locked -p frontier-tools --bin frontier
-python3 tools/flyover.py output/engine/before --seed 68 --count 96
+python3 tools/flyover.py output/engine/before --earth --seed 68 --count 96
 python3 tools/survey_review.py output/engine/before
 ```
 
 Open `index.html` or `sheet.jpg` in that directory. The gallery can preview blur or greyscale without changing the files. Every run requires a new
 directory. Use `--count 1000` for a broad pass, `--per-seed 1` for independent
-worlds, `--width 1280 --format png` for closer visual inspection. Default
+worlds, `--width 1280 --format png` for closer visual inspection. The default is 12 views.
 640×360 JPEG is for quick screening. Choose another master seed for fresh
 poses. Changing the requested count leaves the existing prefix unchanged.
 Use a distinct, unseen set of seeds for final evaluation.
 
 * The default draws one random region per world within ±60 km on each
-  horizontal axis. Twelve headings and offsets per region amortize terrain
+  horizontal axis. Three headings and offsets per region amortize terrain
   preparation. The images are correlated. Count independent worlds too.
 * `--spawn` adds the random-play watershed and samples around its spring
   when available, otherwise around the origin. Check the spring flag in
@@ -55,35 +54,7 @@ It keeps absolute positions even if a mountain moved. Below 30 m of
 clearance it records an obstruction. A failed slot causes a nonzero exit and
 stays missing. Do not rank an incomplete survey as an improvement.
 
-## Optional classifier
-
-Prepare a CSV with columns `file,group,source`. Paths are relative to the
-CSV. Use photographs you may use. Assign related images to the same group
-by geography and origin. Keep source URLs for review. Avoid near-duplicates,
-watermarks, borders, synthetic images, very different lenses and mismatched
-weather. Compare similar altitude and biome mixes. Do not publish source
-images without the necessary rights.
-
-```sh
-python3 tools/test_survey.py
-python3 tools/earth_probe.py output/engine/before path/to/earth.csv
-```
-
-The two probes use 8×4 pooled RGB or blurred greyscale, four hidden tanh
-units and a logistic output. Only the probes are trained. A deterministic
-three-to-five-fold split holds out complete reference groups and world seeds.
-Train-only normalization and inverse group weights reduce leakage and
-overrepresentation. Scores are the mean of the two class accuracies, each
-averaged equally over groups. Always report sample counts and inspect fold
-variation. A 50% score could mean a weak classifier. A high score could
-reflect clouds, framing or camera processing. Neither is a realism percentage.
-
-The [pilot reference list](reference/earth68.csv) records the sources for
-18 locally reviewed photographs grouped into six regions. Images are not
-redistributed. Supply local files relative to the CSV, or use your own
-reference set. This pilot mixes elevated and airborne views, some clouds,
-and different camera processing. It only exercises the pipeline.
-The group count is too small for a meaningful generalization claim.
+New surveys default to Earth. Use `--no-earth` for classic Highlands. A replay inherits the original generator unless explicitly overridden. The [pilot references](reference/earth68.csv) remain available for visual review.
 
 ## Initial measurements
 

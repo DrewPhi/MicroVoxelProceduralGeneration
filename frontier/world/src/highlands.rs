@@ -14,6 +14,30 @@ pub trait HighlandsFlora: Send + Sync + std::fmt::Debug {
     fn voxel_in_world(&self, cell: Cell, _world: &crate::World) -> Option<crate::vegetation::PlantVoxel> {
         self.voxel(cell)
     }
+    /// Occupancy for solid rays. Implementations may skip only materials
+    /// that never block a ray, including after support edits.
+    fn blocking_material(&self, cell: Cell, world: &crate::World) -> Option<Material> {
+        self.voxel_in_world(cell, world)
+            .map(|v| v.material)
+            .filter(|m| m.is_blocking())
+    }
+    /// Optional immutable source occupancy, independent of point edits.
+    /// Implement only if edits cannot add blocking flora at other cells.
+    /// The origin and bit layout are the same as `rock_page`.
+    fn blocking_page(&self, _origin: Cell) -> Option<[u64; 8]> {
+        None
+    }
+    /// True only if an aligned 32³ source tile has no blocking plants.
+    fn clear_blocking_tile(&self, _origin: Cell) -> bool {
+        false
+    }
+    /// If provided, each blocking or water voxel has a solid voxel of
+    /// `highlands::material` for this world's seed within the per-axis
+    /// radius, before runway grades, edits and vegetation. Unknown providers
+    /// disable skipping.
+    fn support_radius(&self) -> Option<[u32; 3]> {
+        None
+    }
     /// False certifies that the provider has no cells in the half-open box.
     fn may_intersect(&self, _region: crate::volume_summary::CellBounds) -> bool {
         true
@@ -26,9 +50,35 @@ pub trait HighlandsFlora: Send + Sync + std::fmt::Debug {
     fn tree_model(&self, _cell: Cell) -> Option<crate::vegetation::PlantModel> {
         None
     }
+    /// Owner and unedited material of an occupied instance sample. This
+    /// excludes the independently rooted ground shoots. Old providers can
+    /// continue to expose trees alone.
+    fn atlas_owner(&self, cell: Cell) -> Option<(Cell, Material)> {
+        Some((self.tree_root(cell)?, self.voxel(cell)?.material))
+    }
+    /// The same instance as atlas_owner, in rotated root-relative axes.
+    /// Return its whole template, even when the query sample was just cut.
+    fn atlas_model(&self, cell: Cell) -> Option<crate::vegetation::PlantModel> {
+        self.tree_model(cell)
+    }
 }
 
 pub const DATUM: i32 = 90 * 16;
+/// A change in native occupancy, including ground cover or a new root
+/// distribution, changes the world against which edits are replayed.
+pub const CLASSIC_SOURCE_VERSION: u32 = 0x1_001e;
+pub const EARTH_SOURCE_VERSION: u32 = 0x1_002a;
+
+/// Both generators use the Highlands renderer. The selected generator is
+/// fixed for the lifetime of the process by the same switch as the field.
+pub fn source_name() -> &'static str {
+    if field::earth::enabled() { "Earth" } else { "Highlands" }
+}
+
+pub fn source_version() -> u32 {
+    if field::earth::enabled() { EARTH_SOURCE_VERSION } else { CLASSIC_SOURCE_VERSION }
+}
+
 const FLOOR: i32 = -24064;
 fn ceiling() -> i32 { field::earth::top()*1024 }
 pub fn height_range() -> [f64;2] {
@@ -86,6 +136,171 @@ pub fn material(seed: u64, c: Cell) -> Material {
     } else {
         Material::Air
     }
+}
+
+/// Unedited stone in an aligned 8³ game-space page, before runway grading
+/// or plants. Word z, bit x + 8*y. Unsupported addresses require point queries.
+pub fn rock_page(seed: u64, origin: Cell) -> Option<[u64; 8]> {
+    const _: () = assert!((DATUM | FLOOR) & 7 == 0);
+    if (origin.x | origin.y | origin.z) & 7 != 0
+        || origin.x.unsigned_abs() > 1 << 26 || origin.z.unsigned_abs() > 1 << 26
+    {
+        return None;
+    }
+    let y = origin.y.saturating_sub(i64::from(DATUM));
+    if y < i64::from(FLOOR) { return Some([u64::MAX; 8]); }
+    if y >= i64::from(ceiling()) { return Some([0; 8]); }
+    Some(cached(seed, |cache| cache.field.solid_page([origin.x as i32, y as i32, origin.z as i32])))
+}
+
+/// Blocking source before player edits. Callers must test authored additions
+/// separately and confirm a surviving hit after cuts with World::blocking_hit.
+/// None requires scalar sampling, never an assumption of clear space.
+pub fn generated_blocking_page(world: &crate::World, origin: Cell) -> Option<[u64; 8]> {
+    let terrain = world.fbm_terrain().filter(|t| t.is_highlands())?;
+    if world.topology_base.is_some() || !world.rock_formations.is_empty()
+        || world.vegetation_enabled() || (origin.x | origin.y | origin.z) & 7 != 0
+    {
+        return None;
+    }
+    // The runway replaces both source geometry and vegetation, even at a
+    // partial side or corner. Its paint and cap are all blocking below top.
+    let mut grade = [0u64; 8];
+    let mut fill = 0;
+    if let Some(strip) = terrain.dirt_runway() {
+        let ([x0, z0], [x1, z1]) = strip.native_bounds();
+        let column = |x: i64| 1u64 << x.saturating_sub(origin.x).clamp(0, 8);
+        let row = (column(x1) - column(x0)) * 0x0101_0101_0101_0101;
+        let rows = strip.top_cells().saturating_sub(origin.y).clamp(0, 8) as u32;
+        fill = u64::MAX.checked_shr(64 - rows * 8).unwrap_or(0);
+        for (z, word) in grade.iter_mut().enumerate() {
+            if (z0..z1).contains(&(origin.z + z as i64)) { *word = row; }
+        }
+        if grade == [u64::MAX; 8] { return Some([fill; 8]); }
+    }
+    let mut bits = rock_page(world.seed(), origin)?;
+    if let Some(flora) = world.highlands_flora.as_ref().filter(|_| bits != [u64::MAX; 8]) {
+        let plants = flora.blocking_page(origin)?;
+        for i in 0..8 { bits[i] |= plants[i]; }
+    }
+    for i in 0..8 {
+        bits[i] = (bits[i] & !grade[i]) | (fill & grade[i]);
+    }
+    Some(bits)
+}
+
+/// Conservative rejection for 4×4×4 neighbouring source pages. A false
+/// result retains the exact page tests. As for generated_blocking_page,
+/// explicit solid placements must be tested independently.
+pub fn generated_tile_clear(world: &crate::World, origin: Cell) -> bool {
+    use crate::volume_summary::CellBounds;
+    const _: () = assert!(DATUM & 31 == 0);
+    if !world.is_highlands() || world.topology_base.is_some()
+        || !world.rock_formations.is_empty() || world.vegetation_enabled()
+        || [origin.x, origin.y, origin.z].iter().any(|n| n & 31 != 0 || n.unsigned_abs() > 1 << 26)
+    {
+        return false;
+    }
+    let max = Cell { x: origin.x + 32, y: origin.y + 32, z: origin.z + 32 };
+    if let Some(strip) = world.fbm_terrain().and_then(|t| t.dirt_runway()) {
+        let ([x0, z0], [x1, z1]) = strip.native_bounds();
+        if origin.x < x1 && max.x > x0 && origin.z < z1 && max.z > z0 {
+            if origin.y < strip.top_cells() { return false; }
+            if origin.x >= x0 && max.x <= x1 && origin.z >= z0 && max.z <= z1 { return true; }
+        }
+    }
+    let b = CellBounds { min: origin, max };
+    matches!(uniform(world.seed(), b), Some(Material::Air | Material::Water))
+        && world.highlands_flora.as_ref().is_none_or(|f| !f.may_intersect(b) || f.clear_blocking_tile(origin))
+}
+
+/// Conservative broad phase for a moving rigid body. A true result proves
+/// every native cell touched by the swept sphere is nonblocking. A false
+/// result leaves the ordinary contact tests in charge.
+pub fn clear_sweep(world: &crate::World, from: [f64; 3], to: [f64; 3], radius: f64) -> bool {
+    use crate::volume_summary::CellBounds;
+    if !world.is_highlands()
+        || world.topology_base.is_some()
+        || !world.rock_formations.is_empty()
+        || world.vegetation_enabled()
+        || !radius.is_finite()
+        || radius < 0.
+        || !from.iter().chain(&to).all(|v| v.is_finite())
+    {
+        return false;
+    }
+    // Include both cells at endpoint planes and leave one cell for roundoff.
+    let edge = crate::voxel_size();
+    let low = std::array::from_fn(|i| from[i].min(to[i]) - radius - edge);
+    let high = std::array::from_fn(|i| from[i].max(to[i]) + radius + 2. * edge);
+    let (Some(min), Some(max)) = (crate::checked_cell(low), crate::checked_cell(high)) else {
+        return false;
+    };
+    let b = CellBounds { min, max };
+    let lo = [min.x, min.y, min.z];
+    let hi = [max.x, max.y, max.z];
+    if min.y < 0
+        || (0..3).any(|i| {
+            lo[i].unsigned_abs() > (1 << 26) || hi[i].unsigned_abs() > (1 << 26)
+                || lo[i] >= hi[i] || hi[i] - lo[i] > 4096
+        })
+    {
+        return false;
+    }
+    if let Some(strip) = world.fbm_terrain().and_then(|t| t.dirt_runway()) {
+        let ([x0, z0], [x1, z1]) = strip.native_bounds();
+        if min.y < strip.top_cells() && min.x < x1 && min.z < z1 && max.x > x0 && max.z > z0 {
+            return false;
+        }
+    }
+    // Cavities only remove matter. New solids are point edits. Never let
+    // a large edit set turn the broad phase into an unbounded scan.
+    if world.may_have_blocking_overrides(min, max) {
+        return false;
+    }
+    let pad = match &world.highlands_flora {
+        Some(f) if f.may_intersect(b) => match f.support_radius() {
+            Some(pad) if pad.iter().all(|&n| n <= 1024) => pad.map(i64::from),
+            _ => return false,
+        },
+        _ => [0; 3],
+    };
+    let datum = [0, i64::from(DATUM), 0];
+    let low: [i32; 3] = std::array::from_fn(|i| (lo[i] - pad[i] - datum[i]) as i32);
+    let high: [i32; 3] = std::array::from_fn(|i| (hi[i] - 1 + pad[i] - datum[i]) as i32);
+    if low[1] >= ceiling() {
+        return true;
+    }
+    cached(world.seed(), |cache| {
+        // As in Cache::profile, sculpt cannot exceed the signed 64 m
+        // corner range. Resolve uncertain regions at the 16 m controls.
+        // Account for all missing octaves before accepting either proof.
+        'scale: for k in [10, 8] {
+            let first = low.map(|q| q >> k);
+            let mut last = high.map(|q| (q >> k) + 1);
+            last[1] = last[1].min(ceiling() >> k);
+            if k == 8 && (0..3).any(|i| last[i] - first[i] > 8) {
+                return false;
+            }
+            let tail = i64::from(field::bound(k));
+            for x in first[0]..=last[0] {
+                for z in first[2]..=last[2] {
+                    for y in first[1]..=last[1] {
+                        let d = if k == 10 {
+                            i64::from(cache.field.control([x, y, z]) - field::TREND * y) * 1024
+                        } else {
+                            cache.field.partial([x << 8, y << 8, z << 8], 8)
+                        };
+                        if d > -tail {
+                            continue 'scale;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        false
+    })
 }
 
 /// Uniform native occupancy for a half-open box, before local edits or

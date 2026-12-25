@@ -6,6 +6,7 @@ use glam::{IVec3, Mat4, Vec3};
 use std::sync::OnceLock;
 pub(crate) const EXHAUST_SPEED: f32 = 900.;
 pub(crate) const MASS: f32 = 61000.;
+pub(crate) const INERTIA_PER_MASS: Vec3 = Vec3::new(46., 55., 13.);
 pub(crate) const EYE: Vec3 = Vec3::new(0., 0.98, 13.25);
 pub(crate) const TREAD: [Vec3; 3] = [
     Vec3::new(-2.52, -2.25, -1.7),

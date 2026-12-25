@@ -251,7 +251,8 @@ macro_rules! plane_record {
         impl Field for Aircraft{
             fn write_field(&self,out:&mut Vec<u8>){$(self.$name.write_field(out);)+}
             fn read_field(src:&mut &[u8])->Result<Self>{
-                Ok(Self { $($name: Field::read_field(src)?,)+ runtime_id:crate::falling_body::next_body_id(), cockpit_drag:None })
+                Ok(Self { $($name: Field::read_field(src)?,)+ runtime_id:crate::falling_body::next_body_id(),
+                    cockpit_drag:None, parked_support:None, terrain:Default::default() })
             }
         }
     }
@@ -573,6 +574,12 @@ pub(crate) fn terrain_key(world: &World) -> u64 {
     world.module_flora_enabled().write_field(&mut data);
     world.fbm_terrain().is_some().write_field(&mut data);
     if let Some(t) = world.fbm_terrain() {
+        // Flight checkpoints can be restored outside the play archive.
+        // Match its Earth revision and preserve legacy Highlands keys.
+        if t.is_highlands() && frontier_world::volume_fbm::earth::enabled() {
+            data.extend(b"Earth");
+            t.source_version().write_field(&mut data);
+        }
         let p = t.params();
         (p.recipe as u32).write_field(&mut data);
         p.horizontal_scale.write_field(&mut data);

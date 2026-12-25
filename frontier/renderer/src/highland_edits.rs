@@ -17,11 +17,27 @@ const WORDS: usize = 8;
 type Point = [i32; 3];
 
 const ROOT: usize = 2 * WORDS;
+// Palette entries occupy the low words. The last, otherwise unused,
+// word points at an optional independent table in the same allocation.
+const LIGHT: usize = ROOT - 1;
+const _: () = {
+    let mut i = 0;
+    while i < Material::ALL.len() {
+        assert!((Material::ALL[i] as usize) < LIGHT);
+        i += 1;
+    }
+};
+// Match view.shadow.w in trace.wgsl. The exactly representable integer
+// avoids a report-buffer fetch per pixel or per shadow on untouched worlds.
+const CROWN_PROBES: u32 = 255;
+const LIGHT_STRIP: u32 = 1 << 8;
+const LIGHT_PLACED: u32 = 1 << 9;
+const LIGHT_CAVITY: u32 = 1 << 10;
 const LEAF_WORDS: usize = WORDS + 128;
 const DRY_PAGE: u32 = LEAF | ALL_CUT | (CUT | DRY) as u32;
 const DRY_WORD: u32 = u32::from_le_bytes([CUT | DRY; 4]);
 
-fn point(c: Cell) -> Option<Point> {
+pub(super) fn point(c: Cell) -> Option<Point> {
     // Reject distant journal entries before narrowing. Include a wide
     // margin around the ±500 km player range for the 6 km view.
     [c.x, c.y, c.z]
@@ -184,6 +200,15 @@ fn leaf_flags(words: &[u32]) -> u32 {
     LEAF | full | (mask & 0xf0)
 }
 
+/// Conservative native Y interval [bottom, top) and solid ownership for
+/// one half-open flight core. Water and cut-only leaves cannot add solids.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FlightBounds {
+    pub(super) bottom: i32,
+    pub(super) top: i32,
+    pub(super) placed: bool,
+}
+
 // The initial save tree stays in place. New pages form a forest of balanced
 // trees in the same preorder stream. Merge only a suffix of smaller trees
 // when appending a batch. Each absorbed tree grows by at least half its
@@ -197,6 +222,8 @@ pub(super) struct Edits {
     roots: Vec<(usize, usize)>, // word offset, number of pages
     dirty: Vec<std::ops::Range<usize>>,
     empty: usize,
+    lighting: Vec<u32>,
+    relight: bool,
 }
 
 impl Edits {
@@ -235,6 +262,8 @@ impl Edits {
             roots: Vec::new(),
             dirty: Vec::new(),
             empty: 0,
+            lighting: Vec::new(),
+            relight: false,
         };
         if !pages.is_empty() {
             edits.append(pages);
@@ -358,12 +387,53 @@ impl Edits {
         }
     }
 
+    fn rebuild(&mut self, world: &World) {
+        // Fluid migration can compact the forest while the solid snapshot
+        // is unchanged. Leave the independent lighting intact in that case.
+        let lighting = std::mem::take(&mut self.lighting);
+        *self = Self::new(world);
+        self.replace_lighting(lighting);
+    }
+
+    pub(super) fn replace_lighting(&mut self, words: Vec<u32>) {
+        self.relight |= !self.lighting.is_empty() || !words.is_empty();
+        self.lighting = words;
+    }
+
+    /// Only survey the optional payload after the GPU allocation admitted it.
+    pub(super) fn uploaded_lighting(&self) -> Option<&[u32]> {
+        (!self.relight && (self.words[LIGHT] != 0) == !self.lighting.is_empty())
+            .then_some(self.lighting.as_slice())
+    }
+
+    pub(super) fn light_flags(&self, probes: u32) -> f32 {
+        debug_assert!(probes <= CROWN_PROBES);
+        let mut flags = probes;
+        if self.strip.is_some() {
+            flags |= LIGHT_STRIP;
+        }
+        // The grade is independent of the point forest. A fluid-only
+        // tree must not force a shadow ray above the runway.
+        if self
+            .roots
+            .iter()
+            .any(|&(i, _)| self.words[i + 3] & u32::from(PLACED) != 0)
+        {
+            flags |= LIGHT_PLACED;
+        }
+        // Only advertise a cavity directory that was actually uploaded.
+        if self.words[LIGHT] != 0 && self.lighting.get(7).is_some_and(|n| *n != 0) {
+            flags |= LIGHT_CAVITY;
+        }
+        flags as f32
+    }
+
     pub(super) fn update(&mut self, world: &World) -> bool {
         let Some(changes) = world
             .edit_candidates(&self.cursor)
             .filter(|_| self.strip == world.fbm_terrain().and_then(|t| t.dirt_runway()))
         else {
-            *self = Self::new(world);
+            self.rebuild(world);
             return true;
         };
         if changes.is_empty() {
@@ -443,7 +513,7 @@ impl Edits {
             .count();
         // Compact tombstones after substantial rollback or fluid migration.
         if self.empty > 64 && self.empty > self.leaves.len() / 4 {
-            *self = Self::new(world);
+            self.rebuild(world);
             return true;
         }
         // Reverse preorder ensures both children are current before refit.
@@ -487,22 +557,92 @@ impl Edits {
         self.strip.is_some() || !self.roots.is_empty()
     }
 
-    // A runway has its own header even when there are no dynamic
-    // edits. The GPU bounds are inclusive. Return an exclusive ceiling
-    // and touch only roots whose XZ bounds overlap this half-open core.
-    pub(super) fn flight_heights(&self, x: i32, z: i32, side: i32) -> Option<(i32, i32)> {
-        self.roots
-            .iter()
-            .map(|&(i, _)| i)
-            .chain(self.strip.map(|_| ROOT))
-            .filter(|&i| {
-                (self.words[i] as i32) < x + side
-                    && (self.words[i + 2] as i32) < z + side
-                    && self.words[i + 4] as i32 >= x
-                    && self.words[i + 6] as i32 >= z
-            })
-            .map(|i| (self.words[i + 1] as i32, self.words[i + 5] as i32 + 1))
-            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    /// Visit intersecting edit groups in an inclusive native box. Skip
+    /// disjoint subtrees and accept contained ones as a unit. Stop early
+    /// when the caller has enough evidence. A skipped subtree is either
+    /// disjoint, missing the requested flags or covered by its ancestor.
+    fn visit_groups(
+        &self,
+        lo: Point,
+        hi: Point,
+        mask: u32,
+        mut accept: impl FnMut(&[u32]) -> bool,
+    ) -> bool {
+        // A tall quarry can straddle a seam through every BVH level.
+        // After 128 splits retain the whole intersecting branch, exactly
+        // as for a partial intersection with a legacy or compressed leaf.
+        let mut splits = 128;
+        let mut i = ROOT;
+        let end = self.words[ROOT + 7] as usize * WORDS;
+        while i < end {
+            let node = &self.words[i..i + WORDS];
+            let flags = node[3];
+            // The analytic runway is a cut-and-fill grade. Its header
+            // includes fluid flags from independent trees but its own
+            // bounds may never stand in for those trees or their flags.
+            let strip = flags & RUNWAY != 0;
+            let next = if strip {
+                i + WORDS
+            } else {
+                node[7] as usize * WORDS
+            };
+            let classes = if strip {
+                u32::from(CUT | PLACED)
+            } else {
+                flags
+            };
+            if classes & mask == 0
+                || (0..3).any(|a| node[a] as i32 > hi[a] || (node[a + 4] as i32) < lo[a])
+            {
+                i = next;
+                continue;
+            }
+            if splits > 0
+                && flags & LEAF == 0
+                && (0..3).any(|a| (node[a] as i32) < lo[a] || node[a + 4] as i32 > hi[a])
+            {
+                splits -= 1;
+                i += WORDS;
+                continue;
+            }
+            if accept(node) {
+                return true;
+            }
+            i = next;
+        }
+        false
+    }
+
+    // A dry tunnel can invalidate the ocean extinction bound. Require
+    // below-sea height and a dry bit within the same intersecting group.
+    // Air above a spring and water on its bed must not combine into a
+    // fictitious submarine tunnel. Round outwards for the subcell eye
+    // and long-range f32 comparisons. Partial leaves can only overreport.
+    pub(super) fn cuts_deep_water(&self, eye: Point, range: f32) -> bool {
+        let reach = range.ceil() as i32 + 16;
+        let lo = eye.map(|v| v.saturating_sub(reach));
+        let mut hi = eye.map(|v| v.saturating_add(reach));
+        hi[1] = hi[1].min(-frontier_world::highlands::DATUM - 1);
+        lo[1] <= hi[1] && self.visit_groups(lo, hi, u32::from(DRY), |_| true)
+    }
+
+    /// Conservative extent of a half-open flight core. Cores are aligned
+    /// to the 8³ leaves, and the GPU expects an exclusive upper Y bound.
+    pub(super) fn flight_bounds(&self, x: i32, z: i32, side: i32) -> Option<FlightBounds> {
+        let lo = [x, i32::MIN, z];
+        let hi = [x + side - 1, i32::MAX, z + side - 1];
+        let mut bounds = FlightBounds {
+            bottom: i32::MAX,
+            top: i32::MIN,
+            placed: false,
+        };
+        self.visit_groups(lo, hi, 0xf0, |node| {
+            bounds.bottom = bounds.bottom.min(node[1] as i32);
+            bounds.top = bounds.top.max(node[5] as i32 + 1);
+            bounds.placed |= node[3] & u32::from(PLACED) != 0;
+            false
+        });
+        (bounds.bottom < bounds.top).then_some(bounds)
     }
 
     /// Delay uploads until encode so multiple simulation ticks produce just
@@ -513,7 +653,7 @@ impl Edits {
         q: &wgpu::Queue,
         buffer: &mut Option<wgpu::Buffer>,
     ) -> crate::Result<bool> {
-        if self.dirty.is_empty() {
+        if self.dirty.is_empty() && !self.relight {
             return Ok(false);
         }
         let bytes = self.words.len() as u64 * 4;
@@ -522,20 +662,51 @@ impl Edits {
         if bytes > limit {
             return Err("Highlands edits exceed the GPU storage binding limit".into());
         }
-        let grow = buffer.as_ref().is_none_or(|b| b.size() < bytes);
+        // A lighting cache can never consume the last bytes needed for
+        // actual edits. Both sections occupy whole 32-byte reports.
+        let extra = self.lighting.len() as u64 * 4;
+        debug_assert_eq!(extra % 32, 0);
+        let include = extra > 0 && bytes + extra <= limit;
+        let required = if include { bytes + extra } else { bytes };
+        let grow = buffer.as_ref().is_none_or(|b| b.size() < required);
         if grow {
-            *buffer = Some(d.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Highlands edits"),
-                size: (bytes + bytes / 4 + 16_384).next_multiple_of(32).min(limit),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            *buffer = Some(
+                d.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Highlands edits"),
+                    size: (required + required / 4 + 16_384)
+                        .next_multiple_of(32)
+                        .min(limit),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            );
             self.dirty.clear();
             self.dirty.push(0..self.words.len());
         }
+        // Keep the optional section anchored to the end. A moving water
+        // front can append or retire ordinary leaves without recopying it.
+        let buffer = buffer.as_ref().unwrap();
+        let base = if include {
+            ((buffer.size() - extra) / 32) as u32
+        } else {
+            0
+        };
+        if self.words[LIGHT] != base {
+            self.words[LIGHT] = base;
+            self.dirty.push(LIGHT..LIGHT + 1);
+            self.relight = true;
+        }
+        if base != 0 && (grow || self.relight) {
+            q.write_buffer(
+                buffer,
+                u64::from(base) * 32,
+                bytemuck::cast_slice(&self.lighting),
+            );
+        }
+        self.relight = false;
         for range in self.ranges() {
             q.write_buffer(
-                buffer.as_ref().unwrap(),
+                buffer,
                 range.start as u64 * 4,
                 bytemuck::cast_slice(&self.words[range]),
             );
@@ -563,9 +734,21 @@ fn highlands_edits_preserve_ownership_and_full_cut_proofs() {
     assert_eq!(page.len(), 4 * WORDS);
     let mut incremental = Edits::new(&world);
     let datum = frontier_world::highlands::DATUM;
-    assert_eq!(incremental.flight_heights(-8, 0, 8), Some((-datum, 8 - datum)));
-    assert_eq!(incremental.flight_heights(0, 0, 8), None);
-    assert_eq!(incremental.flight_heights(-8, -8, 8), None);
+    assert_eq!(
+        incremental.flight_bounds(-8, 0, 8),
+        Some(FlightBounds {
+            bottom: -datum,
+            top: 8 - datum,
+            placed: false
+        })
+    );
+    // Even a partial intersection retains the compressed leaf.
+    assert_eq!(
+        incremental.flight_bounds(-4, 4, 4),
+        incremental.flight_bounds(-8, 0, 8)
+    );
+    assert_eq!(incremental.flight_bounds(0, 0, 8), None);
+    assert_eq!(incremental.flight_bounds(-8, -8, 8), None);
     assert_eq!(page[16] as i32, -8);
     assert_eq!(page[17] as i32, -frontier_world::highlands::DATUM);
     assert_eq!(page[23] as usize * WORDS, page.len());
@@ -574,6 +757,8 @@ fn highlands_edits_preserve_ownership_and_full_cut_proofs() {
     let page = pack(&world);
     assert_eq!(page[27] & ALL_CUT, 0);
     assert!(incremental.update(&world));
+    assert!(incremental.flight_bounds(-8, 0, 8).unwrap().placed);
+    assert_eq!(incremental.flight_bounds(0, 0, 8), None);
     let retired = &incremental.words[24..32];
     assert!((retired[4] as i32) < (retired[0] as i32));
     assert_eq!(&incremental.words[40..], &page[32..]);
@@ -728,4 +913,214 @@ fn highlands_archive_skips_full_page_allocations_and_expands_mixed_runs() {
             }
         }
     }
+}
+
+#[test]
+fn highlands_edits_preserve_underwater_clipping_guard() {
+    let mut world = crate::highlands::airfield(8, frontier_world::DirtRunway::new([0, 0], 4, true));
+    let cell = Cell { x: 250_000, y: -100, z: 0 };
+    let eye = point(cell).unwrap();
+    world.replay_terrain_edits([(Cell { y: 90, ..cell }, Material::Air)]);
+    let mut edits = Edits::new(&world);
+    assert!(!edits.cuts_deep_water(eye, 96000.));
+    world.replay_terrain_edits([(cell, Material::Air)]);
+    assert!(edits.update(&world));
+    assert!(edits.cuts_deep_water(eye, 100.));
+    assert!(!edits.cuts_deep_water([0, eye[1], 0], 96000.));
+    world.replay_terrain_edits([(cell, Material::Stone)]);
+    assert!(edits.update(&world));
+    assert!(!edits.cuts_deep_water(eye, 100.));
+}
+
+#[test]
+fn highlands_edits_preserve_flight_ownership_at_negative_seams_and_rollback() {
+    use frontier_world::highlands::DATUM;
+    const SIDE: i32 = 192 * 1024;
+    let left = -SIDE / 2;
+    let cell = |x: i32, y: i32, z: i32| Cell {
+        x: x.into(),
+        y: (y + DATUM).into(),
+        z: z.into(),
+    };
+    let mut world = World::highlands(8);
+    let tower = cell(left - 1, 82_000, -1);
+    let cut = cell(left, 20, left);
+    let water = cell(left + 2 * SIDE, -2_000, left + SIDE - 1);
+    let shaft = cell(left, -22_000, left - 1);
+    world.replay_terrain_edits([
+        (tower, Material::Wood),
+        (cut, Material::Air),
+        (water, Material::Water),
+        (shaft, Material::Air),
+    ]);
+    let original = world.clone();
+    let mut edits = Edits::new(&world);
+    let core =
+        |edits: &Edits, x: i32, z: i32| edits.flight_bounds(left + x * SIDE, left + z * SIDE, SIDE);
+    let one = |y, placed| {
+        Some(FlightBounds {
+            bottom: y,
+            top: y + 1,
+            placed,
+        })
+    };
+    assert_eq!(core(&edits, -1, 0), one(82_000, true));
+    assert_eq!(core(&edits, 0, 0), one(20, false));
+    assert_eq!(core(&edits, 1, 0), None);
+    assert_eq!(core(&edits, 2, 0), one(-2_000, false));
+    assert_eq!(core(&edits, 0, -1), one(-22_000, false));
+
+    world.replay_terrain_edits([(cell(left + SIDE, 74_000, 0), Material::Stone)]);
+    assert!(edits.update(&world));
+    assert_eq!(core(&edits, 1, 0), one(74_000, true));
+    assert_eq!(core(&edits, 0, 0), one(20, false));
+    assert!(edits.update(&original));
+    assert_eq!(core(&edits, 1, 0), None);
+    assert_eq!(core(&edits, 0, 0), one(20, false));
+
+    let runway = frontier_world::DirtRunway::new([0, 0], DATUM.into(), true);
+    let mut world = crate::highlands::airfield(8, runway);
+    world.replay_terrain_edits([(tower, Material::Wood), (water, Material::Water)]);
+    let edits = Edits::new(&world);
+    assert_eq!(
+        core(&edits, 0, 0),
+        Some(FlightBounds {
+            bottom: -24064,
+            top: 0,
+            placed: true
+        })
+    );
+    assert_eq!(core(&edits, -1, 0), one(82_000, true));
+    assert_eq!(core(&edits, 1, 0), None);
+    assert_eq!(core(&edits, 2, 0), one(-2_000, false));
+}
+
+#[test]
+fn highlands_edits_preserve_conservative_bounds_when_seam_work_is_capped() {
+    // Split along height at nearly every interior node. The two leaves
+    // at each level belong to opposite sides of the X seam.
+    let mut world = World::highlands(8);
+    world.replay_terrain_edits((0..1024).map(|n| {
+        let x = (n % 2) - 1;
+        let y = (n / 2) * 8;
+        let m = if n > 1020 {
+            Material::Stone
+        } else {
+            Material::Air
+        };
+        (Cell { x, y, z: 1 }, m)
+    }));
+    let edits = Edits::new(&world);
+    let datum = frontier_world::highlands::DATUM;
+    for x in [-8, 0] {
+        let b = edits.flight_bounds(x, 0, 8).unwrap();
+        assert!(b.placed && b.bottom <= -datum && b.top > 511 * 8 - datum);
+    }
+}
+
+#[test]
+fn highlands_edits_preserve_underwater_clipping_for_unrelated_dry_and_wet_cells() {
+    let eye = point(Cell { x: 0, y: 20, z: 0 }).unwrap();
+    let mut world = World::highlands(8);
+    let at = |x, y| Cell { x, y, z: 0 };
+    // The initial immutable tree spans both sea level and the camera
+    // but has no dry override below sea level near the eye.
+    world.replay_terrain_edits([
+        (at(0, 0), Material::Air),
+        (at(0, -1), Material::Water),
+        (at(-150_000, -20), Material::Air),
+        (at(150_000, -20), Material::Air),
+    ]);
+    let mut edits = Edits::new(&world);
+    assert!(!edits.cuts_deep_water(eye, 96_000.));
+    assert!(edits.cuts_deep_water(eye, 150_000.));
+    let before = world.clone();
+    world.restore_fluid_edits([(at(-116, -1), false)].into());
+    assert!(edits.update(&world));
+    // Reach includes 16 cells of outward padding, on both sides.
+    assert!(edits.cuts_deep_water(eye, 100.));
+    assert!(!edits.cuts_deep_water(eye, 99.));
+    assert!(edits.update(&before));
+    assert!(!edits.cuts_deep_water(eye, 96_000.));
+}
+
+#[test]
+fn highlands_edits_preserve_archived_underwater_cuts_and_refills() {
+    let mut world = World::highlands(8);
+    let at = |y| Cell { x: -3, y, z: 4 };
+    world.cut_stone_columns(&[(at(-23000), -22980)]).unwrap();
+    let mut edits = Edits::new(&world);
+    let eye = point(at(-22990)).unwrap();
+    assert!(edits.cuts_deep_water(eye, 100.));
+    world.replay_terrain_edits((-23000..=-22980).map(|y| (at(y), Material::Stone)));
+    assert!(edits.update(&world));
+    assert!(!edits.cuts_deep_water(eye, 100.));
+}
+
+#[test]
+fn highlands_edits_preserve_all_underwater_hazards_against_point_scan() {
+    let mut world = World::highlands(8);
+    let mut edits = Edits::new(&world);
+    for batch in 0..6 {
+        let first = 173 * batch;
+        world.replay_terrain_edits((first..first + 173).map(|i| {
+            let c = Cell {
+                x: (233 * i) % 1409 - 704,
+                y: (67 * i) % 97 - 48,
+                z: (151 * i) % 1103 - 551,
+            };
+            let m = [Material::Air, Material::Stone, Material::Water][(i % 3) as usize];
+            (c, m)
+        }));
+        assert!(edits.update(&world));
+        for x in [-640, -97, 0, 499] {
+            for z in [-99, 0, 444] {
+                let eye = point(Cell { x, y: 2, z }).unwrap();
+                for range in [1, 32, 130, 512] {
+                    let actual = world.terrain_edits().any(|(c, m)| {
+                        let p = point(c).unwrap();
+                        m == Material::Air && c.y < 0 &&
+                            (0..3).all(|j| (p[j] - eye[j]).abs() <= range + 16)
+                    });
+                    assert!(!actual || edits.cuts_deep_water(eye, range as f32));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn highlands_edits_preserve_lighting_payload_when_fluid_compacts_the_forest() {
+    let mut world = World::highlands(9);
+    let at = Cell { x: -3, y: 40_000, z: 5 };
+    let mut journal = Edits::new(&world);
+    assert_eq!(journal.light_flags(0), 0.);
+    let mut payload = vec![0; 144];
+    payload[7] = 1;
+    journal.replace_lighting(payload.clone());
+    assert!(journal.relight);
+    assert_eq!(journal.light_flags(2), 2.);
+    journal.words[LIGHT] = 100;
+    assert_eq!(journal.light_flags(2), (2 | LIGHT_CAVITY) as f32);
+
+    world.set_fluid_occupancy([(at, true)]);
+    journal.update(&world);
+    assert_eq!(journal.lighting, payload);
+    journal.rebuild(&world);
+    assert_eq!(journal.lighting, payload);
+    assert_eq!(
+        journal.words[ROOT + 7] as usize * WORDS,
+        journal.words.len()
+    );
+    assert_eq!(journal.words[LIGHT], 0);
+    assert!(journal.relight);
+
+    world.replay_terrain_edits([(at, Material::Flower)]);
+    journal.update(&world);
+    assert_eq!(journal.light_flags(0), LIGHT_PLACED as f32);
+    journal.replace_lighting(Vec::new());
+    assert!(journal.lighting.is_empty());
+    let strip = frontier_world::DirtRunway::new([0, 0], 0, true);
+    let runway = Edits::new(&crate::highlands::airfield(11, strip));
+    assert_eq!(runway.light_flags(3), (3 | LIGHT_STRIP) as f32);
 }

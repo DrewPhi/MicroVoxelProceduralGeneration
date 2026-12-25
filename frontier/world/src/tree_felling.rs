@@ -8,6 +8,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
+#[path = "atlas_support.rs"]
+mod atlas_support;
+
 #[derive(Debug)]
 pub struct DetachedVoxelBody {
     /// Cell on the freed body nearest the new fracture.
@@ -303,6 +306,9 @@ impl World {
         excluded: &impl Fn(Key, Cell) -> bool,
         mut anchored: impl FnMut(Cell) -> bool,
     ) -> bool {
+        if let Some(atlas) = self.highlands_flora.as_deref() {
+            return self.visit_atlas_footings(atlas, at, visited, excluded, anchored);
+        }
         if !self.vegetation_enabled() || self.edits.contains_key(&at) {
             return false;
         }
@@ -376,36 +382,8 @@ impl World {
         removed: &[Cell],
         known_previous_support: bool,
     ) -> Vec<DetachedTree> {
-        if let Some(atlas) = self.highlands_flora.as_ref() {
-            // Reuse the support flood and crown ownership rules. These trees
-            // have no legacy template ID, so publish ordinary native edits.
-            let mut hits = BTreeMap::<Cell, (Cell, Vec<Cell>)>::new();
-            for &cut in removed {
-                if !self.edits.contains_key(&cut) { continue; }
-                let above = Cell { y: cut.y.saturating_add(1), ..cut };
-                for cell in [cut, above] {
-                    let Some(root) = atlas.tree_root(cell) else { continue };
-                    hits.entry(root).or_insert_with(|| (cell, Vec::new())).1.push(cut);
-                    break;
-                }
-            }
-            let mut pieces = Vec::new();
-            for (root, (hit, cuts)) in hits {
-                let Some(mut model) = atlas.tree_model(hit) else { continue };
-                let record = PlantRecord {
-                    root, rotation: 0, seed: self.seed, species: Species::Rowan, variant: 0,
-                };
-                // Buried template samples belong to the rock. Never carve
-                // them out when a branch or trunk comes loose.
-                model.voxels.retain(|v| !self.source(record.world_cell(v.cell)).is_blocking());
-                let local: Vec<_> = cuts.into_iter().map(|p| record.local_cell(p)).collect();
-                if let Some((bodies, _)) = split_tree(self, &record, LEGACY_TREE, &model, &local, None) {
-                    pieces.extend(bodies);
-                }
-            }
-            self.replay_terrain_edits(pieces.iter().flat_map(|body| body.voxels.iter())
-                .map(|v| (v.cell, Material::Air)));
-            return pieces;
+        if self.highlands_flora.is_some() {
+            return self.detach_atlas(removed);
         }
         if !self.vegetation_enabled() || removed.is_empty() {
             return Vec::new();
@@ -631,14 +609,22 @@ struct Grid {
 }
 
 impl Grid {
-    fn new(model: &PlantModel) -> Self {
-        let z = (model.max.z - model.min.z + 2) as usize;
-        let yz = (model.max.y - model.min.y + 2) as usize * z;
+    fn new(model: &PlantModel, cuts: &[Cell]) -> Self {
+        // A severed bearing can be one cell outside a wall or ceiling.
+        // The border must cover the neighbors of every cut as well.
+        let last = Cell { x: model.max.x - 1, y: model.max.y - 1, z: model.max.z - 1 };
+        let mut bounds = (model.min, last);
+        for &cut in cuts {
+            extend_cell_bounds(&mut bounds, cut);
+        }
+        let (min, max) = bounds;
+        let z = (max.z - min.z + 3) as usize;
+        let yz = (max.y - min.y + 3) as usize * z;
         Self {
-            min: model.min,
+            min,
             yz,
             z,
-            cells: vec![0; yz * (model.max.x - model.min.x + 2) as usize],
+            cells: vec![0; yz * (max.x - min.x + 3) as usize],
         }
     }
     fn id(&self, c: Cell) -> usize {
@@ -688,7 +674,7 @@ fn split_tree(
     cuts: &[Cell],
     previous: Option<&TreeMask>,
 ) -> Option<(Vec<DetachedTree>, TreeMask)> {
-    let mut grid = Grid::new(model);
+    let mut grid = Grid::new(model, cuts);
     let mut gone = vec![false; model.voxels.len()];
     for (i, v) in model.voxels.iter().enumerate() {
         let id = grid.id(v.cell);
@@ -728,6 +714,10 @@ fn split_tree(
     let mut pivots = Vec::new();
     let mut queue = Vec::new();
     let mut columns = HashMap::new();
+    // Native stone templates are homogeneous. A hanging formation can
+    // be bonded to a ceiling or wall even when every cell below is air.
+    let stone = world.highlands_flora.is_some()
+        && model.voxels.first().is_some_and(|v| v.material == Material::Stone);
     for &cut in cuts {
         for n in grid.neighbors(grid.id(cut)) {
             if grid.cells[n] != SUPPORT {
@@ -735,13 +725,24 @@ fn split_tree(
             }
             let label = FIRST_PIECE + pivots.len() as u32;
             grid.flood(n, SUPPORT, label, &mut queue);
-            // Test downward contacts against actual edited terrain. A tree on
-            // a slope can have multiple anchors and uneven embedded roots.
+            // Test contacts against actual edited terrain. A tree on a
+            // slope can have multiple anchors and uneven embedded roots.
             let mut footings = crate::structural_support::SupportSearch::default();
             let excluded = |key, p| {
                 key == (record.root, kind, record.rotation) && grid.cells[grid.id(p)] == label
             };
             let anchored = queue.iter().any(|&id| {
+                if stone {
+                    return grid.neighbors(id).into_iter().any(|n| {
+                        if grid.cells[n] == label {
+                            return false;
+                        }
+                        let q = record.world_cell(grid.local(n));
+                        columns.entry((q.x, q.z)).or_insert_with(|| world.column(q.x, q.z))
+                            .material_without_fluid(q.y).is_blocking()
+                            && footings.grounded_at(world, q, &excluded)
+                    });
+                }
                 if grid.cells[id - grid.z] == label {
                     return false;
                 }

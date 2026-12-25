@@ -79,6 +79,32 @@ fn loose_overlap(piece: &Loose, targets: &[DVec3]) -> bool {
 }
 
 impl Mining {
+    /// A tied edge hit can place a cube off the exact line of sight.
+    /// Query sleepers out to the opposite corner of that cube as well.
+    pub(crate) fn blocks_edit(
+        &self, eye: DVec3, direction: Vec3, distance: f64, place: Option<Cell>,
+    ) -> bool {
+        let range = (distance + 2. * voxel_size()) as f32;
+        for index in self.contacts.near(&self.detached, eye, range) {
+            let body = &self.detached[index];
+            if body.ray(eye, direction, distance).is_some()
+                || place.is_some_and(|c| body.overlaps_voxel(c))
+            {
+                return true;
+            }
+        }
+        let Some(cell) = place.filter(|_| !self.fractures.is_empty()) else { return false };
+        let point = center(cell);
+        let mut loose = Vec::new();
+        self.debris.near_walk(point, DVec3::splat(voxel_size()), self.fractures.len(), &mut loose);
+        loose.into_iter().any(|index| {
+            let piece = &self.fractures[index];
+            piece.body.pose.center.distance(point)
+                <= voxel_size() + f64::from(piece.body.shape.size.length())
+                && loose_overlap(piece, &[point])
+        })
+    }
+
     fn plan_deck(
         &self,
         world: &World,
@@ -87,8 +113,7 @@ impl Mining {
         owns: impl Fn(Cell) -> bool,
         reach: Reach<'_>,
     ) -> Result<Deck, String> {
-        let eye = camera.position;
-        let direction = camera.direction();
+        let (eye, direction) = crate::highlands::pick_ray(world, camera);
         let hit = frontier_world::raycast_solid(
             world,
             eye.to_array(),
@@ -229,7 +254,7 @@ impl Mining {
             let delta = DVec3::from_array(cell.center_m()) - eye;
             let direction = delta.as_vec3().normalize_or_zero();
             let range = delta.length() + voxel_size() * 0.5;
-            if reach.parked_solid(cell)
+            if reach.overlaps(cell)
                 || reach.blocked(eye, direction, range)
                 || bodies
                     .iter()

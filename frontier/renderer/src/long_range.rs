@@ -148,11 +148,38 @@ fn build_page(origin: IVec3, seed: u64) -> Grid {
     }
     data
 }
+// The paged illuminate kernel depends on sunlight only through these
+// four integer probe offsets. Match WGSL's f32 multiply and truncation
+// toward zero for each distance, including the third step at 3072.
+// Surface lighting and the sky still use the unmodified frame direction.
+fn light_probes(sun: Vec3) -> [IVec3; 4] {
+    [1024.0f32, 2048., 3072., 4096.].map(|reach| (sun * reach).as_ivec3())
+}
+
+#[test]
+fn paged_light_probe_wgsl_is_valid_at_signed_truncation_boundaries() {
+    let direction = |shift: f32| Vec3::new(0.6, 0.8, -shift / 4096.).normalize();
+    let a = direction(0.);
+    let b = direction(0.5);
+    assert_ne!(a, b);
+    assert_eq!(light_probes(a), light_probes(b));
+    let moved = light_probes(direction(1.25));
+    assert_eq!(light_probes(a)[..3], moved[..3]);
+    assert_eq!(moved[3].z, -1);
+    assert_ne!(light_probes(a), moved);
+
+    // The third probe can cross a voxel while the other three stay put.
+    let third = light_probes(direction(1.5));
+    assert_eq!(moved[..2], third[..2]);
+    assert_eq!(moved[3], third[3]);
+    assert_ne!(moved[2], third[2]);
+}
+
 struct Page {
     origin: IVec3,
     grid: wgpu::Buffer,
     cache: wgpu::Buffer,
-    light: [f32; 3],
+    light: [IVec3; 4],
     light_planes: u32,
     ceiling: i32,
     // Rows of 256 mixed control bricks still to expand. A predicted
@@ -170,6 +197,10 @@ pub(super) struct Cache {
     pending: Option<(IVec3, std::thread::JoinHandle<(Packed, Grid)>)>,
 }
 impl Cache {
+    pub(super) fn resident(&self) -> (usize, u64) {
+        (self.pages.len(), self.pages.iter().map(|p| p.grid.size() + p.cache.size()).sum())
+    }
+
     // Only predict requests for immutable page data. We never predict
     // visibility or use another camera's occlusion. If a turn beats the
     // worker, normal demand loading still produces the complete frame.
@@ -222,7 +253,7 @@ impl Cache {
                 .extend(v.up[3])
                 .to_array();
             ahead.eye = (eye + lead * fraction).extend(v.eye[3]).to_array();
-            for j in jobs(ahead, peak, edits, &self.pages) {
+            for j in jobs(ahead, peak, edits, self) {
                 let origin = j.origin;
                 if list.iter().any(|j| j.origin == origin)
                     || self.pages.iter().any(|p| p.origin == origin)
@@ -251,51 +282,101 @@ struct Job {
     groups: [u32; 2],
     distance: f32,
     edit_top: i32,
+    placed: bool,
 }
-// If every raw sample at layer Y and above is saturated, the
-// foundation is air by Y+1, including its horizontal neighbours.
-// Leave one extra 64 m control interval for crowns. A page crossing
-// lower than this must use the full native evaluator.
-fn above_land(
-    seed: u32,
-    origin: IVec3,
-    min_y: i32,
-    air: &mut std::collections::HashMap<IVec3, i32>,
-) -> bool {
-    let ceiling = (min_y >> 10) - 2;
-    if ceiling < 8 {
-        return false;
-    }
-    if let Some(&cap) = air.get(&origin) {
-        return ceiling >= cap;
-    }
-    let mut cap = 0;
-    // Core tiles 16..=207 use knots through 208. The axial smoothing
-    // stencil also visits the surrounding ring of raw columns.
-    for z in 15..=209 {
-        for x in 15..=209 {
-            cap = cap.max(field::earth::air_from(seed, origin.x + x, origin.z + z));
-            if cap > ceiling {
+
+// Bits 5..9 carry the batch index only in a directory probe. Normal
+// page draws use bit 5 to certify no placed solid belongs to this core.
+// Neither path may override the camera's underwater clipping decision.
+fn page_flags(opaque: i32, first: bool, placed: bool) -> i32 {
+    (opaque & 2) | (i32::from(first) << 3) | (i32::from(!placed) << 5)
+}
+fn probe_flags(opaque: i32, batch: usize) -> i32 {
+    debug_assert!(batch < 32);
+    (opaque & 2) | 16 | ((batch as i32) << 5)
+}
+
+// Core tiles 16..=207 need knots through 208 and one raw stencil
+// neighbour on either side. The 195² columns split into 39² squares.
+// A loose regional upper bound falls back to the original 25 point
+// bounds. Stop on the first column that cannot be excluded.
+fn air_ceiling(
+    mut probe: impl FnMut(i32, i32, u32) -> i32,
+    excluded: impl Fn(i32) -> bool,
+) -> Option<i32> {
+    let mut ceiling = 0;
+    let mut clear = |x, z, radius| {
+        // Saturation at Y and above implies air after smoothing at
+        // Y+1. Leave one additional 64 m interval for crown overhang.
+        let top = (probe(x, z, radius) + 2) * 1024;
+        if top > ceiling {
+            if !excluded(top) {
                 return false;
+            }
+            ceiling = top;
+        }
+        true
+    };
+    for z in (17..=207).step_by(5) {
+        for x in (17..=207).step_by(5) {
+            if !clear(x, z, 2) {
+                for dz in -2..=2 {
+                    for dx in -2..=2 {
+                        if !clear(x + dx, z + dz, 0) {
+                            return None;
+                        }
+                    }
+                }
             }
         }
     }
+    Some(ceiling)
+}
+
+fn above_land(
+    seed: u32,
+    origin: IVec3,
+    air: &mut std::collections::HashMap<IVec3, i32>,
+    excluded: impl Fn(i32) -> bool,
+) -> bool {
+    // Keep the existing threshold of 640 m above the grid datum.
+    if !excluded(10 * 1024) {
+        return false;
+    }
+    if air.get(&origin).is_some_and(|&top| excluded(top)) {
+        return true;
+    }
+    let Some(ceiling) = air_ceiling(
+        |x, z, r| field::earth::air_from_square(seed, origin.x + x, origin.z + z, r),
+        excluded,
+    ) else {
+        return false;
+    };
     if air.len() >= 16384 {
         air.clear();
     }
-    air.insert(origin, cap);
+    // Cache only the immutable source proof. Recheck the current water,
+    // journal and camera each time. A tighter view can refine the bound.
+    air.insert(origin, ceiling);
     true
 }
+
+fn flight_ceiling(land: i32, peak: i32, edit_top: i32) -> i32 {
+    land.max(peak - highlands::DATUM + 1).max(edit_top)
+}
+
 pub(super) fn curved() -> bool {
     std::env::var_os("FRONTIER_CURVED_FLIGHT").is_some()
 }
-fn jobs(v: View, crest: i32, edits: &crate::highland_edits::Edits, pages: &[Page]) -> Vec<Job> {
+fn jobs(v: View, crest: i32, edits: &crate::highland_edits::Edits, cache: &mut Cache) -> Vec<Job> {
+    let Cache { pages, air, .. } = cache;
     // Mirror the existing underwater extinction bound in trace(). From
     // above the highest crest the last potentially visible bottom is at
     // most 4320 cells of ray travel below the lowest trough. Treat that
     // entire distance as vertical and include rounding plus wake lift.
     let peak = crest + if v.up[3] > 0. { 8 } else { 0 };
-    let low = if v.eye[1] >= (peak - highlands::DATUM) as f32 {
+    // At an exact plane a downward ray starts one cell below floor(eye).
+    let low = if v.origin[3] & 2 != 0 && v.eye[1] > (peak - highlands::DATUM) as f32 {
         -highlands::DATUM - peak - 4 - 4320
     } else {
         -30000
@@ -329,19 +410,16 @@ fn jobs(v: View, crest: i32, edits: &crate::highland_edits::Edits, pages: &[Page
             let center = IVec3::new(base.x + x, 0, base.z + z) * STRIDE;
             let origin = center - IVec3::new(112, 24, 112);
             let first = x == 0 && z == 0;
-            let (bottom, edit_top) = edits
-                .flight_heights(
-                    (origin.x + 16) * 1024,
-                    (origin.z + 16) * 1024,
-                    STRIDE * 1024,
-                )
-                .unwrap_or((low, i32::MIN));
-            let low = low.min(bottom);
-            let high = pages
-                .iter()
-                .find(|page| page.origin == origin)
-                .map_or(high, |page| page.ceiling.max(peak - highlands::DATUM + 1))
-                .max(edit_top);
+            let bounds = edits.flight_bounds(
+                (origin.x + 16) * 1024,
+                (origin.z + 16) * 1024,
+                STRIDE * 1024,
+            );
+            let low = bounds.as_ref().map_or(low, |b| low.min(b.bottom));
+            let edit_top = bounds.as_ref().map_or(i32::MIN, |b| b.top);
+            let placed = bounds.is_some_and(|b| b.placed);
+            let resident = pages.iter().find(|page| page.origin == origin);
+            let high = flight_ceiling(resident.map_or(high, |page| page.ceiling), peak, edit_top);
             // Two metres of outward padding for quantization and projection.
             let half = 0.5 * stride + 2.;
             let delta = center.as_vec3() * 64. - eye;
@@ -368,20 +446,43 @@ fn jobs(v: View, crest: i32, edits: &crate::highland_edits::Edits, pages: &[Page
                 if distance > range {
                     continue;
                 }
-                let c = (lo + hi) * 0.5;
-                let h = (hi - lo) * 0.5;
-                if [
-                    f,
-                    r + f * r.length_squared(),
-                    -r + f * r.length_squared(),
-                    u + f * u.length_squared(),
-                    -u + f * u.length_squared(),
-                ]
-                .iter()
-                .any(|p| p.dot(c) + p.abs().dot(h) < 0.)
+                let outside = |top: Vec3| {
+                    let c = (lo + top) * 0.5;
+                    let h = (top - lo) * 0.5;
+                    [
+                        f,
+                        r + f * r.length_squared(),
+                        -r + f * r.length_squared(),
+                        u + f * u.length_squared(),
+                        -u + f * u.length_squared(),
+                    ]
+                    .iter()
+                    .any(|p| p.dot(c) + p.abs().dot(h) < 0.)
+                };
+                if outside(hi) {
+                    continue;
+                }
+                // A cold flat page may only touch the view through the
+                // global sky slab. Repeat the same padded box rejection
+                // against a certified upper bound before buying the grid.
+                // The camera page and all retained rectangles stay intact.
+                if !spherical
+                    && resident.is_none()
+                    && field::earth::enabled()
+                    && v.eye[1] >= (field::earth::TOP * 1024) as f32
+                    && above_land(v.size[2], origin, air, |land| {
+                        let y = flight_ceiling(land, peak, edit_top);
+                        if y >= high {
+                            return false;
+                        }
+                        let top = Vec3::new(hi.x, delta.y + (y as f32 / 16. + 4.), hi.z);
+                        Vec3::ZERO.clamp(lo, top).length() > range || outside(top)
+                    })
                 {
                     continue;
                 }
+                let c = (lo + hi) * 0.5;
+                let h = (hi - lo) * 0.5;
                 if f.dot(c) > f.abs().dot(h) + 0.01 {
                     a = size;
                     b = Vec2::ZERO;
@@ -412,6 +513,7 @@ fn jobs(v: View, crest: i32, edits: &crate::highland_edits::Edits, pages: &[Page
                 offset: a.x as u32 | ((a.y as u32) << 16),
                 groups: [span.x.div_ceil(8), span.y.div_ceil(8)],
                 edit_top,
+                placed,
                 distance: if first { -1. } else { distance },
             });
         }
@@ -453,12 +555,12 @@ impl Highlands {
         };
         let mut restored = 0;
         let layout = self.trace.get_bind_group_layout(0);
-        let light = [v.sunlight[0], v.sunlight[1], v.sunlight[2]];
+        let light = light_probes(Vec3::from_slice(&v.sunlight));
         let profile = std::env::var_os("FRONTIER_RANGE_PROFILE").is_some();
         let start = std::time::Instant::now();
         let mut built = 0;
         let edits = &state.journal;
-        let list = jobs(v, terrain.peak.get(), edits, &state.pages.pages);
+        let list = jobs(v, terrain.peak.get(), edits, &mut state.pages);
         let Cache {
             pages: cache,
             backing,
@@ -508,6 +610,7 @@ impl Highlands {
                 groups: [0, 0],
                 distance: f32::INFINITY,
                 edit_top: i32::MIN,
+                placed: false,
             });
         // Hold the camera binding through the last dispatch, even on
         // scans large enough to evict its page from the resident cache.
@@ -555,7 +658,7 @@ impl Highlands {
                                 continue;
                             }
                             let mut view = v;
-                            view.origin = job.origin.extend(18 | ((k as i32) << 5)).to_array();
+                            view.origin = job.origin.extend(probe_flags(v.origin[3], k)).to_array();
                             view.size[3] = job.offset;
                             view.right[3] = job.edit_top.max(field::earth::top() * 1024) as f32;
                             let camera = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -573,7 +676,7 @@ impl Highlands {
                                     state.edits.as_ref(),
                                     frame.beams.as_ref(),
                                     Some(&page.cache),
-                                    Some(&terrain.wake),
+                                    Some(&terrain.geometry.borrow()),
                                     Some(work),
                                     Some(&terrain.plants),
                                     Some(&terrain.waves),
@@ -608,12 +711,9 @@ impl Highlands {
                 }
                 if pending & (1 << bit) != 0
                     && demand[bit] != 0
-                    && above_land(
-                        highlands::recipe(self.seed).seed,
-                        j.origin,
-                        field::earth::top() * 1024 - demand[bit] as i32,
-                        air,
-                    )
+                    && above_land(highlands::recipe(self.seed).seed, j.origin, air, |top| {
+                        top <= field::earth::top() * 1024 - demand[bit] as i32
+                    })
                 {
                     above += 1;
                     pending &= !(1 << bit);
@@ -668,8 +768,7 @@ impl Highlands {
                 let ceiling = ((limits >> 16) as i32 + j.origin.y) * 1024;
                 let bytes = (header
                     + 2
-                    + (98 + 2 * usize::from(field::earth::enabled()))
-                        * data.map[header + 1] as usize
+                    + cached_tile_words() * data.map[header + 1] as usize
                     + SIDE * SIDE * (light_planes as usize + 1)) as u64
                     * 4;
                 if hidden
@@ -708,7 +807,8 @@ impl Highlands {
                     light,
                 }
             };
-            v.origin = j.origin.extend(if idx == 0 { 10 } else { 2 }).to_array();
+            let flags = page_flags(v.origin[3], idx == 0, j.placed);
+            v.origin = j.origin.extend(flags).to_array();
             // The high bits are only read by the paged expand kernel.
             v.origin[3] |= (page.rows.start as i32) << 10;
             v.size[3] = j.offset;
@@ -733,7 +833,7 @@ impl Highlands {
                     state.edits.as_ref(),
                     frame.beams.as_ref(),
                     Some(&page.cache),
-                    Some(&terrain.wake),
+                    Some(&terrain.geometry.borrow()),
                     frame.work.as_ref(),
                     Some(&terrain.plants),
                     Some(&terrain.waves),
@@ -822,6 +922,11 @@ impl Highlands {
 impl Highlands {
     /// Copy the diagnostic section after headless capture has finished.
     pub(crate) fn save_hits(&self, gpu: &Gpu, path: &std::path::Path) -> Result<()> {
+        self.inspect_hits(gpu, path, None).map(drop)
+    }
+    pub(crate) fn inspect_hits(
+        &self, gpu: &Gpu, path: &std::path::Path, world: Option<&World>,
+    ) -> Result<serde_json::Value> {
         if !self.audit_hits {
             return Err("Hit audit requires generated terrain".into());
         }
@@ -829,13 +934,14 @@ impl Highlands {
         let frame = state.frame.as_ref().ok_or("No frame for hit audit")?;
         let offset = u64::from(frame.size[0]) * u64::from(frame.size[1]) * 8;
         let d = &gpu.device;
+        let size = offset * 3 + hit_audit::extra_bytes(self.audit_hits, self.paged);
         let result = buffer(
             d,
-            offset * 3,
+            size,
             wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         );
         let mut encoder = d.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(&frame.pixels, offset, &result, 0, offset * 3);
+        encoder.copy_buffer_to_buffer(&frame.pixels, offset, &result, 0, size);
         gpu.queue.submit([encoder.finish()]);
         let (send, recv) = std::sync::mpsc::channel();
         result.slice(..).map_async(wgpu::MapMode::Read, move |v| {
@@ -843,7 +949,138 @@ impl Highlands {
         });
         d.poll(wgpu::Maintain::Wait);
         recv.recv()??;
-        std::fs::write(path, result.slice(..).get_mapped_range().as_ref())?;
-        Ok(())
+        let mapped = result.slice(..).get_mapped_range();
+        let (hits, directions) = mapped.split_at((offset * 3) as usize);
+        let mut data = bytemuck::cast_slice::<u8, [u32; 6]>(hits).to_vec();
+        let directions = bytemuck::cast_slice::<u8, [i32; 4]>(directions).to_vec();
+        drop(mapped);
+        let spatial = (!self.paged).then(|| {
+            state.last.map(|key| hit_audit::footprint(&data, key.native.cell))
+        }).flatten();
+        let mut audit = hit_audit::inspect(&mut data, world, frame.size, self.paged);
+        if let (Some(key), Some(world)) = (state.last, world) {
+            if !self.paged {
+                audit["rays"] = hit_audit::walk(&data, &directions, key, frame.size, world)?;
+            }
+        }
+        if let Some(spatial) = spatial {
+            audit["footprint"] = spatial;
+        }
+        std::fs::write(path, bytemuck::cast_slice(&data))?;
+        Ok(audit)
+    }
+}
+
+#[test]
+fn highlands_edits_preserve_flight_probe_clipping_and_flags() {
+    for opaque in [0, 2] {
+        for first in [false, true] {
+            for placed in [false, true] {
+                let flags = page_flags(opaque, first, placed);
+                assert_eq!(flags & 2, opaque);
+                assert_eq!(flags & 8 != 0, first);
+                assert_eq!(flags & 32 == 0, placed);
+                assert_eq!(flags & (1 | 4 | 16), 0);
+                for batch in 0..32 {
+                    let probe = probe_flags(flags | (121 << 10), batch);
+                    assert_eq!(probe & 31, opaque | 16);
+                    assert_eq!(probe >> 5, batch as i32);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn highlands_camera_regional_air_matches_raw_column_scan() {
+    let mut saved = false;
+    for (seed, x0, z0) in [
+        (0, -112, -112),
+        (71, 848, -304),
+        (1718846597, -688, -688),
+        (u32::MAX, 7376, -7984),
+    ] {
+        let mut exact = 0;
+        for z in 15..=209 {
+            for x in 15..=209 {
+                let cap = field::earth::air_from(seed, x0 + x, z0 + z);
+                exact = exact.max((cap + 2) * 1024);
+            }
+        }
+        let evaluate = |top| {
+            let mut count = 0;
+            let value = air_ceiling(
+                |x, z, radius| {
+                    count += 1;
+                    field::earth::air_from_square(seed, x0 + x, z0 + z, radius)
+                },
+                |y| y <= top,
+            );
+            (value, count)
+        };
+        // The old full scan and adaptive proof must agree even at the
+        // last admissible native layer on either side of the boundary.
+        assert_eq!(evaluate(exact).0, Some(exact));
+        assert_eq!(evaluate(exact - 1).0, None);
+        let (loose, calls) = evaluate(i32::MAX);
+        assert!(loose.unwrap() >= exact);
+        assert_eq!(calls, 39 * 39);
+        let (excluded, calls) = evaluate((field::earth::TOP - 1) * 1024);
+        saved |= excluded.is_some() && calls < 195 * 195;
+    }
+    assert!(saved);
+
+    // Exercise both ends of the stencil ring, including the last point
+    // of the last regional fallback. No unexamined corner can be clear.
+    for corner in [(15, 15), (209, 209), (15, 209), (209, 15)] {
+        let mut calls = 0;
+        let result = air_ceiling(
+            |x, z, r| {
+                calls += 1;
+                if r > 0 || (x, z) == corner {
+                    20
+                } else {
+                    0
+                }
+            },
+            |y| y <= 10 * 1024,
+        );
+        assert!(result.is_none());
+        if corner == (209, 209) {
+            assert_eq!(calls, 39 * 39 + 195 * 195);
+        }
+    }
+}
+
+#[test]
+fn highlands_edits_preserve_cold_flight_ceiling_after_cached_terrain_proof() {
+    use crate::highland_edits::Edits;
+    use frontier_world::{Cell, Material};
+
+    let origin = IVec3::new(-112, -24, -112);
+    let mut air = std::collections::HashMap::new();
+    assert!(above_land(71, origin, &mut air, |_| true));
+    let limit = air[&origin].max(10 * 1024);
+    let mut clear = |world: &World, peak| {
+        let edit = Edits::new(world)
+            .flight_bounds(-96 * 1024, -96 * 1024, STRIDE * 1024)
+            .map_or(i32::MIN, |b| b.top);
+        above_land(71, origin, &mut air, |land| {
+            flight_ceiling(land, peak, edit) <= limit
+        })
+    };
+    let world = World::highlands(71);
+    assert!(clear(&world, 0));
+    assert!(!clear(&world, limit + highlands::DATUM));
+    for material in [Material::Water, Material::Stone] {
+        let mut edited = world.clone();
+        let cell = Cell {
+            x: 0,
+            y: i64::from(limit + highlands::DATUM),
+            z: -1,
+        };
+        edited.replay_terrain_edits([(cell, material)]);
+        assert!(!clear(&edited, 0));
+        assert!(clear(&world, 0));
     }
 }

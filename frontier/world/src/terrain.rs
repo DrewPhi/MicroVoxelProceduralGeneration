@@ -417,7 +417,7 @@ impl FbmTerrain {
             FbmRecipe::SeededWorld => SEEDED_WORLD_SOURCE_VERSION,
             FbmRecipe::Watershed | FbmRecipe::Landscapes | FbmRecipe::Landforms => 1,
             FbmRecipe::Eroded => 21,
-            FbmRecipe::Highlands => 0x1_001e,
+            FbmRecipe::Highlands => crate::highlands::source_version(),
             FbmRecipe::Legacy => FBM_SOURCE_VERSION,
             FbmRecipe::Alpine => ALPINE_FBM_SOURCE_VERSION,
             FbmRecipe::Regional | FbmRecipe::RegionalUnwarped => REGIONAL_FBM_SOURCE_VERSION,

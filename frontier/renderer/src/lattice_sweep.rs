@@ -27,6 +27,99 @@ pub(crate) struct Hit {
     pub normal: DVec3,
 }
 
+/// Fifteen separating axes for a moving oriented box against one
+/// stationary native cube. Reuse the planes for every local cell.
+pub(crate) struct BoxSweep {
+    bounds: Vec3,
+    planes: [(Vec3, f32); 15],
+}
+
+impl BoxSweep {
+    pub(crate) fn new(relative: Quat, size: Vec3, edge: f32, pad: f32) -> Self {
+        let unit = [Vec3::X, Vec3::Y, Vec3::Z];
+        let axes = unit.map(|v| relative * v);
+        let width = |v: Vec3| {
+            0.5 * (edge * v.abs().element_sum()
+                + axes
+                    .iter()
+                    .zip(size.to_array())
+                    .map(|(n, e)| e * v.dot(*n).abs())
+                    .sum::<f32>())
+                + pad
+        };
+        let bounds = Vec3::from_array(unit.map(width));
+        let planes: [(Vec3, f32); 15] = std::array::from_fn(|i| {
+            let v = match i {
+                0..=2 => unit[i],
+                3..=5 => axes[i - 3],
+                _ => unit[(i - 6) / 3].cross(axes[(i - 6) % 3]),
+            };
+            let n = if v.length_squared() < 1e-10 {
+                Vec3::ZERO
+            } else {
+                v.normalize()
+            };
+            (n, width(n))
+        });
+        Self { bounds, planes }
+    }
+
+    /// A negative entry time denotes preexisting overlap, handled by
+    /// each solver according to its contact convention.
+    #[inline]
+    pub(crate) fn entry(&self, p0: Vec3, p1: Vec3) -> Option<(f32, Vec3)> {
+        let mut enter = f32::NEG_INFINITY;
+        let mut leave = 1f32;
+        let mut axis = Vec3::ZERO;
+        for &(n, w) in &self.planes {
+            if n == Vec3::ZERO {
+                continue;
+            }
+            let pos = n.dot(p0);
+            let speed = n.dot(p1 - p0);
+            if speed.abs() < 1e-10 {
+                if pos.abs() >= w {
+                    return None;
+                }
+                continue;
+            }
+            let t0 = (-w - pos) / speed;
+            let t1 = (w - pos) / speed;
+            if t0.min(t1) > enter {
+                enter = t0.min(t1);
+                axis = -n * speed.signum();
+            }
+            leave = leave.min(t0.max(t1));
+            if enter > leave {
+                return None;
+            }
+        }
+        Some((enter, axis))
+    }
+
+    /// Allow separation after contact. Only resolve a starting overlap
+    /// when the centre is moving further through the nearest contact face.
+    pub(crate) fn approaching(&self, p0: Vec3, p1: Vec3) -> Option<(f32, Vec3)> {
+        let (t, axis) = self.entry(p0, p1)?;
+        if t >= 0. {
+            return Some((t, axis));
+        }
+        let mut depth = f32::INFINITY;
+        let mut normal = Vec3::ZERO;
+        for &(n, w) in &self.planes {
+            if n == Vec3::ZERO { continue; }
+            let pos = n.dot(p0);
+            let gap = w - pos.abs();
+            if gap < 0. { return None; }
+            if gap < depth {
+                depth = gap;
+                normal = n * pos.signum();
+            }
+        }
+        ((p1 - p0).dot(normal) < 0.).then_some((0., normal))
+    }
+}
+
 pub(crate) fn lattice(
     body: &FallingBody,
     from: Pose,
@@ -66,31 +159,8 @@ pub(crate) fn lattice(
         let (d0, d1, dm) = (pose(old, end, f), pose(old, end, g), pose(old, end, m));
         let inverse = dm.orientation.conjugate();
         let relative = inverse * hm.orientation;
-        let unit = [Vec3::X, Vec3::Y, Vec3::Z];
-        let axes = unit.map(|v| relative * v);
-        let width = |v: Vec3| {
-            0.5 * (edge * v.abs().element_sum()
-                + axes
-                    .iter()
-                    .zip(size.to_array())
-                    .map(|(n, e)| e * v.dot(*n).abs())
-                    .sum::<f32>())
-                + pad
-        };
-        let bounds = Vec3::from_array(unit.map(width)) + Vec3::splat(span * db * 0.5);
-        let planes: [(Vec3, f32); 15] = std::array::from_fn(|i| {
-            let v = match i {
-                0..=2 => unit[i],
-                3..=5 => axes[i - 3],
-                _ => unit[(i - 6) / 3].cross(axes[(i - 6) % 3]),
-            };
-            let n = if v.length_squared() < 1e-10 {
-                Vec3::ZERO
-            } else {
-                v.normalize()
-            };
-            (n, width(n))
-        });
+        let planes = BoxSweep::new(relative, size, edge, pad);
+        let bounds = planes.bounds + Vec3::splat(span * db * 0.5);
         let mut first = 2.;
         let mut normal = Vec3::ZERO;
         let mut sum = DVec3::ZERO;
@@ -113,7 +183,7 @@ pub(crate) fn lattice(
                 .min(high);
             for x in lo.x..=hi.x {
                 for y in lo.y..=hi.y {
-                    'cells: for z in lo.z..=hi.z {
+                    for z in lo.z..=hi.z {
                         let c = Cell {
                             x: x.into(),
                             y: y.into(),
@@ -125,32 +195,7 @@ pub(crate) fn lattice(
                         let r = IVec3::new(x, y, z).as_vec3() * edge - local_com;
                         let p0 = u - inverse * (d0.orientation * r);
                         let p1 = v - inverse * (d1.orientation * r);
-                        let mut enter = f32::NEG_INFINITY;
-                        let mut leave = 1f32;
-                        let mut axis = Vec3::ZERO;
-                        for &(n, w) in &planes {
-                            if n == Vec3::ZERO {
-                                continue;
-                            }
-                            let pos = n.dot(p0);
-                            let speed = n.dot(p1 - p0);
-                            if speed.abs() < 1e-10 {
-                                if pos.abs() >= w {
-                                    continue 'cells;
-                                }
-                                continue;
-                            }
-                            let t0 = (-w - pos) / speed;
-                            let t1 = (w - pos) / speed;
-                            if t0.min(t1) > enter {
-                                enter = t0.min(t1);
-                                axis = -n * speed.signum();
-                            }
-                            leave = leave.min(t0.max(t1));
-                            if enter > leave {
-                                continue 'cells;
-                            }
-                        }
+                        let Some((enter, axis)) = planes.entry(p0, p1) else { continue };
                         if enter < -1e-6 || enter > first + 1e-6 {
                             continue;
                         }

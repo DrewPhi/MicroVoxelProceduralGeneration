@@ -224,6 +224,15 @@ impl SettledBodies {
     ) -> Vec<(usize, Pose)> {
         let mid = (start + end) * 0.5;
         let reach = radius + (end - start).length() as f32 * 0.5;
+        // An aircraft can cover hundreds of empty 2 m buckets. For a
+        // shorter stationary list, reject directly and allocate only hits.
+        // Moving bodies still need their recorded start priority below.
+        if self.starts.is_empty() && bodies.len() <= (reach * reach) as usize {
+            return bodies.iter().enumerate().filter_map(|(i, b)| {
+                sweep::reaches(start - b.center, end - b.center, f64::from(radius + b.radius))
+                    .then(|| (i, moving::State::from_body(b).pose()))
+            }).collect();
+        }
         let indices = if reach > 64. {
             (0..bodies.len()).collect()
         } else {

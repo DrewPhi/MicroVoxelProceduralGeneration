@@ -1,5 +1,5 @@
 //! Aircraft structural description and its mapping to actual model-local voxels.
-use crate::aircraft_model::{da62, scout, ModelKind};
+use crate::aircraft_model::{da62, scout, sr71, ModelKind};
 use crate::{
     aircraft,
     aircraft_model::{self, Part},
@@ -342,6 +342,17 @@ fn joint(kind: ModelKind, node: usize, p: Vec3) -> Option<Joint> {
             0.14,
         ),
     };
+    if kind == ModelKind::Sr71 {
+        // The delta wing and fuselage share the root. In particular an
+        // engine cannot attach to one of the absent light-aircraft spars.
+        parent = 0;
+        anchor = match node {
+            NOSE => Vec3::new(0., p.y, 14.),
+            GEAR_FIRST..DOOR_FIRST => sr71::TREAD[node - GEAR_FIRST].with_y(-0.12),
+            ENGINES..REAR_DOOR => p.with_x(3.6 * p.x.signum()),
+            _ => unreachable!("unexpected jet joint"),
+        };
+    }
     if twin {
         match node {
             1..17 => {
@@ -503,7 +514,9 @@ pub fn asset_for(kind: ModelKind) -> &'static Asset {
                     .then_some(index)
             }).collect()
         });
-        let structure = std::array::from_fn(|i| {
+        let jet = kind == ModelKind::Sr71;
+        let count = points.iter().map(Vec::len).sum::<usize>() as f32;
+        let mut structure = std::array::from_fn(|i| {
             if !live(intact(kind), i) {
                 return Node {
                     center: Vec3::ZERO,
@@ -515,11 +528,13 @@ pub fn asset_for(kind: ModelKind) -> &'static Asset {
             let center = points[i].iter().sum::<Vec3>() / points[i].len() as f32;
             Node {
                 center,
-                mass: mass(kind, i),
+                mass: if jet && i != 0 {
+                    sr71::MASS * (points[i].len() as f32 / count)
+                } else { mass(kind, i) },
                 joint: joint(kind, i, center),
             }
         });
-        let inertia = std::array::from_fn(|i| {
+        let mut inertia = std::array::from_fn(|i| {
             let node = structure[i];
             let voxel_mass = node.mass / points[i].len().max(1) as f32;
             points[i].iter().fold(
@@ -527,6 +542,9 @@ pub fn asset_for(kind: ModelKind) -> &'static Asset {
                 |m, p| m + point_inertia(*p - node.center) * voxel_mass,
             )
         });
+        if jet {
+            balance_jet(&mut structure, &mut inertia);
+        }
         let probes = std::array::from_fn(|i| {
             let xs = &points[i];
             support_points(xs)
@@ -583,6 +601,48 @@ fn support_points(xs: &[Vec3]) -> Vec<Vec3> {
 
 pub use crate::physics::point_inertia;
 
+const FRAGMENT_INERTIA: f32 = 0.010;
+
+fn root_properties(
+    structure: &[Node; COUNT], active: u64, mass: f32, cg: Vec3,
+) -> (f32, Vec3) {
+    let parts = structure.iter().enumerate().skip(1).filter(|(i, _)| live(active, *i));
+    let root_mass = mass - parts.clone().map(|(_, n)| n.mass).sum::<f32>();
+    let root_center =
+        (cg * mass - parts.map(|(_, n)| n.center * n.mass).sum::<Vec3>()) / root_mass;
+    (root_mass, root_center)
+}
+
+// Start with uniform native-cell mass for detachable jet assemblies.
+// Assign the remainder to the airframe, retaining the flight CG and tensor.
+// If outboard mass exceeds a principal second moment, halve the common
+// density until the root covariance is positive definite. This runs once.
+fn balance_jet(nodes: &mut [Node; COUNT], inertia: &mut [Mat3; COUNT]) {
+    let mask = intact(ModelKind::Sr71);
+    let full = Mat3::from_diagonal((sr71::INERTIA_PER_MASS - FRAGMENT_INERTIA) * sr71::MASS);
+    for _ in 0..32 {
+        let (mass, center) = root_properties(nodes, mask, sr71::MASS, Vec3::ZERO);
+        let mut root = full - point_inertia(center) * mass;
+        for i in 1..COUNT {
+            root -= inertia[i] + point_inertia(nodes[i].center) * nodes[i].mass;
+        }
+        // Covariance = trace(I)/2 * identity - I. Strict diagonal
+        // dominance with positive diagonal suffices for this symmetric matrix.
+        let diagonal = Vec3::new(root.x_axis.x, root.y_axis.y, root.z_axis.z);
+        let covariance = Vec3::splat(diagonal.element_sum() * 0.5) - diagonal;
+        let off = root.abs() * Vec3::ONE - diagonal.abs();
+        if covariance.cmpgt(off).all() {
+            inertia[0] = root;
+            return;
+        }
+        for i in 1..COUNT {
+            nodes[i].mass *= 0.5;
+            inertia[i] = inertia[i] * 0.5;
+        }
+    }
+    unreachable!("invalid jet geometry or flight tensor");
+}
+
 pub struct Damage {
     pub kind: ModelKind,
     pub active: u64,
@@ -636,6 +696,20 @@ pub fn pose_joints(pose: aircraft::Presentation) -> [Mat4; Part::COUNT] {
 }
 
 impl FragmentStructure {
+    pub(crate) fn solid_contact(
+        &self, world: &frontier_world::World, from: destruction::Pose, to: destruction::Pose,
+        center: Vec3, ground: Option<&mut aircraft::hull::TerrainPages>,
+    ) -> Option<destruction::Contact> {
+        let body = aircraft::hull::Assembly {
+            kind: self.kind, attached: self.mask, flex: self.flex, joints: &self.joints, center,
+        };
+        // Detached gear has no suspension. Ejected cells now belong to
+        // independent bodies and must no longer hit on the assembly.
+        body.solid_contact(world, from, to, false, ground, |part, cell| {
+            self.excluded.iter().any(|chip| chip.part == part && chip.cell == cell)
+        })
+    }
+
     fn create(
         &self,
         mask: u64,
@@ -667,9 +741,9 @@ impl FragmentStructure {
         let center = (members().map(|i| center_of(i) * mass_of(i)).sum::<Vec3>()
             - excluded().map(|chip| chip.center * chip.mass).sum::<Vec3>())
             / mass;
-        let inertia = members().fold(Mat3::from_diagonal(Vec3::splat(mass * 0.010)), |m, i| {
+        let inertia = members().fold(Mat3::from_diagonal(Vec3::splat(mass * FRAGMENT_INERTIA)), |m, i| {
             let r = center_of(i) - center;
-            let local = if i == 0 {
+            let local = if i == 0 && self.kind != ModelKind::Sr71 {
                 Mat3::from_diagonal(Vec3::new(2., 1.7, 0.52) * mass_of(i))
             } else {
                 asset.inertia[i]
@@ -678,11 +752,19 @@ impl FragmentStructure {
         }) - excluded().fold(Mat3::ZERO, |m, chip| {
             m + point_inertia(chip.center - center) * chip.mass
         });
+        // Suppress reduction-order roundoff on intact rigid handoff and
+        // reload. Secondary splits still use each member's native tensor.
+        let (mass, center, inertia) = if self.kind == ModelKind::Sr71
+            && mask == intact(self.kind) && self.excluded.is_empty()
+        {
+            (sr71::MASS, Vec3::ZERO, Mat3::from_diagonal(sr71::MASS * sr71::INERTIA_PER_MASS))
+        } else { (mass, center, inertia) };
         let mut collision_points = Vec::new();
         let mut positions = Vec::new();
         let mut vertices = Vec::new();
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let mut corner = Vec3::ZERO;
         let mut parts: [std::collections::HashMap<IVec3, [f32; 3]>; Part::COUNT] =
             std::array::from_fn(|_| std::collections::HashMap::new());
         for i in members() {
@@ -702,6 +784,7 @@ impl FragmentStructure {
                 continue;
             }
             let joint = self.joints[part as usize];
+            corner = corner.max(Mat3::from_mat4(joint).abs() * Vec3::splat(EDGE * 0.5));
             let first = positions.len();
             let mut coords: Vec<_> = cells.keys().copied().collect();
             coords.sort_unstable_by_key(|p| (p.x, p.y, p.z));
@@ -769,6 +852,9 @@ impl FragmentStructure {
             probes.extend(support_points(points));
         }
         let world_center = origin + (orientation * center).as_dvec3();
+        // A support probe need not be the farthest voxel corner. Include
+        // the entire posed box in terrain and edit clearance certificates.
+        let radius = f64::from((lo.abs().max(hi.abs()) + corner).length()) * 1.0001 + 0.001;
         destruction::Fragment {
             runtime_id: crate::falling_body::next_body_id(),
             pose: destruction::Pose {
@@ -782,6 +868,7 @@ impl FragmentStructure {
                 wet,
                 pressure_centers: destruction::pressure_centers(&vertices),
                 vertices,
+                probe_radius: radius.max(destruction::probe_radius(probes.iter().copied())),
                 probes,
                 mass,
                 center,
@@ -919,15 +1006,8 @@ pub fn separate(
     let orientation = Quat::from_mat3(&axes);
     let origin = pose.pose.position;
     let cg_world = origin + (axes * cg).as_dvec3();
-    let members = asset_for(pose.kind)
-        .structure
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter(|(i, _)| live(damage.active, *i));
-    let root_mass = mass - members.clone().map(|(_, n)| n.mass).sum::<f32>();
-    let root_center =
-        (cg * mass - members.map(|(_, n)| n.center * n.mass).sum::<Vec3>()) / root_mass;
+    let (root_mass, root_center) =
+        root_properties(&asset_for(pose.kind).structure, damage.active, mass, cg);
     let mut source = FragmentStructure {
         kind: pose.kind,
         mask,
@@ -953,6 +1033,7 @@ pub fn separate(
 pub fn fracture_fragment(
     body: &mut destruction::Fragment,
     hit: destruction::Impact,
+    struck: Option<usize>,
     remaining_j: &mut f64,
     spawned: &mut Vec<destruction::Fragment>,
 ) {
@@ -967,7 +1048,7 @@ pub fn fracture_fragment(
         + body.shape.center;
     let impulse = orientation.conjugate() * hit.impulse;
     let asset = asset_for(source.kind);
-    let node = (0..COUNT)
+    let node = struck.unwrap_or_else(|| (0..COUNT)
         .filter(|&i| live(source.mask, i))
         .min_by(|&a, &b| {
             asset.structure[a]
@@ -975,7 +1056,7 @@ pub fn fracture_fragment(
                 .distance_squared(point)
                 .total_cmp(&asset.structure[b].center.distance_squared(point))
         })
-        .unwrap();
+        .unwrap());
     const DURATION: f32 = 0.018;
     let mut loads = [Load::default(); COUNT];
     for (i, n) in asset
@@ -1033,23 +1114,140 @@ pub fn fracture_fragment(
 
 #[cfg(test)]
 #[test]
-fn restored_wing_keeps_the_native_contact_lattice() {
-    if !crate::physics::enabled() {
-        return;
+fn highlands_clearance_jet_native_sectors_preserve_flight_tensor() {
+    let kind = ModelKind::Sr71;
+    let mask = intact(kind);
+    let asset = asset_for(kind);
+    let (root_mass, root_center) = root_properties(&asset.structure, mask, sr71::MASS, Vec3::ZERO);
+    let mut sum = 0.;
+    let mut first = Vec3::ZERO;
+    let mut tensor = Mat3::ZERO;
+    for i in 0..COUNT {
+        if !live(mask, i) { continue; }
+        let n = &asset.structure[i];
+        let (mass, center) = if i == 0 { (root_mass, root_center) } else { (n.mass, n.center) };
+        assert!(mass > 0. && asset.inertia[i].determinant() > 0.);
+        sum += mass;
+        first += center * mass;
+        tensor += asset.inertia[i] + point_inertia(center) * mass
+            + Mat3::from_diagonal(Vec3::splat(FRAGMENT_INERTIA * mass));
     }
-    let mask = 1 << 4;
-    let source = FragmentStructure {
+    assert!((sum - sr71::MASS).abs() < 0.05);
+    assert!(first.length() / sum < 1e-5);
+    assert!(tensor.abs_diff_eq(Mat3::from_diagonal(sr71::MASS * sr71::INERTIA_PER_MASS), 4.));
+
+    let malformed = FragmentStructure {
+        kind, mask, structure: Structure::default(), joints: [Mat4::IDENTITY; Part::COUNT],
+        root_mass: root_mass + 1., root_center, excluded: Vec::new(), flex: [0.; 2],
+    };
+    let mut budget = asset.cells.iter().map(Vec::len).sum::<usize>() - 1;
+    assert!(malformed.reserve_fragment(&mut budget).is_err());
+    let mut bytes = Vec::new();
+    malformed.write_fragment(&mut bytes);
+    let mut budget = usize::MAX;
+    assert!(FragmentStructure::read_fragment(&mut bytes.as_slice(), &mut budget).is_err());
+}
+
+#[cfg(test)]
+fn test_wing() -> FragmentStructure {
+    FragmentStructure {
         kind: ModelKind::Da62,
-        mask,
+        mask: 1 << 4,
         structure: Structure::default(),
         joints: [Mat4::from_rotation_x(0.09); Part::COUNT],
         root_mass: 950.,
         root_center: Vec3::ZERO,
         excluded: Vec::new(),
         flex: [0.12, 0.03],
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn highlands_clearance_detached_clear_sky_does_no_page_work() {
+    let source = test_wing();
+    let above = DVec3::new(-1234., 6000., 1200.);
+    let speed = Vec3::Z * 330.;
+    let mut wing = source.create(
+        source.mask, above, Quat::IDENTITY, above, speed, Vec3::X,
+    );
+    let mut clearance = destruction::Clearance::default();
+    let world = frontier_world::World::highlands(93);
+    for _ in 0..8 {
+        assert!(wing.advance_sampled(
+            &world, 1. / 120., &|_| speed, None, None, &mut clearance, |_| unreachable!(),
+        ).is_none());
+    }
+    assert_eq!(clearance.terrain.misses, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn highlands_clearance_detached_wing_hits_ice_between_support_rays() {
+    use frontier_world::{Cell, Material, World};
+    let source = test_wing();
+    let speed = -Vec3::Y * 240.;
+    let mut wing = source.create(
+        source.mask, DVec3::ZERO, Quat::IDENTITY, DVec3::ZERO, speed, Vec3::ZERO,
+    );
+    let point = asset_for(source.kind).cells[4].iter().map(|&(part, cell, _)| {
+        let rest = (cell.as_vec3() + 0.5) * EDGE;
+        let posed = source.joints[part as usize].transform_point3(rest);
+        flex_point(source.kind, posed, rest.x, source.flex) - wing.shape.center
+    }).find(|q| wing.shape.probes.iter().all(|p| {
+        (p.x - q.x).abs().max((p.z - q.z).abs()) > EDGE
+    })).unwrap();
+    let target = Cell { x: -900005, y: 80000, z: -41009 };
+    let mut world = World::highlands(93);
+    world.set(target, Material::Ice);
+    let above = DVec3::from_array(target.center_m()) - point.as_dvec3() + DVec3::Y;
+    wing.pose.center = above;
+    let end = destruction::Pose { center: above - DVec3::Y * 2., ..wing.pose };
+    assert!(destruction::sweep(&world, wing.pose, end,
+        wing.shape.probes.iter().map(|p| (0, *p))).is_none());
+    let hit = wing.advance(&mut world, 1. / 120., &|_| speed).unwrap().contact;
+    assert_eq!((hit.hit.cell, hit.node, hit.hit.material), (target, 4, Material::Ice));
+    assert!(hit.normal.y > 0.9 && (0.1..0.5).contains(&hit.fraction));
+}
+
+#[cfg(test)]
+#[test]
+fn highlands_clearance_detached_tread_has_no_suspension_or_ejected_chip() {
+    use frontier_world::{Cell, Material, World};
+    let node = GEAR_FIRST;
+    let mut source = FragmentStructure {
+        mask: 1 << node, joints: [Mat4::IDENTITY; Part::COUNT], flex: [0.; 2],
+        ..test_wing()
     };
+    let cells = &asset_for(source.kind).cells[node];
+    let &(part, cell, color) = cells.iter().min_by_key(|(_, c, _)| c.y).unwrap();
+    let center = (cell.as_vec3() + 0.5) * EDGE;
+    let target = Cell { x: -911, y: 80000, z: -40 };
+    let mut world = World::highlands(7);
+    world.set(target, Material::Wood);
+    let pose = |dy: f64| destruction::Pose {
+        center: DVec3::from_array(target.center_m()) - center.as_dvec3() + DVec3::Y * dy,
+        orientation: Quat::IDENTITY,
+    };
+    let sweep = |s: &FragmentStructure| {
+        s.solid_contact(&world, pose(0.09375), pose(0.03125), Vec3::ZERO, None)
+    };
+    let hit = sweep(&source).unwrap();
+    assert_eq!((hit.hit.cell, hit.node, hit.normal), (target, node, Vec3::Y));
+    assert!((hit.fraction - 0.5).abs() < 1e-6);
+    source.excluded.push(Chip { part, cell, color, center, node, mass: 0.01 });
+    assert!(sweep(&source).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn restored_wing_keeps_the_native_contact_lattice() {
+    if !crate::physics::enabled() {
+        return;
+    }
+    let source = test_wing();
     let wing = source.create(
-        mask, DVec3::ZERO, Quat::IDENTITY, DVec3::ZERO, Vec3::X, Vec3::Y,
+        source.mask, DVec3::ZERO, Quat::IDENTITY, DVec3::ZERO, Vec3::X, Vec3::Y,
     );
     assert!(!wing.shape.collision_points.is_empty());
     let mut scene = destruction::Scene::interactive();

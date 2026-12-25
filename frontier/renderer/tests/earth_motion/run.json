@@ -1,0 +1,16 @@
+{
+  "description": "Temporal stress sequence for Earth 0x10022. A walking turn with a stop and reversal, low rolling pass, and fast ocean approach. The eighth request value is roll in degrees.",
+  "earth": true,
+  "spawn": false,
+  "sun": [
+    298,
+    24
+  ],
+  "far": 6000,
+  "width": 1280,
+  "height": 720,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 1,
+  "requested": 30
+}

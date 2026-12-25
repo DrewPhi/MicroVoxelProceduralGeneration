@@ -388,7 +388,9 @@ impl Stroke {
         dt: f32,
         seated: Option<(usize, Cell)>,
     ) -> Option<Contact> {
-        if self.cursor.is_none() || self.revision != world.revision() {
+        if self.revision != world.revision()
+            || self.cursor.as_ref().is_none_or(|c| !world.matches_edit_source(c))
+        {
             if let Some(changed) = self.cursor.as_ref().and_then(|c| world.edit_candidates(c)) {
                 for p in changed {
                     let anchor = self.anchor;
@@ -429,6 +431,9 @@ impl Stroke {
                             continue;
                         }
                         if !*self.solid.entry(at).or_insert_with(|| {
+                            if world.is_highlands() {
+                                return world.blocking_hit(cell).is_some();
+                            }
                             columns
                                 .entry((col.x, col.z))
                                 .or_insert_with(|| world.column(col.x, col.z))
@@ -541,6 +546,7 @@ impl Loose {
                 collision_points: Box::default(),
                 wet: destruction::Samples::chip(voxels.len(),edge,|i|voxels[i].cell.as_vec3()*edge-local_center),
                 vertices: Vec::new(),
+                probe_radius: destruction::probe_radius(probes.iter().copied()),
                 probes,
                 center: Vec3::ZERO,
                 size: max - min + edge,
@@ -638,7 +644,7 @@ pub struct Mining {
     recovery: Option<(Pose, f32)>,
     stroke: Option<Stroke>,
     aim: Option<Aim>,
-    aim_signature: Option<(DVec3, Vec3, u64, u64, usize)>,
+    aim_signature: Option<((DVec3, Vec3, u64, u64, usize), frontier_world::SolidSnapshot)>,
     fractures: Vec<Loose>,
     pub(crate) detached: Vec<crate::falling_body::FallingBody>,
     pub(crate) contacts: crate::falling_body::contacts::SettledBodies,
@@ -837,15 +843,20 @@ impl Mining {
     }
 
     fn aim_at(&mut self, world: &World, camera: Camera) {
-        let direction = camera.direction();
+        let (eye, direction) = crate::highlands::pick_ray(world, camera);
         let key = (
-            camera.position,
+            eye,
             direction,
             world.revision(),
             self.contacts.motion_revision,
             self.detached.len(),
         );
-        if self.aim_signature != Some(key) {
+        // Revisions can coincide after a world replacement. Aiming at an
+        // unchanged pose must still see the replacement's own edit map.
+        if !self.aim_signature.as_ref().is_some_and(|(last, source)| {
+            *last == key && world.matches_solid_snapshot(source)
+        }) {
+            let axis = direction.as_dvec3().normalize();
             let reach = if self.pick.is_some() {
                 PICK_REACH
             } else {
@@ -853,38 +864,73 @@ impl Mining {
             };
             self.aim = frontier_world::raycast_solid(
                 world,
-                camera.position.to_array(),
+                eye.to_array(),
                 direction.as_dvec3().to_array(),
                 reach,
             )
-            .filter(|hit| hit.normal != [0; 3])
             .map(|hit| Aim {
-                point: camera.position + direction.as_dvec3() * hit.distance,
+                point: eye + axis * hit.distance,
                 body: None,
                 hit,
             });
             for index in self
                 .contacts
-                .near(&self.detached, camera.position, reach as f32)
+                .near(&self.detached, eye, reach as f32)
             {
                 let body = &self.detached[index];
                 let limit = self.aim.map_or(reach, |aim| aim.hit.distance);
-                if let Some(hit) = body
-                    .ray(camera.position, direction, limit)
-                    .filter(|h| h.normal != [0; 3] && h.distance < limit)
-                {
+                if let Some(hit) = body.ray(eye, direction, limit) {
+                    if hit.distance == limit && self.aim.is_some() { continue; }
                     self.aim = Some(Aim {
                         hit,
-                        point: camera.position + direction.as_dvec3() * hit.distance,
+                        point: eye + axis * hit.distance,
                         body: Some(body.id),
                     });
                 }
             }
-            self.aim_signature = Some(key);
+            // Interior starts have no exposed face, but still occlude any
+            // exposed face behind them. Keep them until nearest-hit selection.
+            self.aim = self.aim.filter(|aim| aim.hit.normal != [0; 3]);
+            self.aim_signature = Some((key, world.solid_snapshot()));
         }
     }
 
+    pub(crate) fn has_target(&self) -> bool {
+        self.aim.is_some()
+    }
+
+    // Vehicle motion is independent of the terrain and detached-body
+    // revisions in aim_signature. Filter the cached result on each use.
+    fn visible_aim(
+        &self, world: &World, camera: Camera, reach: &crate::shared_world::Reach<'_>,
+    ) -> Option<Aim> {
+        let aim = self.aim?;
+        if reach.is_empty() { return Some(aim); }
+        let (eye, dir) = crate::highlands::pick_ray(world, camera);
+        (!reach.blocked(eye, dir, aim.hit.distance)).then_some(aim)
+    }
+
+    fn swing(
+        &self, world: &World, camera: Camera, charge: f32, reach: &crate::shared_world::Reach<'_>,
+    ) -> Option<Stroke> {
+        let pick = self.pick.as_ref()?;
+        let (eye, dir) = crate::highlands::pick_ray(world, camera);
+        // The moving pick already strikes the vessel in step_stroke.
+        let distance = self.aim.map_or(PICK_REACH, |aim| aim.hit.distance);
+        (!reach.parked_blocks(eye, dir, distance)).then(|| {
+            Stroke::new(camera, self.aim, charge, world.revision(), pick.strike_point())
+        })
+    }
+
+    #[cfg(test)]
     pub fn release(&mut self, world: &mut World, camera: Camera, now: Instant) {
+        self.release_near(world, camera, now, &Default::default())
+    }
+
+    pub(crate) fn release_near(
+        &mut self, world: &mut World, camera: Camera, now: Instant,
+        reach: &crate::shared_world::Reach<'_>,
+    ) {
         if self.held.is_none() { return; }
         let Some(charge) = self.charge(now) else {
             return;
@@ -892,11 +938,9 @@ impl Mining {
         self.held = None;
         self.physics_time = 0.;
         self.aim_at(world, camera);
-        if let Some(pick) = &self.pick {
-            self.stroke = Some(Stroke::new(
-                camera, self.aim, charge, world.revision(), pick.strike_point(),
-            ));
-        } else if let Some(aim) = self.aim {
+        if self.pick.is_some() {
+            self.stroke = self.swing(world, camera, charge, reach);
+        } else if let Some(aim) = self.visible_aim(world, camera, reach) {
             // Represent the hand by its effective striking mass and the
             // straight path from the aim ray. Keep the ordinary fracture solver.
             let mass = 2.2;
@@ -957,7 +1001,11 @@ impl Mining {
                 for y in -radius..=radius {
                     let at = IVec3::new(x, y, z);
                     let c = offset(root, at);
-                    let material = column.canonical_material_without_fluid(c.y);
+                    let material = if world.is_highlands() {
+                        world.blocking_material(c)
+                    } else {
+                        column.canonical_material_without_fluid(c.y)
+                    };
                     if !material.is_blocking() {
                         continue;
                     }
@@ -1028,14 +1076,23 @@ impl Mining {
         let edge = voxel_size() as f32;
         let budget = *work;
         let force = impulse / IMPACT_DURATION;
-        let outcome = if pick {
+        // The hit cell exists and the sample includes all six neighbours.
+        // A singleton is already loose. No bond can register a fracture,
+        // but an impact still transfers that cell to a moving chip.
+        let isolated = records.len() == 1;
+        let outcome = if isolated {
+            pickaxe::Fracture {
+                loose: vec![vec![records[0].0]],
+                ..Default::default()
+            }
+        } else if pick {
             lattice.fracture_pick(index, point, force, work, edge)
         } else {
             lattice.fracture_scaled(index, point, force, work, edge)
         };
         self.ledger.target_faces += u64::from(outcome.faces);
         self.ledger.target_bonds_j += f64::from(budget) - f64::from(*work);
-        if outcome.faces == 0 {
+        if outcome.faces == 0 && outcome.loose.is_empty() {
             return;
         }
 
@@ -1078,7 +1135,7 @@ impl Mining {
         self.remove_terrain(world, removed, impulse);
         // Reaction from the backing sends the broken flake out of the face.
         // Retain tangential motion and pay for it from the remaining work.
-        let outgoing = if pick {
+        let outgoing = if pick && !isolated {
             let inward = impulse.dot(normal).min(0.);
             normal * (-inward) + (impulse - normal * inward) * 0.35
         } else {
@@ -1318,7 +1375,7 @@ impl Mining {
         dt: f32,
         surface: Option<&crate::voxel_waves::Surface>,
     ) {
-        self.advance_in_scene(world, camera, active, dt, surface, None, None)
+        self.advance_in_scene(world, camera, active, dt, surface, None, None, None)
     }
 
     pub(crate) fn advance_in_scene(
@@ -1330,6 +1387,7 @@ impl Mining {
         surface: Option<&crate::voxel_waves::Surface>,
         mut vessel: Option<&mut (crate::rowboat::Boat, Mining)>,
         air: Option<crate::aircraft::Air<'_>>,
+        parked: Option<&(crate::aircraft::Aircraft, Camera)>,
     ) {
         self.quarry_trial(world, camera, dt);
         if !active {
@@ -1346,9 +1404,8 @@ impl Mining {
             let seconds = self.repeat_charge.unwrap() + dt;
             if seconds >= CHARGE_SECONDS {
                 self.aim_at(world, camera);
-                self.stroke = self.pick.as_ref().map(|pick| {
-                    Stroke::new(camera, self.aim, 1., world.revision(), pick.strike_point())
-                });
+                let reach = crate::shared_world::Reach::near(camera.position, None, parked);
+                self.stroke = self.swing(world, camera, 1., &reach);
                 self.repeat_charge = Some(0.);
                 // Only the remainder after windup belongs to this swing.
                 // Subtracting dt and adding it back can leave a negative
@@ -1435,6 +1492,7 @@ impl Mining {
         }))
     }
 
+    #[cfg(test)]
     pub fn overlay(
         &self,
         world: &World,
@@ -1443,11 +1501,19 @@ impl Mining {
         active: bool,
         now: Instant,
     ) -> Overlay {
+        self.overlay_near(world, camera, aspect, active, now, &Default::default())
+    }
+
+    pub(crate) fn overlay_near(
+        &self, world: &World, camera: Camera, aspect: f32, active: bool, now: Instant,
+        reach: &crate::shared_world::Reach<'_>,
+    ) -> Overlay {
         let pulse = self.quarry.pulse(camera, aspect);
         if !active {
             return Overlay { visible: pulse.is_some(), pulse, ..Default::default() };
         }
-        let outline = self.aim.and_then(|aim| {
+        let visible = self.visible_aim(world, camera, reach);
+        let outline = visible.and_then(|aim| {
             let (center, rotation) = match aim.body {
                 Some(id) => self
                     .detached
@@ -1458,7 +1524,7 @@ impl Mining {
             };
             face_outline(camera, aspect, aim.hit, center, rotation)
         });
-        let cracked = self.aim.is_some_and(|aim| {
+        let cracked = visible.is_some_and(|aim| {
             let cell = aim.hit.cell;
             if let Some(id) = aim.body {
                 return self
@@ -1603,6 +1669,111 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn highlands_camera_placement_and_picking_follow_detached_voxels() {
+        let cell = Cell { x: -8001, y: 64000, z: -127 };
+        let p = center(cell);
+        let edge = voxel_size();
+        let eye = p - DVec3::Z * (4. * edge);
+        let mut mine = Mining::new(false);
+        mine.ingest_detached(vec![frontier_world::tree_felling::DetachedVoxelBody {
+            pivot: cell,
+            module: None,
+            voxels: vec![frontier_world::vegetation::PlantVoxel {
+                cell, material: Material::Stone, color: Material::Stone.color(),
+            }],
+        }], Vec3::ZERO, 71);
+        let blocked = |m: &Mining, place| m.blocks_edit(eye, Vec3::Z, 5. * edge, place);
+        assert!(blocked(&mine, None));
+        assert!(!mine.blocks_edit(eye, Vec3::Z, 3. * edge, None));
+        // Face contact permits placement. After a 45° turn the corner
+        // penetrates but the centre ray still misses.
+        let adjacent = p + DVec3::X * edge;
+        mine.detached[0].set_model_pose(adjacent, Quat::IDENTITY);
+        assert!(!blocked(&mine, Some(cell)));
+        mine.detached[0].set_model_pose(adjacent, Quat::from_rotation_z(std::f32::consts::FRAC_PI_4));
+        assert!(!blocked(&mine, None));
+        assert!(blocked(&mine, Some(cell)));
+
+        let mut world = World::empty(71);
+        let camera = Camera { position: eye, yaw: 0., pitch: 0., roll: 0., ..Camera::fixture() };
+        let behind = offset(cell, IVec3::Z * 4);
+        world.set(behind, Material::Wood);
+        mine.detached[0].set_model_pose(eye, Quat::IDENTITY);
+        mine.aim_at(&world, camera);
+        assert!(mine.aim.is_none(), "inside a body cannot reach the world");
+        mine.detached[0].set_model_pose(p, Quat::IDENTITY);
+        let start = Cell::from_meters(eye.to_array());
+        world.set(start, Material::Stone);
+        mine.aim_at(&world, camera);
+        assert!(mine.aim.is_none(), "inside the world cannot reach a body");
+        world.set(start, Material::Air);
+        mine.aim_at(&world, camera);
+        assert_eq!(mine.aim.unwrap().body, Some(mine.detached[0].id));
+    }
+
+    #[test]
+    fn isolated_native_cell_changes_owner_once_and_survives_reload() {
+        // Reuse a two-cell model across two 64 m borders, high above
+        // generated ground. The adjacent leaf has no structural bond.
+        #[derive(Debug)]
+        struct Repeat(Material);
+        const ROOT: Cell = Cell { x: -1, y: 65536, z: -1025 };
+        impl frontier_world::highlands::HighlandsFlora for Repeat {
+            fn voxel(&self, cell: Cell) -> Option<frontier_world::vegetation::PlantVoxel> {
+                if cell.y != ROOT.y || cell.z != ROOT.z {
+                    return None;
+                }
+                let material = match cell.x {
+                    -1 | 1023 => self.0,
+                    0 | 1024 => Material::Leaf,
+                    _ => return None,
+                };
+                Some(frontier_world::vegetation::PlantVoxel { cell, material, color: material.color() })
+            }
+        }
+
+        let leaf = offset(ROOT, IVec3::X);
+        let other = offset(ROOT, IVec3::X * 1024);
+        for (pick, material) in [(true, Material::Stone), (false, Material::Wood)] {
+            let fresh = || World::highlands(19).with_highlands_flora(Arc::new(Repeat(material)));
+            let mut world = fresh();
+            let mut mining = Mining::new(pick);
+            assert_eq!(world.material(ROOT), material);
+            let mut work = 4.;
+            for _ in 0..2 {
+                mining.break_terrain(&mut world, ROOT, Vec3::ZERO, Vec3::Z, Vec3::NEG_Z, &mut work);
+            }
+            mining.finish_pending(&mut world).unwrap();
+            assert_eq!(world.cell_overrides(ROOT).0, Some(Material::Air));
+            assert_eq!(world.material(ROOT), Material::Air);
+            assert_eq!(world.material(leaf), Material::Leaf);
+            assert_eq!(mining.mined, 1);
+            assert_eq!(mining.ledger.terrain_cells, 1);
+            assert_eq!(mining.ledger.target_faces, 0);
+            assert_eq!(mining.ledger.target_bonds_j, 0.);
+            assert!((0.0..4.0).contains(&work));
+            assert_eq!(mining.fractures.len(), 1);
+            assert_eq!(mining.fractures[0].voxels.len(), 1);
+            assert!(mining.fractures[0].body.velocity.z > 0.);
+
+            // The second edit touches a separate packed page. Rebuild the
+            // overlay from a fresh procedural source after the round trip.
+            world.set(leaf, Material::Air);
+            let bytes = session::encode(&world, &mining, &mut Default::default()).unwrap();
+            let (loaded, saved, _) = session::load(fresh(), pick, vec![], Some(&bytes)).unwrap();
+            assert_eq!(loaded.material(ROOT), Material::Air);
+            assert_eq!(loaded.material(leaf), Material::Air);
+            assert_eq!(loaded.material(other), material);
+            assert_eq!(loaded.material(offset(other, IVec3::X)), Material::Leaf);
+            assert!(loaded.terrain_edits().eq(world.terrain_edits()));
+            assert_eq!(crate::highland_edits::pack(&loaded), crate::highland_edits::pack(&world));
+            assert_eq!(saved.mined, 1);
+            assert_eq!(saved.fractures.len(), 1);
+            assert_eq!(saved.fractures[0].voxels.len(), 1);
+        }
+    }
+
+    #[test]
     fn damaged_pick_aims_its_remaining_frontmost_voxel() {
         let mut pick = Pick::reinforced();
         let expected = Vec3::new(0., (DEFAULT_HANDLE_VOXELS - 1) as f32, PICK_POINT_Z as f32) * EDGE;
@@ -1635,6 +1806,62 @@ mod tests {
         assert!((stroke.angle - (angle + 8. * time_of_impact)).abs() < 1e-6);
         assert_eq!(stroke.motion.start.position, expected.position);
         assert!(stroke.motion.start.rotation.dot(expected.rotation) > 1. - 1e-6);
+    }
+
+    #[test]
+    fn highlands_camera_pick_stroke_refreshes_equal_revision_occupancy() {
+        let camera = Camera { position: DVec3::Y * 5000., ..Camera::fixture() };
+        let mut first = World::highlands(7);
+        first.set(Cell { x: 1000, y: 80000, z: 0 }, Material::Stone);
+        let tool = Pick::reinforced();
+        let mut stroke = Stroke::new(camera, None, 1., first.revision(), tool.strike_point());
+        assert!(stroke.collide(&tool, &first, pickaxe::STEP).is_none());
+        let p = *stroke.solid.keys().min_by_key(|p| (p.x, p.y, p.z)).unwrap();
+        assert!(!stroke.solid[&p]);
+        let mut second = World::highlands(93);
+        second.set(offset(stroke.anchor, p), Material::Stone);
+        assert_eq!(first.revision(), second.revision());
+        let _ = stroke.collide(&tool, &second, pickaxe::STEP);
+        assert!(stroke.solid[&p]);
+    }
+
+    #[test]
+    fn highlands_camera_pick_matches_plane_ownership_and_replaced_world() {
+        let camera = Camera {
+            position: DVec3::new(-2., 5000.03125, 0.),
+            yaw: std::f32::consts::PI,
+            pitch: 0.,
+            ..Camera::fixture()
+        };
+        let mut mining = Mining::default();
+        let mut revision = None;
+        for (mut world, z) in [
+            (World::highlands(93), -3),
+            (World::highlands(554), -6),
+            (World::empty(554), -9),
+        ] {
+            let target = Cell { x: -32, y: 80000, z };
+            let wrong = Cell { x: -33, z: -2, ..target };
+            world.set(wrong, Material::Wood);
+            world.set(target, Material::Stone);
+            assert_eq!(*revision.get_or_insert(world.revision()), world.revision());
+            mining.aim_at(&world, camera);
+            let hit = mining.aim.unwrap().hit;
+            assert_eq!(hit.cell, target);
+            assert_eq!(hit.normal, [0, 0, 1]);
+            assert_eq!(hit.distance, (-z - 1) as f64 / 16.);
+            if world.is_empty_source() {
+                let near = Camera {
+                    position: camera.position + DVec3::Z * 1e-10,
+                    ..camera
+                };
+                mining.aim_at(&world, near);
+                assert_eq!(mining.aim.unwrap().hit.distance, hit.distance + 1. / 8388608.);
+                world.set(target, Material::Air);
+                mining.aim_at(&world, near);
+                assert!(mining.aim.is_none());
+            }
+        }
     }
 
     fn supported_voxel(material: Material) -> (World, Cell, Camera) {
@@ -1688,7 +1915,7 @@ mod tests {
         mining.press(now);
         mining.release(&mut world,camera,now+Duration::from_millis(700));
         for _ in 0..90 {
-            mining.advance_in_scene(&mut world,camera,true,1./120.,None,Some(&mut vessel),None);
+            mining.advance_in_scene(&mut world,camera,true,1./120.,None,Some(&mut vessel),None,None);
         }
         assert!(mining.impacts>0);
         assert_eq!(world.revision(),revision);

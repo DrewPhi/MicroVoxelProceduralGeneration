@@ -71,7 +71,7 @@ impl World {
         }
         // A planted support outside the terrain graph can carry the load.
         // Never cut through an unaccounted footing.
-        if self.vegetation_enabled() {
+        if self.vegetation_enabled() || self.highlands_flora.is_some() {
             let mut modules = HashMap::new();
             for span in &seen {
                 let below = Cell {

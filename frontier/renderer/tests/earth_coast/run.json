@@ -1,0 +1,13 @@
+{
+  "description": "Six aligned views on a descending approach. Range to a fixed landmark decreases by 175, 350, 700, 1400 and 2100 metres. Compare local, horizon and extended native renderers.",
+  "earth": true,
+  "spawn": false,
+  "sun": [298, 24],
+  "far": 6000,
+  "width": 1280,
+  "height": 720,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 6,
+  "requested": 6
+}

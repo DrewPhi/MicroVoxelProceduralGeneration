@@ -268,7 +268,8 @@ impl Debris {
             self.active.push(id);
         }
         self.indexed = pieces.len();
-        let changed_world = self.revision != Some(world.revision());
+        let changed_world = self.revision != Some(world.revision())
+            || self.cursor.as_ref().is_none_or(|c| !world.matches_edit_source(c));
         let mut changed_region = None;
         if changed_world {
             cells.invalidate();
@@ -558,6 +559,27 @@ mod tests {
             m.advance(&mut w, Camera::fixture(), false, 1. / 60.);
             assert!(m.fractures[0].body.pose.center.z - start.z < 6.1 * voxel_size());
         }
+    }
+
+    #[test]
+    fn highlands_clearance_wakes_debris_when_the_source_changes_at_the_same_revision() {
+        let base = Cell { x: -32, y: 80000, z: 1024 };
+        let mut floor = World::highlands(7);
+        floor.set(base, Material::Stone);
+        let mut empty = World::highlands(93);
+        empty.set(offset(base, IVec3::X * 8), Material::Stone);
+        assert_eq!(floor.revision(), empty.revision());
+        let mut m = Mining::new(false);
+        let mut chip = stone_chip(offset(base, IVec3::Y), IVec3::ONE, Vec3::ZERO);
+        chip.quiet = 0.5;
+        chip.support_cell = Some(base);
+        m.fractures.push(chip);
+        let tick = |m: &mut Mining, w: &mut World| m.advance(w, Camera::fixture(), false, 1. / 60.);
+        tick(&mut m, &mut floor);
+        assert!(m.debris.active.is_empty());
+        tick(&mut m, &mut empty);
+        assert_eq!(m.debris.active, [0]);
+        assert!(m.fractures[0].body.velocity.y < 0.);
     }
 
     #[test]

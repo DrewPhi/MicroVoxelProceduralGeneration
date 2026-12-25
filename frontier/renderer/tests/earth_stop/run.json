@@ -1,0 +1,13 @@
+{
+  "description": "Walk to the same glade pose as the motion replay, hold through all four temporal3 subpixel cycles and restart in reverse. Check settling, stationary flicker, fine leaves and stale geometry.",
+  "earth": true,
+  "spawn": false,
+  "sun": [298, 24],
+  "far": 6000,
+  "width": 896,
+  "height": 504,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 48,
+  "requested": 48
+}

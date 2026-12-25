@@ -1,11 +1,7 @@
 //! Measure planted cells above the actual 3D field or audit a captured hit stream.
-use frontier_world::{highlands, volume_fbm as field, Cell, Material, World};
+use frontier_habitat as habitat;
+use frontier_world::{highlands, volume_fbm as field, Cell, Material};
 use glam::IVec3;
-#[allow(dead_code, unused_imports)]
-#[path = "../src/bin/volume_fbm/habitat.rs"]
-mod habitat;
-#[path = "../src/highlands_shoots.rs"]
-mod shoots;
 use std::io::BufRead;
 
 struct Plot {
@@ -37,7 +33,7 @@ impl Plot {
             climate: &self.climate,
             origin: self.origin,
         };
-        shoots::shoot(
+        habitat::shoot(
             &a,
             &mut self.sampler,
             p,
@@ -82,20 +78,25 @@ fn forest(folder: Option<&str>) {
         // The cover statistic counts the exact union before display.
         let width = (side * 16) as usize;
         let mut map = vec![0u8; if folder.is_some() { width * width } else { 0 }];
-        // A site can now extend across an 8 m boundary, but never out
-        // of its 64 m tile. Align mapped plots to whole tiles.
+        // Keep historic map centres. Include the neighbouring sites
+        // whose crowns can now cross the nominal 64 m plot boundary.
         let align = |v: i32| if folder.is_some() { (v + 4) & !7 } else { v };
         let x0 = align(x - side / 2);
         let z0 = align(z - side / 2);
-        for i in x0..x0 + side {
-            for j in z0..z0 + side {
+        let inside = |x: i32, z: i32| (0..128 * side).contains(&x) && (0..128 * side).contains(&z);
+        for i in x0 - 1..=x0 + side {
+            for j in z0 - 1..=z0 + side {
                 for y in (-5..127).rev() {
                     let Some(tree) = audit.site(IVec3::new(i, y, j), &mut plot.sampler) else {
                         continue;
                     };
                     if tree.is_tree() {
-                        trees += 1;
-                        height += tree.height_m(&atlas);
+                        let x = tree.root.x - 128 * x0;
+                        let z = tree.root.z - 128 * z0;
+                        if inside(x, z) {
+                            trees += 1;
+                            height += tree.height_m(&atlas);
+                        }
                         let stamps =
                             footprints.entry(tree.orientation_key()).or_insert_with(|| {
                                 let mut used = vec![false; 112 * 112];
@@ -109,12 +110,17 @@ fn forest(folder: Option<&str>) {
                                 });
                                 points
                             });
-                        columns += stamps.len();
-                        if folder.is_some() {
-                            for &(dx, dz) in stamps.iter() {
-                                let a = (tree.root.x + i32::from(dx) - 128 * x0) as usize / 8;
-                                let b = (tree.root.z + i32::from(dz) - 128 * z0) as usize / 8;
-                                map[b * width + a] += 1;
+                        if folder.is_none() && inside(x - 55, z - 55) && inside(x + 55, z + 55) {
+                            columns += stamps.len();
+                            break;
+                        }
+                        for &(dx, dz) in stamps.iter() {
+                            let (a, b) = (x + i32::from(dx), z + i32::from(dz));
+                            if inside(a, b) {
+                                columns += 1;
+                                if folder.is_some() {
+                                    map[(b as usize / 8) * width + a as usize / 8] += 1;
+                                }
                             }
                         }
                     }

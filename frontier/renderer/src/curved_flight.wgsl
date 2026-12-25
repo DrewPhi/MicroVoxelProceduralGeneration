@@ -1,129 +1,166 @@
-
 // The tangent chart fixes x,z and uses radial altitude for voxel y.
-// Time is measured in units of one Q22 direction vector. All positions
-// below are relative to the original eye in x,z and absolute in y.
+// Time is measured in units of one Q22 direction vector. Horizontal
+// crossings use a Q19 numerator and the same eye as flat flight.
 const BASE_RADIUS=101937440; // 6371000 * 16 + 1440
-struct ShellRay {rho:i32, rv:i64, norm:i64, dx:vec2i}
+const SHELL_Q=i64(524288);
+struct ShellRay {rho:i64, rv:f64, norm:i64, dx:vec2i, v:i64, phase:vec2i}
 struct ShellCursor {xz:vec2i, y:i32, up:bool, time:f64, axis:i32}
-struct Border {n:i32,m:i32,axis:i32}
+struct Border {n:i64,m:i32,axis:i32}
 
-fn shellRay(eyeY:i32,dir:vec3i)->ShellRay {
-    let rho=BASE_RADIUS+eyeY;
+fn shellRay(eyeY:i32,f:vec3i,dir:vec3i)->ShellRay {
+    // Radial cell indices denote centres. f is measured from the floor.
+    let rho=i64(BASE_RADIUS+eyeY)*SHELL_Q+i64(f.y-262144);
     let a=vec3<i64>(dir);
-    return ShellRay(rho,-i64(rho)*a.y,a.x*a.x+a.y*a.y+a.z*a.z,abs(dir.xz));
+    let phase=(f.xz*select(vec2i(-1),vec2i(1),dir.xz>=vec2i(0)))&vec2i(524287);
+    let rv= -f64(rho)*f64(a.y)/524288.lf;
+    return ShellRay(rho,rv,a.x*a.x+a.y*a.y+a.z*a.z,abs(dir.xz),-a.y,phase);
 }
-// Return four times the discriminant. Close to a double root, recover
-// the low word modulo 2^64. The double prediction has absolute error
-// much less than 2^63, so it uniquely selects the missing high word.
-// This also keeps lateral root prediction accurate at grazing angles.
+
+// The old exact tests at half-cell walls fit a single residual word.
+// Q19 needs two. Use signed high and unsigned low limbs modulo 2^128
+// only for near-tangencies and nearly coincident wall crossings.
+struct ShellWide {lo:i64,hi:i64}
+fn shellMul(a:i64,b:i64)->ShellWide {
+    let mask=i64(0xffffffffu);
+    let x=a&mask;
+    let y=b&mask;
+    let u=a>>32u;
+    let v=b>>32u;
+    let mid=u*y+(((x*y)>>32u)&mask);
+    let hi=u*v+(mid>>32u)+((v*x+(mid&mask))>>32u);
+    return ShellWide(a*b,hi);
+}
+fn shellProduct(a:i64,b:i64,c:i64)->ShellWide {
+    let p=shellMul(a,b);
+    let q=shellMul(p.lo,c);
+    return ShellWide(q.lo,q.hi+(p.hi+select(i64(0),i64(1),p.lo<i64(0)))*c);
+}
+fn shellAdd(a:ShellWide,b:ShellWide)->ShellWide {
+    let lo=a.lo+b.lo;
+    let carry=select(i64(0),i64(1),bitcast<u64>(lo)<bitcast<u64>(a.lo));
+    return ShellWide(lo,a.hi+b.hi+carry);
+}
+fn shellValue(a:ShellWide)->f64 {
+    let hi=a.hi+select(i64(0),i64(1),a.lo<i64(0));
+    return f64(hi)*18446744073709551616.lf+f64(a.lo);
+}
 fn disc4(r:ShellRay,b:i32)->f64 {
-    let lo=i64(b-2*r.rho);
-    let hi=i64(b+2*r.rho);
-    let disc=f64(r.norm)*f64(lo*hi)+4.lf*f64(r.rv)*f64(r.rv);
-    if abs(disc)<1.e25lf {
-        let low=f64(r.norm*lo*hi+i64(4)*r.rv*r.rv);
-        let unit=18446744073709551616.lf;
-        return round((disc-low)/unit)*unit+low;
+    let twice=f64(r.rho)/262144.lf;
+    let disc=f64(r.norm)*(f64(b)-twice)*(f64(b)+twice)+4.lf*r.rv*r.rv;
+    if abs(disc)<1.e26lf {
+        // Here |disc| * 2^38 < 2^125. Individual products may wrap.
+        let wall=i64(b)*SHELL_Q;
+        let radius=i64(2)*r.rho;
+        let a=shellProduct(wall,wall,r.norm);
+        let c=shellProduct(-radius,radius,r.norm-r.v*r.v);
+        return shellValue(shellAdd(a,c))/274877906944.lf;
     }
     return disc;
 }
 fn radial(r:ShellRay,t:f64)->f64 {
-    return sqrt(f64(r.rho)*f64(r.rho)+t*(t*f64(r.norm)-2.lf*f64(r.rv)))-f64(BASE_RADIUS);
+    let rho=f64(r.rho)/524288.lf;
+    return sqrt(rho*rho+t*(t*f64(r.norm)-2.lf*r.rv))-f64(BASE_RADIUS);
 }
-// Sign at a rational x/z crossing within 1e-5 cells of a half wall.
-// m<=2^23, so 4 m^2 (radius+wall) * 1e-5 < 6.1e17.
-fn wallResidual(r:ShellRay,e:Border,b:i32)->i64 {
-    let n=i64(e.n);
+// Sign of the distance from the radial wall at an exact lateral event.
+// At 1e-4 cells or closer, the Q19 scaled residual fits in 100 bits.
+fn wallResidual(r:ShellRay,e:Border,b:i32)->f64 {
     let m=i64(e.m);
-    return i64(4)*n*(r.norm*n-i64(2)*r.rv*m)
-         +i64(2*r.rho-b)*i64(2*r.rho+b)*m*m;
+    let twice=i64(2)*r.rho;
+    let wall=i64(b)*SHELL_Q;
+    let a=shellProduct(i64(4)*e.n,e.n,r.norm);
+    let c=shellProduct(i64(-8)*e.n,r.rho,r.v*m);
+    let d=shellProduct(twice-wall,twice+wall,m*m);
+    return shellValue(shellAdd(shellAdd(a,c),d));
 }
 fn afterTurn(r:ShellRay,e:Border)->bool {
-    let k=f64(r.norm)*f64(e.n)-f64(r.rv)*f64(e.m);
-    if abs(k)>1.e8lf {return k>0.lf;}
-    return r.norm*i64(e.n)-r.rv*i64(e.m)>=i64(0);
+    let v=f64(e.n)*f64(r.norm)-524288.lf*r.rv*f64(e.m);
+    if abs(v)>1.e16lf {return v>0.lf;}
+    return r.norm*e.n-r.rho*r.v*i64(e.m)>=i64(0);
 }
 fn lateralBorder(r:ShellRay,end:vec2i,last:bool)->Border {
-    let n=2*end+1;
-    let m=2*r.dx;
-    if m.x==0 || (last && n.x<=0) {return Border(n.y,m.y,3);}
-    if m.y==0 || (last && n.y<=0) {return Border(n.x,m.x,1);}
-    let a=i64(n.x)*i64(m.y);
-    let b=i64(n.y)*i64(m.x);
-    if select(a<=b,a>=b,last) {return Border(n.x,m.x,1);}
+    let n=vec2<i64>(end+1)*SHELL_Q-vec2<i64>(r.phase);
+    let m=r.dx;
+    if m.x==0 || (last && n.x<=i64(0)) {return Border(n.y,m.y,3);}
+    if m.y==0 || (last && n.y<=i64(0)) {return Border(n.x,m.x,1);}
+    let diff=f64(n.x)*f64(m.y)-f64(n.y)*f64(m.x);
+    var x=select(diff<=0.lf,diff>=0.lf,last);
+    if abs(diff)<1.e12lf {
+        let exact=n.x*i64(m.y)-n.y*i64(m.x);
+        x=select(exact<=i64(0),exact>=i64(0),last);
+    }
+    if x {return Border(n.x,m.x,1);}
     return Border(n.y,m.y,3);
 }
 fn shellLateral(r:ShellRay,e:Border)->ShellCursor {
-    let t=f64(e.n)/f64(e.m);
+    let t=f64(e.n)/(524288.lf*f64(e.m));
     let up=afterTurn(r,e);
     let h=radial(r,t);
     let k=i32(floor(h));
     var y=i32(floor(h+.5lf));
     var axis=e.axis;
-    if abs(h-f64(k)-.5lf)<.00001lf {
+    if abs(h-f64(k)-.5lf)<.0001lf {
         let b=2*(BASE_RADIUS+k)+1;
         let rem=wallResidual(r,e,b);
-        y=k+i32(rem>i64(0) || (up && rem==i64(0)));
-        if rem==i64(0) && disc4(r,b)>0.lf {axis=min(axis,2);}
+        y=k+i32(rem>0.lf || (up && rem==0.lf));
+        if rem==0.lf && disc4(r,b)>0.lf {axis=min(axis,2);}
     }
     let a=select(0u,1u,e.axis==1);
-    // Product fits the significand. A non-tie is at least 1/m
-    // from a half-integer, more than 32 ulps over this chart.
-    // Some backends lower division to reciprocal and multiply.
-    // Repair exact ties by comparing doubled integer numerators.
-    let twice=i64(2*e.n)*i64(r.dx[a]);
-    var other=i32(floor(f64(e.n)*f64(r.dx[a])/f64(e.m)+.5lf));
-    let delta=twice-i64(2*other-1)*i64(e.m);
-    if delta>=i64(2*e.m) {other++;}
-    if a==0u && (delta==i64(0) || delta==i64(2*e.m)) {axis=1;}
-    var q=vec2i((e.n+1)/2);
+    let d=r.dx[a];
+    let phase=r.phase[a];
+    var other=i32(floor(t*f64(d)+f64(phase)/524288.lf));
+    let unit=i64(e.m)*SHELL_Q;
+    let delta=e.n*i64(d)-(i64(other)*SHELL_Q-i64(phase))*i64(e.m);
+    other+=i32(delta>=unit)-i32(delta<i64(0));
+    if a==0u && other>0 && (delta==i64(0) || delta==unit) {axis=1;}
+    var q=vec2i(i32((e.n+SHELL_Q-i64(1))>>19u));
     q[a]=other;
     return ShellCursor(q,y,up,t,axis);
 }
-// Side crossings coincident with the shell crossing enter together.
-// disc4 uses exact integer recovery near tangency, so prediction error
-// in the rounded lateral counts is far below one cell.
+// Recover a near-tie with either lateral wall using the radial sign.
+// Rationalise the descending root near the initial altitude.
 fn shellWall(r:ShellRay,b:i32,up:bool,disc:f64)->ShellCursor {
-    let dt=.5lf*sqrt(disc);
-    let t=(f64(r.rv)+select(-dt,dt,up))/f64(r.norm);
+    let positive=r.rv+.5lf*sqrt(disc);
+    let rho=f64(r.rho)/524288.lf;
+    let wall=.5lf*f64(b);
+    let t=select((rho-wall)*(rho+wall)/positive,positive/f64(r.norm),up);
     var q=vec2i(0);
     var axis=2;
     for(var a=0u;a<2u;a++) {
         let d=r.dx[a];
-        let h=t*f64(d);
-        let k=i32(floor(h));
-        q[a]=i32(floor(h+.5lf));
-        if d>0 && abs(h-f64(k)-.5lf)<.00001lf {
-            let e=Border(2*k+1,2*d,1);
+        let h=t*f64(d)+f64(r.phase[a])/524288.lf;
+        let k=i32(round(h));
+        q[a]=i32(floor(h));
+        if d>0 && k>0 && abs(h-f64(k))<.0001lf {
+            let e=Border(SHELL_Q*i64(k)-i64(r.phase[a]),d,1);
             let rising=afterTurn(r,e);
             var through=up;
             if rising==up {
                 let rem=wallResidual(r,e,b);
-                through=select(rem>=i64(0),rem<=i64(0),up);
-                if rem==i64(0) && a==0u {axis=1;}
+                through=select(rem>=0.lf,rem<=0.lf,up);
+                if rem==0.lf && a==0u {axis=1;}
             }
-            q[a]=k+i32(through);
+            q[a]=k-1+i32(through);
         }
     }
     return ShellCursor(q,(b+select(-1,1,up))/2-BASE_RADIUS,up,t,axis);
 }
 fn shellTurn(r:ShellRay)->ShellCursor {
-    let t=f64(r.rv)/f64(r.norm);
+    let t=r.rv/f64(r.norm);
     let h=radial(r,t);
     let k=i32(floor(h));
     var y=i32(floor(h+.5lf));
-    if abs(h-f64(k)-.5lf)<.00001lf {
+    if abs(h-f64(k)-.5lf)<.0001lf {
         y=k+i32(disc4(r,2*(k+BASE_RADIUS)+1)<=0.lf);
     }
     var q=vec2i(0);
     var axis=2;
     for(var a=0u;a<2u;a++) {
-        let x=f64(r.dx[a])*t;
-        let j=i32(floor(x));
-        q[a]=i32(floor(x+.5lf));
-        if abs(x-f64(j)-.5lf)<.00001lf {
-            let rem=i64(2)*r.rv*i64(r.dx[a])-r.norm*i64(2*j+1);
-            q[a]=j+i32(rem>=i64(0));
+        let x=f64(r.dx[a])*t+f64(r.phase[a])/524288.lf;
+        let j=i32(round(x));
+        q[a]=i32(floor(x));
+        if j>0 && abs(x-f64(j))<.0001lf {
+            let rem=r.rho*r.v*i64(r.dx[a])-r.norm*(SHELL_Q*i64(j)-i64(r.phase[a]));
+            q[a]=j-1+i32(rem>=i64(0));
             if rem==i64(0) && axis==2 {axis=1+2*i32(a);}
         }
     }
@@ -134,7 +171,7 @@ fn shellAdvance(r:ShellRay,p:ShellCursor,span:vec3i)->ShellCursor {
     let e=lateralBorder(r,p.xz+span.xz,false);
     // A nearly vertical ray may have its next side wall outside
     // the entire chart. Avoid evaluating the shell there.
-    if e.m!=0 && e.n<=4*e.m {
+    if e.m!=0 && e.n<=SHELL_Q*i64(4*e.m) {
         let side=shellLateral(r,e);
         if p.up==side.up && abs(side.y-p.y)<=span.y {return side;}
     }
@@ -188,7 +225,7 @@ fn curvedTrace(@builtin(global_invocation_id) gid:vec3u) {
     let i=id.x+id.y*view.size.x;
     let dir=pixelDir(id);
     let ray=vec3i(round(dir*4194304.));
-    let eye=vec3i(view.eye.xyz);
+    let eye=view.cell.xyz-vec3i((view.phase.xyz==vec3i(0))&(ray<vec3i(0)))*vec3i(1,0,1);
     let first=(view.origin.w&8)!=0;
     let peak=lattice_view.ocean_grid.z+select(0,8,view.up.w>0.);
     var prior=0xffffffffu;
@@ -199,7 +236,7 @@ fn curvedTrace(@builtin(global_invocation_id) gid:vec3u) {
     var p=eye;var t=0.;var depth=-1.;var steps=0u;
     var face=vec3f(0.,1.,0.);
     var seaFace=face;
-    let r=shellRay(eye.y,ray);
+    let r=shellRay(eye.y,view.phase.xyz,ray);
     let ceiling=select(i32(view.right.w),SKY,(view.origin.w&16)!=0);
     let top=2*(BASE_RADIUS+ceiling)-1;
     let disc=disc4(r,top);
@@ -215,7 +252,7 @@ fn curvedTrace(@builtin(global_invocation_id) gid:vec3u) {
                 c.time=100.lf;
             } else {
                 let side=lateralBorder(r,entry-1,true);
-                if f64(side.n)*lengthQ<=f64(view.eye.w)*f64(side.m) {
+                if f64(side.n)*lengthQ<=f64(view.eye.w)*f64(side.m)*524288.lf {
                     c=shellLateral(r,side);
                 } else {c.time=100.lf;}
             }
@@ -242,7 +279,7 @@ fn curvedTrace(@builtin(global_invocation_id) gid:vec3u) {
                     let end=select(eye.xz-low,high-eye.xz,sgXZ>vec2i(0));
                     let wall=lateralBorder(r,end,false);
                     var last=f64(view.eye.w)/lengthQ;
-                    if wall.m>0 {last=min(last,f64(wall.n)/f64(wall.m));}
+                    if wall.m>0 {last=min(last,f64(wall.n)/(f64(wall.m)*524288.lf));}
                     let t0=max(c.time,min(last,f64(r.rv)/f64(r.norm)));
                     let floorY=i32(floor(radial(r,t0)))-2;
                     let bit=u32(view.origin.w>>5u);

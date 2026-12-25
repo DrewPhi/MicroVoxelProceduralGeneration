@@ -48,4 +48,7 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/frontier")
     parser.add_argument("--frames", type=int, default=0)
     parser.add_argument("--audit", action="store_true", help="Requires the cover_survey example")
-    capture(parser.parse_args())
+    args = parser.parse_args()
+    from eval_lock import acquire
+    acquire()
+    capture(args)

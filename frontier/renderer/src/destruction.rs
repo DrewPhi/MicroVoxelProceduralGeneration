@@ -13,6 +13,7 @@ pub struct Clearance {
     // Inner tile plus an overlap for moving and rotating bodies.
     source: Option<World>,
     tiles: [Option<Roof>; 8],
+    pub(crate) terrain: crate::aircraft::hull::TerrainPages,
 }
 
 #[derive(Clone, Copy)]
@@ -24,6 +25,9 @@ struct Roof {
 
 impl Clearance {
     pub fn sky(&mut self, world: &World, from: DVec3, to: DVec3, radius: f64) -> bool {
+        if world.is_highlands() {
+            return frontier_world::highlands::clear_sweep(world, from.to_array(), to.to_array(), radius);
+        }
         use frontier_world::{
             affine_bounds::{bound_native_height, ColumnBox},
             vegetation,
@@ -123,6 +127,7 @@ pub(crate) use wreckage_contacts::test_hull;
 pub struct Shape {
     pub(crate) collision_points: Box<[CellGroup]>,
     pub(crate) wet: Samples,
+    pub(crate) probe_radius: f64,
     pub vertices: Vec<Vertex>,
     pub probes: Vec<Vec3>,
     pub center: Vec3,
@@ -130,6 +135,20 @@ pub struct Shape {
     pub mass: f32,
     pub inverse_inertia: Mat3,
     pub pressure_centers: [Vec3; 6],
+}
+
+// The segment between two rotated probes stays inside this radius of
+// the center sweep. The posed box may exclude the rest-mass center,
+// for example on an articulated gear fragment.
+pub(crate) fn probe_radius(probes: impl Iterator<Item = Vec3>) -> f64 {
+    let mut squared = 0_f32;
+    for p in probes {
+        if !p.is_finite() {
+            return f64::INFINITY;
+        }
+        squared = squared.max(p.length_squared());
+    }
+    f64::from(squared.sqrt())
 }
 
 /// Project exposed faces onto each principal direction once at creation.
@@ -175,10 +194,7 @@ pub fn sweep(
     after: Pose,
     probes: impl IntoIterator<Item = (usize, Vec3)>,
 ) -> Option<Contact> {
-    sweep_sampled(before, after, probes, |c| {
-        let material = world.material(c);
-        material.is_blocking().then_some(material)
-    })
+    sweep_sampled(before, after, probes, |c| world.blocking_hit(c))
 }
 
 pub(crate) fn sweep_sampled(
@@ -516,7 +532,7 @@ impl Fragment {
                 }));
             }
         }
-        let probes = [-half, half]
+        let probes: Vec<_> = [-half, half]
             .into_iter()
             .flat_map(|x| {
                 [-half, half]
@@ -533,6 +549,7 @@ impl Fragment {
                 collision_points: Box::default(),
                 wet: Samples::new(1,edge,|_|Vec3::ZERO),
                 vertices,
+                probe_radius: probe_radius(probes.iter().copied()),
                 probes,
                 center: Vec3::ZERO,
                 size: Vec3::splat(edge),
@@ -554,8 +571,7 @@ impl Fragment {
     ) -> Option<Impact> {
         self.liquid_step(world,None,dt,&mut Exchange::default());
         self.advance_sampled(world, dt, wind, None, None, &mut Clearance::default(), |c| {
-            let material = world.material(c);
-            material.is_blocking().then_some(material)
+            world.blocking_hit(c)
         })
     }
 
@@ -567,7 +583,7 @@ impl Fragment {
         air: Option<crate::aircraft::Air<'_>>,
         surface: Option<&crate::voxel_waves::Surface>,
         clearance: &mut Clearance,
-        sample: impl FnMut(Cell) -> Option<Material>,
+        mut sample: impl FnMut(Cell) -> Option<Material>,
     ) -> Option<Impact> {
         let orientation = self.pose.orientation;
         if let Some(air)=air.filter(|_| crate::physics::enabled()){
@@ -612,18 +628,26 @@ impl Fragment {
             center: self.pose.center + self.velocity.as_dvec3() * f64::from(dt),
             orientation: (Quat::from_scaled_axis(self.angular * dt) * orientation).normalize(),
         };
-        let travel = if clearance.sky(
-            world,
-            self.pose.center,
-            target.center,
-            f64::from(self.shape.size.length()),
-        ) {
+        let clear = orientation.is_normalized()
+            && target.orientation.is_normalized()
+            && clearance.sky(world, self.pose.center, target.center, self.shape.probe_radius);
+        let native = self.source.is_some() && world.is_highlands();
+        let assembly = self.source.as_ref().filter(|_| world.has_blocking_overrides() || native);
+        let solid = assembly.filter(|_| !native || !clear).and_then(|s| {
+            s.solid_contact(world, self.pose, target, self.shape.center, native.then_some(&mut clearance.terrain))
+        });
+        let sampled = if clear || native {
             None
         } else {
             sweep_sampled(
-                self.pose, target, self.shape.probes.iter().map(|p| (0, *p)), sample,
+                self.pose, target, self.shape.probes.iter().map(|p| (0, *p)), |cell| {
+                    let m = sample(cell)?;
+                    (assembly.is_none() || world.cell_overrides(cell).0.is_none()).then_some(m)
+                },
             )
         };
+        let travel = solid.into_iter().chain(sampled)
+            .min_by(|a, b| a.fraction.total_cmp(&b.fraction));
         let Some(contact) = travel else {
             self.pose = target;
             return None;
@@ -698,7 +722,7 @@ impl CollisionCells {
     }
 
     pub(crate) fn blocking(&mut self, world: &World, cell: Cell) -> Option<Material> {
-        self.blocking_with(cell, |c| world.material(c))
+        self.blocking_with(cell, |c| world.blocking_hit(c).unwrap_or(Material::Air))
     }
 
     pub(crate) fn blocking_with(
@@ -753,13 +777,19 @@ pub struct Scene {
     pub removed_cells: usize,
     // Only interactive worlds hand these cuts to the structural-gravity worker.
     pub support_cuts: Option<Vec<Cell>>,
-    last_revision: Option<u64>,
+    last_source: Option<(u64, frontier_world::EditCursor)>,
     clearance: Clearance,
     collision_cells: CollisionCells,
     falling: Vec<(usize, Pose, Pose, f32, usize, Exchange)>,
 }
 
 impl Scene {
+    fn supports_current(&self, world: &World) -> bool {
+        self.last_source.as_ref().is_some_and(|(revision, cursor)| {
+            *revision == world.revision() && world.matches_edit_source(cursor)
+        })
+    }
+
     pub(crate) fn release_ejecta(&mut self, mining: &mut crate::mining::Mining) {
         mining.receive_ejecta(&mut self.ejecta);
     }
@@ -864,8 +894,8 @@ impl Scene {
             self.contact_starts.extend(self.bodies.iter().map(|body| body.pose));
         }
         self.collision_cells.invalidate();
-        if self.last_revision != Some(world.revision()) {
-            self.last_revision = Some(world.revision());
+        if !self.supports_current(world) {
+            self.last_source = Some((world.revision(), world.edit_cursor()));
             for body in &mut self.bodies {
                 if body.sleep >= 1.2 {
                     body.sleep = 0.;
@@ -882,12 +912,15 @@ impl Scene {
             body.clock += dt;
             let remote = body.pose.center.distance_squared(eye) > 350. * 350.;
             let approach = body.pose.center + body.velocity.as_dvec3() / 30.;
+            // Highlands clearance excludes solids only. Keep the original
+            // 120 Hz liquid and force integration even for distant debris.
             let clear = remote
+                && !world.is_highlands()
                 && self.clearance.sky(
                     world,
                     body.pose.center,
                     approach,
-                    f64::from(body.shape.size.length()) + 1.,
+                    f64::from(body.shape.size.length()).max(body.shape.probe_radius) + 1.,
                 );
             let step = if clear { 1. / 30. } else { 1. / 120. };
             while body.clock >= step {
@@ -904,6 +937,11 @@ impl Scene {
                         self.collision_cells.blocking(world, cell)
                     });
                     if let Some(hit) = contact {
+                        // Capture the struck member before excavation. Only
+                        // older procedural sources still use probe proximity.
+                        let struck = (hit.energy > 280. && body.source.is_some()
+                            && (world.is_highlands() || world.cell_overrides(hit.contact.hit.cell).0.is_some()))
+                            .then_some(hit.contact.node);
                         let retain = self.support_cuts.is_some() && crate::shared_world::enabled();
                         let (removed, terrain_j, launch) = excavate_into(world, hit, body.shape.size.max_element(),
                             |cell| {
@@ -914,7 +952,7 @@ impl Scene {
                         self.removed_cells += removed;
                         let mut remaining_j = (f64::from(hit.energy) - terrain_j - launch).max(0.);
                         if hit.energy > 280. {
-                            crate::aircraft_damage::fracture_fragment(body, hit, &mut remaining_j, &mut spawned);
+                            crate::aircraft_damage::fracture_fragment(body, hit, struck, &mut remaining_j, &mut spawned);
                         }
                         self.work.book(hit.energy, terrain_j, remaining_j + launch);
                         // Use actual motion around a contact. A one-point
@@ -976,6 +1014,47 @@ mod scene_checkpoint;
 #[cfg(test)]
 mod contact_work_tests {
     use super::*;
+
+    #[test]
+    fn highlands_clearance_rechecks_wreckage_support_after_source_replacement() {
+        let mut terrain = World::highlands(7);
+        let mut replacement = World::highlands(93);
+        assert_eq!(terrain.revision(), replacement.revision());
+        let mut scene = Scene::default();
+        let pose = Pose { center: DVec3::Y * 5000., orientation: Quat::IDENTITY };
+        scene.bodies.push(Fragment::voxel(pose, Vec3::ZERO, Vec3::ZERO, 0.1, 1., [1.; 3]));
+        scene.advance(&mut terrain, pose.center, 0., |_| Vec3::ZERO);
+        scene.bodies[0].sleep = 1.2;
+        scene.advance(&mut terrain, pose.center, 1. / 120., |_| Vec3::ZERO);
+        assert_eq!(scene.bodies[0].pose.center, pose.center);
+        scene.advance(&mut replacement, pose.center, 1. / 120., |_| Vec3::ZERO);
+        assert!(scene.bodies[0].pose.center.y < pose.center.y);
+    }
+
+    #[test]
+    fn highlands_clearance_keeps_offset_probes_and_remote_substeps() {
+        let mut world = World::highlands(19);
+        let block = Cell { x: -(1 << 25), y: 80000, z: 1 << 25 };
+        let pose = Pose {
+            center: DVec3::from_array(block.center_m()) - DVec3::X * 2.,
+            orientation: Quat::IDENTITY,
+        };
+        let make = || Fragment::voxel(pose, Vec3::NEG_Y, Vec3::ZERO, 0.1, 1., [1.; 3]);
+        let mut scene = Scene::default();
+        scene.bodies.push(make());
+        let step = 1. / 120.;
+        scene.advance(&mut world, DVec3::ZERO, step, |_| Vec3::ZERO);
+        assert!(scene.bodies[0].pose.center.y < pose.center.y);
+
+        // A small part can be displaced far from its rest-mass center.
+        let mut fragment = make();
+        let shape = Arc::get_mut(&mut fragment.shape).unwrap();
+        shape.probes = vec![Vec3::X * 2.];
+        shape.probe_radius = probe_radius(shape.probes.iter().copied());
+        world.set(block, Material::Wood);
+        let hit = fragment.advance(&mut world, step, &|_| Vec3::ZERO).unwrap();
+        assert_eq!(hit.contact.hit.cell, block);
+    }
 
     #[test]
     fn short_sweeps_keep_native_plane_ownership() {

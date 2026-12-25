@@ -1206,6 +1206,7 @@ impl Gpu {
         });
         let capture_layer = naadf::capture_layer();
         let mut timestamps = timestamps;
+        let local_volume = self.highlands.as_ref().is_some_and(|t| t.local_volume());
         if let Some(terrain) = &self.highlands {
             // Include visibility in the terrain timer, ending after composition.
             let begin = timestamps.as_mut().and_then(|t| {
@@ -1215,7 +1216,15 @@ impl Gpu {
                     end_of_pass_write_index: None,
                 })
             });
-            terrain.encode(self, encoder, *camera, [width,height], begin).expect("Highlands visibility");
+            let stages = plant_timings.as_ref().filter(|_| local_volume);
+            if let Some(timing) = stages {
+                timing.native_visibility_start(encoder);
+            }
+            terrain.encode(self, encoder, *camera, [width,height], begin, stages)
+                .expect("Highlands visibility");
+            if let Some(timing) = stages {
+                timing.native_visibility_end(encoder);
+            }
         }
         let mut cockpit_drawn = false;
         let sky_clear = wgpu::Color { r: 0.34, g: 0.57, b: 0.80, a: 1. };
@@ -1271,13 +1280,14 @@ impl Gpu {
                 }
             }
         }
-        if let Some(timing) = &plant_timings {
+        let rolling_stages = plant_timings.as_ref().filter(|_| !local_volume);
+        if let Some(timing) = rolling_stages {
             timing.native_visibility_start(encoder);
         }
         if let Some(rolling) = &self.rolling {
-            rolling.encode_native_visibility(encoder, width, height, plant_timings.as_ref());
+            rolling.encode_native_visibility(encoder, width, height, rolling_stages);
         }
-        if let Some(timing) = &plant_timings {
+        if let Some(timing) = rolling_stages {
             timing.native_visibility_end(encoder);
         }
         if let Some(adaptive) = &self.adaptive {
@@ -2051,6 +2061,9 @@ impl Gpu {
                 plane.instruments.flaps_degrees,
             ));
         }
+        if let Some(terrain) = &self.highlands {
+            terrain.annotate_report(&mut metadata)?;
+        }
         std::fs::write(metadata_path, metadata)?;
         let mut png = png::Encoder::new(std::fs::File::create(path)?, width, height);
         png.set_color(png::ColorType::Rgba);
@@ -2075,6 +2088,8 @@ fn inside_arena(cell: Cell) -> bool {
         && (ARENA_MIN.y..ARENA_MIN.y + ARENA_SIZE[1] as i64).contains(&cell.y)
         && (ARENA_MIN.z..ARENA_MIN.z + ARENA_SIZE[2] as i64).contains(&cell.z)
 }
+const EDIT_REACH: f64 = 8.;
+
 /// Picking always queries the canonical source. A pending rebuild permits no second edit.
 fn edit_target(
     world: &World,
@@ -2082,7 +2097,7 @@ fn edit_target(
     direction: [f64; 3],
     place: bool,
     pending: bool,
-) -> Option<Cell> {
+) -> Option<(Cell, f64)> {
     edit_target_in(world, origin, direction, place, pending, |cell| {
         if let Some(base) = world.topology_base_cells() {
             world.volume_owned(cell) && (base - 80..base + 160).contains(&cell.y)
@@ -2100,27 +2115,19 @@ fn edit_target_in(
     place: bool,
     pending: bool,
     owns: impl Fn(Cell) -> bool,
-) -> Option<Cell> {
+) -> Option<(Cell, f64)> {
     if pending {
         return None;
     }
-    let hit = frontier_world::raycast(world, origin, direction, 8.)?;
+    let hit = frontier_world::raycast(world, origin, direction, EDIT_REACH)?;
     if !owns(hit.cell) {
         return None;
     }
-    let cell = if place {
-        if hit.normal == [0; 3] {
-            return None;
-        }
-        Cell {
-            x: hit.cell.x + hit.normal[0] as i64,
-            y: hit.cell.y + hit.normal[1] as i64,
-            z: hit.cell.z + hit.normal[2] as i64,
-        }
-    } else {
-        hit.cell
-    };
-    owns(cell).then_some(cell)
+    let cell = if place { player_edit::neighbor(hit)? } else { hit.cell };
+    // A tied DDA crossing skips the cells touched only at an edge. The
+    // chosen face neighbour can therefore already have a different owner.
+    (owns(cell) && (!place || world.material(cell) == Material::Air))
+        .then_some((cell, hit.distance))
 }
 
 struct PendingEdit {
@@ -2625,15 +2632,16 @@ impl Viewer {
                 &self.world,
                 live.inventory(),
                 self.camera,
-                self.walking
-                    .physical_eye()
-                    .unwrap_or(self.camera.position.to_array()),
                 matches!(live, discrete_water_live::WaterDriver::Discrete(_)),
                 native,
             ),
             _ => None,
         };
         if let Some(transaction) = transaction {
+            if !self.transaction_visible(&transaction) {
+                self.player_edit.message = "Terrain target changed or obstructed".into();
+                return;
+            }
             let Some(live) = &mut self.live_water else {
                 return;
             };
@@ -2652,25 +2660,36 @@ impl Viewer {
             }
         }
     }
+    // Recheck the original face when a water step defers the commit.
+    // Neither small camera motion nor a moving hull changes terrain revision.
+    fn transaction_visible(&self, tx: &frontier_world::edit::EditTransaction) -> bool {
+        let (eye, dir) = highlands::pick_ray(&self.world, self.camera);
+        let Some(hit) = frontier_world::raycast_solid(
+            &self.world, eye.to_array(), dir.as_dvec3().to_array(), self.player_edit.settings.reach_m,
+        ) else { return false };
+        let Some(&(first, _)) = tx.expected.first() else { return false };
+        let place = tx.place.map(|_| first);
+        let target = if place.is_some() { player_edit::neighbor(hit) } else { Some(hit.cell) };
+        target == Some(first)
+            && self.gpu.as_ref().and_then(|g| g.naadf.as_ref())
+                .is_some_and(|n| n.owns_native_edit_cell(hit.cell))
+            && !self.actors_block_edit(eye, dir, hit.distance, place)
+    }
     fn retry_queued_player_action(&mut self) {
         let Some((transaction, queued, pose)) = self.queued_player_action.take() else {
             return;
         };
         let moved = pose.position.distance(self.camera.position) > 0.25
             || pose.direction().dot(self.camera.direction()) < 0.98;
-        let eye = self
-            .walking
-            .physical_eye()
-            .unwrap_or(self.camera.position.to_array());
         let valid = transaction.expected.iter().all(|&(c, _)| {
             player_edit::reachable(c, self.camera, self.player_edit.settings.reach_m)
-                && (transaction.place.is_none() || !player_edit::intersects_player(c, eye))
         });
         if queued.elapsed().as_secs_f64() > 0.5
             || moved
             || !valid
             || !self.grabbed
             || self.pending_teleport.is_some()
+            || !self.transaction_visible(&transaction)
         {
             self.player_edit.message = "Queued action expired or player moved; retry edit".into();
             return;
@@ -2700,19 +2719,27 @@ impl Viewer {
             Err(message) => self.player_edit.message = message.into(),
         }
     }
+    fn actors_block_edit(&self, eye: DVec3, dir: Vec3, distance: f64, place: Option<Cell>) -> bool {
+        if place.is_some_and(|c| player_edit::intersects_body(
+            c, self.visual_settings.walking.then_some(&self.walking), self.camera.position,
+        )) || self.mining.as_ref().is_some_and(|m| m.blocks_edit(eye, dir, distance, place)) {
+            return true;
+        }
+        let reach = shared_world::Reach::near(eye, self.rowing.as_ref(), self.parked_aircraft.as_ref());
+        reach.blocked(eye, dir, distance) || place.is_some_and(|c| reach.overlaps(c))
+    }
     fn pick_edit_target(&self, place: bool) -> Option<Cell> {
-        let origin = self.camera.position.to_array();
-        let direction = self.camera.direction().as_dvec3().to_array();
+        let (eye, dir) = highlands::pick_ray(&self.world, self.camera);
+        let origin = eye.to_array();
+        let direction = dir.as_dvec3().to_array();
         let pending = self.pending_edit.is_some();
-        if self.world.is_highlands() || self.world.is_empty_source() {
-            return edit_target_in(&self.world, origin, direction, place, pending, |_| true);
-        }
-        if let Some(rolling) = self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref()) {
-            return edit_target_in(&self.world, origin, direction, place, pending, |cell| {
+        let (cell, distance) = if self.world.is_highlands() || self.world.is_empty_source() {
+            edit_target_in(&self.world, origin, direction, place, pending, |_| true)
+        } else if let Some(rolling) = self.gpu.as_ref().and_then(|gpu| gpu.rolling.as_ref()) {
+            edit_target_in(&self.world, origin, direction, place, pending, |cell| {
                 rolling.owns_column(cell)
-            });
-        }
-        if self.live_water.is_some() {
+            })
+        } else if self.live_water.is_some() {
             edit_target_in(&self.world, origin, direction, place, pending, |cell| {
                 self.gpu
                     .as_ref()
@@ -2721,24 +2748,15 @@ impl Viewer {
             })
         } else {
             edit_target(&self.world, origin, direction, place, pending)
-        }
+        }?;
+        (!self.actors_block_edit(eye, dir, distance, place.then_some(cell))).then_some(cell)
     }
     fn edit(&mut self, place: bool) {
         if self.rolling_terrain {
             if let Some(cell) = self.pick_edit_target(place) {
-                if !place || !player_edit::intersects_player(cell, self.camera.position.to_array())
-                {
-                    self.world.set(
-                        cell,
-                        if place {
-                            Material::Stone
-                        } else {
-                            Material::Air
-                        },
-                    );
-                    self.mining.get_or_insert_with(Default::default).terrain_changed(
-                        &self.world, vec![cell], Vec3::ZERO);
-                }
+                self.world.set(cell, if place { Material::Stone } else { Material::Air });
+                self.mining.get_or_insert_with(Default::default).terrain_changed(
+                    &self.world, vec![cell], Vec3::ZERO);
             }
             return;
         }
@@ -3159,6 +3177,7 @@ impl Viewer {
                     KeyCode::Digit4 => Some(3),
                     KeyCode::Digit5 => Some(4),
                     KeyCode::Digit6 => Some(5),
+                    KeyCode::Digit7 => Some(6),
                     _ => None,
                 };
                 if let (Some(slot), Some(live)) = (slot, &mut self.live_water) {
@@ -3176,9 +3195,9 @@ impl Viewer {
             }
             if key == KeyCode::KeyB && !repeat && self.can_mine()
                 && self.visual_settings.native_lattice {
+                let (eye, direction) = highlands::pick_ray(&self.world, self.camera);
                 let changed = settings::PlacedTorch::toggle(&mut self.visual_settings.torches,
-                    &mut self.world, self.camera.position.to_array(),
-                    self.camera.direction().as_dvec3().to_array());
+                    &mut self.world, eye.to_array(), direction.as_dvec3().to_array());
                 if !changed.is_empty() {
                     self.mining.get_or_insert_with(Default::default).terrain_changed(
                         &self.world, changed, Vec3::ZERO);
@@ -3338,6 +3357,7 @@ impl Viewer {
         }
         record(0);
         let parked_start = self.parked_aircraft.as_ref().map(|(_, pose)| *pose);
+        let mut pilot_start = None;
         if physics::enabled() {
             aircraft::advance_parked(&mut self.parked_aircraft, &mut self.world,
                 &mut self.destruction, dt, air, self.play_water.as_mut().map(|w| &mut w.motion));
@@ -3387,6 +3407,7 @@ impl Viewer {
                     brake: self.keys.contains(&KeyCode::Space),
                     keyboard: true,
                 };
+                pilot_start = Some(plane.exterior_pose().unwrap_or(self.camera));
                 let flying = if physics::enabled() || weather_frame.is_some() {
                     plane.advance_in_air(
                         &mut self.camera,
@@ -3714,23 +3735,41 @@ impl Viewer {
             } else { None })?;
             mining.interactive_contacts = physics::enabled() && !shared_world::enabled()
                 && !self.fixed_replay && self.control_trace.is_none() && !self.pick_replay;
-            mining.track_wreckage(!self.destruction.bodies.is_empty() || self.parked_aircraft.is_some());
-            mining.advance_in_scene(&mut self.world, self.camera, mining_active, dt, surface, self.rowing.as_mut(), Some(air));
+            mining.track_wreckage(!self.destruction.bodies.is_empty()
+                || self.parked_aircraft.is_some() || self.aircraft.is_some());
+            mining.advance_in_scene(
+                &mut self.world, self.camera, mining_active, dt, surface,
+                self.rowing.as_mut(), Some(air), self.parked_aircraft.as_ref(),
+            );
             if physics::enabled() && dt > 0. {
-                if let Some((plane,pose)) = self.parked_aircraft.as_mut().filter(|_|shared_world::enabled()) {
-                    plane.strike_parked(parked_start.unwrap_or(*pose), pose, &mut mining.detached, &mut mining.contacts, &mut self.destruction);
+                if let Some((plane, pose)) = &mut self.parked_aircraft {
+                    plane.strike_debris(parked_start.unwrap_or(*pose), pose,
+                        &mut mining.detached, &mut mining.contacts, &mut self.destruction);
+                }
+                if let Some(plane) = &mut self.aircraft {
+                    let start = pilot_start.unwrap_or_else(|| plane.exterior_pose().unwrap_or(self.camera));
+                    plane.strike_piloted(&self.world, start, &mut self.camera,
+                        &mut mining.detached, &mut mining.contacts, &mut self.destruction);
                 }
                 if self.rowing.is_none() {
                     self.destruction.resolve_actors_in(&mut mining.detached,&mut mining.contacts,None,&self.world,dt);
                 }
             }
             if let Some(ui) = self.settings_ui.as_mut().filter(|_| last) {
-                ui.set_mining_overlay(mining.overlay(
+                let reach = if mining_active && mining.has_target() {
+                    shared_world::Reach::near(
+                        self.camera.position, self.rowing.as_ref(), self.parked_aircraft.as_ref(),
+                    )
+                } else {
+                    Default::default()
+                };
+                ui.set_mining_overlay(mining.overlay_near(
                     &self.world,
                     self.camera,
                     self.width as f32 / self.height as f32,
                     mining_active,
                     now,
+                    &reach,
                 ));
             }
         }
@@ -4650,6 +4689,13 @@ impl ApplicationHandler for Viewer {
                 gpu.install_bricks(&snapshot, brick_skip_mode(&self.renderer))?;
             }
             gpu.configure_visuals(&self.world, &self.visual_settings);
+            // Choose the native atmospheric shader before the first
+            // rolling terrain pass, including a restored forecast.
+            if let Some(session) = &self.world_weather {
+                let frame = session.frame();
+                gpu.weather_fraction = frame.fraction(self.weather_clock.seconds);
+                gpu.weather_frame = Some(frame);
+            }
             if self.rolling_terrain {
                 let extent = window.inner_size();
                 gpu.init_rolling_primed(&self.world, self.camera, initial, [extent.width, extent.height])?;
@@ -4878,7 +4924,12 @@ impl ApplicationHandler for Viewer {
                             let now = Instant::now();
                             match state {
                                 ElementState::Pressed => mining.press(now),
-                                ElementState::Released => mining.release(&mut self.world, self.camera, now),
+                                ElementState::Released => {
+                                    let reach = shared_world::Reach::near(
+                                        self.camera.position, self.rowing.as_ref(), self.parked_aircraft.as_ref(),
+                                    );
+                                    mining.release_near(&mut self.world, self.camera, now, &reach);
+                                }
                             }
                         }
                     } else if state == ElementState::Pressed {
@@ -5877,7 +5928,7 @@ pub fn run() -> Result<()> {
                 pose.yaw = display.yaw + turn.to_radians() * frame as f32;
                 let start = Instant::now();
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
-                scene.encode(&gpu, &mut encoder, pose, [width, height], None)?;
+                scene.encode(&gpu, &mut encoder, pose, [width, height], None, None)?;
                 gpu.queue.submit([encoder.finish()]);
                 gpu.device.poll(wgpu::Maintain::Wait);
                 eprintln!("visibility frame={frame} ms={:.3}", start.elapsed().as_secs_f64() * 1000.);
@@ -5918,7 +5969,11 @@ pub fn run() -> Result<()> {
             renderer.as_str()
         };
         if world.is_empty_source() || highlands {
-            let recipe = if world.is_empty_source() { "Empty" } else { "Highlands" };
+            let recipe = if world.is_empty_source() {
+                "Empty"
+            } else {
+                frontier_world::highlands::source_name()
+            };
             metadata.push_str(&format!(",\"seed\":{seed},\"scene\":{scene:?},\"renderer\":{renderer:?},\"source_version\":{source_version},\"edit_revision\":{}{bounds},\"terrain_recipe\":\"{recipe}\",\"appearance_version\":{},\"surface_layout\":\"volume\",\"view_levels\":1}}", world.revision(), world.fbm_terrain().map_or(0, |source| source.appearance_version())));
         } else {
             metadata.push_str(&format!(",\"seed\":{seed},\"scene\":{scene:?},\"renderer\":{renderer:?},\"source_version\":{source_version},\"edit_revision\":{}{bounds},\"terrain_recipe\":\"{:?}\",\"horizontal_scale_m\":{},\"amplitude_m\":{},\"octaves\":{},\"roughness\":{},\"appearance_version\":{},\"surface_layout\":{surface_layout:?},\"view_levels\":{view_levels}}}", world.revision(), params.recipe, params.horizontal_scale, params.amplitude, params.octaves, params.roughness, world.fbm_terrain().map_or(0, |source| source.appearance_version())));
@@ -6467,7 +6522,7 @@ pub fn run() -> Result<()> {
         let recipe = if viewer.world.is_empty_source() {
             "Empty".to_owned()
         } else if viewer.world.is_highlands() {
-            "Highlands".to_owned()
+            frontier_world::highlands::source_name().to_owned()
         } else {
             format!("{:?}", params.recipe)
         };
@@ -6697,10 +6752,17 @@ pub fn run() -> Result<()> {
         json.push_str(&format!(",\"gpu_full_render\":{{\"supported\":{},\"samples\":{},\"p50_ms\":{},\"p95_ms\":{},\"p99_ms\":{},\"scope\":\"GPU command span: shadows, opaque terrain and plants, atmosphere, UI; excludes prior uploads, CPU preparation and presentation; asynchronous unpaired timestamps\"}}}}",
             full.is_some(),full.as_ref().map_or(0,|s|s.sample_count),number(full.as_ref().and_then(|s|s.p50_ms)),number(full.as_ref().and_then(|s|s.p95_ms)),number(full.as_ref().and_then(|s|s.p99_ms))));
         if let Some(probe) = viewer.gpu_probe.as_ref().filter(|p| p.vegetation_supported) {
-            for (name, stage) in ["beam", "trace", "repair", "placement", "placement_depth", "placement_sites", "placement_tiles"].iter().zip(&probe.native_stages) {
+            let local = viewer.gpu.as_ref().and_then(|gpu| gpu.highlands.as_ref())
+                .is_some_and(|terrain| terrain.local_volume());
+            let names = if local {
+                ["prepare", "beam", "trace", "after_trace", "resume", "shade", "resolve"]
+            } else {
+                ["beam", "trace", "repair", "placement", "placement_depth", "placement_sites", "placement_tiles"]
+            };
+            for (name, stage) in names.iter().zip(&probe.native_stages) {
                 let stats = stage.summary();
                 json.pop();
-                json.push_str(&format!(",\"native_{name}_gpu\":{{\"samples\":{},\"p50_ms\":{},\"p95_ms\":{}}}}}", stats.sample_count,number(stats.p50_ms),number(stats.p95_ms)));
+                json.push_str(&format!(",\"native_{name}_gpu\":{{\"samples\":{},\"p50_ms\":{},\"p95_ms\":{},\"p99_ms\":{}}}}}", stats.sample_count,number(stats.p50_ms),number(stats.p95_ms),number(stats.p99_ms)));
             }
             let native = probe.native_visibility_stats.summary();
             json.pop();
@@ -6826,6 +6888,9 @@ pub fn run() -> Result<()> {
             viewer.weather_clock.seconds, viewer.weather_clock.solar_day(), viewer.visual_settings.day_length,
             viewer.visual_settings.time_speed, viewer.visual_settings.day_night,
             viewer.settings_ui.as_ref().is_some_and(|ui| ui.radar_open())));
+        if let Some(terrain) = viewer.gpu.as_ref().and_then(|gpu| gpu.highlands.as_ref()) {
+            terrain.annotate_report(&mut json)?;
+        }
         std::fs::write(&path, json)?;
         eprintln!("benchmark JSON: {}", path.display());
     }
@@ -7045,16 +7110,40 @@ mod tests {
         let origin = [-0.1, 11.03125, 0.03125];
         let direction = [1., 0., 0.];
         assert_eq!(
-            edit_target(&world, origin, direction, false, false),
+            edit_target(&world, origin, direction, false, false).map(|(c, _)| c),
             Some(target)
         );
         assert_eq!(
-            edit_target(&world, origin, direction, true, false),
+            edit_target(&world, origin, direction, true, false).map(|(c, _)| c),
             Some(Cell { x: -1, ..target })
         );
         assert_eq!(edit_target(&world, origin, direction, false, true), None);
         assert_eq!(edit_target(&world, origin, direction, true, true), None);
     }
+    #[test]
+    fn highlands_camera_placement_respects_the_owner_skipped_at_an_edge() {
+        use super::*;
+        let mut world = World::empty(77);
+        let start = Cell { x: -9001, y: 203, z: -5000 };
+        let origin = start.center_m();
+        let hit = Cell { x: start.x - 1, z: start.z - 1, ..start };
+        let side = Cell { x: start.x, ..hit };
+        let pick = |w: &World, place| {
+            edit_target_in(w, origin, [-1., 0., -1.], place, false, |_| true).map(|t| t.0)
+        };
+        world.set(hit, Material::Stone);
+        assert_eq!(pick(&world, true), Some(side));
+        for medium in [Material::Ice, Material::Wood, Material::Leaf] {
+            world.set(side, medium);
+            let revision = world.revision();
+            assert_eq!(pick(&world, false), Some(hit));
+            assert_eq!(pick(&world, true), None);
+            assert_eq!((world.material(side), world.revision()), (medium, revision));
+        }
+        world.set(side, Material::Air);
+        assert_eq!(pick(&world, true), Some(side));
+    }
+
     #[test]
     fn live_edit_picks_negative_nonorigin_terrain_only_with_native_residency() {
         use super::*;
@@ -7074,7 +7163,7 @@ mod tests {
             (z as f64 + 0.5) * voxel_size(),
         ];
         let pick = |place, pending, owns: &dyn Fn(Cell) -> bool| {
-            edit_target_in(&world, origin, [1., 0., 0.], place, pending, owns)
+            edit_target_in(&world, origin, [1., 0., 0.], place, pending, owns).map(|(c, _)| c)
         };
         assert!(!inside_arena(target));
         assert_eq!(pick(false, false, &|c| c == target), Some(target));
@@ -7118,7 +7207,7 @@ mod tests {
                 [1., 0., 0.],
                 false,
                 false
-            ),
+            ).map(|(c, _)| c),
             Some(Cell {
                 x: -128,
                 y: 176,

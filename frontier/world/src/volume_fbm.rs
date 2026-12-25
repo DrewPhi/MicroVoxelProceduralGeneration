@@ -7,6 +7,33 @@ pub mod earth;
 pub const FIRST: u32 = 14; // 1024 metres
 pub const LAST: u32 = 3; // 0.5 metres
 pub const TREND: i32 = 192;
+
+// Three nested 3D fields at 8 m, 2 m and 0.5 m. The finest tetrahedra
+// and the native sampling pitch are unchanged. Concentrating power at
+// these scales reduces the derivative envelope of the unresolved sum.
+// Levels 6 and 4 are exact refinements of their parents.
+const EARTH_AMPLITUDE: [i32; 8] = [0, 0, 0, 8, 0, 20, 0, 18];
+
+/// Unresolved Earth density below a dyadic control level, for `k <= 8`.
+/// Return the negative magnitude, positive magnitude and maximum change
+/// along one native axis. A draw from [-a, a-1] contributes 2*a-1 to
+/// the latter at every spacing.
+pub const fn earth_remainder(k: u32) -> [i32; 3] {
+    assert!(k <= 8);
+    let [mut neg, mut pos, mut slope] = [0, 0, 0];
+    let mut j = LAST;
+    while j < k {
+        let a = EARTH_AMPLITUDE[j as usize];
+        if a > 0 {
+            neg += a << j;
+            pos += (a-1) << j;
+            slope += 2*a-1;
+        }
+        j += 1;
+    }
+    [neg, pos, slope]
+}
+
 fn amplitude(k: u32) -> i32 {
     match k {
         14.. => 128,
@@ -388,8 +415,21 @@ impl Recipe {
     pub fn site_hash(self, cell: [i32; 3], salt: u32) -> u32 {
         hash(cell, self.seed ^ salt.wrapping_mul(0x27d4eb2d))
     }
+    /// Integer simplex numerator for native vegetation. The denominator is
+    /// 64 << k. Geometry decisions share this value with trace.wgsl.
+    pub fn habitat_scalar(self, p: [i32; 3], k: u32) -> i32 {
+        self.habitat_scalar_relative(p, k, [0; 3])
+    }
+    /// Evaluate at p + origin * 2^k without forming a potentially wider
+    /// native coordinate. The lattice indices still fit signed 32 bits.
+    pub fn habitat_scalar_relative(self, p: [i32; 3], k: u32, origin: [i32; 3]) -> i32 {
+        interpolate(p, k, |q| {
+            let cell = std::array::from_fn(|i| q[i] + origin[i]);
+            (self.site_hash(cell, k) as i32 & 127) - 64
+        })
+    }
     pub fn habitat_noise(self, p: [i32; 3], k: u32) -> f32 {
-        interpolate(p, k, |q| (self.site_hash(q, k) as i32 & 127) - 64) as f32 / (64 << k) as f32
+        self.habitat_scalar(p, k) as f32 / (64 << k) as f32
     }
     pub fn partial(self, p: [i32; 3], k_min: u32) -> i64 {
         let coarse = if self.highlands {
@@ -407,7 +447,12 @@ impl Recipe {
         self.finish(p, k_min, coarse)
     }
     fn detail(self, p: [i32; 3], k: u32) -> i32 {
-        let a = amplitude(k);
+        let a = if self.highlands && k < 8 && earth::enabled() {
+            EARTH_AMPLITUDE[k as usize]
+        } else {
+            amplitude(k)
+        };
+        if a == 0 { return 0; }
         let salt = self.seed ^ k.wrapping_mul(0x27d4eb2d);
         interpolate(p, k, |q| {
             let v = if self.highlands {
@@ -415,7 +460,13 @@ impl Recipe {
             } else {
                 hash(q, salt)
             };
-            (v as i32 & (2 * a - 1)) - a
+            // Use all six bits for non-binary amplitudes. The centered
+            // bins are symmetric about -0.5, including extreme bins.
+            if (a as u32).is_power_of_two() {
+                (v as i32 & (2 * a - 1)) - a
+            } else {
+                ((v as i32 * a + (a >> 1)) >> 5) - a
+            }
         })
     }
     fn raw_quarter(self, q: [i32; 3], (base, cap, cliff): (i32, i32, i32)) -> i32 {
@@ -435,7 +486,7 @@ impl Recipe {
         let erosion = ((cliff * cut) >> 6).min(spare);
         cap.min(base + (relief - erosion).max(-96))
     }
-    // A weak knot can form an island as the last five octaves arrive.
+    // A weak knot can form an island as the shorter bands arrive.
     // Look for a face-adjacent knot which stays solid throughout their
     // entire range. Stay on the smallest 64 m face containing q, so
     // every brick that shares q sees exactly the same candidates.
@@ -547,6 +598,14 @@ impl Sampler {
     pub(crate) fn highlands_solid(&mut self, p: [i32; 3]) -> bool {
         debug_assert!(self.recipe.highlands);
         let mut d = self.partial(p, 8);
+        if earth::enabled() {
+            for k in [7, 5, 3] {
+                let [neg, pos, _] = earth_remainder(k+1);
+                if d > i64::from(neg) || d <= -i64::from(pos) { return d > 0; }
+                d += i64::from(self.recipe.detail(p, k));
+            }
+            return d > 0;
+        }
         let mut tail = i64::from(bound(8));
         for k in (LAST..8).rev() {
             if d > tail || d <= -tail {
@@ -556,6 +615,41 @@ impl Sampler {
             tail -= i64::from(amplitude(k) << k);
         }
         d > 0
+    }
+
+    /// Exact 8³ occupancy from the eight vertices of one finest cube.
+    /// Word z, bit x + 8*y. The caller supplies an aligned field origin.
+    pub(crate) fn solid_page(&mut self, origin: [i32; 3]) -> [u64; 8] {
+        const _: () = assert!(LAST == 3);
+        debug_assert!(origin.iter().all(|v| v & 7 == 0));
+        let d: [i64; 8] = std::array::from_fn(|i| {
+            let p = std::array::from_fn(|a| origin[a] + (((i >> a) & 1) as i32 * 8));
+            self.partial(p, LAST)
+        });
+        if d.iter().all(|&v| v <= 0) { return [0; 8]; }
+        if d.iter().all(|&v| v > 0) { return [u64::MAX; 8]; }
+
+        // All coarser octaves and the trend are affine on these same
+        // tetrahedra. At x=0 the vertex chain is 000 -> i -> 110.
+        // As x passes min(y,z), then max(y,z), its edge in the chain
+        // moves left. Accumulate eight times the density, without rounding.
+        std::array::from_fn(|z| {
+            let z = z as i64;
+            let mut bits = 0;
+            for y in 0..8i64 {
+                let (i, lo, hi) = if y >= z { (2, z, y) } else { (4, y, z) };
+                let mut v = 8 * d[0] + hi * (d[i] - d[0]) + lo * (d[6] - d[i]);
+                let mut x = 0;
+                for (end, slope) in [(lo, d[7] - d[6]), (hi, d[i + 1] - d[i]), (8, d[1] - d[0])] {
+                    while x < end {
+                        bits |= u64::from(v > 0) << (x + 8 * y);
+                        v += slope;
+                        x += 1;
+                    }
+                }
+            }
+            bits
+        })
     }
 
     pub fn partial(&mut self, p: [i32; 3], k: u32) -> i64 {

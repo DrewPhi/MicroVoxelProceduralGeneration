@@ -9,6 +9,8 @@ use glam::{DVec3, Mat3, Quat, Vec3};
 
 #[path = "airframe.rs"]
 pub(super) mod airframe;
+#[path = "aircraft_hull.rs"]
+pub(crate) mod hull;
 #[path = "parked_impacts.rs"]
 pub(crate) mod parked_impacts;
 pub(crate) use parked_impacts::advance_parked;
@@ -48,7 +50,7 @@ fn apply_frame(pose: &mut Camera, frame: Mat3) {
         .atan2(up.dot(frame.y_axis));
 }
 
-/// Local collision volumes for an on-foot player around the stationary aircraft.
+/// Analytic obstacles for the airflow preview. Walking uses the posed lattice.
 pub(crate) fn parked_solid(kind: ModelKind, p: Vec3) -> bool {
     if kind == ModelKind::Sr71 { return sr71::parked_solid(p); }
     if kind == ModelKind::Scout {
@@ -225,7 +227,16 @@ struct FlightHold {
 struct Contact {
     fraction: f64,
     wheel_on_top: bool,
+    impact: destruction::Contact,
 }
+
+// Once placed solids have been swept against actual cells, a proxy point
+// must not report another impact in an air gap of the posed aircraft.
+fn generated_hit(world: &World, c: frontier_world::Cell) -> Option<frontier_world::Material> {
+    let material = world.blocking_hit(c)?;
+    world.cell_overrides(c).0.is_none().then_some(material)
+}
+
 fn swept_contact(
     world: &World,
     start: Camera,
@@ -234,28 +245,63 @@ fn swept_contact(
     kind: ModelKind,
     gear_down: bool,
 ) -> Option<Contact> {
+    swept_probes(world, start, end, wheel_clearance, kind, gear_down, ProbeBody::All)
+}
+
+enum ProbeBody {
+    All,
+    Generated,
+    WheelsOnly,
+}
+
+fn swept_probes(
+    world: &World,
+    start: Camera,
+    end: Camera,
+    wheel_clearance: f32,
+    kind: ModelKind,
+    gear_down: bool,
+    body: ProbeBody,
+) -> Option<Contact> {
+    let probes = hull_points(kind).map(|p| (None, p)).into_iter()
+        .filter(|_| !matches!(body, ProbeBody::WheelsOnly)).chain(
+        wheel_points(kind)
+            .into_iter()
+            .enumerate()
+            .filter(|_| gear_down)
+            .map(|(i, p)| (Some(i), p + Vec3::Y * wheel_clearance)),
+    );
+    if world.is_highlands() && !matches!(body, ProbeBody::WheelsOnly)
+        && frontier_world::highlands::clear_sweep(
+            world,
+            start.position.to_array(),
+            end.position.to_array(),
+            destruction::probe_radius(probes.clone().map(|(_, p)| p)),
+        )
+    {
+        return None;
+    }
     let before = axes(start);
     let after = axes(end);
     let mut contact: Option<Contact> = None;
-    for (wheel, probe) in hull_points(kind).map(|p| (false, p)).into_iter().chain(
-        wheel_points(kind)
-            .into_iter()
-            .filter(|_| gear_down)
-            .map(|p| (true, p + Vec3::Y * wheel_clearance)),
-    ) {
+    for (wheel, probe) in probes {
         let origin = start.position + (before * probe).as_dvec3();
         let travel = end.position + (after * probe).as_dvec3() - origin;
         let length = travel.length();
         if length <= f64::EPSILON {
             continue;
         }
-        if let Some(hit) =
-            frontier_world::raycast_solid(world, origin.to_array(), travel.to_array(), length)
+        if let Some(hit) = frontier_world::raycast_cells(
+            origin.to_array(), travel.to_array(), length,
+            |c| if matches!(body, ProbeBody::Generated) && wheel.is_none() {
+                generated_hit(world, c)
+            } else { world.blocking_hit(c) },
+        )
         {
             let fraction = ((hit.distance - voxel_size().min(0.06)).max(0.) / length).clamp(0., 1.);
             let tread_y = origin.y + travel.y * (hit.distance / length);
             let step = (hit.cell.y + 1) as f64 * voxel_size() - tread_y;
-            let wheel_on_top = wheel
+            let wheel_on_top = wheel.is_some()
                 && (hit.normal == [0, 1, 0]
                     || (hit.normal[1] == 0 && (0.0..=0.14).contains(&step)));
             if contact
@@ -265,6 +311,21 @@ fn swept_contact(
                 contact = Some(Contact {
                     fraction,
                     wheel_on_top,
+                    impact: destruction::Contact {
+                        hit,
+                        point: origin + travel * (hit.distance / length),
+                        normal: if hit.normal == [0; 3] {
+                            -(travel / length).as_vec3()
+                        } else {
+                            Vec3::from_array(hit.normal.map(|d| d as f32))
+                        },
+                        fraction,
+                        local: probe,
+                        node: wheel.map_or_else(
+                            || aircraft_damage::owner_at(kind, crate::aircraft_model::Part::Body, probe),
+                            |i| aircraft_damage::GEAR_FIRST + i,
+                        ),
+                    },
                 });
             }
         }
@@ -351,6 +412,8 @@ const FUEL_CUTOFF: f32 = 0.075;
 
 pub(crate) struct Aircraft {
     runtime_id: u64,
+    parked_support: Option<frontier_world::SolidSnapshot>,
+    terrain: hull::TerrainPages,
     wet_nodes: [Forces; aircraft_damage::COUNT],
     dynamics: Dynamics,
     gear: f32,
@@ -414,6 +477,8 @@ impl Default for Aircraft {
     fn default() -> Self {
         Self {
             runtime_id: crate::falling_body::next_body_id(),
+            parked_support: None,
+            terrain: Default::default(),
             wet_nodes: [Forces::default(); aircraft_damage::COUNT],
             dynamics: Dynamics::default(),
             gear: 0.,
@@ -548,15 +613,21 @@ pub(crate) fn find_dirt_runway(
 impl Aircraft {
     pub(super) fn enable_damage(&mut self) {
         let kind = self.kind();
-        // Jet uses rigid swept hull contacts, not the light aircraft breakaway joints.
+        // The jet's integrated delta-wing loads have no per-section force
+        // samples. Keep it rigid in flight and transfer ownership on impact.
         if kind == ModelKind::Sr71 {return;}
         let _ = aircraft_damage::asset_for(kind);
+        self.damage_record();
+    }
+
+    fn damage_record(&mut self) -> &mut aircraft_damage::Damage {
+        let kind = self.kind();
         let active = self.attached();
         self.damage.get_or_insert_with(|| aircraft_damage::Damage {
             active,
             kind,
             ..Default::default()
-        });
+        })
     }
 
     pub(crate) fn kind(&self) -> ModelKind {
@@ -597,6 +668,9 @@ impl Aircraft {
 
     pub(super) fn wreck(&mut self, camera: Camera) {
         let pose = self.presentation(camera);
+        if pose.kind == ModelKind::Sr71 {
+            self.damage_record();
+        }
         if let Some(damage) = &mut self.damage {
             aircraft_damage::separate(
                 damage.active,
@@ -753,6 +827,20 @@ impl Aircraft {
         self.hold = None;
     }
 
+    fn rigid_contact(&mut self, world: &World, from: Camera, to: Camera) -> Option<Contact> {
+        if world.is_highlands() { return self.native_contact(world, from, to); }
+        let edited = self.edited_contact(world, from, to).map(|hit| Contact {
+            fraction: hit.fraction,
+            wheel_on_top: false,
+            impact: hit,
+        });
+        let proxy = swept_probes(
+            world, from, to, STRUT_TRAVEL, self.kind(), self.gear < 0.03,
+            if world.has_blocking_overrides() { ProbeBody::Generated } else { ProbeBody::All },
+        );
+        edited.into_iter().chain(proxy).min_by(|a, b| a.fraction.total_cmp(&b.fraction))
+    }
+
     fn collision(
         &mut self,
         world: &World,
@@ -760,26 +848,21 @@ impl Aircraft {
         to: Camera,
     ) -> Option<destruction::Contact> {
         use aircraft_damage::{asset_for, live, GEAR_FIRST};
+        if world.is_highlands() { return self.native_contact(world, from, to).map(|c| c.impact); }
         let kind = self.kind();
         let pose = |p: Camera| destruction::Pose {
             center: p.position,
             orientation: Quat::from_mat3(&axes(p)),
         };
-        if self.damage.as_mut().unwrap().clearance.sky(
-            world,
-            from.position,
-            to.position,
-            match kind { ModelKind::Sr71 => 20., ModelKind::Da62 => 7.8, ModelKind::Scout => 7.0, ModelKind::Skyhawk => 6.3 },
-        ) {
-            return None;
-        }
+        let attached = self.attached();
+        let gear_down = self.gear < 0.03;
         let shape = asset_for(kind);
         let flex = self.dynamics.wing_flex;
         let hull = shape
             .probes
             .iter()
             .enumerate()
-            .filter(|(i, _)| live(self.attached(), *i) && !(GEAR_FIRST..GEAR_FIRST + 3).contains(i))
+            .filter(|(i, _)| live(attached, *i) && !(GEAR_FIRST..GEAR_FIRST + 3).contains(i))
             .flat_map(|(i, points)| {
                 points.iter().map(move |p| {
                     let local = if (1..17).contains(&i) {
@@ -792,11 +875,24 @@ impl Aircraft {
             });
         let wheels = wheel_points(kind)
             .into_iter()
-            .filter(|_| self.gear < 0.03)
+            .filter(|_| gear_down)
             .enumerate()
-            .filter(|(i, _)| live(self.attached(), GEAR_FIRST + i))
+            .filter(|(i, _)| live(attached, GEAR_FIRST + i))
             .map(|(i, point)| (GEAR_FIRST + i, point + Vec3::Y * STRUT_TRAVEL));
-        destruction::sweep(world, pose(from), pose(to), hull.chain(wheels))
+        let edited = self.edited_contact(world, from, to);
+        let probes = hull.clone().chain(wheels.clone());
+        if self.damage.as_mut().unwrap().clearance.sky(
+            world, from.position, to.position, destruction::probe_radius(probes.clone().map(|(_, p)| p)),
+        ) {
+            return edited;
+        }
+        if !world.has_blocking_overrides() {
+            return destruction::sweep(world, pose(from), pose(to), probes);
+        }
+        let terrain = destruction::sweep_sampled(pose(from), pose(to), hull, |c| generated_hit(world, c));
+        let gear = destruction::sweep(world, pose(from), pose(to), wheels);
+        edited.into_iter().chain(terrain).chain(gear)
+            .min_by(|a, b| a.fraction.total_cmp(&b.fraction))
     }
 
     #[cfg(test)]
@@ -824,7 +920,12 @@ impl Aircraft {
                 roll: 0.,
                 ..*camera
             };
-            if swept_contact(world, *camera, level, STRUT_TRAVEL, kind, true).is_none() {
+            let contact = if world.is_highlands() {
+                plane.rigid_contact(world, *camera, level)
+            } else {
+                swept_contact(world, *camera, level, STRUT_TRAVEL, kind, true)
+            };
+            if contact.is_none() {
                 *camera = level;
                 plane.throttle = 0.;
                 plane.controls.z = 0.;
@@ -1256,6 +1357,7 @@ impl Aircraft {
     /// Find a standing position clear of canonical voxels beside either cabin door.
     pub(crate) fn step_out(&mut self, world: &World, camera: Camera) -> Option<(Camera, Camera)> {
         let seat = self.doorway(world,camera)?;
+        self.parked_support = None;
         self.pilot = None;
         self.set_looking(false);
         self.dynamics.velocity = Vec3::ZERO;
@@ -1533,6 +1635,7 @@ impl Aircraft {
         field: Option<Air<'_>>,
         mut water: Option<&mut crate::voxel_waves::Surface>,
     ) -> bool {
+        self.parked_support = None;
         let chase = if let Some(pilot) = self.pilot.take() {
             *camera = Camera {
                 far: camera.far,
@@ -1574,6 +1677,20 @@ impl Aircraft {
         self.step_in_air(camera, world, input, wind, 1., None, None)
     }
 
+    fn impact_impulse(
+        &mut self, center: DVec3, orientation: Quat, hit: destruction::Contact,
+    ) -> destruction::Impact {
+        let frame = Mat3::from_quat(orientation);
+        let mut angular = frame * self.dynamics.angular_velocity;
+        let load = self.dynamics.loading;
+        let impact = destruction::collide(
+            load.mass, load.inverse_inertia(), orientation, center + (frame * load.center).as_dvec3(),
+            &mut self.dynamics.velocity, &mut angular, hit,
+        );
+        self.dynamics.angular_velocity = frame.transpose() * angular;
+        impact
+    }
+
     fn step_in_air(
         &mut self,
         camera: &mut Camera,
@@ -1582,7 +1699,7 @@ impl Aircraft {
         wind: impl Fn(DVec3) -> Vec3,
         density_ratio: f32,
         field: Option<Air<'_>>,
-        water: Option<&mut crate::voxel_waves::Surface>,
+        mut water: Option<&mut crate::voxel_waves::Surface>,
     ) -> bool {
         let bank = input.roll;
         let pitch = input.pitch;
@@ -1680,7 +1797,7 @@ impl Aircraft {
             self.dynamics
                 .loads_in_air(start.position, body, deflection, wind, STEP, density_ratio, field);
         if crate::physics::enabled() && !jet {
-            self.water_loads(world, water, start, body, &mut loads);
+            self.water_loads(world, water.as_deref_mut(), start, body, &mut loads);
         }
         let gear = self.gear_loads(world, start, body, &mut loads);
         self.grounded = gear.supported;
@@ -1694,7 +1811,6 @@ impl Aircraft {
             + (body - frame) * center)
             .as_dvec3();
         camera.position += travel;
-        if jet && camera.position.y < 0. {return false;}
         let mut impact = None;
         let mut crash = false;
         if self.damage.is_some() {
@@ -1704,18 +1820,8 @@ impl Aircraft {
                 camera.position =
                     start.position + travel * hit.fraction + hit.normal.as_dvec3() * 0.004;
                 apply_frame(camera, at_hit);
-                let mut angular = at_hit * self.dynamics.angular_velocity;
                 let mass = self.dynamics.loading.mass;
-                let impulse = destruction::collide(
-                    mass,
-                    self.dynamics.loading.inverse_inertia(),
-                    q,
-                    camera.position + (at_hit * center).as_dvec3(),
-                    &mut self.dynamics.velocity,
-                    &mut angular,
-                    hit,
-                );
-                self.dynamics.angular_velocity = at_hit.transpose() * angular;
+                let impulse = self.impact_impulse(camera.position, q, hit);
                 let cabin = hit.node == 0 || hit.node == aircraft_damage::NOSE;
                 crash = cabin && impulse.energy > mass * 10.;
                 impact = Some(impulse);
@@ -1732,22 +1838,41 @@ impl Aircraft {
             if crash {
                 return false;
             }
-        } else if let Some(contact) = swept_contact(
-            world,
-            start,
-            *camera,
-            STRUT_TRAVEL,
-            self.kind(),
-            self.gear < 0.03,
-        ) {
-            *camera = start;
-            camera.position += travel * contact.fraction;
-            if self.grounded && !contact.wheel_on_top && self.dynamics.velocity.length() < 13. {
-                self.dynamics.velocity = Vec3::ZERO;
-                self.dynamics.angular_velocity = Vec3::ZERO;
-            } else {
-                self.grounded = false;
-                return false;
+        } else {
+            let contact = self.rigid_contact(world, start, *camera);
+            let orientation = |t: f64| {
+                Quat::from_mat3(&body).slerp(Quat::from_mat3(&frame), t as f32)
+            };
+            if jet {
+                if let Some(t) = self.jet_water_entry(world, water.as_deref(), start, *camera)
+                    .filter(|&t| contact.as_ref().is_none_or(|hit| t < hit.fraction))
+                {
+                    // Preserve velocity. The fragment solver applies the
+                    // liquid response, with no terrain impulse or excavation.
+                    camera.position = start.position + travel * t;
+                    apply_frame(camera, Mat3::from_quat(orientation(t)));
+                    self.grounded = false;
+                    return false;
+                }
+            }
+            if let Some(contact) = contact {
+                *camera = start;
+                camera.position += travel * contact.fraction;
+                if self.grounded && !contact.wheel_on_top && self.dynamics.velocity.length() < 13. {
+                    self.dynamics.velocity = Vec3::ZERO;
+                    self.dynamics.angular_velocity = Vec3::ZERO;
+                } else {
+                    if jet {
+                        let q = orientation(contact.fraction);
+                        apply_frame(camera, Mat3::from_quat(q));
+                        let impulse = self.impact_impulse(camera.position, q, contact.impact);
+                        if impulse.energy > 20. {
+                            self.damage_record().impacts.push(impulse);
+                        }
+                    }
+                    self.grounded = false;
+                    return false;
+                }
             }
         }
         for (phase, spin) in self.wheel_turn.iter_mut().zip(gear.wheel_rates) {
@@ -2232,6 +2357,70 @@ pub(crate) mod tests {
         flight.rudder =
             (1.6 * yaw_error + 0.85 * plane.dynamics.angular_velocity.y).clamp(-0.45, 0.45);
         flight
+    }
+
+    #[test]
+    fn highlands_clearance_jet_hands_off_solid_impact_and_reloads_the_wreck() {
+        use aircraft_damage::{asset_for, live, NOSE};
+        let kind = ModelKind::Sr71;
+        let mut jet = Aircraft {
+            dynamics: Dynamics::for_kind(kind),
+            gear: 1., gear_up: true, ..Default::default()
+        };
+        jet.enable_damage();
+        assert!(jet.damage.is_none());
+        let asset = asset_for(kind);
+        for i in 1..aircraft_damage::COUNT {
+            if live(jet.attached(), i) {
+                assert!(live(jet.attached(), asset.structure[i].joint.unwrap().parent));
+            }
+        }
+        let tip = asset.cells[NOSE].iter()
+            .filter(|(part, _, _)| *part == crate::aircraft_model::Part::Body)
+            .map(|(_, c, _)| *c).max_by_key(|c| (c.z, -c.x.abs(), -c.y.abs())).unwrap();
+        let local = (tip.as_vec3() + 0.5) * aircraft_damage::EDGE;
+        let mut world = World::empty(901);
+        let block = Cell { x: -13032, y: 80000, z: 4328 };
+        world.set(block, Material::Stone);
+        let mut pose = Camera {
+            position: DVec3::from_array(block.center_m()) - local.as_dvec3() - DVec3::Z,
+            yaw: 0., pitch: 0., roll: 0., ..Camera::fixture()
+        };
+        jet.dynamics.velocity = Vec3::Z * 240.;
+        let bytes = jet.encode_checkpoint(pose, world.seed()).unwrap();
+        let (resumed, _) = Aircraft::decode_checkpoint(&bytes, world.seed()).unwrap();
+        assert!(resumed.damage.is_none());
+        assert!(!jet.step(&mut pose, &world, FlightInput::default(), |_| Vec3::ZERO));
+        let impulse = jet.damage.as_ref().unwrap().impacts[0];
+        assert_eq!((impulse.contact.hit.cell, impulse.contact.node), (block, NOSE));
+        assert!(impulse.energy > 0.);
+        let drift = jet.dynamics.velocity;
+        let spin = axes(pose) * jet.dynamics.angular_velocity;
+        jet.wreck(pose);
+        let mut scene = destruction::Scene::default();
+        scene.receive(&mut world, jet.damage.as_mut().unwrap());
+        assert_eq!(world.material(block), Material::Air);
+        assert_eq!(scene.bodies.len(), 1);
+        let verify = |scene: &destruction::Scene| {
+            let body = &scene.bodies[0];
+            assert_eq!(body.pose.center, pose.position);
+            assert_eq!(body.shape.mass, sr71::MASS);
+            assert_eq!(body.velocity, drift);
+            assert!(body.angular.abs_diff_eq(spin, 0.0001));
+            assert!(body.shape.inverse_inertia.abs_diff_eq(
+                jet.dynamics.loading.inverse_inertia(), 1e-10,
+            ));
+            assert!(!body.shape.vertices.is_empty());
+            assert!(body.source.is_some());
+        };
+        verify(&scene);
+        let mut bytes = Vec::new();
+        scene.write_scene(&world, &mut bytes).unwrap();
+        drop(scene);
+        let mut rest = &bytes[..];
+        let restored = destruction::Scene::read_scene(&mut rest, &world).unwrap();
+        assert!(rest.is_empty());
+        verify(&restored);
     }
 
     #[test]
@@ -3181,6 +3370,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn highlands_clearance_rechecks_high_speed_wing_contacts_after_edits() {
+        let mut world = World::highlands(71);
+        let start = Camera {
+            position: DVec3::new(-64.03125, 5000.03125, -16.03125),
+            yaw: 0.,
+            pitch: 0.,
+            roll: 0.,
+            ..Camera::fixture()
+        };
+        let end = Camera { position: start.position + DVec3::Z * 8., ..start };
+        for kind in [ModelKind::Skyhawk, ModelKind::Scout, ModelKind::Da62, ModelKind::Sr71] {
+            let wing = hull_points(kind).into_iter()
+                .max_by(|a, b| a.x.abs().total_cmp(&b.x.abs())).unwrap();
+            let p = start.position + (axes(start) * wing).as_dvec3() + DVec3::Z * 4.;
+            let block = Cell::from_meters(p.to_array());
+            let contact = |w: &World| swept_contact(w, start, end, STRUT_TRAVEL, kind, false);
+            assert!(contact(&world).is_none());
+            world.set(block, Material::Wood);
+            let hit = contact(&world).unwrap();
+            assert!(hit.fraction > 0. && hit.fraction < 1.);
+            world.set(block, Material::Air);
+            assert!(contact(&world).is_none());
+        }
+    }
+
+    #[test]
     fn plane_banks_and_its_sweep_stops_at_an_edited_cell() {
         let mut world = World::fbm(
             7,
@@ -3608,14 +3823,21 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let mut camera = Camera::fixture();
-        camera.position = DVec3::new(0.02, 200., 0.);
-        camera.yaw = 0.;
-        camera.pitch = 0.;
-        let mut plane = Aircraft::enter(&world, &mut camera);
-        assert!(plane.advance(&mut camera, &world, input(0., 0., 0.), 0.02));
-        let blocker = Cell::from_meters((camera.position + DVec3::new(5.55, 1.12, 1.)).to_array());
-        world.set(blocker, Material::Stone);
-        assert!(!plane.advance(&mut camera, &world, input(0., 0., 0.), 0.05));
+        // The former proxy at x=5.55 projects beyond the physical tip.
+        // Test both the air gap and a strike on the outermost wing cells.
+        for (x, clears) in [(5.55, true), (5.45, false)] {
+            let mut camera = Camera::fixture();
+            camera.position = DVec3::new(0.02, 200., 0.);
+            camera.yaw = 0.;
+            camera.pitch = 0.;
+            let mut plane = Aircraft::enter(&world, &mut camera);
+            assert!(plane.advance(&mut camera, &world, input(0., 0., 0.), 0.02));
+            let blocker = Cell::from_meters((camera.position + DVec3::new(x, 1.12, 1.)).to_array());
+            let tip_x = camera.position.x + f64::from(airframe::WING.span);
+            assert_eq!(blocker.x as f64 * voxel_size() > tip_x, clears);
+            world.set(blocker, Material::Stone);
+            assert_eq!(plane.advance(&mut camera, &world, input(0., 0., 0.), 0.05), clears, "x={x}");
+            world.set(blocker, Material::Air);
+        }
     }
 }

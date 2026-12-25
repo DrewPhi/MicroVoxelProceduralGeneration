@@ -384,7 +384,12 @@ impl Viewer {
                         let now = self.input_now();
                         if let Some(m) = self.mining.as_mut().filter(|m| m.accepts_input) {
                             match op {
-                                2 => m.release(&mut self.world, self.camera, now),
+                                2 => {
+                                    let reach = shared_world::Reach::near(
+                                        self.camera.position, self.rowing.as_ref(), self.parked_aircraft.as_ref(),
+                                    );
+                                    m.release_near(&mut self.world, self.camera, now, &reach);
+                                }
                                 3 => m.press(now),
                                 _ => m.repeat(down),
                             }

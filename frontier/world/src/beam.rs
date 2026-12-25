@@ -131,6 +131,7 @@ impl Deck {
         let below = seed.y.checked_sub(1)?;
         let gravity = crate::voxel_size().powi(3) * 9.80665;
         let mut pier_budget = 262144usize;
+        let mut substrate = SupportSearch::default();
         for i in 0..length {
             let mut bearing = false;
             for k in 0..width {
@@ -147,6 +148,20 @@ impl Deck {
                     pier = pier.checked_sub(1)?;
                 }
                 if col.material_without_fluid(pier).is_blocking() {
+                    bearing = true;
+                } else if world.highlands_flora.is_some()
+                    && world.blocking_material(Cell { y: pier, ..c }).is_blocking()
+                {
+                    // Only count a live trunk or formation if a direct path
+                    // reaches a rooted span independently of this deck. An
+                    // unresolved contact defers fracture to connectivity.
+                    let at = Cell { y: pier, ..c };
+                    if !world.visit_module_footings(at, &mut HashMap::new(), &|_, _| false, |q| {
+                        substrate.column(world, q.x, q.z).iter()
+                            .any(|s| s.bottom <= q.y && q.y <= s.top && s.rooted(world))
+                    }) {
+                        return None;
+                    }
                     bearing = true;
                 } else {
                     deck.force[i] += mass * gravity;

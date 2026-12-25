@@ -23,7 +23,7 @@ pub enum TopologyClass {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppearanceSummary {
     /// Exposed canonical face area, indexed by the stable material IDs.
-    pub material_area_m2: [f64; 10],
+    pub material_area_m2: [f64; Material::ALL.len()],
     /// Exposed canonical face area indexed +X/-X/+Y/-Y/+Z/-Z.
     pub normal_area_m2: [f64; 6],
 }
@@ -55,7 +55,7 @@ impl TerrainSummary {
                 (TopologyClass::Unknown, _) | (_, TopologyClass::Unknown) => TopologyClass::Unknown,
                 _ => TopologyClass::Heightfield,
             };
-            for i in 0..10 {
+            for i in 0..Material::ALL.len() {
                 result.appearance.material_area_m2[i] += c.appearance.material_area_m2[i];
             }
             for i in 0..6 {
@@ -326,7 +326,8 @@ pub fn summarize_native_columns(
                 if bottom < top {
                     let face = voxel_size() * voxel_size();
                     let ground = c.ground_height_cells();
-                    let mut cuts = [bottom, ground - 12, ground - 1, ground, top];
+                    let cover = c.terrain_column().map_or(0, |t| i64::from(t.cover_depth));
+                    let mut cuts = [bottom, ground - cover - 12, ground - cover.max(1), ground, top];
                     cuts.sort_unstable();
                     for pair in cuts.windows(2) {
                         let lo = pair[0].max(bottom);
@@ -353,20 +354,7 @@ pub fn summarize_native_columns(
     Some(s)
 }
 fn add_face(a: &mut AppearanceSummary, m: Material, axis: usize, area: f64) {
-    let i = match m {
-        Material::Air => 0,
-        Material::Grass => 1,
-        Material::Soil => 2,
-        Material::Stone => 3,
-        Material::Wood => 4,
-        Material::Leaf => 5,
-        Material::Flower => 6,
-        Material::Water => 7,
-        Material::Sand => 8,
-        Material::Snow => 9,
-        Material::Ice => 10,
-    };
-    a.material_area_m2[i] += area;
+    a.material_area_m2[m as usize] += area;
     a.normal_area_m2[axis] += area;
 }
 

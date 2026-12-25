@@ -1,21 +1,28 @@
-//! Compare the actual WGSL cursor against independent 64-bit rational events.
+//! Compare the actual WGSL cursor against independent wide-integer rational events.
 //! Run explicitly on a GPU. No window, world, or image comparisons required.
 use wgpu::{util::DeviceExt, BufferUsages as B};
 
 #[test]
 #[ignore = "requires a compute adapter"]
 fn wide_crossings() {
+    check_crossings(false);
+    check_crossings(true);
+}
+
+fn check_crossings(paged: bool) {
+    let range = if paged { 12_800_000 } else { 96_000 };
     let source = include_str!("../src/bin/volume_fbm/trace.wgsl");
     let function = |name: &str| {
         let start = source.find(name).unwrap();
         &source[start..start + source[start..].find("\n}").unwrap() + 2]
     };
     let src = format!(
-        "const PAGED:bool=true; struct Step {{delta:vec3i,t:f32,axis:u32}}\n{}\n{}\n
+        "const PAGED:bool={paged}; const GAME_EDITS=true;
         const SKY=57344;
-        struct View {{origin:vec4i,eye:vec4f}}
-        const view=View(vec4i(-112,-24,-112,0),vec4f(12800000.));
-        {}\n",
+        struct View {{origin:vec4i, eye:vec4f, right:vec4f, cell:vec4i, phase:vec4i}}
+        var<private> view:View;
+        {}\n{}\n{}\n{}\n",
+        &source[source.find("var<private> rayGap").unwrap()..source.find("fn advance(").unwrap()],
         function("fn advance("),
         function("fn hitFace("),
         function("fn pageEntry(")
@@ -23,18 +30,23 @@ fn wide_crossings() {
     @group(0) @binding(0) var<storage,read_write> records:array<vec4u>;
     @compute @workgroup_size(64)
     fn test(@builtin(global_invocation_id) id:vec3u){
-        let i=2u*id.x;
+        let i=3u*id.x;
         let d=records[i+1u].xyz;
         let edge=vec3i(records[i].xyz);
+        let sg=select(vec3i(-1),vec3i(1),((vec3u(id.x)&vec3u(1,2,4))!=vec3u(0)) | (d==vec3u(0)));
+        view.origin=vec4i(-112,-24,-112,0);
+        view.eye.w=select(96000.,12800000.,PAGED);
+        view.right.w=f32(SKY);
+        view.phase=vec4i(records[i+2u]);
+        let first=startRay(d,sg);
         var s=advance(edge,d);
         if records[i].w!=0u {
-            let sg=select(vec3i(-1),vec3i(1),(vec3u(id.x)&vec3u(1,2,4))!=vec3u(0));
             let corner=select(vec3i(98303,SKY-1,98303),vec3i(-98304,-24576,-98304),sg>vec3i(0));
             let eye=corner-sg*(edge+1);
             s=pageEntry(eye,sg,d);
         }
         records[i]=vec4u(vec3u(s.delta),s.axis);
-        records[i+1u].w=dot(vec3u(abs(hitFace(s.delta,d,vec3i(1)))),vec3u(1,2,3));
+        records[i+1u]=vec4u(vec3u(first),dot(vec3u(abs(hitFace(s.delta,d,sg))),vec3u(1,2,3)));
     }"#;
     let mut records = Vec::new();
     let mut seed = 17u32;
@@ -51,7 +63,7 @@ fn wide_crossings() {
         if i % 7 == 0 {
             d = [2421583; 3];
         }
-        let distance = (next() % 12800001) as u64;
+        let distance = (next() % (range + 1)) as u64;
         let mut edge = d.map(|v| (distance * v as u64 / 4194304) as u32);
         if i % 4 == 0 {
             edge[(i + 1) % 3] = 32000000;
@@ -59,7 +71,9 @@ fn wide_crossings() {
         if i % 11 == 0 {
             edge[(i + 2) % 3] += 1;
         }
-        records.push([edge[0], edge[1], edge[2], 0, d[0], d[1], d[2], 0]);
+        records.push([
+            edge[0], edge[1], edge[2], 0, d[0], d[1], d[2], 0, 0, 0, 0, 0,
+        ]);
     }
     // Aim at all eight corners of a world-space page. Entry uses the
     // latest required crossing, in contrast to the first exit above.
@@ -75,16 +89,39 @@ fn wide_crossings() {
         if d.iter().any(|&v| v < 8192) {
             d = [2421583; 3];
         }
-        let distance = next() % 12790000;
+        let distance = next() % (range - 1024);
         let edge = d.map(|v| (u64::from(distance) * u64::from(v) / 4194304) as u32);
 
-        records.push([edge[0], edge[1], edge[2], 1, d[0], d[1], d[2], 0]);
+        records.push([
+            edge[0], edge[1], edge[2], 1, d[0], d[1], d[2], 0, 0, 0, 0, 0,
+        ]);
+    }
+    const Q: u32 = 1 << 19;
+    for (i, row) in records.iter_mut().enumerate() {
+        let phase = match i % 7 {
+            0 => [Q / 2; 3], // Original centre-origin controls, including ties
+            1 => [0; 3],     // Rays on voxel planes in every octant
+            2 => [0, 1, Q - 1],
+            _ => [next() % Q, next() % Q, next() % Q],
+        };
+        row[8..11].copy_from_slice(&phase);
     }
     let output = run(src, &records, wgpu::Features::empty());
-    for (raw, got) in records.into_iter().zip(output) {
-        let r = raw.map(u64::from);
+    for (i, (raw, got)) in records.into_iter().zip(output).enumerate() {
+        let r = raw.map(u128::from);
         let d = &r[4..7];
-        let n = |j: usize| 2 * r[j] + 1;
+        let unit = u128::from(Q);
+        let gap = [0, 1, 2].map(|j| {
+            let backwards = i & (1 << j) == 0 && d[j] != 0;
+            let f = r[8 + j];
+            assert_eq!(got[4 + j], if backwards && f == 0 { u32::MAX } else { 0 });
+            if backwards && f != 0 {
+                f
+            } else {
+                unit - f
+            }
+        });
+        let n = |j: usize| unit * r[j] + gap[j];
         let axis = if r[3] == 1 {
             (0..3)
                 .min_by(|&a, &b| (n(b) * d[a]).cmp(&(n(a) * d[b])))
@@ -95,9 +132,13 @@ fn wide_crossings() {
                 .min_by(|&a, &b| (n(a) * d[b]).cmp(&(n(b) * d[a])))
                 .unwrap()
         };
-        let count = [0, 1, 2].map(|j| ((d[j] * n(axis) + d[axis]) / (2 * d[axis])) as u32);
+        let count = [0, 1, 2]
+            .map(|j| ((d[j] * n(axis) + (unit - gap[j]) * d[axis]) / (unit * d[axis])) as u32);
         let face = (0..3)
-            .find(|&j| count[j] > 0 && (2 * count[j] as u64 - 1) * d[axis] == n(axis) * d[j])
+            .find(|&j| {
+                count[j] > 0
+                    && (unit * u128::from(count[j] - 1) + gap[j]) * d[axis] == n(axis) * d[j]
+            })
             .unwrap();
         assert_eq!(
             (&got[..3], got[3], got[7]),
@@ -107,7 +148,10 @@ fn wide_crossings() {
     }
 }
 
-fn run(src: String, records: &[[u32; 8]], features: wgpu::Features) -> Vec<[u32; 8]> {
+fn run<const N: usize>(src: String, records: &[[u32; N]], features: wgpu::Features) -> Vec<[u32; N]>
+where
+    [u32; N]: bytemuck::Pod,
+{
     let inst = wgpu::Instance::new(&Default::default());
     let adapter = pollster::block_on(inst.request_adapter(&Default::default())).unwrap();
     let (device, queue) = pollster::block_on(adapter.request_device(
@@ -187,7 +231,7 @@ fn curved_crossings() {
         let i=2u*id.x;
         let a=records[i];
         let b=records[i+1u];
-        let r=shellRay(384000-1440,a.xyz);
+        let r=shellRay(384000-1440,vec3i(262144),a.xyz);
         let top=2*(BASE_RADIUS+57344)-1;
         var c=shellWall(r,top,false,disc4(r,top));
         if a.w!=0 {
@@ -295,5 +339,125 @@ fn curved_crossings() {
     );
     for (k, got) in output.iter().enumerate() {
         assert_eq!(got[..4], want[k], "event {k} {:?}", rows[k]);
+    }
+}
+// For an independent exact oracle, choose Q22 directions with a common
+// factor. Removing it leaves enough room in i128 for full Q19 origins,
+// the radial quadratic and exact floor/ceiling square roots.
+#[test]
+#[ignore = "requires GPU f64 and int64"]
+fn curved_fractional_origins() {
+    const R: i128 = 101937440;
+    const Q: i128 = 1 << 19;
+    const FACTOR: i128 = 1 << 15;
+    const WALL: i128 = 2 * (R + 57344) - 1;
+    let shell = include_str!("../src/curved_flight.wgsl");
+    let src = shell.split("fn shellRank").next().unwrap().to_owned()
+        + r#"
+    @group(0) @binding(0) var<storage,read_write> records:array<vec4i>;
+    @compute @workgroup_size(64)
+    fn test(@builtin(global_invocation_id) id:vec3u){
+        let i=2u*id.x;
+        let a=records[i];
+        let b=records[i+1u];
+        let r=shellRay(a.w,b.xyz,a.xyz);
+        let wall=2*(BASE_RADIUS+57344)-1;
+        let disc=disc4(r,wall);
+        var c:ShellCursor;
+        if b.w>0 {
+            let n=SHELL_Q*i64(b.w)-i64(r.phase.x);
+            c=shellLateral(r,Border(n,r.dx.x,1));
+        } else if disc>0.lf {
+            c=shellWall(r,wall,(id.x&1u)!=0u,disc);
+        } else {
+            c=shellTurn(r);
+        }
+        records[i]=vec4i(c.xz.x,c.y,c.xz.y,i32(c.up));
+    }"#;
+    let mut seed = 1981u32;
+    let mut draw = |n: i128| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        i128::from(seed >> 5) % n
+    };
+    let mut rows = Vec::new();
+    let mut want = Vec::new();
+    for i in 0..65536 {
+        let [x, v, z] = [draw(127) + 1, draw(32) + 1, draw(128)];
+        let flip = i & 8 != 0;
+        let eye = 57344 + draw(450000);
+        let [fx, fy, fz] = match i % 7 {
+            0 => [0; 3],
+            1 => [1, Q - 1, 0],
+            _ => [draw(Q), draw(Q), draw(Q)],
+        };
+        let k = if i % 3 == 0 {
+            1 + draw(3 * FACTOR * x)
+        } else {
+            0
+        };
+        rows.push([
+            ((if flip { -x } else { x }) * FACTOR) as u32,
+            (-v * FACTOR) as u32,
+            (z * FACTOR) as u32,
+            eye as u32,
+            fx as u32,
+            fy as u32,
+            fz as u32,
+            k as u32,
+        ]);
+        let phase = if flip { (-fx).rem_euclid(Q) } else { fx };
+        let rho = (R + eye) * Q + fy - Q / 2;
+        let norm = x * x + v * v + z * z;
+        let disc = norm * (WALL * Q).pow(2) - 4 * rho * rho * (norm - v * v);
+        let [a, y, b, up] = if k > 0 {
+            let n = k * Q - phase;
+            let sq = (rho * x - v * n).pow(2) + (x * n).pow(2) + (z * n).pow(2);
+            let rising = norm * n >= rho * v * x;
+            let unit = Q * x;
+            let radial = ((4 * sq).isqrt() + unit) / (2 * unit);
+            let on_wall = ((2 * radial - 1) * unit).pow(2) == 4 * sq;
+            [
+                k,
+                radial - R - i128::from(on_wall && !rising),
+                (z * n + fz * x) / unit,
+                i128::from(rising),
+            ]
+        } else if disc <= 0 {
+            let sq = rho * rho * (norm - v * v) / norm;
+            let at = |d, f| (rho * v * d + f * norm) / (Q * norm);
+            [
+                at(x, phase),
+                ((4 * sq).isqrt() + Q) / (2 * Q) - R,
+                at(z, fz),
+                1,
+            ]
+        } else {
+            let rising = i & 1 != 0;
+            let at = |d: i128, f| {
+                let radicand = disc * d * d;
+                let root = radicand.isqrt();
+                let signed = if rising {
+                    root
+                } else {
+                    -root - i128::from(root * root < radicand)
+                };
+                (2 * (rho * v * d + f * norm) + signed) / (2 * norm * Q)
+            };
+            [
+                at(x, phase),
+                57343 + i128::from(rising),
+                at(z, fz),
+                i128::from(rising),
+            ]
+        };
+        want.push([a, y, b, up].map(|x| x as u32));
+    }
+    let got = run(
+        src,
+        &rows,
+        wgpu::Features::SHADER_INT64 | wgpu::Features::SHADER_F64,
+    );
+    for (i, r) in got.iter().enumerate() {
+        assert_eq!(r[..4], want[i], "event {i} {:?}", rows[i]);
     }
 }

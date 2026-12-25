@@ -5,11 +5,15 @@ edition = "2021"
 
 [features]
 skip-camera-replay = []
+# For ./eval visual and perf during shader iteration. Release builds
+# embed the source and do not depend on the checkout at run time.
+worktree-shaders = []
 
 [dependencies]
 serde_json = "=1.0.154"
 frontier-physics = { path = "../physics" }
 frontier-world = { path = "../world" }
+frontier-habitat = { path = "../habitat" }
 frontier-runtime = { path = "../runtime" }
 wgpu = "=24.0.5"
 winit = { version = "=0.30.13", default-features = false, features = ["x11", "rwh_06"] }

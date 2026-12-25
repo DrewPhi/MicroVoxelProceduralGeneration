@@ -434,6 +434,8 @@ impl World {
     }
 
     /// Fully volumetric terrain, with the field's sea plane at game y = 0.
+    /// For playable worlds with native vegetation use `frontier_habitat::world`
+    /// or `frontier_habitat::airfield`.
     pub fn highlands(seed: u64) -> Self {
         let params = FbmParams { recipe: FbmRecipe::Highlands, ..Default::default() };
         Self::from_fbm_terrain(FbmTerrain::new(seed, params).unwrap().with_native_detail())
@@ -503,6 +505,33 @@ impl World {
     /// Effective edit bounds are exposed for bounded exact extraction, never for LOD.
     pub fn edit_cells(&self) -> impl Iterator<Item = Cell> + '_ {
         self.edits.keys().chain(self.fluid.keys()).copied()
+    }
+    /// Cavities and fluid overrides never introduce a new solid.
+    pub fn has_blocking_overrides(&self) -> bool {
+        self.edits.has_blockers()
+    }
+    /// Allocation-free conservative query over a half-open native box.
+    /// An inconclusive bounded scan leaves exact collision work enabled.
+    pub fn may_have_blocking_overrides(&self, min: Cell, max: Cell) -> bool {
+        min.x < max.x && min.y < max.y && min.z < max.z
+            && self.edits.may_touch_blocker(
+                min, Cell { x: max.x - 1, y: max.y - 1, z: max.z - 1 },
+            )
+    }
+    /// Point-owned solids in a half-open native volume. Keep canonical
+    /// cell order for deterministic equal-time contact resolution.
+    pub fn blocking_overrides_in_bounds(&self, min: Cell, max: Cell) -> Vec<(Cell, Material)> {
+        if !self.may_have_blocking_overrides(min, max) {
+            return Vec::new();
+        }
+        self.indexed_edit_cells(
+            [min.x, min.y, min.z].map(i128::from),
+            [max.x, max.y, max.z].map(i128::from),
+            false,
+        ).0.into_iter().filter_map(|c| {
+            let &m = self.edits.point(&c)?;
+            m.is_blocking().then_some((c, m))
+        }).collect()
     }
     /// Exact sorted unique override addresses inside half-open native bounds.
     /// The shared lineage index is disposable; candidates are checked against
@@ -1115,6 +1144,17 @@ impl World {
         self.compose_fluid(c, self.material_without_fluid(c))
     }
 
+    /// Hit sampler shared by solid rays and rigid-body sweeps. Highlands
+    /// can skip understorey and fluid that cannot change a blocking hit.
+    pub fn blocking_hit(&self, c: Cell) -> Option<Material> {
+        let m = if self.is_highlands() && !self.vegetation_enabled() {
+            self.blocking_material(c)
+        } else {
+            self.material(c)
+        };
+        m.is_blocking().then_some(m)
+    }
+
     fn height_cells(&self, x: i64, z: i64) -> i64 {
         if let Some(terrain) = &self.terrain {
             return terrain.height_cells(x, z);
@@ -1303,8 +1343,9 @@ pub fn raycast(
     direction: [f64; 3],
     max_distance: f64,
 ) -> Option<RayHit> {
-    raycast_matching(world, origin, direction, max_distance, |m| {
-        m != Material::Air
+    raycast_cells(origin, direction, max_distance, |c| {
+        let m = world.material(c);
+        (m != Material::Air).then_some(m)
     })
 }
 /// Canonical solid-target policy: water and nonblocking foliage do not occlude
@@ -1315,25 +1356,7 @@ pub fn raycast_solid(
     direction: [f64; 3],
     max_distance: f64,
 ) -> Option<RayHit> {
-    raycast_matching(
-        world,
-        origin,
-        direction,
-        max_distance,
-        Material::is_blocking,
-    )
-}
-fn raycast_matching(
-    world: &World,
-    origin: [f64; 3],
-    direction: [f64; 3],
-    max_distance: f64,
-    accepts: impl Fn(Material) -> bool,
-) -> Option<RayHit> {
-    raycast_cells(origin, direction, max_distance, |cell| {
-        let material = world.material(cell);
-        accepts(material).then_some(material)
-    })
+    raycast_cells(origin, direction, max_distance, |c| world.blocking_hit(c))
 }
 
 /// Native DDA with a caller-provided occupancy lookup. Repeated sweeps can
@@ -1352,12 +1375,15 @@ pub fn raycast_cells(
     if scale == 0.0 {
         return None;
     }
-    let scaled = direction.map(|d| d / scale);
-    let len = scaled.iter().map(|d| d * d).sum::<f64>().sqrt();
-    let d = scaled.map(|v| v / len);
+    // Remove only a power of two, so exact component ratios survive
+    // normalization. Measure distance in metres after ordering crossings.
+    let scale = f64::from_bits(scale.to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE);
+    let d = direction.map(|v| v / scale);
+    let len = d.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let edge = voxel_size();
     let initial = checked_cell(origin)?;
     let mut c = [initial.x, initial.y, initial.z];
-    let step = d.map(|v| {
+    let step = direction.map(|v| {
         if v > 0.0 {
             1_i64
         } else if v < 0.0 {
@@ -1367,19 +1393,20 @@ pub fn raycast_cells(
         }
     });
     let mut next = [f64::INFINITY; 3];
-    let mut delta = [f64::INFINITY; 3];
+    let mut first = [0.; 3];
+    let mut count = [0.; 3];
     for i in 0..3 {
-        if step[i] < 0 && origin[i] == c[i] as f64 * voxel_size() {
+        if step[i] < 0 && origin[i] == c[i] as f64 * edge {
             c[i] = c[i].checked_sub(1)?;
         }
-        if step[i] != 0 {
+        if d[i] != 0. {
             let plane = if step[i] > 0 {
                 c[i].checked_add(1)?
             } else {
                 c[i]
             };
-            next[i] = ((plane as f64 * voxel_size() - origin[i]) / d[i]).max(0.0);
-            delta[i] = voxel_size() / d[i].abs();
+            first[i] = (plane as f64 * edge - origin[i]).abs();
+            next[i] = first[i] / d[i].abs();
         }
     }
     let mut distance = 0.0;
@@ -1399,7 +1426,8 @@ pub fn raycast_cells(
             });
         }
         let t = next.iter().copied().fold(f64::INFINITY, f64::min);
-        if t > max_distance || !t.is_finite() {
+        distance = t * len;
+        if distance > max_distance || !distance.is_finite() {
             return None;
         }
         normal = [0; 3];
@@ -1410,10 +1438,12 @@ pub fn raycast_cells(
                     normal[i] = -(step[i] as i32);
                 }
                 c[i] = c[i].checked_add(step[i])?;
-                next[i] += delta[i];
+                // Adding a rounded time step can turn an exact corner
+                // into two distinct events and sample a zero-width cell.
+                count[i] += 1.;
+                next[i] = (first[i] + count[i] * edge) / d[i].abs();
             }
         }
-        distance = t;
     }
 }
 

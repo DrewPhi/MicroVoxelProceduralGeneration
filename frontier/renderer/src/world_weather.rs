@@ -387,6 +387,27 @@ impl Worker {
     }
 }
 
+/// Freeze one actual solver publication for an offline flight. The same
+/// two snapshots can be replayed at any fraction without a worker race.
+pub(super) fn survey(
+    world: &frontier_world::World, center: DVec3, regime: Regime, age_seconds: u32,
+) -> io::Result<Arc<Frame>> {
+    let config = Config {
+        regime,
+        age_seconds: f64::from(age_seconds),
+        day: 0,
+        hour: 12.,
+        prevailing_wind: Vec3::new(4., 0., 5.),
+        center: None,
+        day_length: 86400.,
+        latitude_deg: 45.,
+        checkpoint: None,
+    };
+    let mut worker = Worker::new(world, config, center)?;
+    worker.advance(true);
+    Ok(Arc::new(worker.frame()))
+}
+
 fn write_checkpoint(simulation: &Simulation, path: &Path) -> io::Result<()> {
     crate::save_file::publish_with(path, |file| {
         let mut output = BufWriter::new(file);

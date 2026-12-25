@@ -1,28 +1,15 @@
-//! A parked aircraft remains a live structural assembly. Rock impacts use
-//! the same station mask and transformed cells as detached components.
+//! Piloted and parked aircraft meet moving and settled voxel assemblies
+//! through the same station mask and transformed cells as detached parts.
 use super::*;
 use crate::{
     aircraft_damage as damage,
-    aircraft_model::Part,
     falling_body::{contacts::SettledBodies, sweep, FallingBody},
     physics::contact::graph::{Constraint, Edge, Graph},
 };
 use destruction::Pose;
 use frontier_runtime::structure::Load;
 
-pub(crate) fn present(kind: ModelKind, mask: u64, local: Vec3) -> bool {
-    if mask == damage::intact(kind) {
-        return true;
-    }
-    for (i, t) in wheel_points(kind).into_iter().enumerate() {
-        if (local.x - t.x).abs() < 0.14 && (local.y + 0.22 - t.y).hypot(local.z - t.z) < 0.26 {
-            return damage::live(mask, damage::GEAR_FIRST + i);
-        }
-    }
-    damage::live(mask, damage::owner_at(kind, Part::Body, local))
-}
-
-/// Once struck, use normal unpiloted flight, brakes and gear loads until
+/// Once struck or undermined, use unpiloted flight, brakes and gear loads until
 /// parked again. Velocity and angular velocity are already checkpointed.
 pub(crate) fn advance_parked(
     parked: &mut Option<(Aircraft, Camera)>,
@@ -33,14 +20,34 @@ pub(crate) fn advance_parked(
     water: Option<&mut crate::voxel_waves::Surface>,
 ) {
     let Some((plane, pose)) = parked else { return };
-    if dt <= 0. || !crate::shared_world::enabled() {
+    if dt <= 0. {
         return;
     }
     if plane.grounded
         && plane.dynamics.velocity == Vec3::ZERO
         && plane.dynamics.angular_velocity == Vec3::ZERO
     {
-        return;
+        let frame = axes(*pose);
+        if !plane.parked_support.as_ref().is_some_and(|s| world.matches_solid_snapshot(s)) {
+            // Use the flight solver's rounded tread samples on edited floors.
+            let gear = plane.gear_loads(world, *pose, frame, &mut Forces::default());
+            plane.parked_support = gear.forces.iter().all(|f| f.length_squared() > 0.)
+                .then(|| world.solid_snapshot());
+            if plane.parked_support.is_some() {
+                plane.gear_compression = gear.compression;
+            }
+        }
+        if plane.parked_support.is_some() {
+            // Floods, stream publication and wave crests do not change
+            // the solid snapshot. Only a dry, supported hull can sleep.
+            let liquid = crate::medium::Water { world, surface: water.as_deref() };
+            if plane.wet_sweep(liquid, *pose, frame, pose.position, frame)
+                .is_none_or(|s| s.first().is_none())
+            {
+                return;
+            }
+            plane.parked_support = None;
+        }
     }
     let controls = FlightInput {
         brake: true,
@@ -70,6 +77,7 @@ fn first_hit(
     pose: Camera,
     body: &FallingBody,
     old: Pose,
+    radius: f32,
 ) -> Option<(usize, sweep::Hit)> {
     let view = plane.presentation(pose);
     let joints = damage::pose_joints(view);
@@ -118,7 +126,7 @@ fn first_hit(
             });
             let edge = scale * damage::EDGE;
             let h = if moving {
-                sweep::lattice(body, from, projected, old, 10., edge, points.clone())
+                sweep::lattice(body, from, projected, old, radius, edge, points.clone())
             } else {
                 None
             }
@@ -141,7 +149,33 @@ fn first_hit(
 }
 
 impl Aircraft {
-    pub(crate) fn strike_parked(
+    pub(crate) fn strike_piloted(
+        &mut self,
+        world: &World,
+        start: Camera,
+        camera: &mut Camera,
+        bodies: &mut [FallingBody],
+        contacts: &mut SettledBodies,
+        scene: &mut destruction::Scene,
+    ) {
+        // In external view the display eye can be tens of metres away.
+        // As in flight integration, present the actual pose to the damage
+        // solver and only update the chase camera after a rewind.
+        if let Some(end) = self.pilot.take() {
+            let mut pose = end;
+            self.strike_debris(start, &mut pose, bodies, contacts, scene);
+            if pose == end {
+                self.pilot = Some(end);
+            } else {
+                *camera = Camera { far: camera.far, fov_y: camera.fov_y, ..pose };
+                self.follow(camera, world);
+            }
+        } else {
+            self.strike_debris(start, camera, bodies, contacts, scene);
+        }
+    }
+
+    pub(crate) fn strike_debris(
         &mut self,
         start: Camera,
         pose: &mut Camera,
@@ -156,7 +190,17 @@ impl Aircraft {
         let from = self.node(start).center;
         let to = self.node(end).center;
         let traveling = from != to || axes(start) != axes(end);
-        let mut candidates = contacts.swept_candidates(bodies, from, to, 10.);
+        let broad = hull::Hull::broad_radius(self, end);
+        let mut candidates = contacts.swept_candidates(bodies, from, to, broad);
+        if candidates.is_empty() {
+            return;
+        }
+        let radius = hull::Hull::new(self, end).radius_from(self.dynamics.loading.center);
+        candidates.retain(|&(i, old)| {
+            let body = &bodies[i];
+            sweep::reaches(from - old.center, to - body.world_pose().0,
+                f64::from(radius + body.contact_radius()))
+        });
         if candidates.is_empty() {
             return;
         }
@@ -201,7 +245,7 @@ impl Aircraft {
                 } else {
                     (old, 0.)
                 };
-                if let Some((node, mut hit)) = first_hit(self, path_start, *pose, body, rock_start)
+                if let Some((node, mut hit)) = first_hit(self, path_start, *pose, body, rock_start, radius)
                 {
                     hit.t = t0 + (1. - t0) * hit.t;
                     events.push((node, hit, i, old));
@@ -308,7 +352,7 @@ impl Aircraft {
                     // A second rock can reach this stopped position even
                     // when its sweep missed the original moving airframe.
                     candidates =
-                        contacts.swept_candidates(bodies, sample.center, sample.center, 10.);
+                        contacts.swept_candidates(bodies, sample.center, sample.center, radius);
                     resweep = true;
                     break;
                 }
@@ -334,15 +378,19 @@ impl Aircraft {
             }
         }
         self.enable_damage();
+        self.parked_support = None;
         self.apply_structural_loads(self.presentation(*pose), &loads, Some(work));
-        let damage = self.damage.as_mut().unwrap();
-        scene.bodies.append(&mut damage.fragments);
+        // Rigid aircraft receive the impulse without a breakaway solver.
+        if let Some(damage) = &mut self.damage {
+            scene.bodies.append(&mut damage.fragments);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aircraft_model::Part;
     use frontier_world::{tree_felling::DetachedVoxelBody, vegetation::PlantVoxel, Cell, Material};
 
     fn stone(p: DVec3) -> FallingBody {
@@ -363,6 +411,125 @@ mod tests {
         );
         rock.launch(p, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO);
         rock
+    }
+
+    #[test]
+    fn highlands_clearance_parked_wheels_wake_after_excavation() {
+        let mut world = World::highlands(93);
+        let kind = ModelKind::Skyhawk;
+        let plane = Aircraft {
+            dynamics: Dynamics::for_kind(kind),
+            grounded: true,
+            engine_running: false,
+            throttle: 0.,
+            ..Default::default()
+        };
+        let pose = Camera {
+            position: DVec3::new(-64., 5000. - f64::from(wheel_points(kind)[0].y) - 0.04, 128.),
+            yaw: 0., pitch: 0., roll: 0., ..Camera::fixture()
+        };
+        let footings = wheel_points(kind).map(|p| {
+            Cell::from_meters((pose.position + p.as_dvec3()).to_array())
+        });
+        world.set_batch(footings.map(|c| (c, Material::Stone)));
+        let mut parked = Some((plane, pose));
+        let mut scene = destruction::Scene::default();
+        let air = Air { frame: None, fraction: 0., fallback: Vec3::ZERO };
+        let mut tick = |p: &mut Option<_>, w: &mut World| {
+            advance_parked(p, w, &mut scene, 1. / 30., air, None);
+        };
+        tick(&mut parked, &mut world);
+        assert_eq!(parked.as_ref().unwrap().1.position, pose.position);
+        assert!(parked.as_ref().unwrap().0.parked_support.is_some());
+        world.set_batch(footings.map(|c| (c, Material::Air)));
+        tick(&mut parked, &mut world);
+        let (plane, after) = parked.unwrap();
+        assert!(!plane.on_ground());
+        assert!(after.position.y < pose.position.y);
+    }
+
+    #[test]
+    fn highlands_clearance_parked_jet_wakes_on_fluid_only_edits() {
+        let mut world = World::highlands(93);
+        let kind = ModelKind::Sr71;
+        let plane = Aircraft {
+            dynamics: Dynamics::for_kind(kind), grounded: true,
+            engine_running: false, right_engine_running: false, throttle: 0., right_power: 0.,
+            ..Default::default()
+        };
+        let pose = Camera {
+            position: DVec3::new(-64., 5000. - f64::from(wheel_points(kind)[0].y) - 0.04, 128.),
+            yaw: 0., pitch: 0., roll: 0., ..Camera::fixture()
+        };
+        world.set_batch(wheel_points(kind).map(|p| {
+            (Cell::from_meters((pose.position + p.as_dvec3()).to_array()), Material::Stone)
+        }));
+        let mut parked = Some((plane, pose));
+        let mut scene = destruction::Scene::default();
+        let air = Air { frame: None, fraction: 0., fallback: Vec3::ZERO };
+        advance_parked(&mut parked, &mut world, &mut scene, 1. / 30., air, None);
+        let support = parked.as_ref().unwrap().0.parked_support.as_ref().unwrap();
+        let (_, c, _) = damage::asset_for(kind).cells[damage::NOSE].iter()
+            .find(|(part, _, _)| *part == Part::Body).unwrap();
+        let point = pose.position + ((c.as_vec3() + 0.5) * damage::EDGE).as_dvec3();
+        world.set_fluid_occupancy([(Cell::from_meters(point.to_array()), true)]);
+        assert!(world.matches_solid_snapshot(support));
+        advance_parked(&mut parked, &mut world, &mut scene, 1. / 30., air, None);
+        assert!(parked.is_none());
+        assert!(!scene.bodies.is_empty());
+        assert_eq!(scene.removed_cells, 0);
+    }
+
+    #[test]
+    fn highlands_clearance_parked_lattice_follows_flex_and_detachment() {
+        let kind = ModelKind::Da62;
+        let mut plane = Aircraft { dynamics: Dynamics::for_kind(kind), ..Default::default() };
+        plane.dynamics.wing_flex = [0.30, 0.];
+        let pose = Camera::fixture();
+        let (_, cell, _) = damage::asset_for(kind).cells[8].iter()
+            .filter(|(part, _, _)| *part == Part::Body)
+            .max_by_key(|(_, c, _)| (c.x, c.y, c.z)).unwrap();
+        let rest = (cell.as_vec3() + 0.5) * damage::EDGE;
+        let point = damage::flex_point(kind, rest, rest.x, plane.dynamics.wing_flex);
+        assert!(hull::Hull::new(&plane, pose).contains(point));
+        plane.dynamics.attached &= !(1 << 8);
+        assert!(!hull::Hull::new(&plane, pose).contains(point));
+    }
+
+    #[test]
+    fn highlands_clearance_jet_nose_blocks_walkers_and_fast_rocks() {
+        let kind = ModelKind::Sr71;
+        let mut plane = Aircraft {
+            dynamics: Dynamics::for_kind(kind),
+            grounded: true,
+            ..Default::default()
+        };
+        let mut pose = Camera {
+            position: DVec3::new(-2048., 5000., 1024.),
+            yaw: 0., pitch: 0., roll: 0., ..Camera::fixture()
+        };
+        let (_, cell, _) = damage::asset_for(kind).cells[damage::NOSE].iter()
+            .filter(|(part, _, _)| *part == Part::Body)
+            .max_by_key(|(_, c, _)| (c.z, c.y, -c.x.abs())).unwrap();
+        let p = (cell.as_vec3() + 0.5) * damage::EDGE;
+        let point = pose.position + p.as_dvec3();
+        assert!(p.z > 18.);
+        let eye = point + DVec3::Y;
+        let parked = (plane, pose);
+        let reach = crate::shared_world::Reach::near(eye, None, Some(&parked));
+        assert!(reach.parked_solid(Cell::from_meters(point.to_array())));
+        assert!(reach.blocked(eye, Vec3::NEG_Y, 1.));
+        plane = parked.0;
+        if !crate::physics::enabled() { return; }
+        let mut rocks = [stone(eye)];
+        rocks[0].launch(eye, Quat::IDENTITY, Vec3::NEG_Y * 145., Vec3::ZERO);
+        let mut contacts = SettledBodies::default();
+        contacts.track_actors(true);
+        contacts.advance(&mut rocks, &World::highlands(93), 1. / 60.);
+        let mut scene = destruction::Scene::interactive();
+        plane.strike_debris(pose, &mut pose, &mut rocks, &mut contacts, &mut scene);
+        assert!(plane.dynamics.velocity.y < 0.);
+        assert!(plane.damage.is_none());
     }
 
     #[test]
@@ -407,6 +574,7 @@ mod tests {
                     center,
                     orientation,
                 },
+                hull::Hull::new(&plane, pose).radius_from(plane.dynamics.loading.center),
             )
             .unwrap();
             assert!(hit.normal.y < -0.99);
@@ -414,7 +582,7 @@ mod tests {
         });
         let mut scene = destruction::Scene::interactive();
         let mut contacts = SettledBodies::default();
-        plane.strike_parked(pose, &mut pose, &mut rocks, &mut contacts, &mut scene);
+        plane.strike_debris(pose, &mut pose, &mut rocks, &mut contacts, &mut scene);
         assert!(plane.dynamics.velocity.y < 0.);
         assert!(scene.bodies.is_empty());
         for (rock, hit) in rocks.iter().zip(hits) {
@@ -422,6 +590,87 @@ mod tests {
                 plane.node(pose).site(hit.point).velocity - rock.contact_site(hit.point).velocity;
             assert!(v.dot(hit.normal) >= -1e-6, "still closing: {v:?}");
         }
+    }
+
+    #[test]
+    fn highlands_clearance_piloted_wing_sweeps_a_settled_cell_in_both_views() {
+        if !crate::physics::enabled() { return; }
+        let mut world = World::highlands(93);
+        let floor = Cell { x: -341790, y: 80000, z: -90466 };
+        world.set(floor, Material::Stone);
+        let dt = crate::physics::seconds(crate::physics::BODY);
+        for chase in [false, true] {
+            let mut contacts = SettledBodies::default();
+            let at = Cell { y: floor.y + 2, ..floor };
+            let mut rocks = [stone(DVec3::from_array(at.center_m()))];
+            for _ in 0..120 { contacts.advance(&mut rocks, &world, dt); }
+            assert!(rocks[0].sleeping());
+            contacts.track_actors(true);
+            contacts.advance(&mut rocks, &world, dt);
+            let mut plane = Aircraft {
+                dynamics: Dynamics::for_kind(ModelKind::Da62), ..Default::default()
+            };
+            plane.enable_damage();
+            plane.dynamics.velocity = Vec3::NEG_Y * 6.;
+            let (_, c, _) = damage::asset_for(plane.kind()).cells[8].iter()
+                .find(|(part, _, _)| *part == Part::Body).unwrap();
+            let mid = rocks[0].world_pose().0 - ((c.as_vec3() + 0.5) * damage::EDGE).as_dvec3();
+            let start = Camera {
+                position: mid + DVec3::Y, yaw: 0., pitch: 0., roll: 0., ..Camera::fixture()
+            };
+            let mut camera = Camera { position: mid - 2. * DVec3::Y, ..start };
+            if chase { plane.follow(&mut camera, &world); }
+            let mut scene = destruction::Scene::interactive();
+            plane.strike_piloted(&world, start, &mut camera, &mut rocks, &mut contacts, &mut scene);
+            let hit = plane.exterior_pose().unwrap_or(camera);
+            assert_eq!(plane.exterior_pose().is_some(), chase);
+            assert!(hit.position.y > mid.y && hit.position.y < start.position.y);
+            assert!(rocks[0].node().velocity.y < -1.);
+            assert!(!rocks[0].sleeping());
+            if chase {
+                let mut expected = hit;
+                plane.follow(&mut expected, &world);
+                assert!(camera == expected);
+            }
+            assert_eq!(world.material(floor), Material::Stone);
+            assert!(plane.damage.as_ref().unwrap().impacts.is_empty());
+        }
+    }
+
+    #[test]
+    fn highlands_clearance_falling_wood_crosses_a_piloted_wing_between_frames() {
+        if !crate::physics::enabled() { return; }
+        let world = World::highlands(8);
+        let mut plane = Aircraft {
+            dynamics: Dynamics::for_kind(ModelKind::Da62), ..Default::default()
+        };
+        plane.enable_damage();
+        let mut pose = Camera {
+            position: DVec3::new(-6500., 5000., -1800.),
+            yaw: 0., pitch: 0., roll: 0., ..Camera::fixture()
+        };
+        let (_, c, _) = damage::asset_for(plane.kind()).cells[8].iter()
+            .find(|(part, _, _)| *part == Part::Body).unwrap();
+        let p = pose.position + ((c.as_vec3() + 0.5) * damage::EDGE).as_dvec3();
+        let mut branch = FallingBody::new(DetachedVoxelBody {
+            pivot: Cell::default(), module: None,
+            voxels: (-2..=2).map(|x| PlantVoxel {
+                cell: Cell { x, ..Default::default() },
+                material: Material::Wood, color: Material::Wood.color(),
+            }).collect(),
+        }, Vec3::ZERO, 7);
+        let dt = crate::physics::seconds(crate::physics::BODY);
+        branch.launch(p + DVec3::Y * 0.8, Quat::IDENTITY, Vec3::NEG_Y * (1.6 / dt), Vec3::ZERO);
+        let mut bodies = [branch];
+        let mut contacts = SettledBodies::default();
+        contacts.track_actors(true);
+        contacts.advance(&mut bodies, &world, dt);
+        assert!(bodies[0].world_pose().0.y < p.y - 0.5);
+        let mut scene = destruction::Scene::interactive();
+        plane.strike_piloted(&world, pose, &mut pose, &mut bodies, &mut contacts, &mut scene);
+        assert!(bodies[0].world_pose().0.y > p.y);
+        assert!(plane.damage.as_ref().unwrap().peak_seen > 0.);
+        assert_eq!(scene.removed_cells, 0);
     }
 
     #[test]
@@ -455,7 +704,7 @@ mod tests {
         let mut scene = destruction::Scene::interactive();
         let mut contacts = SettledBodies::default();
         let before = plane.node(end);
-        plane.strike_parked(start, &mut end, &mut rocks, &mut contacts, &mut scene);
+        plane.strike_debris(start, &mut end, &mut rocks, &mut contacts, &mut scene);
         assert!(end.position.y > mid.position.y && end.position.y < start.position.y);
         let hit = rocks[1].node();
         assert!(hit.velocity.y < -1.);
@@ -529,7 +778,7 @@ mod tests {
         let initial = rocks[0].node();
         let full = plane.attached();
         let total_mass = plane.dynamics.loading.mass;
-        plane.strike_parked(pose, &mut pose, &mut rocks, &mut contacts, &mut scene);
+        plane.strike_debris(pose, &mut pose, &mut rocks, &mut contacts, &mut scene);
         assert!(rocks[0].world_pose().0.y > point.y);
         assert!(plane.damage.as_ref().unwrap().peak_seen > 0.);
         assert_ne!(full, plane.attached());

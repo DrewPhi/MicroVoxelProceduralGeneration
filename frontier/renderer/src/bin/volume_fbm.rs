@@ -3,8 +3,6 @@
 mod certificates;
 #[path = "polynomial_ground/flight.rs"]
 mod flight;
-#[path = "volume_fbm/habitat.rs"]
-mod habitat;
 #[path = "volume_fbm/movie.rs"]
 mod movie;
 #[path = "volume_fbm/route.rs"]
@@ -13,6 +11,7 @@ mod route;
 mod scout;
 #[path = "polynomial_ground/window.rs"]
 mod window;
+use frontier_habitat as habitat;
 use frontier_world::volume_fbm as field;
 use glam::{DVec3, IVec3};
 use std::{fs, path::Path, time::Instant};
@@ -660,7 +659,7 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
         "const TOP:i32={}; const ATLAS_VARIANTS:u32={}u;\n{}\n{}",
         field::earth::top(), habitat::ATLAS_VARIANTS,
         include_str!("volume_fbm/trace.wgsl"),
-        include_str!("../ocean_field.wgsl")
+        concat!(include_str!("../ocean_field.wgsl"), include_str!("volume_fbm/static_weather.wgsl"))
     );
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
@@ -740,10 +739,10 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
     let mut origin = IVec3::splat(i32::MAX / 4);
     let mut binding = None;
     let mut cache: Option<wgpu::Buffer> = None;
+    let publish = o.cache.then(|| publish_pipeline(&device));
+    let mut active_grid = None;
     let mut stream = Stream::default();
-    // The worker temporarily owns the old grid. Keep the active climate
-    // alongside the binding for CPU audits, including during a handoff.
-    let mut audit_climate = Vec::new();
+
     let recipe = field::Recipe {
         seed: o.seed,
         oblique: o.oblique,
@@ -838,16 +837,11 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
             origin = next;
             let prepared = stream.data.as_ref().unwrap();
             let data = &prepared.density;
-            if o.audit > 0 && o.trees {
-                audit_climate.clear();
-                audit_climate.extend_from_slice(&data[SIDE * SIDE * layers()..]);
-            }
-            let Upload { grid, slots } = upload;
-            slot_upload = slots;
-            let map = &prepared.map;
+            let grid = &upload.grid;
             let mut bytes = 4;
             if o.cache {
-                bricks = map[SIDE * SIDE * layers()];
+                let (count, capacity) = prepared.local_counts();
+                bricks = count;
                 bytes = ((SIDE * SIDE * layers()) as u64
                     + 2
                     + (if o.trees {
@@ -860,7 +854,7 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
                         64
                     } else {
                         126
-                    }) * u64::from(map[(SIDE * SIDE * layers()) + 1]))
+                    }) * u64::from(capacity))
                     * 4;
             }
             if o.highlands {
@@ -884,7 +878,7 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
                     label: None,
                     layout: &pipe.get_bind_group_layout(0),
                     entries: &[
-                        &camera, &grid, &pixels, &records, &prefixes, buffer, &geometry, &work,
+                        &camera, grid, &pixels, &records, &prefixes, buffer, &geometry, &work,
                         &plants, &waves,
                     ]
                     .map(|b| b.as_entire_binding())
@@ -897,6 +891,9 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
                     .collect::<Vec<_>>(),
                 }),
             );
+            if o.cache {
+                slot_upload = Some(upload);
+            }
             println!(
                 "resident_bytes={} foreground_prep_ms={:.2} origin={origin} frame={frame}",
                 data.len() * 4,
@@ -919,6 +916,12 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
             weather: [1.,0.,0.,0.],
             shadow: [0.;4],
             crowns: [[0;4];128],
+            // The standalone viewer's audit shoots from native cell centres.
+            native: NativeEye { cell: cell.extend(0).to_array(), phase: [1 << 18; 4] },
+            previous_patch: [0; 4],
+            sky_controls: [0.; 4],
+            current_patch: [0; 4],
+            solver: [[0.; 4]; 3],
         };
         let capture = preview
             .as_ref()
@@ -954,8 +957,16 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
         view.origin[3] = i32::from(reuse) | (i32::from(opaque_limit.is_some()) << 1);
         queue.write_buffer(&camera, 0, bytemuck::bytes_of(&view));
         let mut enc = device.create_command_encoder(&Default::default());
-        if let Some(src) = slot_upload {
-            enc.copy_buffer_to_buffer(&src, 0, cache.as_ref().unwrap(), 0, src.size());
+        if let Some(update) = slot_upload {
+            update.publish(
+                &device,
+                &mut enc,
+                publish.as_ref().unwrap(),
+                active_grid.as_ref(),
+                cache.as_ref().unwrap(),
+                bricks,
+            );
+            active_grid = Some(update.grid);
         }
         if o.split > 0 {
             enc.clear_buffer(&work, 0, Some(4));
@@ -1060,7 +1071,8 @@ async fn run(mut o: Options, mut preview: Option<Preview>) -> Result<()> {
                             recipe,
                             o.trees.then(|| habitat::Audit {
                                 atlas: &atlas,
-                                climate: &audit_climate,
+                                climate: &stream.data.as_ref().unwrap().density
+                                    [SIDE * SIDE * layers()..],
                                 origin,
                                 recipe,
                             }),

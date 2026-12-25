@@ -1,5 +1,8 @@
 # Earth · experimental flyovers
 
+See the [engine principles](MICROVOXEL_PRINCIPLES.md), the
+[6.8 overhaul findings](OVERHAUL_68.md) and the [evaluation guide](EVALUATION.md).
+
 From the frontier directory, build the release launcher and start a fresh seed.
 
 ```bash
@@ -354,7 +357,12 @@ are static. There is no heat solver or time-dependent glacier flow.
 The GPU receives a 225 × 225 slab of four 8-bit weights, packed after
 the existing climate data. Its 202,500 bytes describe materials. World
 occupancy still uses signed 3D samples and the same native detail tail.
-Flora placement thresholds must match in habitat.rs and trace.wgsl.
+Construct a playable world with `frontier_habitat::world(seed)` or
+`frontier_habitat::airfield(seed, strip)`. Both install the same native
+flora provider. `frontier_world::World::highlands(seed)` supplies bare
+terrain for tools and tests. Keep placement thresholds in
+[habitat.rs](habitat/src/habitat.rs) and [shoots](habitat/src/highlands_shoots.rs)
+synchronized with [trace.wgsl](renderer/src/bin/volume_fbm/trace.wgsl).
 
 ### Find and film new locations
 
@@ -569,7 +577,7 @@ agreed with native CPU traversal. The audit visited 6,610,523 CPU cells.
   same 512 m climate lattice consumed by plant placement and shading. This
   is a climate proxy. It does not run a live weather simulation per seed.
 * Moisture, warmth, altitude and a site hash select growth forms. The
-  [broadleaf generator](renderer/src/bin/volume_fbm/canopy.rs) grows a
+  [broadleaf generator](habitat/src/canopy.rs) grows a
   curved stem, primary branches, secondary forks and leaf clusters.
   For bounded memory these are a finite set of procedural crowns in the
   existing voxel atlas. Individual sites reuse rotated and reflected forms.
@@ -671,7 +679,7 @@ Run from the frontier directory with the release launcher built.
 
 ```bash
 python3 tools/flyover.py output/engine/ecology --earth --seed 68 --count 84 --per-seed 1
-OPENBLAS_NUM_THREADS=1 python3 tools/earth_probe.py output/engine/ecology reference/earth68/regions.csv
+python3 tools/survey_review.py output/engine/ecology
 PYTHONPATH=tools python3 - <<'PY' >output/engine/locations.txt
 from flyover import random_views
 for slot, attempt, request in random_views(69, 1600, 1, False):

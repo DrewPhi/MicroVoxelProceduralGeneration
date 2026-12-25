@@ -6,6 +6,26 @@ use std::{ops::Index, slice, sync::Arc};
 const LEAF_CAPACITY: usize = 512;
 type Edit = (Cell, Material);
 
+// X is already ordered by the leaf directory. These are inclusive.
+#[derive(Clone, Copy, Debug)]
+struct BlockerSpan {
+    y: [i64; 2],
+    z: [i64; 2],
+}
+
+impl BlockerSpan {
+    const EMPTY: Self = Self { y: [i64::MAX, i64::MIN], z: [i64::MAX, i64::MIN] };
+
+    fn include(&mut self, c: Cell) {
+        self.y = [self.y[0].min(c.y), self.y[1].max(c.y)];
+        self.z = [self.z[0].min(c.z), self.z[1].max(c.z)];
+    }
+
+    fn intersects(self, lo: Cell, hi: Cell) -> bool {
+        self.y[0] <= hi.y && self.y[1] >= lo.y && self.z[0] <= hi.z && self.z[1] >= lo.z
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Contents {
     ordered: Vec<Edit>,
@@ -13,6 +33,7 @@ struct Contents {
     // ordered. Native ray and collision queries need just one material.
     slots: Vec<u16>,
     water: usize,
+    blockers: BlockerSpan,
 }
 
 impl Contents {
@@ -21,6 +42,7 @@ impl Contents {
             ordered,
             slots: Vec::new(),
             water: 0,
+            blockers: BlockerSpan::EMPTY,
         };
         data.index();
         data
@@ -47,8 +69,10 @@ impl Contents {
         self.slots.clear();
         self.slots.resize(capacity, 0);
         self.water = 0;
+        self.blockers = BlockerSpan::EMPTY;
         for (i, &(cell, material)) in self.ordered.iter().enumerate() {
             self.water += usize::from(material == Material::Water);
+            if material.is_blocking() { self.blockers.include(cell); }
             let slot = self.slot(cell);
             self.slots[slot] = i as u16 + 1;
         }
@@ -68,6 +92,7 @@ impl Contents {
             self.index();
         } else {
             self.water += usize::from(edit.1 == Material::Water);
+            if edit.1.is_blocking() { self.blockers.include(edit.0); }
             let slot = self.slot(edit.0);
             self.slots[slot] = i as u16 + 1;
         }
@@ -94,6 +119,7 @@ pub(crate) struct TerrainEdits {
     leaves: Vec<Leaf>,
     count: usize,
     water: usize,
+    blocking: usize,
     // Inclusive endpoints are also point edits. This keeps the spatial
     // index, native profile edges and column invalidation proportional to
     // the number of runs, while newer point writes can refill any voxel.
@@ -117,6 +143,10 @@ impl Cavity {
 impl TerrainEdits {
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    pub fn has_blockers(&self) -> bool {
+        self.blocking != 0
     }
 
     fn leaf(&self, cell: &Cell) -> usize {
@@ -169,20 +199,31 @@ impl TerrainEdits {
     // request a narrow-phase check, never discard a possible contact.
     pub(crate) fn may_touch_water(&self, lo: Cell, hi: Cell) -> bool {
         if self.water == 0 { return false; }
+        self.may_touch(lo, hi, 1024, |leaf| leaf.water != 0, |m| m == Material::Water)
+    }
+
+    pub(crate) fn may_touch_blocker(&self, lo: Cell, hi: Cell) -> bool {
+        if !self.has_blockers() { return false; }
+        self.may_touch(lo, hi, 256, |leaf| leaf.blockers.intersects(lo, hi), Material::is_blocking)
+    }
+
+    fn may_touch(
+        &self, lo: Cell, hi: Cell, mut budget: usize,
+        possible: impl Fn(&Contents) -> bool, accepts: impl Fn(Material) -> bool,
+    ) -> bool {
         let begin = self.leaf(&lo);
         let end = (self.leaf(&hi) + 1).min(self.leaves.len());
-        let mut budget = 1024;
         for leaf in &self.leaves[begin..end] {
             if budget == 0 { return true; }
             budget -= 1;
-            if leaf.data.water == 0 { continue; }
+            if !possible(&leaf.data) { continue; }
             let entries = &leaf.data.ordered;
             let first = entries.partition_point(|e| e.0 < lo);
             let last = entries.partition_point(|e| e.0 <= hi);
             for &(c, material) in &entries[first..last] {
                 if budget == 0 { return true; }
                 budget -= 1;
-                if material == Material::Water
+                if accepts(material)
                     && (lo.y..=hi.y).contains(&c.y)
                     && (lo.z..=hi.z).contains(&c.z)
                 {
@@ -257,6 +298,7 @@ impl TerrainEdits {
 
     fn insert(&mut self, edit: Edit) {
         self.water += usize::from(edit.1 == Material::Water);
+        self.blocking += usize::from(edit.1.is_blocking());
         let index = self.leaf(&edit.0);
         if index == self.leaves.len() {
             if let Some(last) = self
@@ -278,9 +320,23 @@ impl TerrainEdits {
         if entry != 0 {
             let material = &mut values.ordered[usize::from(entry - 1)].1;
             self.water -= usize::from(*material == Material::Water);
+            self.blocking -= usize::from(material.is_blocking());
+            let was_blocking = material.is_blocking();
             values.water -= usize::from(*material == Material::Water);
             values.water += usize::from(edit.1 == Material::Water);
             *material = edit.1;
+            if edit.1.is_blocking() {
+                values.blockers.include(edit.0);
+            } else if was_blocking
+                && (values.blockers.y.contains(&edit.0.y) || values.blockers.z.contains(&edit.0.z))
+            {
+                // Removing the last nearby block must restore the distant
+                // exclusion. Only a boundary removal can shrink this leaf.
+                values.blockers = BlockerSpan::EMPTY;
+                for &(c, m) in &values.ordered {
+                    if m.is_blocking() { values.blockers.include(c); }
+                }
+            }
             return;
         }
         self.count += 1;
@@ -315,12 +371,14 @@ impl TerrainEdits {
             let mut merged = Vec::with_capacity(source.len() + changed.len());
             for &replacement in changed {
                 self.water += usize::from(replacement.1 == Material::Water);
+                self.blocking += usize::from(replacement.1.is_blocking());
                 while source.first().is_some_and(|e| e.0 < replacement.0) {
                     merged.push(source[0]);
                     source = &source[1..];
                 }
                 if source.first().is_some_and(|e| e.0 == replacement.0) {
                     self.water -= usize::from(source[0].1 == Material::Water);
+                    self.blocking -= usize::from(source[0].1.is_blocking());
                     source = &source[1..];
                 } else {
                     self.count += 1;
@@ -337,6 +395,7 @@ impl TerrainEdits {
         }
         self.count += updates.len();
         self.water += updates.iter().filter(|e| e.1 == Material::Water).count();
+        self.blocking += updates.iter().filter(|e| e.1.is_blocking()).count();
         if let Some(last) = leaves.last_mut().filter(|_| !updates.is_empty()) {
             let n = updates.len().min(LEAF_CAPACITY - last.data.ordered.len());
             if n != 0 {
@@ -441,6 +500,7 @@ mod tests {
         for (snapshot, expected) in snapshots {
             assert_eq!(snapshot.iter().len(), expected.len());
             assert_eq!(snapshot.water, expected.values().filter(|&&m| m == Material::Water).count());
+            assert_eq!(snapshot.blocking, expected.values().filter(|m| m.is_blocking()).count());
             assert!(snapshot.iter().eq(expected.iter()));
             assert!(snapshot
                 .leaves
@@ -449,6 +509,7 @@ mod tests {
             for (key, material) in expected {
                 assert_eq!(snapshot.get(&key), Some(&material));
                 assert_eq!(snapshot.may_touch_water(key, key), material == Material::Water);
+                assert_eq!(snapshot.may_touch_blocker(key, key), material.is_blocking());
             }
         }
     }

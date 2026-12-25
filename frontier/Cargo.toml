@@ -1,5 +1,5 @@
 [workspace]
-members = ["physics", "world", "runtime", "renderer", "tools", "reference"]
+members = ["physics", "world", "habitat", "runtime", "renderer", "tools", "reference"]
 resolver = "2"
 
 [profile.release]

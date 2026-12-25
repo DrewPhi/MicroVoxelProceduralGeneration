@@ -3,7 +3,7 @@
 use crate::{naadf, Camera};
 use frontier_world::{
     edit::{self, EditTransaction, HandSettings, Inventory},
-    voxel_size, Cell, Material, World,
+    voxel_size, Cell, Material, RayHit, World,
 };
 use std::time::Instant;
 
@@ -51,10 +51,11 @@ impl PlayerEdit {
             self.message = "Native terrain unavailable".into();
             return;
         };
+        let (eye, direction) = crate::highlands::pick_ray(world, camera);
         let Some(hit) = frontier_world::raycast_solid(
             world,
-            camera.position.to_array(),
-            camera.direction().as_dvec3().to_array(),
+            eye.to_array(),
+            direction.as_dvec3().to_array(),
             self.settings.reach_m,
         ) else {
             return;
@@ -82,10 +83,11 @@ impl PlayerEdit {
         let Some(g) = &mut self.gesture else {
             return;
         };
+        let (eye, direction) = crate::highlands::pick_ray(world, camera);
         let hit = frontier_world::raycast_solid(
             world,
-            camera.position.to_array(),
-            camera.direction().as_dvec3().to_array(),
+            eye.to_array(),
+            direction.as_dvec3().to_array(),
             self.settings.reach_m,
         );
         let valid = hit.is_some_and(|h| h.cell == g.anchor)
@@ -123,31 +125,23 @@ impl PlayerEdit {
         world: &World,
         inventory: &Inventory,
         camera: Camera,
-        physical_eye: [f64; 3],
         can_displace: bool,
         native: Option<&naadf::Experiment>,
     ) -> Option<EditTransaction> {
         self.cancel();
+        let (eye, direction) = crate::highlands::pick_ray(world, camera);
         let hit = frontier_world::raycast_solid(
             world,
-            camera.position.to_array(),
-            camera.direction().as_dvec3().to_array(),
+            eye.to_array(),
+            direction.as_dvec3().to_array(),
             self.settings.reach_m,
         )?;
-        if hit.normal == [0; 3] {
-            return None;
-        }
-        let cell = Cell {
-            x: hit.cell.x.checked_add(hit.normal[0] as i64)?,
-            y: hit.cell.y.checked_add(hit.normal[1] as i64)?,
-            z: hit.cell.z.checked_add(hit.normal[2] as i64)?,
-        };
+        let cell = neighbor(hit)?;
         if !native
             .is_some_and(|n| n.owns_native_edit_cell(hit.cell) && n.owns_native_edit_cell(cell))
             || !reachable(cell, camera, self.settings.reach_m)
-            || intersects_player(cell, physical_eye)
         {
-            self.message = "Placement blocked: reach, player or native ownership".into();
+            self.message = "Placement blocked: reach or native ownership".into();
             return None;
         }
         if !can_displace && world.material(cell) == Material::Water {
@@ -164,7 +158,7 @@ impl PlayerEdit {
         if !self.enabled {
             return Overlay::default();
         }
-        let mut out = Overlay { text: format!("{:?}: {}  | inventory {}/{}  | 1–6 material\nL click/hold pickup · R place · {:.2} L max · {:.2} m reach\n{}",
+        let mut out = Overlay { text: format!("{:?}: {}  | inventory {}/{}  | 1–7 material\nL click/hold pickup · R place · {:.2} L max · {:.2} m reach\n{}",
             inventory.selected,inventory.counts[inventory.selected as usize],inventory.total(),inventory.capacity,
             self.settings.volume_liters,self.settings.reach_m,self.message), ..Default::default() };
         let voxel_liters = voxel_size().powi(3) * 1000.;
@@ -208,6 +202,25 @@ impl PlayerEdit {
         out
     }
 }
+pub(crate) fn neighbor(hit: RayHit) -> Option<Cell> {
+    if hit.normal == [0; 3] { return None; }
+    Some(Cell {
+        x: hit.cell.x.checked_add(hit.normal[0] as i64)?,
+        y: hit.cell.y.checked_add(hit.normal[1] as i64)?,
+        z: hit.cell.z.checked_add(hit.normal[2] as i64)?,
+    })
+}
+
+pub(crate) fn intersects_body(
+    cell: Cell, walking: Option<&crate::walking::WalkingCamera>, fallback: glam::DVec3,
+) -> bool {
+    let Some((lo, hi)) = walking.and_then(|w| w.occupied_bounds()) else {
+        return intersects_player(cell, fallback.to_array());
+    };
+    let center = glam::DVec3::from_array(cell.center_m());
+    center.cmpge(lo).all() && center.cmplt(hi).all()
+}
+
 pub(crate) fn reachable(cell: Cell, camera: Camera, reach: f64) -> bool {
     let p = [cell.x, cell.y, cell.z];
     let eye = camera.position.to_array();
@@ -234,6 +247,29 @@ pub fn intersects_player(cell: Cell, eye: [f64; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn highlands_camera_placement_uses_physical_head_and_feet() {
+        let mut walker = crate::walking::WalkingCamera::default();
+        let eye = glam::DVec3::new(-100., crate::walking::EYE_HEIGHT, -240.);
+        let shown = eye - glam::DVec3::Y * 0.125;
+        walker.leave_seat(eye.to_array(), [0.; 3]);
+        let head = Cell::from_meters(eye.to_array());
+        let floor = Cell::from_meters([eye.x, -0.01, eye.z]);
+        let feet = Cell::from_meters([eye.x, 0.01, eye.z]);
+        assert!(!intersects_body(head, None, shown));
+        assert!(intersects_body(head, Some(&walker), shown));
+        assert!(intersects_body(feet, Some(&walker), shown));
+        assert!(!intersects_body(floor, Some(&walker), shown));
+        if crate::physics::enabled() {
+            walker.water_input(None, true, [0.; 2]);
+            walker.advance_presented_sampled(eye.to_array(), [0.; 2], false, 0.2, true, |c| {
+                if c.y < 0 { Material::Stone } else { Material::Air }
+            });
+            assert!(!intersects_body(head, Some(&walker), shown));
+            assert!(intersects_body(feet, Some(&walker), shown));
+        }
+    }
+
     #[test]
     fn placement_rejects_player_body_and_reach_uses_native_negative_coordinates() {
         let mut camera = Camera::fixture();
