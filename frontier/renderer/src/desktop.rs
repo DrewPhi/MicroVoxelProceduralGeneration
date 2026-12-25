@@ -535,6 +535,9 @@ pub(super) fn run() -> Result<()> {
 
 // Also runs in the packaged executables on build hosts without a desktop.
 pub(super) fn check() -> Result<()> {
+    if std::env::var_os("FRONTIER_VERIFY_RUNWAYS").is_some() {
+        crate::aircraft::check_runways()?;
+    }
     let ctx = egui::Context::default();
     let art = artwork(&ctx)?;
     let mut menu = Menu::default();
@@ -597,14 +600,23 @@ mod tests {
 // Use the exact same process builder as Go when checking native screenshots.
 pub(super) fn capture(dir: PathBuf) -> Result<()> {
     check()?;
-    for (name, spawn, seat) in [("wilderness", 0, 0), ("walkup", 1, 0), ("pilot", 1, 1)] {
+    for (name, spawn, seat) in [("wilderness", 0, 0), ("walkup", 1, 0), ("pilot", 1, 1), ("runway", 1, 1), ("runway8", 1, 1), ("runway12345", 1, 1)] {
         let menu = Launch {
             spawn,
             seat,
             ..Default::default()
         };
         let png = dir.join(format!("{name}.png"));
-        let status = menu.game(44)?.arg("--capture").arg(&png).status()?;
+        let seed = match name {
+            "runway8" => 8,
+            "runway12345" => 12345,
+            _ => 44,
+        };
+        let mut cmd = menu.game(seed)?;
+        if name.starts_with("runway") {
+            cmd.env("FRONTIER_DESKTOP_SURVEY", "1");
+        }
+        let status = cmd.arg("--capture").arg(&png).status()?;
         if !status.success() || !png.is_file() {
             return Err(format!("Desktop {name} capture failed").into());
         }

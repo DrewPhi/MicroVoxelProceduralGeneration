@@ -5217,8 +5217,10 @@ pub fn run() -> Result<()> {
         World::empty(seed)
     } else if highlands {
         if flight_parked || shared_world::enabled() {
-            let site = if flight_aircraft == aircraft_model::ModelKind::Sr71
-                || std::env::var_os("FRONTIER_DESKTOP").is_some() {
+            let site = if std::env::var_os("FRONTIER_DESKTOP").is_some() {
+                aircraft::surface_runway(seed, start_xz)
+                    .ok_or("No level runway site found. Try a different seed or Wilderness.")?
+            } else if flight_aircraft == aircraft_model::ModelKind::Sr71 {
                 aircraft::jet_runway(seed, start_xz)
             } else { aircraft::highlands_runway() };
             let [x, z] = site.center_m();
@@ -5803,6 +5805,14 @@ pub fn run() -> Result<()> {
         );
     }
     if let Some(path) = capture {
+        if std::env::var_os("FRONTIER_DESKTOP_SURVEY").is_some() {
+            let strip = world.fbm_terrain().and_then(|t| t.dirt_runway()).ok_or("No runway")?;
+            let [x,z] = strip.center_m();
+            let center = DVec3::new(x,strip.height_m(),z);
+            let (axis,side) = if strip.along_x() {(DVec3::X,DVec3::Z)} else {(DVec3::Z,DVec3::X)};
+            let at = center - axis * 2380. + side * 215. + DVec3::Y * 220.;
+            camera.set_explicit_pose(Some(at.to_array()),Some((center-axis*1800.).to_array()));
+        }
         if std::env::var("FRONTIER_CAPTURE_DIAGNOSTICS").as_deref() == Ok("1")
             && (appearance_method::debug_view() != 0
                 || !capture_linear

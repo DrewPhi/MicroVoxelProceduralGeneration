@@ -37,8 +37,31 @@ no-argument entry point and render the same captures without rebuilding. `--laun
 checks the embedded artwork, GUI layout and game argument combinations
 without requesting a GPU. It cannot prove graphics compatibility.
 
-The MicroVoxel desktop packages workflow builds on a
-`microvoxel-desktop-*` tag. It never publishes automatically. Inspect
-the artifacts and their checksums before attaching them to a release.
-Windows uses a portable EXE. Linux provides a portable tarball plus a
-Debian package. macOS packages use ad hoc signatures and are not notarized.
+## Publishing updates
+
+Push to `6.8-changes` to update the public downloads. GitHub Actions
+builds all four targets. The extracted programs check the menu and
+Earth runway placement on seven seeds. A failing package prevents
+promotion. The publish job verifies uploaded SHA-256 hashes in a draft
+and checks branch head before promoting the release to Latest. Only the
+publish job has write access. Tag pushes matching `microvoxel-desktop-*`
+build packages without publishing.
+
+Keep the five asset names stable. The gallery uses GitHub's
+`releases/latest/download/` links. Mark unrelated releases as non-latest.
+To roll back the links, promote an earlier complete desktop release to
+Latest. Players download a fresh copy for updates. Existing installations
+do not run background updates.
+
+Windows uses a portable unsigned EXE. Linux provides a portable tarball
+and a Debian package. macOS uses ad hoc signatures without notarization.
+
+## Airport checks
+
+Run `./eval quick aircraft` for Earth shoulder checks. The desktop site
+search probes both axes, prefers dry sites and allows a raised causeway
+when the land is too steep. It checks
+unmodified terrain outside the pavement and both departure paths. This
+is a sampling test and can miss features between probes. If no acceptable
+site is found the menu reports the failure.
+Use `./eval visual --desktop` for the walk-up, cockpit and aerial views.

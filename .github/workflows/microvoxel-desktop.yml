@@ -1,8 +1,9 @@
 name: MicroVoxel desktop packages
 
-# Build artifacts only. Publication is a separate, reviewed release step.
+# Only the game branch publishes. Tags can test packaging independently.
 on:
   push:
+    branches: [6.8-changes]
     tags: ['microvoxel-desktop-*']
   workflow_dispatch:
 
@@ -30,6 +31,8 @@ jobs:
       TARGET: ${{ matrix.target }}
       PACKAGE: ${{ matrix.package }}
       CARGO_INCREMENTAL: "0"
+      FRONTIER_EARTH: "1"
+      FRONTIER_VERIFY_RUNWAYS: "1"
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - uses: actions/checkout@v4
@@ -60,3 +63,49 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 10
+
+  publish:
+    if: github.ref == 'refs/heads/6.8-changes' && github.event_name == 'push'
+    needs: desktop
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: microvoxel-desktop-publish
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Verify the complete set and promote it together
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files=(MicroVoxel-6.8-{windows-x64.exe,macos-apple-silicon.zip,macos-intel.zip,linux-x64.deb,linux-x64.tar.gz})
+          for f in "${files[@]}"; do test -s "$f"; done
+          for f in *.zip; do unzip -tq "$f"; done
+          tar -tzf MicroVoxel-6.8-linux-x64.tar.gz
+          dpkg-deb --info MicroVoxel-6.8-linux-x64.deb
+          cp ../LICENSE LICENSE.txt
+          sha256sum "${files[@]}" LICENSE.txt > SHA256SUMS
+          current() { gh api "repos/$GITHUB_REPOSITORY/branches/6.8-changes" --jq .commit.sha; }
+          if [[ "$(current)" != "$GITHUB_SHA" ]]; then exit 0; fi
+          tag="earth-6.8-build-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          gh release create "$tag" --draft --target "$GITHUB_SHA" \
+            --title "MicroVoxel Earth 6.8 · Desktop preview $GITHUB_RUN_NUMBER" \
+            --notes-file ../frontier/tools/desktop/release.md \
+            "${files[@]}" LICENSE.txt SHA256SUMS
+          endpoint=$(gh release view "$tag" --json apiUrl --jq .apiUrl)
+          gh api "$endpoint" --jq '.assets[] | [.digest, .name] | @tsv' > digests
+          sha256sum SHA256SUMS > local-check
+          cat SHA256SUMS >> local-check
+          while read -r hash name; do
+            grep -Fx "sha256:$hash"$'\t'"$name" digests
+          done < local-check
+          if [[ "$(current)" == "$GITHUB_SHA" ]]; then
+            gh release edit "$tag" --draft=false --latest
+          fi

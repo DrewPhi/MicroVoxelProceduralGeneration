@@ -174,7 +174,7 @@ def quick(areas):
     # exercise the same clearance contract in separate packages.
     if "aircraft" in areas:
         run(*cargo, "--config", "profile.release.package.frontier-renderer.opt-level=0",
-            "-p", "frontier-renderer", "--lib", "--", "--include-ignored", "highlands_clearance_", earth=True)
+            "-p", "frontier-renderer", "--lib", "--", "--include-ignored", "highlands_clearance_", "desktop_runway_surface", "--show-output", earth=True)
 
 
 def digest(path):

@@ -534,7 +534,7 @@ struct GearContact {
 
 #[path="jet_runway.rs"]
 mod airfield;
-pub(crate) use airfield::jet_runway;
+pub(crate) use airfield::{check_runways, jet_runway, surface_runway};
 
 /// A compacted strip on a rock causeway at the Highlands ocean survey.
 pub(crate) fn highlands_runway() -> frontier_world::DirtRunway {

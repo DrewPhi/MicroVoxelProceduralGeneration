@@ -20,6 +20,7 @@ case "$PACKAGE" in
     install -m 755 "$bin" "$app/Contents/MacOS/MicroVoxel"
     cp ../LICENSE "$app/Contents/Resources/LICENSE.txt"
     cp tools/desktop/Info.plist "$app/Contents/Info.plist"
+    plutil -replace CFBundleVersion -string "68.${GITHUB_RUN_NUMBER:-3}" "$app/Contents/Info.plist"
     plutil -lint "$app/Contents/Info.plist"
     codesign --force --sign - "$app"
     ditto -c -k --keepParent "$app" "$dist/$stem.zip"
@@ -40,9 +41,9 @@ case "$PACKAGE" in
     install -Dm755 "$bin" "$root/usr/bin/microvoxel"
     install -Dm644 tools/desktop/microvoxel.svg "$root/usr/share/icons/hicolor/scalable/apps/microvoxel.svg"
     cp ../LICENSE "$root/usr/share/doc/microvoxel/copyright"
-    cat > "$root/DEBIAN/control" <<'EOF'
+    cat > "$root/DEBIAN/control" <<EOF
 Package: microvoxel
-Version: 6.8.0~preview2
+Version: 6.8.0~preview${GITHUB_RUN_NUMBER:-3}
 Architecture: amd64
 Maintainer: DrewPhi <DrewPhi@users.noreply.github.com>
 Depends: libc6 (>= 2.35), libgcc-s1, libx11-6, libx11-xcb1, libxkbcommon-x11-0, libxrandr2, libxi6, libxcursor1, libvulkan1
