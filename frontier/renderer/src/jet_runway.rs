@@ -104,8 +104,8 @@ pub(crate) fn surface_runway(seed: u64, near: [f64; 2]) -> Option<DirtRunway> {
             let mut hi = i64::MIN;
             // Prefer land. On rough seeds allow a coastal causeway above
             // the sea surface rather than excavating mountainous terrain.
-            let limit = 18 * 16;
-            let floor = if i < 72 { 16 } else { 0 };
+            let limit = 22 * 16;
+            let floor = if i < 256 { 16 } else { 0 };
             for k in -10..=10 {
                 let h = at(k * 210 * 16, 0);
                 lo = lo.min(h);
@@ -155,7 +155,7 @@ pub(crate) fn surface_runway(seed: u64, near: [f64; 2]) -> Option<DirtRunway> {
                     for w in [-60, -30, 0, 30, 60] {
                         let h = at(sign * ((2100 + k * 50) * 16 + 1), w * 16);
                         top = top.max(h - k * 40 + 4);
-                        if top - lo > 20 * 16 {
+                        if top - lo > 23 * 16 || (lo == 0 && top > 3 * 16) {
                             continue 'axis;
                         }
                     }
@@ -174,11 +174,11 @@ pub(crate) fn surface_runway(seed: u64, near: [f64; 2]) -> Option<DirtRunway> {
                 strip.paved = true;
                 best = Some((score, strip));
             }
-            if score <= 8 * 16 || i >= 96 {
+            if score <= 8 * 16 || i >= 320 {
                 break;
             }
         }
-        if best.is_some_and(|(range, _)| range <= 8 * 16 || i >= 96) {
+        if best.is_some_and(|(range, _)| range <= 8 * 16 || i >= 320) {
             break;
         }
     }
@@ -215,7 +215,10 @@ pub(crate) fn check_runways() -> crate::Result<()> {
             }
         }
         eprintln!("seed {seed} max cut {max_cut} cells, fill {max_fill} cells");
-        if max_cut >= 2 * 16 || max_fill >= 24 * 16 {
+        if max_cut >= 2 * 16
+            || max_fill >= 24 * 16
+            || (max_fill == strip.top_cells() && max_fill > 3 * 16)
+        {
             return Err(format!("runway clearance failed for {seed}").into());
         }
     }
