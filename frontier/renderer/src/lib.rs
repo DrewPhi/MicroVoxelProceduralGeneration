@@ -1,4 +1,5 @@
 //! Greenfield native fixture and experimental moving FBM surface viewer.
+mod desktop;
 mod adaptive_geometry;
 mod adaptive_gpu;
 mod adaptive_stream;
@@ -3079,6 +3080,10 @@ impl Viewer {
         if state == ElementState::Pressed {
             let shared = shared_world::enabled();
             let seated = self.rowing.as_ref().is_some_and(|(boat,_)| boat.aboard());
+            if key == KeyCode::KeyG && !repeat && self.can_mine() && mining::bombs_enabled() {
+                self.mining.as_mut().unwrap().throw_or_detonate(&mut self.world, self.camera);
+                return;
+            }
             if shared && matches!(key, KeyCode::F5 | KeyCode::F9) {
                 if !repeat {
                     if let Err(e) = self.mine_checkpoint(key == KeyCode::F9) {
@@ -4655,7 +4660,7 @@ impl ApplicationHandler for Viewer {
             let window = Arc::new(
                 event_loop.create_window(
                     Window::default_attributes()
-                        .with_title(if project_host::studio::enabled() {"Frontier Studio"} else {"Frontier native fixture — click to capture mouse"})
+                        .with_title(if project_host::studio::enabled() {"Frontier Studio"} else if std::env::var_os("FRONTIER_DESKTOP").is_some() {"MicroVoxel | Earth 6.8"} else {"Frontier native fixture — click to capture mouse"})
                         .with_inner_size(winit::dpi::PhysicalSize::new(self.width, self.height)),
                 )?,
             );
@@ -5009,6 +5014,19 @@ fn capture_pose(
 /// Runs the interactive fixture or captures it without a window using `--capture PATH`.
 /// Camera movement never rebuilds geometry; edits rebuild on one bounded background worker.
 pub fn run() -> Result<()> {
+    let mut startup = std::env::args_os().skip(1);
+    let first = startup.next();
+    let packaged = std::env::current_exe()?.file_stem().is_some_and(|stem|
+        stem.to_string_lossy().to_ascii_lowercase().starts_with("microvoxel"));
+    match first.as_deref().and_then(|v|v.to_str()) {
+        Some("--launcher") => return desktop::run(),
+        Some("--launcher-check") => return desktop::check(),
+        Some("--launcher-capture") => return desktop::capture(startup.next().ok_or("Missing capture directory")?.into()),
+        None if packaged && first.is_none() => return desktop::run(),
+        Some(arg) if packaged && arg.starts_with("-psn_") => return desktop::run(),
+        _ => {}
+    }
+    mining::configure_bomb_strength()?;
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("--model-preview") => return model_preview::run(args),
@@ -5199,7 +5217,8 @@ pub fn run() -> Result<()> {
         World::empty(seed)
     } else if highlands {
         if flight_parked || shared_world::enabled() {
-            let site = if flight_aircraft == aircraft_model::ModelKind::Sr71 {
+            let site = if flight_aircraft == aircraft_model::ModelKind::Sr71
+                || std::env::var_os("FRONTIER_DESKTOP").is_some() {
                 aircraft::jet_runway(seed, start_xz)
             } else { aircraft::highlands_runway() };
             let [x, z] = site.center_m();
@@ -6072,6 +6091,9 @@ pub fn run() -> Result<()> {
         adaptive_view.is_none() && !(rolling_terrain && adaptive_wait_quality);
     let mut mining = project.as_mut().and_then(|host| host.restored_mining.take())
         .or_else(|| mining_enabled.then(|| mining::Mining::new(red_pickaxe)));
+    if mining::bombs_enabled() && mining.is_some() {
+        eprintln!("Earth bombs enabled. Click to capture input. G throws, G again detonates early.");
+    }
     if let Some(live) = &mut live_water {
         let saved = live.saved_bodies();
         if !saved.is_empty() {

@@ -9,6 +9,24 @@ if ! grep -aq FRONTIER_EARTH "${FRONTIER_HIGHLANDS_BIN:-target/release/frontier}
     exit 1
 fi
 case "${1:-}" in
+    bomb)
+        shift
+        strength=1
+        if (( $# )) && [[ $1 != --* ]]; then
+            strength=$1
+            shift
+        fi
+        if [[ ! $strength =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Bomb strength must be a positive whole number. Example: ./tools/play_earth.sh bomb 250' >&2
+            exit 2
+        fi
+        if ! grep -aq FRONTIER_BOMB_STRENGTH "${FRONTIER_HIGHLANDS_BIN:-target/release/frontier}"; then
+            echo 'Build the bomb tool first with ./eval quick launcher' >&2
+            exit 1
+        fi
+        export FRONTIER_EARTH_BOMBS=1 FRONTIER_BOMB_STRENGTH="$strength"
+        exec tools/play_highlands.sh random "$@" --player-edit off
+        ;;
     cave|cavern|ravine|arch)
         view=$1
         shift
@@ -54,7 +72,8 @@ case "${1:-}" in
     treetops) shift; set -- --seed 2715813613 --eye -6829,147.96,-36959 --target -6764.914362,105.698174,-36894.914362 --sun-azimuth 298 --sun-elevation 24 "$@" ;;
     spillway) shift; exec tools/play_highlands.sh waterfall --seed 12 --eye -1532,209,-22528 --target -1530,201,-22531 --sun-azimuth 310 --sun-elevation 50 "$@" --player-edit off ;;
     waterfall) shift; exec tools/play_highlands.sh waterfall "$@" --player-edit off ;;
-    -h|--help) echo "Usage: tools/play_earth.sh [cave|cavern|ravine|arch|glade|palms|cliffs|horn|arete|headwall|saddle|flowers|understory|treetops|waterfall|spillway|fjord|divide|estuary|plains|canyon|forest|taiga|desert|rainforest|savanna|tundra|marsh|autumn|spires|bloom|heather|scarlet|poppy|lupine|gorge|basin|canopy|needles|channels|summit|alpine|confluence|riverbend|lagoon|basalt|trough|rainshadow|isles|glen|barrens|icefield|vents|stacks|karst|mesa|sound|reef|caldera|erg|shingle|mineral|heath|cirque|delta|salt|grove|highpass|crater|inland|narrows|rolling|prairie|foothills|meadow|steppe|plateau|highland|--seed NUMBER] [game flags]"
+    -h|--help) echo "Usage: tools/play_earth.sh [bomb|cave|cavern|ravine|arch|glade|palms|cliffs|horn|arete|headwall|saddle|flowers|understory|treetops|waterfall|spillway|fjord|divide|estuary|plains|canyon|forest|taiga|desert|rainforest|savanna|tundra|marsh|autumn|spires|bloom|heather|scarlet|poppy|lupine|gorge|basin|canopy|needles|channels|summit|alpine|confluence|riverbend|lagoon|basalt|trough|rainshadow|isles|glen|barrens|icefield|vents|stacks|karst|mesa|sound|reef|caldera|erg|shingle|mineral|heath|cirque|delta|salt|grove|highpass|crater|inland|narrows|rolling|prairie|foothills|meadow|steppe|plateau|highland|--seed NUMBER] [game flags]"
+        echo "Use bomb [strength] to multiply blast volume (positive integer, default 1). Press G to throw and G again to detonate."
         echo "Use cave, cavern, ravine or arch followed by optional --seed NUMBER to scout a procedural site."
         exit 0 ;;
     riverbend) shift; set -- --seed 320298054 --eye 38236.475431,637.2,72784.199892 --target 38258.766728,586.385115,72701.007669 --sun-azimuth 298 --sun-elevation 24 "$@" ;;

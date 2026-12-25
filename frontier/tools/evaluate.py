@@ -31,8 +31,8 @@ RENDERER = {
               "grouping_native_steps", "highlands_contacts_use_published_wake",
               "cardinal_parcel_sweeps_match"],
     "destruction": ["highlands_edits_preserve", "edit_light_tests::", "highlands_save_identity",
-                    "falling_body::fracture", "mining::worker", "isolated_native_cell_changes_owner"],
-    "renderer": ["wgsl_is_valid", "local_camera_is_stable", "highlands_edits_preserve",
+                    "falling_body::fracture", "mining::worker", "mining::bomb::", "isolated_native_cell_changes_owner"],
+    "renderer": ["desktop_launcher_options", "wgsl_is_valid", "local_camera_is_stable", "highlands_edits_preserve",
                  "edit_light_tests::", "highlands_incremental_edits_match_fresh_traversal", "highlands_camera_",
                  "window_tests::"],
 }
@@ -166,6 +166,10 @@ def quick(areas):
         if "aircraft" in areas:
             filters.append("highlands_clearance_")
         run(*cargo, "-p", "frontier-habitat", "--lib", "--", "--include-ignored", *filters, earth=True)
+    if "destruction" in areas:
+        run(*cargo, "--config", "profile.release.package.frontier-renderer.opt-level=0",
+            "-p", "frontier-renderer", "--lib", "--", "--ignored",
+            "mining::bomb::tests::earth_throw_", earth=True)
     # The plant provider and the vehicle, debris and contact fixtures
     # exercise the same clearance contract in separate packages.
     if "aircraft" in areas:
@@ -175,6 +179,32 @@ def quick(areas):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def desktop_menu(folder, package):
+    """Capture only the new launcher's X11 window, identified by PID and title."""
+    import re
+    from PIL import Image
+    with subprocess.Popen([package] if package else [BIN, "--launcher"], pass_fds=(9,)) as menu:
+        try:
+            for _ in range(150):
+                time.sleep(0.2)
+                if menu.poll() is not None:
+                    raise RuntimeError(f"Launcher exited early ({menu.returncode})")
+                tree = subprocess.check_output(["xwininfo", "-root", "-tree"], text=True, errors="replace")
+                for xid in re.findall(r'(0x[0-9a-f]+) "MicroVoxel [|] Earth"', tree):
+                    pid = subprocess.run(["xprop", "-id", xid, "_NET_WM_PID"], capture_output=True, text=True)
+                    if not pid.stdout.strip().endswith("= " + str(menu.pid)):
+                        continue
+                    dest = folder / "menu.png"
+                    subprocess.run(["import", "-window", xid, str(dest)], check=True)
+                    with Image.open(dest) as im:
+                        if len(im.convert("RGB").getcolors(128) or []) == 0:
+                            return
+            raise RuntimeError("No rendered launcher window")
+        finally:
+            if menu.poll() is None:
+                menu.terminate()
 
 
 def machine_info():
@@ -467,6 +497,8 @@ def main():
     q = modes.add_parser("quick", help="select CPU checks by working changes or explicit area")
     q.add_argument("areas", nargs="*", metavar="AREA", help=", ".join(AREAS))
     v = modes.add_parser("visual", help="small Earth survey and contact sheet")
+    v.add_argument("--desktop-package", type=Path, help="test a downloaded Linux executable without rebuilding")
+    v.add_argument("--desktop", action="store_true", help="verify the packaged menu and Earth spawn modes")
     v.add_argument("--fresh", action="store_true")
     v.add_argument("--count", type=int, help="number of fresh cameras (default 12)")
     v.add_argument("--seed", type=int, help="survey seed (default 68)")
@@ -550,7 +582,17 @@ def main():
         python_tests()
         run("tools/check_66.sh")
     shaders = getattr(args, "shaders", False)
-    build(shaders)
+    package = getattr(args, "desktop_package", None)
+    if package:
+        package = package.resolve(strict=True)
+    else:
+        build(shaders)
+    if args.mode == "visual" and (args.desktop or package):
+        folder = Path(tempfile.mkdtemp(prefix="desktop-", dir=OUT)).resolve()
+        print("Desktop captures", folder)
+        desktop_menu(folder, package)
+        run(package or BIN, "--launcher-capture", folder)
+        return
     if args.mode == "visual":
         visual(args)
         return

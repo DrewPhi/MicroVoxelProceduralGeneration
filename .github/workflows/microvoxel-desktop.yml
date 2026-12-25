@@ -1,0 +1,62 @@
+name: MicroVoxel desktop packages
+
+# Build artifacts only. Publication is a separate, reviewed release step.
+on:
+  push:
+    tags: ['microvoxel-desktop-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, package: linux-x64 }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc, package: windows-x64 }
+          - { os: macos-15, target: aarch64-apple-darwin, package: macos-apple-silicon }
+          - { os: macos-15, target: x86_64-apple-darwin, package: macos-intel }
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.package }}
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+        working-directory: frontier
+    env:
+      TARGET: ${{ matrix.target }}
+      PACKAGE: ${{ matrix.package }}
+      CARGO_INCREMENTAL: "0"
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up the pinned toolchain
+        run: |
+          rustup show
+          rustup target add "$TARGET"
+          rustc --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            frontier/target
+          key: desktop-68-${{ matrix.target }}-${{ hashFiles('frontier/Cargo.lock','frontier/rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            desktop-68-${{ matrix.target }}-${{ hashFiles('frontier/Cargo.lock','frontier/rust-toolchain.toml') }}-
+      - name: Compile with embedded shaders
+        run: cargo build --release --locked --target "$TARGET" -p frontier-tools --bin frontier
+      - name: Package and verify launch options in the extracted application
+        run: bash tools/desktop/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.package }}
+          path: frontier/output/desktop/dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 10

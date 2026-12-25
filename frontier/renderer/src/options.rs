@@ -93,7 +93,7 @@ fn parse_on_off(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<b
     }
 }
 
-fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
+pub(super) fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     let args: Vec<_> = args.collect();
     // Explicit world selections and legacy comparison modes keep their
     // existing defaults. Play options can override any of the new defaults.

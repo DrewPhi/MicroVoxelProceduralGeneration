@@ -31,6 +31,9 @@ mod rotor_trial;
 mod foot;
 #[path = "quarry_saw.rs"]
 mod quarry_saw;
+#[path = "mining_bomb.rs"]
+mod bomb;
+pub(crate) use bomb::{bombs_enabled, configure_bomb_strength};
 #[path = "mining_salvage.rs"]
 mod salvage;
 #[path = "mining_session.rs"]
@@ -111,6 +114,7 @@ pub struct Overlay {
     pub outline: Option<[[f32; 2]; 4]>,
     pub charge: Option<f32>,
     pulse: Option<[f32; 2]>,
+    bomb_label: Option<String>,
     cracked: bool,
     bag_litres: Option<f64>,
     build_outlines: Vec<[[f32; 2]; 4]>,
@@ -129,6 +133,10 @@ impl Overlay {
         ));
         let rect = ctx.screen_rect();
         let cursor = rect.center();
+        if let Some(label) = &self.bomb_label {
+            painter.text(cursor + Vec2::new(0., -48.), egui::Align2::CENTER_BOTTOM,
+                label, egui::FontId::proportional(15.), Color32::from_rgb(255, 217, 110));
+        }
         if let Some([x, y]) = self.pulse {
             // Tool feedback only. The target is the original ray hit.
             let end = cursor + Vec2::new(x * rect.width(), -y * rect.height()) * 0.5;
@@ -634,6 +642,7 @@ mod body_labels;
 #[derive(Default)]
 pub struct Mining {
     quarry: quarry_saw::Trial,
+    bomb: bomb::State,
     grove: grove_trial::Trial,
     build: construction::Build,
     rotor: rotor_trial::Trial,
@@ -1390,6 +1399,7 @@ impl Mining {
         parked: Option<&(crate::aircraft::Aircraft, Camera)>,
     ) {
         self.quarry_trial(world, camera, dt);
+        self.advance_bomb(world, dt);
         if !active {
             self.cancel();
         }
@@ -1546,6 +1556,7 @@ impl Mining {
         let (build_outlines, build_message) = self.build_overlay(camera, aspect);
         Overlay {
             pulse,
+            bomb_label: bombs_enabled().then(|| self.bomb.label()),
             build_outlines,
             build_message,
             visible: true,
@@ -1558,7 +1569,8 @@ impl Mining {
     }
 
     pub fn has_models(&self, active: bool) -> bool {
-        (active && self.pick.is_some())
+        (active && (self.pick.is_some() || bombs_enabled()))
+            || !self.bomb.ready()
             || !self.fractures.is_empty()
             || self.has_detached()
             || !self.rotor_models().is_empty()
@@ -1572,6 +1584,9 @@ impl Mining {
         now: Instant,
         grids: &mut crate::pickaxe_demo::Grids,
     ) {
+        if bombs_enabled() {
+            self.bomb.draw(camera, active, grids);
+        }
         if let Some(pick) = self.pick.as_ref().filter(|_| active) {
             let pose = if let Some(stroke) = &self.stroke {
                 stroke.relative_pose(camera)

@@ -226,7 +226,7 @@ pub(crate) fn prepare(
         };
         if eye.is_none() {
             pose = (
-                Some(overlook(world, focus, close).to_array()),
+                Some(overlook(world, focus, close || crate::mining::bombs_enabled() || std::env::var_os("FRONTIER_DESKTOP").is_some()).to_array()),
                 target.or(Some(focus.to_array())),
             );
         }

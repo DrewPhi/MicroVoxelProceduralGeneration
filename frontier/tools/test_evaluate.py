@@ -1,6 +1,8 @@
 """CPU checks for the fast workflow. Never launches the game."""
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -11,6 +13,33 @@ from evaluate import (check_sampling, diagnostics, digest, flight_settings, quic
 
 
 class Evaluation(unittest.TestCase):
+    def test_bomb_launcher_strength_and_seed(self):
+        # Exercise both shell launchers with an argument recorder in place of the GPU game.
+        with tempfile.TemporaryDirectory() as tmp:
+            recorder = Path(tmp) / "frontier"
+            recorder.write_text("""#!/bin/bash
+echo "$FRONTIER_EARTH $FRONTIER_EARTH_BOMBS $FRONTIER_BOMB_STRENGTH $FRONTIER_HIGHLANDS_EXPLORE"
+printf '%s\\n' "$@"
+""")
+            recorder.chmod(0o700)
+            def launch(*args):
+                return subprocess.run(["./tools/play_earth.sh", "bomb", *args], text=True,
+                                      capture_output=True, env=dict(os.environ, FRONTIER_HIGHLANDS_BIN=str(recorder)))
+            for args, strength in [((), 1), (("25",), 25), (("100",), 100), (("--seed", "44"), 1),
+                                   (("101",), 101), (("1000", "--seed", "44"), 1000),
+                                   (("4294967296",), 4294967296), (("25", "--seed", "44"), 25)]:
+                result = launch(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                flags = result.stdout.splitlines()
+                self.assertEqual(flags[0], f"1 1 {strength} random")
+                seed = flags[flags.index("--seed") + 1]
+                self.assertTrue(0 <= int(seed) < 2**32)
+                if "--seed" in args:
+                    self.assertEqual(seed, "44")
+                self.assertIn(f"bomb {strength} --seed {seed}", result.stderr)
+            for invalid in ["0", "-2", "2.5", "nan", ""]:
+                self.assertEqual(launch(invalid).returncode, 2)
+
     def test_motion_error_is_relative_to_reference_change(self):
         from PIL import Image
         from survey_review import adjacent, compare_images

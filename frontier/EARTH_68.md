@@ -12,6 +12,27 @@ cargo build --release --locked -p frontier-tools --bin frontier
 ./tools/play_earth.sh --seed 452910505
 ```
 
+## Throwable bombs
+
+Run `./tools/play_earth.sh bomb` for a fresh random Earth near the
+ground. Add a positive whole-number strength, as in `./tools/play_earth.sh bomb 250`.
+The engine accepts positive unsigned 64-bit values with no gameplay cap.
+Use `./tools/play_earth.sh bomb 25 --seed 44` to repeat a seed.
+Click to capture the cursor, aim and press **G** to throw. Press **G**
+again to detonate early. Otherwise the bomb explodes after three seconds
+or 0.85 seconds after striking a solid surface, whichever comes first.
+
+Strength multiplies the spherical volume. The default radius is 20 cells
+(1.25 m). At 25× the radius is about 3.66 m. The actual number of cells
+removed depends on how much of the sphere contains terrain or vegetation.
+Large blasts process in batches, beginning at the impact point. The next
+bomb becomes available once the flash and all batches finish. Very large
+values can stall the game, take impractically long or exhaust memory
+as terrain edits accumulate.
+The blast queues the usual structural support check. It leaves
+water in place. Detached bodies and vehicles are outside the blast
+query. Earth sessions are unsaved.
+
 ## Caves, caverns and ravines
 
 ```bash
