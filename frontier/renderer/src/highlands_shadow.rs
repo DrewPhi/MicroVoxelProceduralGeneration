@@ -1,14 +1,14 @@
 //! World-aligned depth for moving native grids. Unlike static tree lighting
 //! these poses can change on every tick, including when the camera is still.
-use super::Highlands;
+use super::Context;
 use crate::{
     aircraft_shadow::AircraftShadow,
     rolling_woodland_shadow::{ShadowProjection, DEPTH_M},
-    Camera, Gpu,
+    Camera,
 };
 use glam::{DVec3, Mat4, Vec3};
 
-const RESOLUTION: u32 = 1024;
+pub(super) const RESOLUTION: u32 = 1024;
 const HALF: f32 = 16.;
 
 pub(super) fn source() -> String {
@@ -23,15 +23,6 @@ pub(crate) struct Moving {
     pub(crate) receiver: AircraftShadow,
     pub(super) bind: wgpu::BindGroup,
 }
-impl Highlands {
-    pub(crate) fn enable_moving_shadows(&mut self, device: &wgpu::Device) -> bool {
-        if self.moving.receiver.texture.width() > 1 {
-            return false;
-        }
-        self.moving = Moving::new(device, &self.display, RESOLUTION);
-        true
-    }
-}
 impl Moving {
     pub(super) fn new(d: &wgpu::Device, pipeline: &wgpu::RenderPipeline, size: u32) -> Self {
         let receiver = AircraftShadow::with_size(d, size);
@@ -42,18 +33,18 @@ impl Moving {
         });
         Self { receiver, bind }
     }
-    pub(super) fn encode(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, cam: Camera) {
+    pub(super) fn encode(&self, gpu: &Context<'_>, encoder: &mut wgpu::CommandEncoder, cam: Camera) {
         if self.receiver.texture.width() == 1 {
             return;
         }
         if let (Some(display), Some(settings)) = (&gpu.mining_display, &gpu.visual_settings) {
             let sun = settings.terrain_light_direction();
-            if sun.y > 0. && !gpu.camera_submerged.get() {
+            if sun.y > 0. && !gpu.camera_submerged {
                 let p = projection(cam.position, sun);
-                if display.earth_shadows(&gpu.queue, encoder, p, &self.receiver) {
+                if display.earth_shadows(gpu.queue, encoder, p, &self.receiver) {
                     let strength = (sun.y * 10.).clamp(0., 1.);
                     self.receiver.set_receiver_with_strength(
-                        &gpu.queue,
+                        gpu.queue,
                         Some(p.matrix),
                         0.009 / DEPTH_M,
                         strength,
@@ -62,7 +53,7 @@ impl Moving {
                 }
             }
         }
-        self.receiver.set_receiver(&gpu.queue, None, 0.);
+        self.receiver.set_receiver(gpu.queue, None, 0.);
     }
 }
 

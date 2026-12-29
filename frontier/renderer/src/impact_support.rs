@@ -1,7 +1,7 @@
 //! Resolve disconnected geometry and prepare its rigid bodies on one worker.
 //! The standing geometry remains visible until its replacement is ready.
 use crate::falling_body::FallingBody;
-use crate::native_lattice::{EditBuilder, PreparedInitialWindow};
+use crate::edit_cache::Builder;
 use frontier_world::{BeamLoad, Cell, SupportCache, World};
 use glam::{DVec3, Vec3};
 use std::{
@@ -14,23 +14,22 @@ struct Cut {
     impulse: Vec3,
 }
 
-struct Job {
+struct Job<E> {
     source: World,
     cuts: Arc<Vec<Cut>>,
-    handle: JoinHandle<Prepared>,
+    handle: JoinHandle<Prepared<E>>,
 }
 
-struct Prepared {
+struct Prepared<E> {
     world: World,
     cache: SupportCache,
     bodies: Vec<FallingBody>,
-    edit: Option<PreparedInitialWindow>,
+    edit: Option<E>,
     #[cfg(test)]
     times_ms: [f64; 2],
 }
 
-#[derive(Default)]
-pub(crate) struct ImpactSupport {
+pub(crate) struct ImpactSupport<B: Builder> {
     pending: Vec<Cut>,
     // Do not transfer material while a blast is still removing cells.
     // Keep older jobs for ordinary revalidation after the final cut.
@@ -38,14 +37,31 @@ pub(crate) struct ImpactSupport {
     cache: SupportCache,
     load_delay: f32,
     sampled_load: Option<(u64, Cell, f64)>,
-    worker: Option<Job>,
-    pub(super) edit_builder: Option<EditBuilder>,
-    pub(super) staged_edit: Option<PreparedInitialWindow>,
+    worker: Option<Job<B::Edit>>,
+    pub(super) edit_builder: Option<B>,
+    pub(super) staged_edit: Option<B::Edit>,
     #[cfg(test)]
     pub(crate) times_ms: [f64; 2],
 }
 
-impl ImpactSupport {
+impl<B: Builder> Default for ImpactSupport<B> {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            cutting: false,
+            cache: SupportCache::default(),
+            load_delay: 0.,
+            sampled_load: None,
+            worker: None,
+            edit_builder: None,
+            staged_edit: None,
+            #[cfg(test)]
+            times_ms: [0.; 2],
+        }
+    }
+}
+
+impl<B: Builder> ImpactSupport<B> {
     // The single-batch blast is a complete sphere in this exact snapshot.
     // Keep the full list for retries and mixed impulses. If the queue is
     // busy or a publication fails, run the ordinary support search.
@@ -91,7 +107,7 @@ impl ImpactSupport {
         }
         self.sampled_load = Some(key);
         if world.is_constructed_solid(cell)
-            && crate::woodland_volume::render_option("FRONTIER_SECTION_LOAD", true)
+            && crate::flags::enabled("FRONTIER_SECTION_LOAD", true)
         {
             self.submit(
                 world,
@@ -137,7 +153,7 @@ impl ImpactSupport {
                     next.fracture_platform(load)
                         .map(|(_, rocks, plants)| (rocks, plants))
                         .unwrap_or_default()
-                } else if crate::woodland_volume::render_option("FRONTIER_SECTION_LOAD", true) {
+                } else if crate::flags::enabled("FRONTIER_SECTION_LOAD", true) {
                     next.excavate_loaded_cached(&changed, &mut cache)
                 } else {
                     next.detach_packed_cached(&changed, &mut cache)
@@ -215,7 +231,7 @@ impl ImpactSupport {
     // when a checkpoint fails before its caller can write a file.
     fn complete(
         &mut self,
-        job: Job,
+        job: Job<B::Edit>,
         world: &mut World,
         bodies: &mut Vec<FallingBody>,
     ) -> crate::Result<()> {
@@ -331,6 +347,14 @@ impl ImpactSupport {
 mod tests {
     use super::*;
     use frontier_world::Material;
+
+    #[derive(Clone)]
+    struct Revision;
+    impl Builder for Revision {
+        type Edit = u64;
+        fn build(self, world: &World) -> u64 { world.revision() }
+    }
+    type ImpactSupport = super::ImpactSupport<Revision>;
 
     #[test]
     fn platform_weight_rejects_a_stale_moment_then_transfers_the_break_once() {

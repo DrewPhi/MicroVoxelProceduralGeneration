@@ -1,11 +1,17 @@
 //! Charge-and-release native pickup. Monotonic time and a locked canonical
 //! selection make input independent of render frequency and mouse repeats.
-use crate::{naadf, Camera};
+use crate::Camera;
 use frontier_world::{
     edit::{self, EditTransaction, HandSettings, Inventory},
     voxel_size, Cell, Material, RayHit, World,
 };
 use std::time::Instant;
+
+/// True only while the entire cell remains available for native edits.
+/// Material, reach and the picked face still come from the live world.
+pub(crate) trait EditResidency {
+    fn resident(&self, cell: Cell) -> bool;
+}
 
 #[derive(Clone, Default)]
 pub struct Overlay {
@@ -42,7 +48,7 @@ impl PlayerEdit {
         world: &World,
         inventory: &Inventory,
         camera: Camera,
-        native: Option<&naadf::Experiment>,
+        native: Option<&impl EditResidency>,
     ) {
         if self.gesture.is_some() {
             return;
@@ -51,7 +57,7 @@ impl PlayerEdit {
             self.message = "Native terrain unavailable".into();
             return;
         };
-        let (eye, direction) = crate::highlands::pick_ray(world, camera);
+        let (eye, direction) = crate::camera::pick_ray(world, camera);
         let Some(hit) = frontier_world::raycast_solid(
             world,
             eye.to_array(),
@@ -65,7 +71,7 @@ impl PlayerEdit {
             hit.cell,
             self.settings.max_cells().min(inventory.available()),
             self.settings,
-            |c| native.owns_native_edit_cell(c) && reachable(c, camera, self.settings.reach_m),
+            |c| native.resident(c) && reachable(c, camera, self.settings.reach_m),
         );
         if candidates.is_empty() {
             self.message = "Inventory full or native terrain unavailable".into();
@@ -79,11 +85,11 @@ impl PlayerEdit {
         });
         self.message.clear();
     }
-    pub fn update(&mut self, world: &World, camera: Camera, native: Option<&naadf::Experiment>) {
+    pub fn update(&mut self, world: &World, camera: Camera, native: Option<&impl EditResidency>) {
         let Some(g) = &mut self.gesture else {
             return;
         };
-        let (eye, direction) = crate::highlands::pick_ray(world, camera);
+        let (eye, direction) = crate::camera::pick_ray(world, camera);
         let hit = frontier_world::raycast_solid(
             world,
             eye.to_array(),
@@ -93,7 +99,7 @@ impl PlayerEdit {
         let valid = hit.is_some_and(|h| h.cell == g.anchor)
             && g.candidates.iter().all(|&(c, m)| {
                 reachable(c, camera, self.settings.reach_m)
-                    && native.is_some_and(|n| n.owns_native_edit_cell(c))
+                    && native.is_some_and(|n| n.resident(c))
                     && world.material_without_fluid(c) == m
             });
         if !valid {
@@ -111,7 +117,7 @@ impl PlayerEdit {
         world: &World,
         inventory: &Inventory,
         camera: Camera,
-        native: Option<&naadf::Experiment>,
+        native: Option<&impl EditResidency>,
     ) -> Option<EditTransaction> {
         self.update(world, camera, native);
         let g = self.gesture.take()?;
@@ -126,10 +132,10 @@ impl PlayerEdit {
         inventory: &Inventory,
         camera: Camera,
         can_displace: bool,
-        native: Option<&naadf::Experiment>,
+        native: Option<&impl EditResidency>,
     ) -> Option<EditTransaction> {
         self.cancel();
-        let (eye, direction) = crate::highlands::pick_ray(world, camera);
+        let (eye, direction) = crate::camera::pick_ray(world, camera);
         let hit = frontier_world::raycast_solid(
             world,
             eye.to_array(),
@@ -137,8 +143,7 @@ impl PlayerEdit {
             self.settings.reach_m,
         )?;
         let cell = neighbor(hit)?;
-        if !native
-            .is_some_and(|n| n.owns_native_edit_cell(hit.cell) && n.owns_native_edit_cell(cell))
+        if !native.is_some_and(|n| n.resident(hit.cell) && n.resident(cell))
             || !reachable(cell, camera, self.settings.reach_m)
         {
             self.message = "Placement blocked: reach or native ownership".into();
@@ -247,6 +252,81 @@ pub fn intersects_player(cell: Cell, eye: [f64; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlands_camera_hand_rechecks_pickup_and_both_placement_cells() {
+        struct Area<'a>(&'a [Cell]);
+        impl EditResidency for Area<'_> {
+            fn resident(&self, cell: Cell) -> bool {
+                self.0.contains(&cell)
+            }
+        }
+
+        let mut world = World::empty(68);
+        let anchor = Cell {
+            x: -7,
+            y: 25,
+            z: -3,
+        };
+        let second = Cell {
+            x: anchor.x + 1,
+            ..anchor
+        };
+        let place = Cell {
+            z: anchor.z - 1,
+            ..anchor
+        };
+        let eye = Cell {
+            z: anchor.z - 4,
+            ..anchor
+        };
+        world.set_batch([(anchor, Material::Stone), (second, Material::Stone)]);
+        let mut camera = Camera::fixture();
+        camera.set_explicit_pose(Some(eye.center_m()), Some(anchor.center_m()));
+        let mut inventory = Inventory::default();
+        inventory.counts[Material::Stone as usize] = 1;
+        let mut hand = PlayerEdit::new(
+            true,
+            HandSettings {
+                reach_m: 8. * voxel_size(),
+                extent_m: 2. * voxel_size(),
+                volume_liters: 2500. * voxel_size().powi(3),
+                ..HandSettings::default()
+            },
+        );
+
+        hand.begin(&world, &inventory, camera, None::<&Area>);
+        assert!(hand.gesture.is_none());
+        hand.begin(&world, &inventory, camera, Some(&Area(&[anchor, second])));
+        assert_eq!(hand.gesture.as_ref().unwrap().candidates.len(), 2);
+        // Losing even an uncharged candidate invalidates the locked selection.
+        assert!(hand
+            .release(&world, &inventory, camera, Some(&Area(&[anchor])))
+            .is_none());
+        hand.begin(&world, &inventory, camera, Some(&Area(&[anchor])));
+        let tx = hand
+            .release(&world, &inventory, camera, Some(&Area(&[anchor])))
+            .unwrap();
+        assert_eq!(tx.expected, [(anchor, Material::Stone)]);
+
+        for only in [anchor, place] {
+            assert!(hand
+                .placement(&world, &inventory, camera, false, Some(&Area(&[only])))
+                .is_none());
+        }
+        let tx = hand
+            .placement(
+                &world,
+                &inventory,
+                camera,
+                false,
+                Some(&Area(&[anchor, place])),
+            )
+            .unwrap();
+        assert_eq!(tx.expected, [(place, Material::Air)]);
+        assert_eq!(tx.place, Some(inventory.selected));
+    }
+
     #[test]
     fn highlands_camera_placement_uses_physical_head_and_feet() {
         let mut walker = crate::walking::WalkingCamera::default();

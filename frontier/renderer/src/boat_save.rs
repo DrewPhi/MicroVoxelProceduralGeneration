@@ -581,7 +581,7 @@ fn earth_ocean_launch_round_trips_a_seeded_hull_and_rejects_other_worlds() {
     use crate::voxel_waves::Surface;
     use glam::Vec2;
 
-    let world = crate::highlands::world(44);
+    let world = frontier_habitat::world(44);
     let launch = crate::ocean_launch::survey(&world).unwrap();
     let (mut boat, _) = Boat::configured(false, true);
     let legacy = World::new(7);
@@ -600,7 +600,7 @@ fn earth_ocean_launch_round_trips_a_seeded_hull_and_rejects_other_worlds() {
     assert_eq!(restored.position(), launch);
     assert_eq!(restored.start_rot, boat.start_rot);
 
-    let other = crate::highlands::world(45);
+    let other = frontier_habitat::world(45);
     assert_ne!(boat.checkpoint_path(&world), boat.checkpoint_path(&other));
     assert!(boat.decode_session(&other, &bytes).is_err());
     assert!(boat.decode_session(&world, &boat.encode(&water.ocean).unwrap()).is_err());

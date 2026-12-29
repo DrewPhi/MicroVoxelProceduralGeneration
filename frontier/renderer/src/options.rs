@@ -1271,7 +1271,7 @@ pub(super) fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Op
         scene == "adaptive" && !live_water && !capture_unresolved && !visual.visibility_benchmark;
     let earth_renderer = std::env::var("FRONTIER_HIGHLANDS").as_deref() == Ok("1")
         && frontier_world::volume_fbm::earth::enabled();
-    let native_limit = if earth_renderer { crate::highlands::range_limit() } else { crate::native_lattice::MAX_FAR };
+    let native_limit = if earth_renderer { crate::earth::range_limit() } else { crate::native_lattice::MAX_FAR };
     let rolling_limit = if earth_renderer { native_limit } else { MAX_FAR };
     let supported_limits = !capture_far.is_some_and(|far| far > rolling_limit)
         && !(explicit_naadf_radius

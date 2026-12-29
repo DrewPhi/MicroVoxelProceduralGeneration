@@ -244,7 +244,7 @@ mod tests {
         let mut clear = 0;
         let mut solid = 0;
         for seed in [38, 68] {
-            let world = crate::highlands::world(seed);
+            let world = frontier_habitat::world(seed);
             let checked = cache.begin(&world, &world);
             let top = frontier_world::highlands::column(seed, -8, -16).ground_top;
             for x in -11..=-5 {

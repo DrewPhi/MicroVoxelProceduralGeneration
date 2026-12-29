@@ -154,7 +154,7 @@ impl Cache {
 impl super::Highlands {
     /// Opt-in stills have no next tick to collect an asynchronous result.
     /// Poll the actual worker including cancellation and stale-sun retries.
-    pub(crate) fn settle_survey_light(&mut self, world: &World) -> crate::Result<()> {
+    pub(super) fn settle_light(&mut self, world: &World) -> crate::Result<()> {
         use std::time::{Duration, Instant};
         let s = self.state.get_mut();
         let start = Instant::now();
@@ -175,7 +175,7 @@ impl super::Highlands {
         }
     }
 
-    pub(crate) fn survey_light(&self) -> crate::Result<serde_json::Value> {
+    pub(super) fn light_report(&self) -> crate::Result<serde_json::Value> {
         use crate::spillway::checkpoint::fingerprint;
         let s = self.state.borrow();
         let cache = &s.edit_light;
@@ -679,7 +679,7 @@ fn pack(pages: Pages) -> Option<Vec<u32>> {
 #[cfg(test)]
 mod edit_light_tests {
     use super::*;
-    use crate::highlands::airfield;
+    use frontier_habitat::airfield;
     use frontier_world::DirtRunway;
     fn build(world: &World, sun: Vec3) -> Option<Vec<u32>> {
         let cancel = AtomicBool::new(false);

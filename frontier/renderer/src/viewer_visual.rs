@@ -25,11 +25,11 @@ impl Viewer {
         fraction: f32,
     ) -> Result<()> {
         let observation = crate::weather_panel::Observation {
-            achieved: self.weather_clock.achieved,
+            achieved: self.game.weather_clock.achieved,
             frame,
             fraction,
-            seconds: self.weather_clock.seconds,
-            solar_day: self.weather_clock.solar_day(),
+            seconds: self.game.weather_clock.seconds,
+            solar_day: self.game.weather_clock.solar_day(),
             camera: self.display_camera(),
             aspect: self.width as f32 / self.height.max(1) as f32,
         };
@@ -45,22 +45,22 @@ impl Viewer {
             self.display_frame_ms * 0.9 + frame_ms * 0.1
         };
         let mut stats = SettingsStats {
-            can_board: self.parked_aircraft.as_ref().is_some_and(|(plane, pose)| {
-                plane.can_board_here(&self.world, *pose, self.camera.position)
+            can_board: self.game.parked_aircraft.as_ref().is_some_and(|(plane, pose)| {
+                plane.can_board_here(&self.game.world, *pose, self.game.camera.position)
             }),
             flight: self
-                .aircraft
+                .game.aircraft
                 .as_ref()
-                .map(|plane| plane.instruments(plane.exterior_pose().unwrap_or(self.camera))),
+                .map(|plane| plane.instruments(plane.exterior_pose().unwrap_or(self.game.camera))),
             cockpit_pointer,
             cockpit_control,
             flight_audio: self.flight_audio.enabled,
             flight_camera_motion: self
-                .aircraft
+                .game.aircraft
                 .as_ref()
                 .is_some_and(|p| p.feedback.camera_motion),
             cockpit_eye_offset: self
-                .aircraft
+                .game.aircraft
                 .as_ref()
                 .and_then(aircraft::Aircraft::cockpit_eye_offset),
             frame_ms: self.display_frame_ms,
@@ -90,7 +90,7 @@ impl Viewer {
         }
         if let Some(experiment) = &gpu.naadf {
             stats.naadf_status =
-                if experiment.ready() && experiment.bounds_for(self.camera).is_none() {
+                if experiment.ready() && experiment.bounds_for(self.game.camera).is_none() {
                     "Outside fixed NAADF region · rebuild here".into()
                 } else {
                     format!("{} (stage {})", experiment.status, experiment.stage)
@@ -124,31 +124,31 @@ impl Viewer {
             self.keys.clear();
             self.grab(!now_open && !self.cockpit_cursor);
         }
-        if self.world.is_highlands() || self.world.is_empty_source() {
+        if self.game.world.is_highlands() || self.game.world.is_empty_source() {
             settings.constrain_highlands();
         } else if settings.day_night {
             settings.atmosphere = true;
         }
-        if self.world.vegetation_enabled() != settings.vegetation {
+        if self.game.world.vegetation_enabled() != settings.vegetation {
             if settings.vegetation {
                 frontier_world::vegetation::prewarm_models();
             }
             self.torch_check_revision = None;
-            self.world = self
-                .world
+            self.game.world = self
+                .game.world
                 .clone()
                 .with_vegetation_enabled(settings.vegetation);
         }
         if self.visual_settings.walking != settings.walking {
             if settings.walking {
-                if self.aircraft.is_some() && !self.leave_aircraft() {
+                if self.game.aircraft.is_some() && !self.leave_aircraft() {
                     settings.walking = false;
                     if let Some(ui) = &mut self.settings_ui {
                         ui.set_walking(false);
                     }
                 }
             }
-            self.walking.reset();
+            self.game.walking.reset();
         }
         let previous = self.visual_settings.clone();
         self.visual_settings = settings;
@@ -161,7 +161,7 @@ impl Viewer {
             }
         }
         if changes.toggle_airflow {
-            if let Some(plane) = &mut self.aircraft {
+            if let Some(plane) = &mut self.game.aircraft {
                 plane.toggle_airflow();
             }
         }
@@ -169,11 +169,11 @@ impl Viewer {
             self.flight_audio.enabled = !self.flight_audio.enabled;
         }
         if changes.toggle_flight_camera_motion {
-            if let Some(plane) = &mut self.aircraft {
-                plane.toggle_camera_motion(&mut self.camera, &self.world);
+            if let Some(plane) = &mut self.game.aircraft {
+                plane.toggle_camera_motion(&mut self.game.camera, &self.game.world);
             }
         }
-        if let (Some(plane), Some(offset)) = (&mut self.aircraft, changes.cockpit_eye_offset) {
+        if let (Some(plane), Some(offset)) = (&mut self.game.aircraft, changes.cockpit_eye_offset) {
             plane.set_cockpit_eye_offset(offset);
         }
         if let Some(gpu) = &mut self.gpu {
@@ -260,26 +260,26 @@ impl Viewer {
                 .and_then(|g| g.visual_settings.as_ref())
                 .is_some_and(|old| old.render_scale != s.render_scale);
         let gpu = self.gpu.as_mut().unwrap();
-        if gpu.highlands.is_none() && gpu
+        if !gpu.earth.active() && gpu
             .rolling
             .as_ref()
             .is_some_and(|rolling| self.sample_count != s.msaa || !rolling.fits_settings(s))
         {
             let mut replacement = rolling_terrain::RollingTerrain::new(
-                gpu, &self.world, s, self.config.as_ref().map_or([self.width, self.height], |surface| {
+                gpu, &self.game.world, s, self.config.as_ref().map_or([self.width, self.height], |surface| {
                     [surface.width, surface.height]
                 }),
             )?;
             replacement.update(
                 &gpu.device,
                 &gpu.queue,
-                &self.world,
-                self.camera,
+                &self.game.world,
+                self.game.camera,
                 &s.terrain_lod_curve,
             )?;
             gpu.rolling = Some(replacement);
         }
-        self.camera.far = s.view_distance;
+        self.game.camera.far = s.view_distance;
         self.sample_count = s.msaa;
         self.voxel_filter = s.voxel_filter;
         gpu.sample_count = s.msaa;

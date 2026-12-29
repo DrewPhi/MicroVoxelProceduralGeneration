@@ -15,7 +15,7 @@ const MAX_TORQUE: f64 = 95.;
 const MAX_POWER: f64 = 150.;
 
 pub(super) fn enabled() -> bool {
-    physics::enabled() && crate::woodland_volume::render_option("FRONTIER_OAR_HINGES", false)
+    physics::enabled() && crate::flags::enabled("FRONTIER_OAR_HINGES", false)
 }
 
 fn blade_mass(side: i32) -> Mass {

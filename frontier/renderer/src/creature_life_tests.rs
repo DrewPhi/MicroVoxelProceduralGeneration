@@ -312,7 +312,7 @@ fn earth_dune_recognition_preserves_authored_stone_and_enables_native_strokes() 
         return;
     }
     // The erg entrance from creature_burrow. Use actual Earth occupancy.
-    let mut w = crate::highlands::world(1270969192);
+    let mut w = frontier_habitat::world(1270969192);
     let bed = Cell {
         x: -168443,
         y: 1947,

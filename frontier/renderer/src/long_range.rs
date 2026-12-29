@@ -524,12 +524,12 @@ fn jobs(v: View, crest: i32, edits: &crate::highland_edits::Edits, cache: &mut C
 impl Highlands {
     pub(super) fn encode_pages(
         &self,
-        gpu: &Gpu,
+        gpu: &Context<'_>,
         state: &mut State,
         mut v: View,
         mut timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) -> Result<()> {
-        let d = &gpu.device;
+        let d = gpu.device;
         let terrain = self.landscape.as_ref().unwrap();
         let frame = state.frame.as_ref().unwrap();
 
@@ -921,11 +921,8 @@ impl Highlands {
 
 impl Highlands {
     /// Copy the diagnostic section after headless capture has finished.
-    pub(crate) fn save_hits(&self, gpu: &Gpu, path: &std::path::Path) -> Result<()> {
-        self.inspect_hits(gpu, path, None).map(drop)
-    }
-    pub(crate) fn inspect_hits(
-        &self, gpu: &Gpu, path: &std::path::Path, world: Option<&World>,
+    pub(super) fn read_hits(
+        &self, gpu: &Context<'_>, path: &std::path::Path, world: Option<&World>,
     ) -> Result<serde_json::Value> {
         if !self.audit_hits {
             return Err("Hit audit requires generated terrain".into());
@@ -933,7 +930,7 @@ impl Highlands {
         let state = self.state.borrow();
         let frame = state.frame.as_ref().ok_or("No frame for hit audit")?;
         let offset = u64::from(frame.size[0]) * u64::from(frame.size[1]) * 8;
-        let d = &gpu.device;
+        let d = gpu.device;
         let size = offset * 3 + hit_audit::extra_bytes(self.audit_hits, self.paged);
         let result = buffer(
             d,

@@ -79,7 +79,7 @@ fn simultaneous_bites_protect_player_owned_and_replaced_cells() {
     if !volume_fbm::earth::enabled() {
         return;
     }
-    let mut world = crate::highlands::world(FOREST);
+    let mut world = frontier_habitat::world(FOREST);
     let c = crown_leaf(&world);
     let mut player = world.clone();
     let flower = offset(c, -IVec3::X);
@@ -159,7 +159,7 @@ fn earth_tree_bite_updates_optics_shadows_and_manual_checkpoint() {
     if !volume_fbm::earth::enabled() {
         return;
     }
-    let mut world = crate::highlands::world(FOREST);
+    let mut world = frontier_habitat::world(FOREST);
     let leaf = crown_leaf(&world);
     let mut m = Mining::new(false);
     m.companion.scene = Some(browser(&mut world, leaf, FOREST, 1));
@@ -207,7 +207,7 @@ fn earth_tree_bite_updates_optics_shadows_and_manual_checkpoint() {
         None,
     )
     .unwrap();
-    let fresh = crate::highlands::world(FOREST);
+    let fresh = frontier_habitat::world(FOREST);
     assert_eq!(ray(&fresh, leaf), Some(leaf));
     // The terrain-only variant has the very same seed, source and native
     // pitch. Restoring there would silently erase all remaining browse.
@@ -270,7 +270,7 @@ fn parked_herd_browses_a_native_crown_then_wakes_with_the_same_bite() {
     if !volume_fbm::earth::enabled() {
         return;
     }
-    let mut world = crate::highlands::world(FOREST);
+    let mut world = frontier_habitat::world(FOREST);
     let leaf = crown_leaf(&world);
     let anchor = nearby(FOREST, center(leaf), 256.)
         .into_iter()
@@ -332,7 +332,7 @@ fn deer_finds_a_tree_leaf_on_unmodified_earth() {
     if !volume_fbm::earth::enabled() {
         return;
     }
-    let mut world = crate::highlands::world(FOREST);
+    let mut world = frontier_habitat::world(FOREST);
     let mut camera = Camera::fixture();
     camera.set_explicit_pose(
         Some([-6944.911559279994, 106.11875, -36847.89375]),

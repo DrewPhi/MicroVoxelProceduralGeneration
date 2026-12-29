@@ -948,7 +948,7 @@ fn highlands_edits_preserve_local_water_guard_even_inside_unchanged_root() {
     let strip = frontier_world::DirtRunway::new([0, 0], 4, true);
     let end = strip.native_bounds().1[0] - 1;
     let at = |x: i64| Cell { x: end + 3000 + x, y: 4000, z: 0 };
-    for mut world in [World::highlands(8), crate::highlands::airfield(8, strip)] {
+    for mut world in [World::highlands(8), frontier_habitat::airfield(8, strip)] {
         world.replay_terrain_edits([(at(-1500), Material::Air), (at(1500), Material::Stone)]);
         let mut tree = Edits::new(&world);
         if tree.strip.is_some() {
@@ -1227,7 +1227,7 @@ fn highlands_incremental_edits_match_fresh_traversal() {
     let cell = |x| Cell { x, y: 3, z: -1 };
     for mut world in [
         World::highlands(8),
-        crate::highlands::airfield(8, frontier_world::DirtRunway::new([0, 0], 4, true)),
+        frontier_habitat::airfield(8, frontier_world::DirtRunway::new([0, 0], 4, true)),
     ] {
         world.replay_terrain_edits((0..256).map(|i| (cell(i * 8), Material::Air)));
         let snapshot = world.clone();
@@ -1408,7 +1408,7 @@ fn highlands_archive_skips_full_page_allocations_and_expands_mixed_runs() {
 
 #[test]
 fn highlands_edits_preserve_underwater_clipping_guard() {
-    let mut world = crate::highlands::airfield(8, frontier_world::DirtRunway::new([0, 0], 4, true));
+    let mut world = frontier_habitat::airfield(8, frontier_world::DirtRunway::new([0, 0], 4, true));
     let cell = Cell { x: 250_000, y: -100, z: 0 };
     let eye = point(cell).unwrap();
     world.replay_terrain_edits([(Cell { y: 90, ..cell }, Material::Air)]);
@@ -1470,7 +1470,7 @@ fn highlands_edits_preserve_flight_ownership_at_negative_seams_and_rollback() {
     assert_eq!(core(&edits, 0, 0), one(20, false));
 
     let runway = frontier_world::DirtRunway::new([0, 0], DATUM.into(), true);
-    let mut world = crate::highlands::airfield(8, runway);
+    let mut world = frontier_habitat::airfield(8, runway);
     world.replay_terrain_edits([(tower, Material::Wood), (water, Material::Water)]);
     let edits = Edits::new(&world);
     assert_eq!(
@@ -1612,7 +1612,7 @@ fn highlands_edits_preserve_lighting_payload_when_fluid_compacts_the_forest() {
     journal.replace_lighting(Vec::new());
     assert!(journal.lighting.is_empty());
     let strip = frontier_world::DirtRunway::new([0, 0], 0, true);
-    let runway = Edits::new(&crate::highlands::airfield(11, strip));
+    let runway = Edits::new(&frontier_habitat::airfield(11, strip));
     assert_eq!(runway.light_flags(3), (3 | LIGHT_STRIP) as f32);
 }
 

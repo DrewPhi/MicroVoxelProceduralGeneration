@@ -1,6 +1,6 @@
-use crate::{spillway::WaterRun, water_voxels::MAX_AIRBORNE, Camera};
+use crate::{water_view::Airborne, water_voxels::MAX_AIRBORNE, Camera};
 use bytemuck::{Pod, Zeroable};
-use frontier_world::{voxel_size, Cell};
+use frontier_world::voxel_size;
 use glam::{DVec3, Vec3};
 
 #[repr(C)]
@@ -120,30 +120,25 @@ impl Display {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        cells: &[Cell],
-        optics: &[u8],
-        runs: &[WaterRun],
+        frame: Airborne<'_>,
         camera: Camera,
     ) {
         self.visible.clear();
         let radius = voxel_size() as f32 * 0.87;
         let forward = camera.direction();
         let limit = camera.far + radius;
-        // A supplied jet, when present, occupies the prefix. The rest
-        // of the airborne water retains its normal spray material.
-        debug_assert!(optics.len() <= cells.len());
-        self.visible.extend(cells.iter().enumerate().filter_map(|(i,cell)| {
+        self.visible.extend(frame.cells().filter_map(|(cell, optics)| {
             let center = (DVec3::from_array(cell.center_m()) - camera.position).as_vec3();
             (center.length_squared() < limit * limit && center.dot(forward) >= -radius).then_some(
                 Instance {
                     center: center.to_array(),
-                    shape: 1 | (1 << 16) | (u32::from(optics.get(i).copied().unwrap_or(0)) << 23),
+                    shape: 1 | (1 << 16) | (u32::from(optics) << 23),
                 },
             )
         }));
         self.cubes = self.visible.len() as u32;
         let edge = voxel_size();
-        self.visible.extend(runs.iter().filter_map(|run| {
+        self.visible.extend(frame.runs.iter().filter_map(|run| {
             let offset =
                 DVec3::new(f64::from(run.width - 1), f64::from(run.height - 1), 0.) * (0.5 * edge);
             let center =

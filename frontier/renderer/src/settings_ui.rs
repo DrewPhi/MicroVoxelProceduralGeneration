@@ -125,7 +125,7 @@ fn distance_curve_editor(
 }
 
 pub struct SettingsUi {
-    pub(crate) studio: Option<crate::project_host::studio::Studio>,
+    pub(crate) studio: Option<crate::studio::Studio>,
     context: egui::Context,
     input: egui_winit::State,
     renderer: Renderer,

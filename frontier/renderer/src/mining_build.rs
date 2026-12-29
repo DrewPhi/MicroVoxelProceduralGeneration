@@ -121,7 +121,7 @@ impl Mining {
         owns: impl Fn(Cell) -> bool,
         reach: Reach<'_>,
     ) -> Result<Deck, String> {
-        let (eye, direction) = crate::highlands::pick_ray(world, camera);
+        let (eye, direction) = crate::camera::pick_ray(world, camera);
         let hit = frontier_world::raycast_solid(
             world,
             eye.to_array(),
@@ -351,20 +351,20 @@ impl Mining {
 
 impl crate::Viewer {
     fn deck(&self) -> Result<Deck, String> {
-        let mining = self.mining.as_ref().ok_or("Mining unavailable")?;
+        let mining = self.game.mining.as_ref().ok_or("Mining unavailable")?;
         let gpu = self.gpu.as_ref().ok_or("Native terrain unavailable")?;
-        if gpu.rolling.is_none() && gpu.highlands.is_none() {
+        if gpu.rolling.is_none() && !gpu.earth.active() {
             return Err("Native terrain unavailable".into());
         }
-        let eye = self.camera.position;
+        let eye = self.game.camera.position;
         let deck = mining.plan_deck(
-            &self.world,
-            self.camera,
-            self.walking.physical_eye().unwrap_or(eye.to_array()),
-            |cell| gpu.highlands.is_some() || gpu.rolling.as_ref().is_some_and(|r| r.owns_column(cell)),
-            Reach::near(eye, self.rowing.as_ref(), self.parked_aircraft.as_ref()),
+            &self.game.world,
+            self.game.camera,
+            self.game.walking.physical_eye().unwrap_or(eye.to_array()),
+            |cell| gpu.earth.active() || gpu.rolling.as_ref().is_some_and(|r| r.owns_column(cell)),
+            Reach::near(eye, self.game.rowing.as_ref(), self.game.parked_aircraft.as_ref()),
         )?;
-        if self.rowing.as_ref().is_some_and(|(_, models)| {
+        if self.game.rowing.as_ref().is_some_and(|(_, models)| {
             models
                 .detached
                 .iter()
@@ -372,7 +372,7 @@ impl crate::Viewer {
         }) {
             return Err("A vessel blocks the footprint".into());
         }
-        if let Some(project) = &self.project {
+        if let Some(project) = &self.game.project {
             if deck
                 .edit
                 .changes()
@@ -386,11 +386,11 @@ impl crate::Viewer {
     }
 
     pub(crate) fn update_build_preview(&mut self) {
-        if !self.can_mine() || !self.mining.as_ref().is_some_and(|m| m.build.enabled) {
+        if !self.can_mine() || !self.game.mining.as_ref().is_some_and(|m| m.build.enabled) {
             return;
         }
         let preview = self.deck();
-        let build = &mut self.mining.as_mut().unwrap().build;
+        let build = &mut self.game.mining.as_mut().unwrap().build;
         build.cells.clear();
         build.message = match preview {
             Ok(deck) => {
@@ -409,15 +409,15 @@ impl crate::Viewer {
 
     pub(crate) fn build_key(&mut self, key: KeyCode, state: ElementState, repeat: bool) -> bool {
         if !crate::physics::enabled()
-            || self.player_edit.enabled
-            || self.voyage.is_some()
+            || self.game.player_edit.enabled
+            || self.game.voyage.is_some()
             || !self.visual_settings.native_lattice
             || !self.can_mine()
         {
             return false;
         }
         if key == KeyCode::KeyJ {
-            let build = &mut self.mining.as_mut().unwrap().build;
+            let build = &mut self.game.mining.as_mut().unwrap().build;
             if state == ElementState::Pressed && !repeat {
                 build.enabled = !build.enabled;
                 build.cells.clear();
@@ -425,7 +425,7 @@ impl crate::Viewer {
             }
             return true;
         }
-        if key != KeyCode::KeyK || !self.mining.as_ref().unwrap().build.enabled {
+        if key != KeyCode::KeyK || !self.game.mining.as_ref().unwrap().build.enabled {
             return false;
         }
         if state != ElementState::Pressed || repeat {
@@ -434,10 +434,10 @@ impl crate::Viewer {
         match self.deck() {
             Ok(deck) => {
                 if let Err(message) = self
-                    .mining
+                    .game.mining
                     .as_mut()
                     .unwrap()
-                    .place_deck(&mut self.world, deck)
+                    .place_deck(&mut self.game.world, deck)
                 {
                     eprintln!("Deck placement rejected: {message}");
                 }

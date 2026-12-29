@@ -1,5 +1,5 @@
 //! Shared native project adapter. Only the windowed path owns a GPU.
-use super::{mining::Mining, Camera, Result};
+use super::{edit_cache::{Builder, EditStage}, mining::Mining, Camera, Result};
 use frontier_runtime::{
     editor::{Dynamics, Editor},
     project::{BodyVoxels, Project, Session, Update},
@@ -11,10 +11,7 @@ use std::env;
 use std::path::Path;
 
 #[path = "project_checkpoint.rs"]
-mod checkpoint;
-
-#[path = "studio.rs"]
-pub(crate) mod studio;
+pub(crate) mod checkpoint;
 
 pub(super) fn specification(playable: bool) -> Result<Option<Project>> {
     let Some(path) = env::var_os("FRONTIER_PROJECT") else {
@@ -37,7 +34,7 @@ pub(super) fn specification(playable: bool) -> Result<Option<Project>> {
         return Err("projects require an unsaved standalone native physics scene".into());
     }
     let project = Project::read(std::fs::File::open(path)?)?;
-    if studio::enabled() && !project.uses_volume_renderer() {
+    if crate::flags::studio() && !project.uses_volume_renderer() {
         return Err("Studio requires a highlands or empty project".into());
     }
     if project.uses_volume_renderer() && env::var_os("FRONTIER_ROWBOAT").is_some() {
@@ -46,15 +43,15 @@ pub(super) fn specification(playable: bool) -> Result<Option<Project>> {
     Ok(Some(project))
 }
 
-struct Prepared {
+pub(crate) struct Prepared<E> {
     bodies: Vec<crate::falling_body::FallingBody>,
     status: String,
-    edit: Option<crate::native_lattice::PreparedInitialWindow>,
+    edit: Option<E>,
 }
 
-struct Adapter<'a, Scene> {
-    mining: &'a mut Mining,
-    scene: Scene,
+pub(crate) struct Adapter<'a, Scene> {
+    pub(crate) mining: &'a mut Mining,
+    pub(crate) scene: Scene,
 }
 
 /// Live worker and synchronous/headless hosts must launch identical debris.
@@ -101,15 +98,15 @@ impl<T> simulation::Host for Adapter<'_, T> {
     }
 }
 
-impl simulation::LiveHost for Adapter<'_, Option<&mut crate::native_lattice::NativeLattice>> {
-    type Prepared = Prepared;
+impl<S: EditStage> simulation::LiveHost for Adapter<'_, Option<S>> {
+    type Prepared = Prepared<S::Edit>;
 
-    fn prepare(&self) -> impl FnOnce(&World, Update, bool) -> Prepared + Send + 'static {
-        let builder = self.scene.as_deref().and_then(|l| l.edit_builder());
+    fn prepare(&self) -> impl FnOnce(&World, Update, bool) -> Self::Prepared + Send + 'static {
+        let builder = self.scene.as_ref().and_then(|stage| stage.prepare_edit());
         move |world: &World, update: Update, changed: bool| {
             let status = update.status().to_string();
             let bodies = prepare_bodies(update, world.seed());
-            let edit = builder.filter(|_| changed).map(|b| b.build(world));
+            let edit = builder.filter(|_| changed).map(|builder| builder.build(world));
             Prepared {
                 bodies,
                 status,
@@ -118,9 +115,9 @@ impl simulation::LiveHost for Adapter<'_, Option<&mut crate::native_lattice::Nat
         }
     }
 
-    fn publish(&mut self, prepared: Prepared) {
-        if let (Some(lattice), Some(edit)) = (self.scene.as_deref_mut(), prepared.edit) {
-            lattice.stage_edit(edit);
+    fn publish(&mut self, prepared: Self::Prepared) {
+        if let (Some(stage), Some(edit)) = (self.scene.as_mut(), prepared.edit) {
+            stage.stage_edit(edit);
         }
         if !prepared.bodies.is_empty() {
             self.mining.ingest_prepared(prepared.bodies);
@@ -191,13 +188,20 @@ impl Dynamics for Adapter<'_, Camera> {
 
 }
 
-pub(super) struct Host {
+pub(super) struct Host<E> {
     pub restored_mining: Option<Mining>,
-    schedule: simulation::Schedule<Prepared>,
+    schedule: simulation::Schedule<Prepared<E>>,
     pub session: Session,
 }
 
-impl Host {
+#[cfg(test)]
+impl Host<()> {
+    fn step(session: &mut Session, world: &mut World, mining: &mut Mining) -> Result<()> {
+        simulation::step(session, world, &mut Adapter { mining, scene: () })
+    }
+}
+
+impl<E: Send + 'static> Host<E> {
     pub fn mount(project: Project, world: &mut World) -> Result<Self> {
         let session = project.mount(world)?;
         eprintln!("project mounted {}", session.describe());
@@ -212,9 +216,11 @@ impl Host {
         })
     }
 
-    #[cfg(test)]
-    fn step(session: &mut Session, world: &mut World, mining: &mut Mining) -> Result<()> {
-        simulation::step(session, world, &mut Adapter { mining, scene: () })
+    /// A draft fork has a new timeline. Discard pending publications with
+    /// the old schedule before accepting the replacement session.
+    pub(crate) fn replace_draft(&mut self, session: Session) {
+        self.schedule = simulation::Schedule::new(None);
+        self.session = session;
     }
 
     pub fn advance(
@@ -222,7 +228,7 @@ impl Host {
         world: &mut World,
         mining: &mut Mining,
         dt: f32,
-        lattice: Option<&mut crate::native_lattice::NativeLattice>,
+        edits: Option<impl EditStage<Edit = E>>,
     ) -> Result<()> {
         self.schedule.advance(
             &mut self.session,
@@ -230,7 +236,7 @@ impl Host {
             dt,
             &mut Adapter {
                 mining,
-                scene: lattice,
+                scene: edits,
             },
         )
     }
@@ -253,7 +259,7 @@ impl Host {
             return Ok(true);
         }
         let Some(ticks) = env::var_os("FRONTIER_PROJECT_TICKS") else {
-            if studio::enabled() { return Ok(false); }
+            if crate::flags::studio() { return Ok(false); }
             if let Some(path) = env::var_os("FRONTIER_PROJECT_RESTORE") {
                 let mut mining = Mining::new(true);
                 checkpoint::restore(Path::new(&path), &mut self.session, world, &mut mining)?;
@@ -279,6 +285,65 @@ impl Host {
 }
 
 #[cfg(test)]
+mod window_tests {
+    use super::*;
+    use simulation::LiveHost;
+
+    pub(super) struct Recorder<'a>(Option<&'a mut Vec<u64>>);
+
+    #[derive(Clone)]
+    struct Revision;
+    impl Builder for Revision {
+        type Edit = u64;
+        fn build(self, world: &World) -> u64 { world.revision() }
+    }
+
+    impl EditStage for Recorder<'_> {
+        type Edit = u64;
+
+        fn prepare_edit(&self) -> Option<impl Builder<Edit = u64>> {
+            self.0.as_ref()?;
+            Some(Revision)
+        }
+
+        fn stage_edit(&mut self, edit: u64) {
+            self.0.as_mut().unwrap().push(edit);
+        }
+    }
+
+    #[test]
+    fn project_stages_only_changed_snapshots_with_a_live_window() {
+        let world = World::empty(17);
+        let update = || Update {
+            events: Vec::new(),
+            bodies: Vec::new(),
+            impulses: Vec::new(),
+        };
+        let mut mining = Mining::new(true);
+        let mut staged = Vec::new();
+        let mut adapter = Adapter {
+            mining: &mut mining,
+            scene: Some(Recorder(Some(&mut staged))),
+        };
+        let unchanged = adapter.prepare()(&world, update(), false);
+        assert!(unchanged.edit.is_none());
+        adapter.publish(unchanged);
+        let changed = adapter.prepare()(&world, update(), true);
+        adapter.publish(changed);
+
+        // The display can disappear between worker dispatch and publication.
+        let in_flight = adapter.prepare()(&world, update(), true);
+        assert!(in_flight.edit.is_some());
+        adapter.scene = None;
+        adapter.publish(in_flight);
+        assert!(adapter.prepare()(&world, update(), true).edit.is_none());
+        adapter.scene = Some(Recorder(None));
+        assert!(adapter.prepare()(&world, update(), true).edit.is_none());
+        assert_eq!(staged, [world.revision()]);
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn stale_post_removal_rechecks_player_edits_before_publication() -> Result<()> {
     use frontier_world::{Cell, FbmParams, FbmRecipe, FbmTerrain, Material};
@@ -300,7 +365,7 @@ fn stale_post_removal_rechecks_player_edits_before_publication() -> Result<()> {
     for _ in 0..120 {
         Host::step(&mut host.session, &mut world, &mut mining)?;
     }
-    host.advance(&mut world, &mut mining, 1. / 60., None)?;
+    host.advance(&mut world, &mut mining, 1. / 60., None::<window_tests::Recorder>)?;
     let cell = Cell {
         y: host.session.origin.y + 40,
         ..host.session.origin
@@ -312,7 +377,7 @@ fn stale_post_removal_rechecks_player_edits_before_publication() -> Result<()> {
         while !host.schedule.ready() {
             std::thread::yield_now();
         }
-        host.advance(&mut world, &mut mining, 0., None)?;
+        host.advance(&mut world, &mut mining, 0., None::<window_tests::Recorder>)?;
     }
     assert!(!host.schedule.pending());
     assert_eq!(world.material(cell), Material::Ice);

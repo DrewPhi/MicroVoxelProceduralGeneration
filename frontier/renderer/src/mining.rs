@@ -689,7 +689,7 @@ pub struct Mining {
     pub mined: usize,
     pub impacts: u64,
     ledger: work::StrikeLedger,
-    pub(crate) support: crate::impact_support::ImpactSupport,
+    pub(crate) support: crate::edit_cache::Support,
     pub(crate) accepts_input: bool,
 }
 
@@ -742,7 +742,7 @@ impl Mining {
 
     fn profile_physics() -> Option<std::time::Instant> {
         static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        PROFILE.get_or_init(|| crate::woodland_volume::render_option("FRONTIER_PHYSICS_TIMING", false))
+        PROFILE.get_or_init(|| crate::flags::enabled("FRONTIER_PHYSICS_TIMING", false))
             .then(std::time::Instant::now)
     }
 
@@ -870,7 +870,7 @@ impl Mining {
     }
 
     fn aim_at(&mut self, world: &World, camera: Camera) {
-        let (eye, direction) = crate::highlands::pick_ray(world, camera);
+        let (eye, direction) = crate::camera::pick_ray(world, camera);
         let key = (
             eye,
             direction,
@@ -933,7 +933,7 @@ impl Mining {
     ) -> Option<Aim> {
         let aim = self.current_aim(world, camera)?;
         if reach.is_empty() { return Some(aim); }
-        let (eye, dir) = crate::highlands::pick_ray(world, camera);
+        let (eye, dir) = crate::camera::pick_ray(world, camera);
         (!reach.blocked(eye, dir, aim.hit.distance)).then_some(aim)
     }
 
@@ -941,7 +941,7 @@ impl Mining {
         &self, world: &World, camera: Camera, charge: f32, reach: &crate::shared_world::Reach<'_>,
     ) -> Option<Stroke> {
         let pick = self.pick.as_ref()?;
-        let (eye, dir) = crate::highlands::pick_ray(world, camera);
+        let (eye, dir) = crate::camera::pick_ray(world, camera);
         // The moving pick already strikes the vessel in step_stroke.
         let target = self.current_aim(world, camera);
         let distance = target.map_or(PICK_REACH, |aim| aim.hit.distance);

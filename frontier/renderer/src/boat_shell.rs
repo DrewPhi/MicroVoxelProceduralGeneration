@@ -347,7 +347,7 @@ impl Boat {
             return Ok(Self::new(broadside));
         };
         if !physics::enabled()
-            || !crate::woodland_volume::render_option("FRONTIER_HULL_TRIAL", false)
+            || !crate::flags::enabled("FRONTIER_HULL_TRIAL", false)
         {
             return Err("Use FRONTIER_HULL_FILE with tools/hull_64.sh".into());
         }

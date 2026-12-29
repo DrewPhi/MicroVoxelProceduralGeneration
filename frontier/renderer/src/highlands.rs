@@ -1,7 +1,7 @@
 //! In-game terrain pass. Use the game's camera, ocean, world revisions
 //! and depth attachment, with the same field and traversal as the viewer.
-use crate::{Camera, Gpu, OceanField, Result};
-pub(crate) use frontier_habitat::{airfield, forest_slices, world};
+use super::{Backend, Context, Survey};
+use crate::{native_eye::NativeEye, Camera, OceanField, Result};
 use frontier_habitat::{self as habitat, atlas};
 use frontier_world::{highlands, volume_fbm as field, World};
 use glam::IVec3;
@@ -21,54 +21,6 @@ include!("bin/volume_fbm/grid.rs");
 #[cfg(test)]
 #[path = "bin/volume_fbm/window_tests.rs"]
 mod window_tests;
-
-impl NativeEye {
-    const SCALE: i32 = 1 << 19;
-
-    fn from_meters(position: glam::DVec3) -> Self {
-        let p = position * 16.;
-        let lo = p.floor();
-        let cell = lo.as_ivec3() - IVec3::Y * highlands::DATUM;
-        // Preserve the half-open cell even within one quantum of a face.
-        // Zero uniquely identifies an exact plane for negative-going rays.
-        let phase = (p - lo).to_array().map(|x| {
-            if x == 0. {
-                0
-            } else {
-                ((x * f64::from(Self::SCALE)).round() as i32).clamp(1, Self::SCALE - 1)
-            }
-        });
-        Self {
-            cell: cell.extend(0).to_array(),
-            phase: IVec3::from_array(phase).extend(0).to_array(),
-        }
-    }
-}
-
-/// The rendered center line uses the uploaded Q19 eye and a Q22 direction.
-/// In particular, sin(PI) in f32 is slightly negative. Treating that residue
-/// as motion would select the opposite column on a grid plane. Occupancy
-/// and reach still come from the live world, independent of render history.
-pub(super) fn pick_ray(world: &World, camera: Camera) -> (glam::DVec3, glam::Vec3) {
-    let direction = camera.direction();
-    if !(world.is_highlands() || world.is_empty_source())
-        || frontier_world::voxel_size() != frontier_world::VOXEL_SIZE
-        || !camera.position.is_finite()
-        || (camera.position * 16.).abs().max_element() > f64::from(i32::MAX - highlands::DATUM)
-    {
-        return (camera.position, direction);
-    }
-    let native = NativeEye::from_meters(camera.position);
-    let cell = IVec3::from_slice(&native.cell) + IVec3::Y * highlands::DATUM;
-    let phase = IVec3::from_slice(&native.phase).as_dvec3() / f64::from(NativeEye::SCALE);
-    let origin = (cell.as_dvec3() + phase) * frontier_world::VOXEL_SIZE;
-    const Q: f32 = (1 << 22) as f32;
-    let d = direction
-        .normalize()
-        .to_array()
-        .map(|v| (v * Q).round_ties_even() / Q);
-    (origin, glam::Vec3::from_array(d))
-}
 
 #[derive(Clone, Copy, PartialEq)]
 struct HitKey {
@@ -149,7 +101,7 @@ impl Sky {
         time: f32,
         wind: glam::Vec2,
         sun: glam::Vec3,
-        gpu: &Gpu,
+        gpu: &Context<'_>,
         plants: Option<&wgpu::Buffer>,
     ) -> bool {
         let dt = time - self.clock.replace(time).unwrap_or(0.);
@@ -198,10 +150,6 @@ mod horizon;
 mod long_range;
 #[path = "hit_audit.rs"]
 mod hit_audit;
-pub(crate) fn range_limit() -> f32 {
-    if field::earth::enabled() { 800_000. } else { 6000. }
-}
-
 struct State {
     activity: report::Activity,
     sequence: sampling::Sequence,
@@ -225,7 +173,7 @@ struct State {
     near_patch: Option<[i32; 4]>,
 }
 pub(super) struct Highlands {
-    pub(super) moving:shadow::Moving,
+    moving: shadow::Moving,
     paged: bool,
     audit_hits: bool,
     integrated_meadow: bool,
@@ -405,13 +353,84 @@ fn highlands_wgsl_is_valid() {
     check(&shadow::source(), Capabilities::empty());
 }
 
-impl Highlands {
-    pub(super) fn local_volume(&self) -> bool {
-        self.landscape.is_some() && !self.paged
+impl Survey for Highlands {
+    /// Only for the flyover survey. Keep the immutable
+    /// plant atlas and pipelines. All seed-specific buffers, streaming work
+    /// and projection history must start fresh, even at identical coordinates.
+    fn survey_seed(&mut self, world: &World) {
+        self.seed = world.seed();
+        self.state.get_mut().pages = Default::default();
+        let s = self.state.get_mut();
+        s.origin = IVec3::splat(i32::MAX / 4);
+        s.stream = Stream { data: None, pending: None };
+        s.activity = Default::default();
+        s.sequence = Default::default();
+        s.journal = crate::highland_edits::Edits::new(world);
+        s.displaced.clear();
+        s.edit_light = edit_light::Cache::new();
+        s.horizon = horizon::Cache::default();
+        s.grid = None;
+        s.cache = None;
+        s.edits = None;
+        s.bind = None;
+        s.frame = None;
+        s.last = None;
+        s.recorded = None;
+        s.projection_epoch = 0;
+        s.near_side = 0;
+        s.near_patch = None;
     }
 
-    pub(super) fn new(gpu: &Gpu, world: &World, initial: Camera) -> Self {
-        let d = &gpu.device;
+    fn capture_state(&self) -> serde_json::Value {
+        self.report_state()
+    }
+
+    fn annotate_report(&self, report: &mut String) -> Result<()> {
+        self.append_report(report)
+    }
+
+    fn settle_survey_light(&mut self, world: &World) -> Result<()> {
+        self.settle_light(world)
+    }
+
+    fn survey_light(&self) -> Result<serde_json::Value> {
+        self.light_report()
+    }
+
+    fn inspect_hits(&self, gpu: &Context<'_>, path: &std::path::Path, world: Option<&World>) -> Result<serde_json::Value> {
+        self.read_hits(gpu, path, world)
+    }
+}
+
+impl Backend for Highlands {
+    fn range_limit() -> f32 {
+        if field::earth::enabled() { 800_000. } else { 6000. }
+    }
+
+    fn shadow_receiver(&self) -> &crate::aircraft_shadow::AircraftShadow {
+        &self.moving.receiver
+    }
+
+    fn enable_moving_shadows(&mut self, device: &wgpu::Device) -> bool {
+        if self.moving.receiver.texture.width() > 1 {
+            return false;
+        }
+        self.moving = shadow::Moving::new(device, &self.display, shadow::RESOLUTION);
+        true
+    }
+
+    fn name(&self) -> &'static str {
+        "highlands"
+    }
+
+    fn timed_stages(&self) -> Option<[&'static str; 7]> {
+        (self.landscape.is_some() && !self.paged).then_some([
+            "prepare", "beam", "trace", "after_trace", "resume", "shade", "resolve",
+        ])
+    }
+
+    fn new(gpu: &Context<'_>, world: &World, initial: Camera) -> Self {
+        let d = gpu.device;
         // Overlap the first exact density and climate window with plant
         // shadows and pipeline creation. Stream::update validates its bounds
         // against the actual first eye, including a late checkpoint restore.
@@ -676,33 +695,7 @@ impl Highlands {
             }),
         }
     }
-    /// Only for the flyover survey. Keep the immutable
-    /// plant atlas and pipelines. All seed-specific buffers, streaming work
-    /// and projection history must start fresh, even at identical coordinates.
-    pub(super) fn survey_seed(&mut self, world: &World) {
-        self.seed = world.seed();
-        self.state.get_mut().pages = Default::default();
-        let s = self.state.get_mut();
-        s.origin = IVec3::splat(i32::MAX / 4);
-        s.stream = Stream { data: None, pending: None };
-        s.activity = Default::default();
-        s.sequence = Default::default();
-        s.journal = crate::highland_edits::Edits::new(world);
-        s.displaced.clear();
-        s.edit_light = edit_light::Cache::new();
-        s.horizon = horizon::Cache::default();
-        s.grid = None;
-        s.cache = None;
-        s.edits = None;
-        s.bind = None;
-        s.frame = None;
-        s.last = None;
-        s.recorded = None;
-        s.projection_epoch = 0;
-        s.near_side = 0;
-        s.near_patch = None;
-    }
-    pub(super) fn update(&mut self, _d: &wgpu::Device, world: &World) {
+    fn update(&mut self, world: &World) {
         let state = self.state.get_mut();
         let changed = state.journal.update(world);
         state.journal.update_water(world, &state.displaced, changed);
@@ -715,29 +708,26 @@ impl Highlands {
             state.recorded = None;
         }
     }
-    pub(super) fn ocean(&self, q: &wgpu::Queue, surface: Option<&crate::voxel_waves::Surface>) {
+    fn ocean(&self, q: &wgpu::Queue, surface: crate::water_view::Surface<'_>) {
         let Some(terrain) = &self.landscape else {
             return;
         };
-        use crate::voxel_waves::{MAX_LIFT, REGIONS, SIDE};
+        use crate::water_view::{MAX_LIFT, REGIONS, SIDE};
         // Shader binding 6 stores the signed wake tiles instead of viewer history.
         const _: () = assert!(REGIONS == 4 && SIDE == 128 && MAX_LIFT == 8);
         let mut origins = [[0i32; 4]; REGIONS];
         let mut count = 0;
         let mut state = self.state.borrow_mut();
-        state.displaced.clear();
-        if let Some(surface) = surface {
-            surface.publish_highlands(&mut state.displaced, |header, packed| {
-                origins[count] = header;
-                debug_assert_eq!(packed.len(), SIDE * SIDE);
-                q.write_buffer(
-                    &terrain.geometry.borrow(),
-                    (64 + count * SIDE * SIDE) as u64,
-                    packed,
-                );
-                count += 1;
-            });
-        }
+        surface.publish(&mut state.displaced, |header, packed| {
+            origins[count] = header;
+            debug_assert_eq!(packed.len(), SIDE * SIDE);
+            q.write_buffer(
+                &terrain.geometry.borrow(),
+                (64 + count * SIDE * SIDE) as u64,
+                packed,
+            );
+            count += 1;
+        });
         let displaced = state.displaced.len();
         state.activity.peak_displaced = state.activity.peak_displaced.max(displaced);
         state.activity.displaced_frames += u64::from(displaced != 0);
@@ -747,17 +737,16 @@ impl Highlands {
             q.write_buffer(&terrain.geometry.borrow(), 0, bytemuck::cast_slice(&origins[..count]));
         }
         if terrain.hull_mask {
-            let mask = surface.and_then(|s| s.dry_hull.as_ref())
-                .map(|h| h.water_mask()).unwrap_or_default();
+            let mask = surface.hull();
             q.write_buffer(&terrain.geometry.borrow(), WAKE_BYTES, bytemuck::bytes_of(&mask));
         }
-        let field = surface.map_or_else(Default::default, |s| s.ocean.field);
+        let field = surface.field();
         terrain.peak.set(field.grid[2]);
         q.write_buffer(&terrain.waves, 0, bytemuck::bytes_of(&field));
     }
-    pub(super) fn encode(
+    fn encode(
         &self,
-        gpu: &Gpu,
+        gpu: &Context<'_>,
         encoder: &mut wgpu::CommandEncoder,
         camera: Camera,
         size: [u32; 2],
@@ -776,9 +765,19 @@ impl Highlands {
         self.encode_sample(gpu, encoder, camera, size, timestamp_writes, stages, self.reference - 1)
     }
 
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let state = self.state.borrow();
+        pass.set_pipeline(&self.display);
+        pass.set_bind_group(0, &state.frame.as_ref().unwrap().display, &[]);
+        pass.set_bind_group(1, &self.moving.bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+impl Highlands {
     fn encode_sample(
         &self,
-        gpu: &Gpu,
+        gpu: &Context<'_>,
         encoder: &mut wgpu::CommandEncoder,
         camera: Camera,
         size: [u32; 2],
@@ -786,11 +785,11 @@ impl Highlands {
         stages: Option<&crate::gpu_probe::VegetationTiming<'_>>,
         sample: u32,
     ) -> Result<()> {
-        let d = &gpu.device;
+        let d = gpu.device;
         let [width, height] = size;
         let mut s = self.state.borrow_mut();
         let State { journal, edits, .. } = &mut *s;
-        if journal.upload(d, &gpu.queue, edits)? {
+        if journal.upload(d, gpu.queue, edits)? {
             s.bind = None;
         }
         let storage = wgpu::BufferUsages::STORAGE;
@@ -853,7 +852,7 @@ impl Highlands {
         let origin = s.origin;
         let mut refresh = None;
         let paged = self.paged;
-        if generated && (camera.far > range_limit() || (!paged && camera.far > 6000.)) {
+        if generated && (camera.far > Self::range_limit() || (!paged && camera.far > 6000.)) {
             return Err("Reinitialize Highlands to change the traversal range".into());
         }
         if generated && !paged {
@@ -972,7 +971,7 @@ impl Highlands {
             clouds = settings.overcast;
             sun = settings.terrain_light_direction();
         }
-        let time = gpu.water_time.get();
+        let time = gpu.water_time;
         let mut wind = glam::Vec2::new(4., 5.);
         let mut rain = 0f32;
         let mut solver = [[0.; 4]; 3];
@@ -983,7 +982,7 @@ impl Highlands {
             let air = sky_water::column(&frame.previous, camera.position)
                 .lerp(sky_water::column(&frame.current, camera.position), fraction);
             if let Some(volume) = &self.clouds {
-                solver = volume.prepare(&gpu.queue, frame, fraction, cell);
+                solver = volume.prepare(gpu.queue, frame, fraction, cell);
             }
             rain = (air.x / 15.).clamp(0., 1.).sqrt();
             clouds = clouds.max((1. - (-air.y * 2600.).exp()).max(rain));
@@ -1223,13 +1222,7 @@ impl Highlands {
         }
         Ok(())
     }
-    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let state = self.state.borrow();
-        pass.set_pipeline(&self.display);
-        pass.set_bind_group(0, &state.frame.as_ref().unwrap().display, &[]);
-        pass.set_bind_group(1, &self.moving.bind, &[]);
-        pass.draw(0..3, 0..1);
-    }
+
 }
 
 #[test]

@@ -58,19 +58,19 @@ pub(super) fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::physics::enabled()
         && *ENABLED
-            .get_or_init(|| crate::woodland_volume::render_option("FRONTIER_BOARDING", false))
+            .get_or_init(|| crate::flags::enabled("FRONTIER_BOARDING", false))
 }
 
 impl Viewer {
     pub(super) fn sync_carried_load(&mut self) {
-        if let Some((boat, _)) = &mut self.rowing {
-            boat.set_carried_kg(self.mining.as_ref().map_or(0., Mining::carried_kg));
+        if let Some((boat, _)) = &mut self.game.rowing {
+            boat.set_carried_kg(self.game.mining.as_ref().map_or(0., Mining::carried_kg));
         }
     }
 
     pub(super) fn stand_or_sit(&mut self) {
         self.sync_carried_load();
-        let Some((boat, models)) = &mut self.rowing else {
+        let Some((boat, models)) = &mut self.game.rowing else {
             return;
         };
         if !enabled() || !boat.trial() {
@@ -80,28 +80,28 @@ impl Viewer {
             self.change_seat();
             return;
         }
-        let Some((eye, speed)) = stand(boat, models, &self.world) else {
+        let Some((eye, speed)) = stand(boat, models, &self.game.world) else {
             eprintln!("No clear standing space over the middle seat");
             return;
         };
         let forward = (boat.poses()[0].1 * glam::Vec3::Z).as_dvec3();
-        self.camera.set_explicit_pose(
+        self.game.camera.set_explicit_pose(
             Some(eye.to_array()),
             Some((eye + forward.with_y(-0.28)).to_array()),
         );
         self.set_walking(true);
-        self.walking.leave_seat(eye.to_array(), speed.to_array());
+        self.game.walking.leave_seat(eye.to_array(), speed.to_array());
         self.keys.clear();
         self.pointer = None;
     }
 
     pub(super) fn seat_replay(&mut self) -> crate::Result<()> {
         // Normal controls, no pose changes outside the seat transition.
-        let seconds = self.rowing.as_ref().unwrap().0.elapsed;
+        let seconds = self.game.rowing.as_ref().unwrap().0.elapsed;
         let aboard = seconds >= 4.;
-        if seconds >= 2. && self.rowing.as_ref().unwrap().0.aboard() != aboard {
+        if seconds >= 2. && self.game.rowing.as_ref().unwrap().0.aboard() != aboard {
             self.change_seat();
-            if self.rowing.as_ref().unwrap().0.aboard() != aboard {
+            if self.game.rowing.as_ref().unwrap().0.aboard() != aboard {
                 return Err("Seat transition failed during scripted trial".into());
             }
             eprintln!("Boarding trial at {seconds:.3} s, aboard={aboard}");
@@ -111,31 +111,31 @@ impl Viewer {
 
     pub(super) fn change_seat(&mut self) {
         self.sync_carried_load();
-        let Some((boat, models)) = self.rowing.as_mut() else {
+        let Some((boat, models)) = self.game.rowing.as_mut() else {
             return;
         };
         if !boat.trial() || !enabled() {
             return;
         }
         if boat.aboard() {
-            let Some((eye, speed)) = exit(boat, models, &self.world) else {
+            let Some((eye, speed)) = exit(boat, models, &self.game.world) else {
                 eprintln!("No clear space alongside the boat");
                 return;
             };
             // Face the gunwale with the horizon in view when the rider
             // settles into the water, instead of looking at their feet.
             let aim = boat.position().with_y(eye.y);
-            self.camera
+            self.game.camera
                 .set_explicit_pose(Some(eye.to_array()), Some(aim.to_array()));
             self.set_walking(true);
-            self.walking.leave_seat(eye.to_array(), speed.to_array());
+            self.game.walking.leave_seat(eye.to_array(), speed.to_array());
         } else {
             let eye = self
-                .walking
+                .game.walking
                 .physical_eye()
                 .map(DVec3::from_array)
-                .unwrap_or(self.camera.position);
-            if !boat.reboard(eye, DVec3::from_array(self.walking.velocity())) {
+                .unwrap_or(self.game.camera.position);
+            if !boat.reboard(eye, DVec3::from_array(self.game.walking.velocity())) {
                 eprintln!("Move alongside the upright boat to board");
                 return;
             }

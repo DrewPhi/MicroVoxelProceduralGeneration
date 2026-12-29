@@ -180,7 +180,7 @@ impl Mining {
         if !self.has_creatures() {
             return self.aim;
         }
-        let (eye, dir) = crate::highlands::pick_ray(world, camera);
+        let (eye, dir) = crate::camera::pick_ray(world, camera);
         let range = if self.pick.is_some() {
             PICK_REACH
         } else {

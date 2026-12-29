@@ -106,7 +106,7 @@ fn flowers_flight_stays_in_view_and_never_warps() {
     if !frontier_world::volume_fbm::earth::enabled() {
         return;
     }
-    let world = crate::highlands::world(3744885251);
+    let world = frontier_habitat::world(3744885251);
     let mut camera = Camera::fixture();
     camera.set_explicit_pose(
         Some([11150., 6.15, 19104.]),
@@ -299,7 +299,7 @@ fn flowers_supports_air_and_ground_on_one_clock() {
     if !frontier_world::volume_fbm::earth::enabled() {
         return;
     }
-    let world = crate::highlands::world(3744885251);
+    let world = frontier_habitat::world(3744885251);
     let mut camera = Camera::fixture();
     camera.set_explicit_pose(
         Some([11150., 6.15, 19104.]),
@@ -347,7 +347,7 @@ fn erg_keeps_the_air_and_ground_actors_visible() {
     if !frontier_world::volume_fbm::earth::enabled() {
         return;
     }
-    let world = crate::highlands::world(1270969192);
+    let world = frontier_habitat::world(1270969192);
     let mut camera = Camera::fixture();
     let eye = [-10531.1308, 122.8, -10001.26379];
     camera.set_explicit_pose(Some(eye), Some([-10461.1308, 101.8, -9931.26379]));
@@ -1009,7 +1009,7 @@ fn wild_hunt_and_native_grazing_are_real_world_interactions() {
                 Some([-10525.1308, 121.2, -9995.26379]),
             );
             (
-                crate::highlands::world(1270969192),
+                frontier_habitat::world(1270969192),
                 vec![
                     Species::Fox,
                     Species::Meerkat,
@@ -1023,7 +1023,7 @@ fn wild_hunt_and_native_grazing_are_real_world_interactions() {
                 Some([11151.8271, 6.3125, 19224.0745]),
                 Some([11155.5142, 5.0125, 19228.5517]),
             );
-            (crate::highlands::world(3744885251), vec![Species::Deer; 6])
+            (frontier_habitat::world(3744885251), vec![Species::Deer; 6])
         };
         let mut s = Scene::spawn_with(&world, camera, false, &roster, false, true)
             .expect("wildlife in surveyed habitat");

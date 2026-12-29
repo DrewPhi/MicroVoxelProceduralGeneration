@@ -20,15 +20,6 @@ struct View {
     solver: [[f32; 4]; 3],
 }
 
-// Keep the integer address independent of f32 world-coordinate precision.
-// The low part is a Q19 fraction measured from the lower voxel corner.
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-struct NativeEye {
-    cell: [i32; 4],
-    phase: [i32; 4],
-}
-
 const SIDE: usize = 225;
 fn layers() -> usize {
     (field::earth::top() + 25) as usize

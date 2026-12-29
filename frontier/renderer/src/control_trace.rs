@@ -385,13 +385,13 @@ impl Viewer {
                 2..=5 => {
                     if self.can_mine() || op == 4 {
                         let now = self.input_now();
-                        if let Some(m) = self.mining.as_mut().filter(|m| m.accepts_input) {
+                        if let Some(m) = self.game.mining.as_mut().filter(|m| m.accepts_input) {
                             match op {
                                 2 => {
                                     let reach = shared_world::Reach::near(
-                                        self.camera.position, self.rowing.as_ref(), self.parked_aircraft.as_ref(),
+                                        self.game.camera.position, self.game.rowing.as_ref(), self.game.parked_aircraft.as_ref(),
                                     );
-                                    m.release_near(&mut self.world, self.camera, now, &reach);
+                                    m.release_near(&mut self.game.world, self.game.camera, now, &reach);
                                 }
                                 3 => m.press(now),
                                 _ => m.repeat(down),
@@ -402,11 +402,11 @@ impl Viewer {
                 RESET if !self.control_trace.as_ref().unwrap().legacy => {
                     self.keys.clear();
                     self.throw_started = None;
-                    self.player_edit.cancel();
-                    if let Some(m) = &mut self.mining {
+                    self.game.player_edit.cancel();
+                    if let Some(m) = &mut self.game.mining {
                         m.cancel();
                     }
-                    if let Some(plane) = &mut self.aircraft {
+                    if let Some(plane) = &mut self.game.aircraft {
                         plane.set_cockpit_control(None);
                         plane.set_looking(false);
                     }
@@ -434,24 +434,24 @@ impl Viewer {
         Ok(true)
     }
     pub(super) fn finish_trace_tick(&mut self) -> Result<()> {
-        let water = self.play_water.as_mut().ok_or("missing trace water")?;
-        water.finish_local(&mut self.world)?;
-        water.motion.finish_replay_patch(&self.world);
+        let water = self.game.play_water.as_mut().ok_or("missing trace water")?;
+        water.finish_local(&mut self.game.world)?;
+        water.motion.finish_replay_patch(&self.game.world);
         let trace = self.control_trace.as_mut().unwrap();
         if let Mode::Mixed(scenario) = &mut trace.mode {
             // Keep the same publication boundaries without serializing a
             // whole game state per presentation in a throughput run.
-            let (boat, _) = self.rowing.as_ref().ok_or("missing mixed boat")?;
-            let mining = self.mining.as_ref().ok_or("missing mixed tool")?;
+            let (boat, _) = self.game.rowing.as_ref().ok_or("missing mixed boat")?;
+            let mining = self.game.mining.as_ref().ok_or("missing mixed tool")?;
             scenario.check(
                 trace.tick,
-                &self.world,
-                self.parked_aircraft.as_ref(),
+                &self.game.world,
+                self.game.parked_aircraft.as_ref(),
                 boat,
                 mining,
-                self.aircraft.as_ref(),
-                self.camera,
-                self.walking.wet_fraction(),
+                self.game.aircraft.as_ref(),
+                self.game.camera,
+                self.game.walking.wet_fraction(),
                 self.visual_settings.walking,
             )?;
             trace.tick += 1;
@@ -463,59 +463,59 @@ impl Viewer {
             counts.extend(n.to_le_bytes())
         }
         let mut pose = vec![
-            self.aircraft.is_some() as u8,
+            self.game.aircraft.is_some() as u8,
             self.visual_settings.walking as u8,
         ];
-        for x in self.camera.position.to_array() {
+        for x in self.game.camera.position.to_array() {
             pose.extend(x.to_le_bytes())
         }
-        for a in [self.camera.yaw, self.camera.pitch, self.camera.roll] {
+        for a in [self.game.camera.yaw, self.game.camera.pitch, self.game.camera.roll] {
             pose.extend(a.to_le_bytes())
         }
         let vessel = self
-            .rowing
+            .game.rowing
             .as_ref()
             .ok_or("missing trace boat")?
             .0
             .world_record()?;
-        let mining = self.mining.as_ref().ok_or("missing trace tool")?;
+        let mining = self.game.mining.as_ref().ok_or("missing trace tool")?;
         use crate::aircraft::checkpoint::Field;
         let mut aircraft = Vec::new();
-        if let Some(p) = &self.aircraft {
+        if let Some(p) = &self.game.aircraft {
             p.write_field(&mut aircraft);
-        } else if let Some((p, c)) = &self.parked_aircraft {
+        } else if let Some((p, c)) = &self.game.parked_aircraft {
             p.write_field(&mut aircraft);
             c.write_field(&mut aircraft);
         }
-        self.destruction.write_scene(&self.world, &mut aircraft)?;
+        self.game.destruction.write_scene(&self.game.world, &mut aircraft)?;
         let mut controls = Vec::new();
         let mut feet = Vec::new();
         let mut weather = Vec::new();
         let mut wakes = Vec::new();
         let mut falls = Vec::new();
         if !self.control_trace.as_ref().unwrap().legacy {
-            let (tick, pending) = self.scene_time.parts();
+            let (tick, pending) = self.game.scene_time.parts();
             controls.extend(tick.to_le_bytes());
             controls.extend(pending.to_le_bytes());
             controls.extend([self.grabbed as u8, self.throw_started.is_some() as u8]);
             controls.extend(KEYS.iter().map(|key| self.keys.contains(key) as u8));
             for v in self
-                .walking
+                .game.walking
                 .velocity()
                 .into_iter()
-                .chain([self.walking.wet_fraction(), self.walking.crouch_offset()])
-                .chain(self.walking.physical_eye().into_iter().flatten())
+                .chain([self.game.walking.wet_fraction(), self.game.walking.crouch_offset()])
+                .chain(self.game.walking.physical_eye().into_iter().flatten())
             {
                 feet.extend(v.to_le_bytes());
             }
-            let clock = &self.weather_clock;
+            let clock = &self.game.weather_clock;
             weather.extend(clock.seconds.to_le_bytes());
             weather.extend(clock.solar_day().to_le_bytes());
-            if let Some(atmosphere) = &self.world_weather {
+            if let Some(atmosphere) = &self.game.world_weather {
                 let f = atmosphere.frame();
                 weather.extend(f.previous.time.to_le_bytes());
                 weather.extend(f.current.time.to_le_bytes());
-                let wind = f.interpolate_wind(self.camera.position, f.fraction(clock.seconds));
+                let wind = f.interpolate_wind(self.game.camera.position, f.fraction(clock.seconds));
                 for v in wind.to_array() {
                     weather.extend(v.to_le_bytes());
                 }
@@ -539,7 +539,7 @@ impl Viewer {
         self.control_trace.as_mut().unwrap().finish([
             fingerprint(&pose),
             fingerprint(&vessel),
-            aircraft::checkpoint::terrain_key(&self.world),
+            aircraft::checkpoint::terrain_key(&self.game.world),
             mining::session::trace_state(mining)?,
             fingerprint(&aircraft),
             fingerprint(&counts),

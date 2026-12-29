@@ -276,7 +276,7 @@ pub(crate) fn apply_into(
             fractures.ledger.faces += (body.cracks.len() - faces) as u64;
             fractures.ledger.bond_j += f64::from(initial) - f64::from(*work);
             let joint = if body.stone.is_some()
-                && crate::woodland_volume::render_option("FRONTIER_IMPACT_JOINTS", false)
+                && crate::flags::enabled("FRONTIER_IMPACT_JOINTS", false)
             {
                 super::rock_runs::Joint::from_contact(body, site.cell, load, *work)
             } else {

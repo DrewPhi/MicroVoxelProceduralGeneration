@@ -14,7 +14,7 @@ const MAGIC: &[u8; 8] = b"FVHOST01";
 const MAX_CONTROL: u64 = 2 << 20;
 const MAX_WORLD: u64 = 2 << 30;
 
-pub(super) fn save(path: &Path, project: &Session, world: &World, mining: &Mining) -> Result<()> {
+pub(crate) fn save(path: &Path, project: &Session, world: &World, mining: &Mining) -> Result<()> {
     let (header, scene) = encode(project, world, mining)?;
     save_file::publish_with(path, |file| {
         file.write_all(&header)?;
@@ -57,7 +57,7 @@ pub(super) fn restore(
     decode(&bytes, project, world, mining)
 }
 
-pub(super) fn decode(
+pub(crate) fn decode(
     bytes: &[u8],
     project: &mut Session,
     world: &mut World,

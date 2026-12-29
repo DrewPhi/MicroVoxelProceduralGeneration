@@ -882,6 +882,13 @@ impl Default for Experiment {
         }
     }
 }
+impl crate::player_edit::EditResidency for Experiment {
+    #[inline]
+    fn resident(&self, cell: frontier_world::Cell) -> bool {
+        self.owns_native_edit_cell(cell)
+    }
+}
+
 impl Experiment {
     pub fn poll(
         &mut self,

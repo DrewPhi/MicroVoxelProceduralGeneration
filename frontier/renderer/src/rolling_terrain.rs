@@ -1715,6 +1715,8 @@ impl RollingTerrain {
     }
 }
 
+use crate::earth::Backend;
+
 impl Gpu {
     pub(super) fn init_rolling(&mut self, world: &World, camera: Camera) -> Result<()> {
         let initial = if world.is_highlands() || world.is_empty_source() { None } else { native_lattice::start_initial_window(world, camera, self.visual_settings.as_ref().unwrap()) };
@@ -1739,10 +1741,10 @@ impl Gpu {
             self.rolling = None;
             self.vegetation = None;
             self.mining_display = None;
-            self.highlands = Some(crate::highlands::Highlands::new(self, world, camera));
+            self.earth = crate::earth::Installed::new(&self.earth_context(), world, camera);
             return Ok(());
         }
-        self.highlands = None;
+        self.earth = Default::default();
         let mut rolling = RollingTerrain::new(self, world, self.visual_settings.as_ref().unwrap(), extent)?;
         if let (Some(initial), Some(lattice)) = (initial, &mut rolling.lattice) {
             lattice.initial_window = Some(initial.join().map_err(|_| "first terrain window worker panicked")?);
@@ -1754,8 +1756,8 @@ impl Gpu {
     }
 
     pub(super) fn update_rolling(&mut self, world: &World, camera: Camera) -> Result<()> {
-        if let Some(terrain) = &mut self.highlands {
-            terrain.update(&self.device, world);
+        if let Some(terrain) = self.earth.get_mut() {
+            terrain.update(world);
             return Ok(());
         }
         if let Some(rolling) = &mut self.rolling {

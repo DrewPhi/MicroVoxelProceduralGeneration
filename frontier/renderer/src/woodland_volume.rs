@@ -75,13 +75,7 @@ impl CrownDisplay {
     }
 }
 
-pub(crate) fn render_option(name: &str, default: bool) -> bool {
-    match std::env::var(name).as_deref() {
-        Ok("0" | "off") => false,
-        Ok("1" | "on") => true,
-        _ => default,
-    }
-}
+pub(crate) use crate::flags::enabled as render_option;
 
 fn pigment(rgb: [u8; 3], material: Material) -> u32 {
     let [r, g, b] = rgb.map(|v| {

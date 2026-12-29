@@ -81,7 +81,7 @@ impl Activity {
 impl Highlands {
     /// Report the actual sample pattern of the last survey frame.
     /// A seed or camera cut can override the requested stride.
-    pub(crate) fn capture_state(&self) -> Value {
+    pub(super) fn report_state(&self) -> Value {
         let state = self.state.borrow();
         json!({
             "source_version": highlands::source_version(),
@@ -109,7 +109,7 @@ impl Highlands {
 
     // Called only when writing a screenshot or final report. Generic
     // counters describe an entirely separate adaptive terrain path.
-    pub(crate) fn annotate_report(&self, raw: &mut String) -> Result<()> {
+    pub(super) fn append_report(&self, raw: &mut String) -> Result<()> {
         let Some(land) = self.landscape.as_ref() else { return Ok(()) };
         let s = self.state.borrow();
         let bytes = |b: &Option<wgpu::Buffer>| b.as_ref().map_or(0, wgpu::Buffer::size);

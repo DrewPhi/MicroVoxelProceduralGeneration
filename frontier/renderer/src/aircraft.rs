@@ -2452,7 +2452,7 @@ pub(crate) mod tests {
     fn sr71_seeded_runway_departures() {
         for seed in [8, 12345, 4144516347] {
             let strip = jet_runway(seed, [0., 0.]);
-            let world = crate::highlands::airfield(seed, strip);
+            let world = frontier_habitat::airfield(seed, strip);
             let mut pose = Camera::fixture();
             let mut plane = Aircraft::park_on_runway(&world, &mut pose, strip, ModelKind::Sr71).unwrap();
             let (_, walker) = plane.doorway(&world, pose).expect("clear path to front canopy");
@@ -2501,7 +2501,7 @@ pub(crate) mod tests {
     #[test]
     fn highlands_runway_native_cut_and_departures() {
         let strip = highlands_runway();
-        let world = crate::highlands::airfield(8, strip);
+        let world = frontier_habitat::airfield(8, strip);
         assert_eq!(crate::highland_edits::pack(&world).len(), 24);
         let [x, z] = strip.center_m();
         let c = Cell::from_meters([x, strip.height_m() - 0.01, z]);

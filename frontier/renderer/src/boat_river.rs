@@ -365,7 +365,7 @@ fn edited_column_samples_the_water_run_at_each_hull_probe() {
 
 #[test]
 fn highlands_shared_hull_stays_afloat_and_rechecks_edited_layers() {
-    let mut world = crate::highlands::airfield(8, crate::aircraft::highlands_runway());
+    let mut world = frontier_habitat::airfield(8, crate::aircraft::highlands_runway());
     let (mut boat, _) = Boat::configured(false, true);
     boat.launch_highlands(&world).unwrap();
     let mut sea = crate::voxel_waves::Surface::default();

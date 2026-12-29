@@ -481,7 +481,7 @@ impl Boat {
         let (mut boat, pieces) = Self::configured(
             broadside,
             physics::enabled()
-                && crate::woodland_volume::render_option("FRONTIER_HULL_TRIAL", false),
+                && crate::flags::enabled("FRONTIER_HULL_TRIAL", false),
         );
         boat.oars = oar_hinge::enabled().then(oar_hinge::pair);
         (boat, pieces)

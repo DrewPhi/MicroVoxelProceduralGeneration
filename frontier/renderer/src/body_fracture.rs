@@ -773,7 +773,7 @@ impl Fractures {
         let mut recoil = 0.;
         if let Some(joint) = joint {
             self.ledger.joint_j += joint.cost;
-            if crate::woodland_volume::render_option("FRONTIER_JOINT_RECOIL", false) {
+            if crate::flags::enabled("FRONTIER_JOINT_RECOIL", false) {
                 recoil = Self::separate(&mut pieces, parent.mass, (f64::from(joint.work)-joint.cost) as f32);
                 self.ledger.recoil_j += recoil;
             }

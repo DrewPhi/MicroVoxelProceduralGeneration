@@ -347,7 +347,7 @@ impl Mining {
     pub(crate) fn throw_or_detonate(&mut self, world: &mut World, camera: Camera) {
         match self.bomb {
             State::Ready => {
-                let (point, dir) = crate::highlands::pick_ray(world, camera);
+                let (point, dir) = crate::camera::pick_ray(world, camera);
                 self.bomb = State::Armed {
                     point,
                     velocity: dir.as_dvec3().normalize() * 15. + DVec3::Y * 2.,
@@ -748,7 +748,7 @@ mod tests {
         let (x, z) = (11150 * 16, 19104 * 16);
         let y = frontier_world::highlands::column(seed, x, z).ground_top - 1;
         let root = Cell { x, y, z };
-        let mut base = crate::highlands::world(seed);
+        let mut base = frontier_habitat::world(seed);
         // A prior construction isolated from the crater. Rebuilding all
         // pages gets more expensive as the player edits elsewhere.
         base.replay_terrain_edits((0..131072).map(|i| {
@@ -996,7 +996,7 @@ mod tests {
     fn earth_throw_changes_native_ground_and_render_edits() {
         let seed = 3744885251;
         assert!(frontier_world::volume_fbm::earth::enabled());
-        let mut world = crate::highlands::world(seed);
+        let mut world = frontier_habitat::world(seed);
         let x = 11150 * 16;
         let z = 19104 * 16;
         let y = frontier_world::highlands::column(seed, x, z).ground_top;

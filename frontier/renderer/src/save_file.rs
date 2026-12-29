@@ -239,14 +239,14 @@ fn flight_path(world: &frontier_world::World, model: &str, restore: bool) -> io:
 
 impl crate::Viewer {
     pub(super) fn flight_checkpoint(&mut self, restore: bool) -> crate::Result<()> {
-        if let Some(mining) = &mut self.mining {
+        if let Some(mining) = &mut self.game.mining {
             mining.check_bomb_save()?;
         }
-        let current = self.aircraft.as_ref().ok_or("Board an aircraft first")?;
-        let path = flight_path(&self.world, &format!("{:?}", current.kind()), restore)?;
+        let current = self.game.aircraft.as_ref().ok_or("Board an aircraft first")?;
+        let path = flight_path(&self.game.world, &format!("{:?}", current.kind()), restore)?;
         if restore {
             if self
-                .destruction
+                .game.destruction
                 .support_cuts
                 .as_ref()
                 .is_some_and(|cuts| !cuts.is_empty())
@@ -264,14 +264,14 @@ impl crate::Viewer {
             let (flight, climate) = unpack_session(&bytes)?;
             let (plane, mut motion) = unpack(flight)?;
             let (next, camera, scene) =
-                crate::aircraft::Aircraft::decode_flight(plane, &self.world)?;
+                crate::aircraft::Aircraft::decode_flight(plane, &self.game.world)?;
             if next.kind() != current.kind() {
                 return Err("Aircraft model differs from this flight checkpoint".into());
             }
-            let staged = if self.play_water.is_some() {
+            let staged = if self.game.play_water.is_some() {
                 let mut staged = crate::play_water::Interactions::default();
                 let len = motion.len();
-                staged.read_motion(&self.world, &mut motion)?;
+                staged.read_motion(&self.game.world, &mut motion)?;
                 check(len > 0 && motion.is_empty())?;
                 Some(staged)
             } else {
@@ -281,30 +281,30 @@ impl crate::Viewer {
             // Weather is the last fallible step. Only exchange the live
             // scene and surface once the worker accepts its checkpoint.
             Atmosphere {
-                session: self.world_weather.as_mut(),
-                clock: &mut self.weather_clock,
+                session: self.game.world_weather.as_mut(),
+                clock: &mut self.game.weather_clock,
                 settings: &mut self.visual_settings,
             }
             .restore(climate)?;
-            if let Some((water, surface)) = self.play_water.as_mut().zip(staged) {
+            if let Some((water, surface)) = self.game.play_water.as_mut().zip(staged) {
                 water.replace_motion(surface);
             }
-            self.destruction = scene;
-            self.aircraft = Some(next);
-            self.camera = camera;
+            self.game.destruction = scene;
+            self.game.aircraft = Some(next);
+            self.game.camera = camera;
             self.keys.clear();
             self.pointer = None;
             self.close_cockpit_cursor();
         } else {
-            let bytes = current.encode_flight(self.camera, &self.world, &self.destruction)?;
+            let bytes = current.encode_flight(self.game.camera, &self.game.world, &self.game.destruction)?;
             std::fs::create_dir_all(path.parent().unwrap())?;
             let mut motion = Vec::new();
-            if let Some(water) = self.play_water.as_mut() {
-                water.write_motion(&self.world, &mut motion)?;
+            if let Some(water) = self.game.play_water.as_mut() {
+                water.write_motion(&self.game.world, &mut motion)?;
             }
             let state = crate::world_weather::encode_weather(
-                self.world_weather.as_ref(),
-                &self.weather_clock,
+                self.game.world_weather.as_ref(),
+                &self.game.weather_clock,
             )?;
             let snapshot = pack_session(
                 &pack(&bytes, &motion)?,

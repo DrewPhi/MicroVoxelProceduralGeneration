@@ -255,7 +255,7 @@ mod tests {
         if !frontier_world::volume_fbm::earth::enabled() {
             return;
         }
-        let world = crate::highlands::world(44);
+        let world = frontier_habitat::world(44);
         let mut camera = Camera::fixture();
         camera.set_explicit_pose(
             Some([-12976., -0.56, 45056.]),

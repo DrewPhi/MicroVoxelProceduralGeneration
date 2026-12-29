@@ -60,6 +60,9 @@ struct Options {
     split: u32,
     auto_split: bool,
 }
+#[path = "../native_eye.rs"]
+mod native_eye;
+use native_eye::NativeEye;
 include!("volume_fbm/grid.rs");
 fn position(s: &str) -> Result<DVec3> {
     let v = s

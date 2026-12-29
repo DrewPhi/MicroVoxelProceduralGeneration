@@ -128,7 +128,7 @@ impl Mining {
         if self.held.is_some() || self.stroke.is_some() || !self.accepts_input {
             return 0;
         }
-        let (eye, dir) = crate::highlands::pick_ray(world, camera);
+        let (eye, dir) = crate::camera::pick_ray(world, camera);
         let Some(hit) = frontier_world::raycast_solid(
             world,
             eye.to_array(),

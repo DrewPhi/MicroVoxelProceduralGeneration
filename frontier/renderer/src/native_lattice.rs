@@ -192,8 +192,9 @@ pub(super) struct EditBuilder {
     previous: Option<Arc<WindowOverlay>>,
 }
 
-impl EditBuilder {
-    pub(super) fn build(self, world: &World) -> PreparedInitialWindow {
+impl crate::edit_cache::Builder for EditBuilder {
+    type Edit = PreparedInitialWindow;
+    fn build(self, world: &World) -> PreparedInitialWindow {
         let overlay = Arc::new(self.window.build_overlay(world, self.previous.as_deref()));
         PreparedInitialWindow { window: self.window, overlay }
     }
@@ -1572,6 +1573,18 @@ pub(crate) struct NativeLattice {
     audit_hits: bool,
     reused_frames: std::cell::Cell<u64>,
     pub(crate) flora: Option<crate::module_flora::ModuleFlora>,
+}
+
+impl crate::edit_cache::EditStage for &mut NativeLattice {
+    type Edit = PreparedInitialWindow;
+
+    fn prepare_edit(&self) -> Option<impl crate::edit_cache::Builder<Edit = Self::Edit>> {
+        self.edit_builder()
+    }
+
+    fn stage_edit(&mut self, edit: Self::Edit) {
+        NativeLattice::stage_edit(self, edit);
+    }
 }
 
 impl NativeLattice {

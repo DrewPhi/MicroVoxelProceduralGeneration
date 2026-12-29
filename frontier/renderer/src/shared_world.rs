@@ -21,7 +21,7 @@ const MAX_RECORD: usize = 1 << 20;
 
 pub(crate) fn enabled() -> bool {
     static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ACTIVE.get_or_init(|| crate::woodland_volume::render_option("FRONTIER_SHARED_WORLD", false))
+    *ACTIVE.get_or_init(|| crate::flags::enabled("FRONTIER_SHARED_WORLD", false))
 }
 
 pub(crate) struct View<'a> {
@@ -144,42 +144,42 @@ impl crate::Viewer {
     /// also manufacture a replacement on the runway.
     pub(super) fn park_aircraft_on_strip(&mut self) -> Result<()> {
         let runway = self
-            .world
+            .game.world
             .fbm_terrain()
             .and_then(|t| t.dirt_runway())
             .ok_or("Missing world runway")?;
-        let mut pose = self.camera;
+        let mut pose = self.game.camera;
         let mut plane =
-            Aircraft::park_on_runway(&self.world, &mut pose, runway, self.flight_aircraft)
+            Aircraft::park_on_runway(&self.game.world, &mut pose, runway, self.flight_aircraft)
                 .ok_or("Unable to park on shared runway")?;
         plane.enable_damage();
-        plane.set_wind(self.flight_wind);
+        plane.set_wind(self.game.flight_wind);
         plane.radar.equipped = self.airborne_radar;
         let (pose, _) = plane
-            .step_out(&self.world, pose)
+            .step_out(&self.game.world, pose)
             .ok_or("Blocked aircraft doorway")?;
-        self.parked_aircraft = Some((plane, pose));
+        self.game.parked_aircraft = Some((plane, pose));
         Ok(())
     }
 
     /// Explicit sandbox travel, only on foot. Leave the real vehicles,
     /// their loads, the wakes and the simulation clock where they are.
     pub(super) fn visit_vehicle(&mut self, plane: bool) -> Result<()> {
-        if self.aircraft.is_some()
-            || self.rowing.as_ref().is_none_or(|(b, _)| b.aboard())
+        if self.game.aircraft.is_some()
+            || self.game.rowing.as_ref().is_none_or(|(b, _)| b.aboard())
             || self.pending_edit.is_some()
             || self.queued_player_action.is_some()
         {
             return Err("Leave the seat and finish pending edits first".into());
         }
         let camera = if plane {
-            let (plane, pose) = self.parked_aircraft.as_ref().ok_or("No parked aircraft")?;
+            let (plane, pose) = self.game.parked_aircraft.as_ref().ok_or("No parked aircraft")?;
             let (_, eye) = plane
-                .doorway(&self.world, *pose)
+                .doorway(&self.game.world, *pose)
                 .ok_or("Both doors are obstructed")?;
             eye
         } else {
-            let (boat, models) = self.rowing.as_mut().unwrap();
+            let (boat, models) = self.game.rowing.as_mut().unwrap();
             let hull = models
                 .detached
                 .first_mut()
@@ -191,29 +191,29 @@ impl crate::Viewer {
                 .find(|eye| {
                     !crate::walking::aabb_blocked(eye.to_array(), |cell| {
                         hull.material(cell)
-                            .unwrap_or_else(|| self.world.blocking_material(cell))
+                            .unwrap_or_else(|| self.game.world.blocking_material(cell))
                     })
                 })
                 .ok_or("No clearance beside the hull")?;
-            let mut view = self.camera;
+            let mut view = self.game.camera;
             view.set_explicit_pose(
                 Some(eye.to_array()),
                 Some(boat.position().with_y(eye.y).to_array()),
             );
             view
         };
-        if let Some(m) = &self.mining {
+        if let Some(m) = &self.game.mining {
             if crate::walking::aabb_blocked(camera.position.to_array(), |c| {
                 m.walking_material(c)
-                    .unwrap_or_else(|| self.world.blocking_material(c))
+                    .unwrap_or_else(|| self.game.world.blocking_material(c))
             }) {
                 return Err("Debris obstructs the destination".into());
             }
         }
-        if let Some(m) = &mut self.mining {
+        if let Some(m) = &mut self.game.mining {
             m.cancel();
         }
-        self.camera = camera;
+        self.game.camera = camera;
         self.set_walking(true);
         self.keys.clear();
         self.pointer = None;
@@ -298,16 +298,16 @@ impl crate::Viewer {
             }
             sums[group].add(body);
         };
-        if let Some((boat, _)) = &self.rowing {
+        if let Some((boat, _)) = &self.game.rowing {
             visit(0, boat.node());
         }
-        if let Some(p) = &self.aircraft {
-            visit(1, p.node(self.camera));
+        if let Some(p) = &self.game.aircraft {
+            visit(1, p.node(self.game.camera));
         }
-        if let Some((p, pose)) = &self.parked_aircraft {
+        if let Some((p, pose)) = &self.game.parked_aircraft {
             visit(1, p.node(*pose));
         }
-        if let Some(m) = &self.mining {
+        if let Some(m) = &self.game.mining {
             for b in &m.detached {
                 visit(2, b.node());
             }
@@ -315,13 +315,13 @@ impl crate::Viewer {
                 visit(3, b);
             }
         }
-        for b in &self.destruction.bodies {
+        for b in &self.game.destruction.bodies {
             visit(4, b.node());
         }
         eprintln!(
             "Scene tick {}  pending {:.3} ms",
-            self.scene_time.tick(),
-            self.scene_time.pending_seconds() * 1000.
+            self.game.scene_time.tick(),
+            self.game.scene_time.pending_seconds() * 1000.
         );
         for (label, sum) in [
             "hull and load",

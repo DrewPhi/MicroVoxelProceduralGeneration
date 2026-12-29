@@ -210,51 +210,51 @@ impl Viewer {
             interactive,
             crate::shared_world::enabled(),
             Atmosphere {
-                session: self.world_weather.as_mut(),
-                clock: &mut self.weather_clock,
+                session: self.game.world_weather.as_mut(),
+                clock: &mut self.game.weather_clock,
                 settings: &mut self.visual_settings,
             },
         )?;
-        if let Some(old) = &self.play_water {
+        if let Some(old) = &self.game.play_water {
             water.motion.invalidate_uploads(&old.motion);
         }
         if let Some(fleet) = player.as_mut().and_then(|p| p.fleet.take()) {
-            self.scene_time = fleet.time;
-            self.rowing = Some(fleet.rowing);
-            self.aircraft = fleet.flying;
-            self.parked_aircraft = fleet.parked;
-            self.destruction = fleet.debris;
+            self.game.scene_time = fleet.time;
+            self.game.rowing = Some(fleet.rowing);
+            self.game.aircraft = fleet.flying;
+            self.game.parked_aircraft = fleet.parked;
+            self.game.destruction = fleet.debris;
             self.keys.clear();
         }
-        self.world = world;
-        self.mining = Some(mining);
-        self.play_water = Some(water);
+        self.game.world = world;
+        self.game.mining = Some(mining);
+        self.game.play_water = Some(water);
         if interactive {
             // A scripted camera would overwrite the restored pose next tick.
             self.route = Route::Stationary;
         }
-        if (self.aircraft.is_none() || crate::shared_world::enabled())
+        if (self.game.aircraft.is_none() || crate::shared_world::enabled())
             && !self.benchmark_input_lock
             && self.route == Route::Stationary
         {
             slot.deferred_player = None;
             if let Some(player) = player {
-                self.camera = player.camera;
-                self.walking = player.controller;
+                self.game.camera = player.camera;
+                self.game.walking = player.controller;
                 self.visual_settings.walking = player.walking;
                 if let Some(ui) = &mut self.settings_ui {
                     ui.set_walking(player.walking);
                 }
                 self.visual_settings.step_smoothing = player.smoothing;
             } else if interactive {
-                self.walking.reset();
-                self.camera = slot.spawn;
+                self.game.walking.reset();
+                self.game.camera = slot.spawn;
             }
         } else {
             slot.deferred_player = player;
         }
         if interactive {
-            self.player_edit.cancel();
+            self.game.player_edit.cancel();
             self.queued_player_action = None;
             self.pointer = None;
             self.torch_check_revision = None;
@@ -270,8 +270,8 @@ impl Viewer {
     pub(crate) fn save_mine(&mut self, interactive: bool) -> Result<()> {
         // Exit autosaves and manual checkpoints must both reject a transient
         // charge before advancing the previous generation on disk.
-        self.mining.as_mut().ok_or("No mining session")?.check_bomb_save()?;
-        if let Some(water) = &mut self.play_water {
+        self.game.mining.as_mut().ok_or("No mining session")?.check_bomb_save()?;
+        if let Some(water) = &mut self.game.play_water {
             water.voxels.finish_frame(&mut water.falls);
         }
         let slot = self.mine_slot.as_ref().ok_or("No native play slot")?;
@@ -279,14 +279,14 @@ impl Viewer {
             std::fs::create_dir_all(dir)?;
         }
         let player = if self.benchmark_input_lock
-            || (self.aircraft.is_some() && !crate::shared_world::enabled())
+            || (self.game.aircraft.is_some() && !crate::shared_world::enabled())
             || (!interactive && self.route != Route::Stationary)
         {
             slot.deferred_player.as_ref().map(Player::view)
         } else {
             crate::physics::enabled().then_some(PlayerView {
-                camera: self.camera,
-                controller: &self.walking,
+                camera: self.game.camera,
+                controller: &self.game.walking,
                 walking: self.visual_settings.walking,
                 smoothing: self.visual_settings.step_smoothing,
             })
@@ -296,23 +296,23 @@ impl Viewer {
         }
         mining::session::save_play(
             &slot.path,
-            &mut self.world,
-            self.mining.as_mut().ok_or("No mining session")?,
-            self.play_water.as_mut().ok_or("No water session")?,
+            &mut self.game.world,
+            self.game.mining.as_mut().ok_or("No mining session")?,
+            self.game.play_water.as_mut().ok_or("No water session")?,
             Some(Atmosphere {
-                session: self.world_weather.as_mut(),
-                clock: &mut self.weather_clock,
+                session: self.game.world_weather.as_mut(),
+                clock: &mut self.game.weather_clock,
                 settings: &mut self.visual_settings,
             }),
             player,
             if crate::shared_world::enabled() {
                 Some(crate::shared_world::View {
-                    time: self.scene_time,
-                    boat: &self.rowing.as_ref().ok_or("Missing shared vessel")?.0,
-                    flying: self.aircraft.as_ref(),
-                    parked: self.parked_aircraft.as_ref(),
-                    camera: self.camera,
-                    debris: &self.destruction,
+                    time: self.game.scene_time,
+                    boat: &self.game.rowing.as_ref().ok_or("Missing shared vessel")?.0,
+                    flying: self.game.aircraft.as_ref(),
+                    parked: self.game.parked_aircraft.as_ref(),
+                    camera: self.game.camera,
+                    debris: &self.game.destruction,
                 })
             } else {
                 None

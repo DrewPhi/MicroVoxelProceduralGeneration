@@ -4,7 +4,7 @@
 #[path = "flyover_garden.rs"]
 mod garden;
 
-use super::{highlands, Camera, Gpu, Result};
+use super::{earth::Survey, Camera, Gpu, Result};
 use frontier_world::World;
 use serde_json::json;
 use std::{
@@ -107,7 +107,7 @@ pub(super) fn run(
         }
         let changed = active.as_ref().is_none_or(|w| w.seed() != u64::from(seed));
         if changed {
-            let mut scene = highlands::world(seed.into());
+            let mut scene = frontier_habitat::world(seed.into());
             if spawn {
                 super::highlands_play::prepare(&mut scene, None, None)?;
             }
@@ -174,7 +174,7 @@ pub(super) fn run(
                 }
             }
             if loaded != Some(seed) {
-                if let Some(scene) = gpu.highlands.as_mut() {
+                if let Some(scene) = gpu.earth.get_mut() {
                     scene.survey_seed(world);
                 } else {
                     gpu.init_rolling(world, camera)?;
@@ -183,11 +183,11 @@ pub(super) fn run(
             }
             if destruction {
                 gpu.update_rolling(world, camera)?;
-                gpu.highlands.as_mut().ok_or("garden requires Highlands")?
+                gpu.earth.get_mut().ok_or("garden requires Highlands")?
                     .settle_survey_light(world)?;
             }
             gpu.capture_with_post(world, &camera, path, width, height, false, &mut post, None)?;
-            if let Some(scene) = &gpu.highlands {
+            if let Some(scene) = gpu.earth.get() {
                 let mut state = scene.capture_state();
                 if let Some(sky) = &gpu.weather_frame {
                     let m = sky.current.metrics;
@@ -207,7 +207,7 @@ pub(super) fn run(
                     state["garden"] = record;
                 }
                 if let Some(file) = &hits {
-                    state["audit"] = scene.inspect_hits(gpu, Path::new(file), Some(world))?;
+                    state["audit"] = scene.inspect_hits(&gpu.earth_context(), Path::new(file), Some(world))?;
                 }
                 native = Some(state);
             }

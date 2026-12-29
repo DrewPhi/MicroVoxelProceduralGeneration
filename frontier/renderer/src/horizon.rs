@@ -1,7 +1,7 @@
 //! Optional display extension for Earth. Native hits, collision, mining,
 //! water and the complete paged path never consult these buffers. Every
 //! bearing is resident, so rolling or turning does not request data.
-use super::{atlas, bind, buffer, field, habitat, highlands, Gpu, IVec3, NativeEye, Result};
+use super::{atlas, bind, buffer, field, habitat, highlands, Context, IVec3, NativeEye, Result};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -312,7 +312,7 @@ impl Cache {
             self.pending = launch(seed, centre(eye), None);
         }
     }
-    fn publish(&mut self, gpu: &Gpu, p: &Pipelines, controls: Controls) {
+    fn publish(&mut self, gpu: &Context<'_>, p: &Pipelines, controls: Controls) {
         gpu.queue
             .write_buffer(&p.controls, 0, bytemuck::cast_slice(&controls.words));
         self.data = Some(Arc::new(controls));
@@ -321,7 +321,7 @@ impl Cache {
     }
     pub(super) fn update(
         &mut self,
-        gpu: &Gpu,
+        gpu: &Context<'_>,
         p: &Pipelines,
         seed: u64,
         eye: NativeEye,

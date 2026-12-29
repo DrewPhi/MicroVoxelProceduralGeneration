@@ -312,7 +312,7 @@ mod tests {
         if !frontier_world::volume_fbm::earth::enabled() {
             return;
         }
-        let mut world = crate::highlands::world(SEED);
+        let mut world = frontier_habitat::world(SEED);
         let natural = world.clone();
         let cursor = world.edit_cursor();
         let mut pages = crate::highland_edits::Edits::new(&world);
@@ -366,7 +366,7 @@ mod tests {
         assert!(!mining.pending());
         let save = session::encode(&world, &mining, &mut Interactions::default()).unwrap();
         let (mut other_world, mut resume, _) =
-            session::load(crate::highlands::world(SEED), false, vec![], Some(&save)).unwrap();
+            session::load(frontier_habitat::world(SEED), false, vec![], Some(&save)).unwrap();
         assert!(world.changed_terrain_overrides(&other_world).is_empty());
         for _ in 0..24 {
             assert!(mining.step_burrow(&mut world, camera, DT, None));
@@ -480,7 +480,7 @@ mod tests {
             return;
         }
         assert!(Scene::excavator(&World::highlands(SEED + 1)).is_none());
-        let mut world = crate::highlands::world(SEED);
+        let mut world = frontier_habitat::world(SEED);
         let mut s = Scene::excavator(&world).unwrap();
         // An authored block can have exactly the same material tag as
         // the natural surface. Material matching alone is insufficient.

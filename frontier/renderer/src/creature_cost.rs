@@ -30,7 +30,7 @@ fn fixture(name: &str) -> (World, Camera, Trial) {
         )
     };
     c.set_explicit_pose(Some(eye), Some(aim));
-    let w = crate::highlands::world(seed);
+    let w = frontier_habitat::world(seed);
     let t = if name == "expedition" {
         let mut e = expedition::Expedition::default();
         e.stream(&w, c, 16. / 9.);

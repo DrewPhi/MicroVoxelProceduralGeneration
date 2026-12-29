@@ -25,7 +25,7 @@ fn published(words: &[u32], c: Cell) -> u8 {
 
 #[test]
 fn highlands_edits_preserve_a_pierced_arch_and_the_water_below() {
-    let mut world = crate::highlands::world(44);
+    let mut world = frontier_habitat::world(44);
     // Clear a workshop across signed page seams, independent of generator.
     let cells = || {
         (-10..=10).flat_map(|x| {

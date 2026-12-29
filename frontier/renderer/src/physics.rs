@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| crate::woodland_volume::render_option("FRONTIER_PHYSICS_64", false))
+    *ENABLED.get_or_init(|| crate::flags::enabled("FRONTIER_PHYSICS_64", false))
 }
 
 pub const WATER: f32 = frontier_world::mechanics::density(frontier_world::Material::Water) as f32;

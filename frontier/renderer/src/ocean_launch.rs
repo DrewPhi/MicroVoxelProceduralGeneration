@@ -57,7 +57,7 @@ fn earth_ocean_launch_is_clear_and_repeatable() {
     use frontier_world::Material;
     assert!(frontier_world::volume_fbm::earth::enabled());
     for seed in [0, 8, 12, 44, 1139517886, u32::MAX as u64] {
-        let mut world = crate::highlands::world(seed);
+        let mut world = frontier_habitat::world(seed);
         let launch = survey(&world).unwrap();
         assert_eq!(survey(&world).unwrap(), launch);
         let origin = Cell::from_meters(launch.to_array());

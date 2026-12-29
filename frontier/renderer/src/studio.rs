@@ -1,8 +1,8 @@
 //! The editor worker owns the draft. The viewer only sees completed revisions.
 //! Playing forks that revision. Discard the entire play session on return.
-use super::{checkpoint, Adapter, Camera, Editor, Mining, Result, Session, World};
-use crate::Viewer;
-use frontier_runtime::{editor::Command, project::Query, simulation};
+use crate::{mining::Mining, project_host::{checkpoint, Adapter}, Camera, Result, Viewer};
+use frontier_runtime::{editor::{Command, Editor}, project::{Query, Session}};
+use frontier_world::World;
 use serde_json::{json, Value};
 use std::{
     env,
@@ -19,10 +19,6 @@ use winit::{
 mod agent;
 #[path = "studio_ui.rs"]
 mod ui;
-
-pub(crate) fn enabled() -> bool {
-    env::var_os("FRONTIER_STUDIO").is_some()
-}
 
 struct Snapshot {
     session: Session,
@@ -323,7 +319,7 @@ impl Viewer {
             studio.playing = false;
             studio.send(Work::Refresh);
             if let Some(eye) = studio.saved_camera.take() {
-                self.camera = eye;
+                self.game.camera = eye;
             }
             grab = Some(false);
         }
@@ -337,15 +333,14 @@ impl Viewer {
                             world,
                             mining,
                         } = *scene;
-                        self.world = world;
-                        self.mining = Some(mining);
-                        if let Some(host) = &mut self.project {
-                            host.session = session;
-                            host.schedule = simulation::Schedule::new(None);
+                        self.game.world = world;
+                        self.game.mining = Some(mining);
+                        if let Some(host) = &mut self.game.project {
+                            host.replace_draft(session);
                         }
                         if studio.fork {
                             studio.playing = true;
-                            studio.saved_camera = Some(self.camera);
+                            studio.saved_camera = Some(self.game.camera);
                             grab = Some(true);
                         }
                     }
@@ -361,26 +356,26 @@ impl Viewer {
         }
         if !studio.playing {
             if studio.home {
-                let session = &self.project.as_ref().unwrap().session;
-                self.camera
+                let session = &self.game.project.as_ref().unwrap().session;
+                self.game.camera
                     .set_explicit_pose(Some(session.eye), Some(session.target));
                 studio.home = false;
             }
             let delta = std::mem::take(&mut studio.look);
-            self.camera.yaw -= delta.x * 0.004;
-            self.camera.pitch = (self.camera.pitch - delta.y * 0.004).clamp(-1.56, 1.56);
+            self.game.camera.yaw -= delta.x * 0.004;
+            self.game.camera.pitch = (self.game.camera.pitch - delta.y * 0.004).clamp(-1.56, 1.56);
             let shift = std::mem::take(&mut studio.move_by);
-            let forward = self.camera.direction();
-            self.camera.position += (shift.x * forward.cross(self.camera.view_up())
+            let forward = self.game.camera.direction();
+            self.game.camera.position += (shift.x * forward.cross(self.game.camera.view_up())
                 + shift.y * glam::Vec3::Y
                 + shift.z * forward)
                 .as_dvec3();
-            studio.camera = Some(self.camera);
+            studio.camera = Some(self.game.camera);
             if let Some(point) = studio.select.take() {
                 let dir = self
-                    .camera
+                    .game.camera
                     .pointer_ray(point, self.width as f32 / self.height.max(1) as f32);
-                studio.send(Work::Pick(self.camera.position.to_array(), dir));
+                studio.send(Work::Pick(self.game.camera.position.to_array(), dir));
             }
             studio.pump();
         }

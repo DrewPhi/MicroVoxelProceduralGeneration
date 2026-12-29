@@ -762,7 +762,7 @@ fn hundred_metre_slab_impacts_native_mountain() {
     eprintln!("{} cells, {} bodies, {cracks} cracks, {edits} ground edits, fall {:.3} m, mass {final_mass}, update median {:?} p95 {:?} max {:?}, workers {:?}", cells,m.detached.len(), start_y-m.detached[0].center.y,step[step.len()/2],step[step.len()*95/100],step.last().unwrap(),waited);
     let masses: Vec<_> = m.detached.iter().map(|b| b.mass).collect();
     eprintln!("child masses {masses:?}");
-    if crate::woodland_volume::render_option("FRONTIER_IMPACT_JOINTS", false) {
+    if crate::flags::enabled("FRONTIER_IMPACT_JOINTS", false) {
         assert!(masses.iter().filter(|&&kg| kg > mass * 0.1).count() >= 2);
     }
     assert!(m.detached.len() > 1 && edits > 0);

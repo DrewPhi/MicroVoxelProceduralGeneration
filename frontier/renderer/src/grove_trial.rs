@@ -85,7 +85,7 @@ impl Mining {
                 return;
             }
             if self.grove.highland_cut.is_none() {
-                let trunks = crate::highlands::forest_slices(world);
+                let trunks = frontier_habitat::forest_slices(world);
                 eprintln!("Highlands grove trunks={}", trunks.len());
                 self.grove.highland_cut = Some(trunks.concat());
                 self.grove.start = Some(Instant::now());
