@@ -146,10 +146,10 @@ impl Surface {
         self.satellites = regions;
     }
 
-    pub(super) fn advance_secondary(&mut self, dt: f32) {
+    pub(super) fn advance_secondary<S: wakes::Solver<SIDE>>(&mut self, dt: f32) {
         self.satellites.retain_mut(|s| {
             let previous = s.transfers;
-            s.advance(dt);
+            s.advance_with::<S>(dt);
             self.transfers += s.transfers - previous;
             let keep = s.pending.is_some() || !s.impulses.is_empty() || s.age() < LIFE;
             if !keep {

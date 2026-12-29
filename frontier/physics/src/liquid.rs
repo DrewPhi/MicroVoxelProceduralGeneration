@@ -3,6 +3,8 @@
 use crate::Load;
 use glam::{Mat3, Vec3};
 
+pub mod wakes;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Liquid {
     pub density: f32,

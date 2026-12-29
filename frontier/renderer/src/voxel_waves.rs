@@ -1,6 +1,8 @@
 //! A local shallow-water surface with integer, volume-conserving cell transfers.
 //! Flux is continuous. Splashes accumulate whole-cell transfers per face.
 //! Wind-driven flow rounds integrated column changes within each wet basin.
+use frontier_physics::liquid::wakes::{self, Column, Edge, STEP};
+pub(crate) use frontier_physics::liquid::wakes::ACTIVE_DEPTH_M;
 use frontier_world::{voxel_size, Cell, Material, World};
 use glam::{DVec3, Vec2, Vec3};
 use std::{
@@ -71,9 +73,9 @@ const COUNT: usize = SIDE * SIDE;
 // Four packed native regions fit the existing 64 KiB uniform limit.
 pub(crate) const REGIONS: usize = 4;
 pub(crate) const MAX_LIFT: i32 = 8;
-const STEP: f32 = 1. / 120.;
 const LIFE: f32 = 5.;
-pub(crate) const ACTIVE_DEPTH_M: f32 = 0.42;
+// Static selection for the entire live surface, including remote wakes.
+type EarthWakeSolver = wakes::ShallowWater;
 const IMPULSE_DEPTH_M: f32 = 0.085;
 // A hull and both oars can submit several impulses per 120 Hz step.
 // Keep a quarter second of eight simultaneous emitters during survey
@@ -92,20 +94,6 @@ struct Impulse {
     momentum: Vec3,
     strength: f32,
     radius: f64,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Column {
-    head: i32,
-    depth: u8,
-    room: u8,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Edge {
-    speed: f32,
-    credit: f32,
-    section: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -670,7 +658,11 @@ impl Surface {
     }
 
     pub fn advance(&mut self, dt: f32) {
-        self.advance_secondary(dt);
+        self.advance_with::<EarthWakeSolver>(dt);
+    }
+
+    fn advance_with<S: wakes::Solver<SIDE>>(&mut self, dt: f32) {
+        self.advance_secondary::<S>(dt);
         let start = Instant::now();
         let Some(p) = self.patch.as_mut() else {
             return;
@@ -713,7 +705,7 @@ impl Surface {
             // Only the last tick is observed by the renderer and buoyancy.
             // Wind-driven flux ignores rounding, so intermediate integer
             // surfaces would be discarded without being sampled.
-            p.step(job + 1 == jobs);
+            p.step_with::<S>(job + 1 == jobs);
         }
         self.transfers += p.through - before;
         if p.through != before && self.positions != p.occupied {
@@ -1144,162 +1136,35 @@ impl Patch {
         self.age = 0.;
     }
 
-    // A pair of travelling pressure disturbances drives the existing
-    // depth-limited edge solver. With no open faces there is no movement.
-    // Evaluate sin(k.x x + k.z z - wt) with two short separable tables.
-    fn wind_pressure(&mut self) {
-        if self.wind == Vec2::ZERO && self.target_wind == Vec2::ZERO {
-            return;
-        }
-        self.wind += (self.target_wind - self.wind) * (STEP / 1.25);
-        self.pressure.fill(0.);
-        let speed2 = self.wind.length_squared();
-        if speed2 < 0.01 {
-            if self.target_wind == Vec2::ZERO {
-                self.wind = Vec2::ZERO;
-            }
-            return;
-        }
-        // Air dynamic pressure / (water density * gravity). Limit the
-        // forcing in extreme gusts for this eight metre surface domain.
-        // Approximate wind fetch outside the small patch. Saturate
-        // pressure as waves steepen instead of growing without bound.
-        let fetch_gain = 1. + 3.5 / (1. + speed2 / 80.);
-        let head = (fetch_gain * 0.5 * 1.225 * speed2 / (1000. * 9.81)).min(0.057);
-        let d = self.wind.normalize();
-        let side = Vec2::new(-d.y, d.x);
-        for (band, dir, wavelength, gain) in
-            [(0, d, 3.6, 1.0), (1, d * 0.8 + side * 0.6, 1.65, 0.4)]
-        {
-            let k = std::f32::consts::TAU / wavelength;
-            let pitch = dir * (k * voxel_size() as f32);
-            // Gravity-wave dispersion for the solver's effective depth.
-            let omega = (9.81 * k * (ACTIVE_DEPTH_M * k).tanh()).sqrt();
-            self.phase[band] = (self.phase[band] + STEP * omega) % std::f32::consts::TAU;
-            let axis: [(f32, f32); SIDE] =
-                std::array::from_fn(|x| (pitch.x * (x as f32 - SIDE as f32 * 0.5)).sin_cos());
-            for (z, row) in self.pressure.chunks_exact_mut(SIDE).enumerate() {
-                let (a, b) =
-                    (pitch.y * (z as f32 - SIDE as f32 * 0.5) - self.phase[band]).sin_cos();
-                for (p, &(s, c)) in row.iter_mut().zip(&axis) {
-                    *p += head * gain * (s * b + c * a);
-                }
-            }
-        }
-    }
-
-    // Flat deep water has identical sections, no banks and no current.
-    // Each face reads only its own cell and the next cell in x or z.
-    // After updating those faces, the old height is dead. Store the new
-    // height immediately and carry just one row of incoming velocities.
-    fn sea_step(&mut self, friction: f32, dt_dx: f32) {
-        let accel = 9.81 * dt_dx;
-        let decay: [f32; 15] = std::array::from_fn(|distance| {
-            let sponge = (1. - distance as f32 / 14.).max(0.);
-            friction - 0.28 * sponge * sponge
+    fn step_with<S: wakes::Solver<SIDE>>(&mut self, publish: bool) {
+        let pitch_m = voxel_size() as f32;
+        let result = S::step(wakes::Frame {
+            pitch_m,
+            age_fraction: (self.age / LIFE).clamp(0., 1.),
+            max_lift: MAX_LIFT as u8,
+            current: self.current,
+            target_wind: self.target_wind,
+            weather_driven: self.weather_driven,
+            uniform_sea: self.uniform_sea,
+            columns: &self.columns,
+            occupied: &mut self.occupied,
+            height: &mut self.height,
+            step_height: &mut self.step_height,
+            edges: &mut self.edges,
+            wind: &mut self.wind,
+            phase: &mut self.phase,
+            pressure: &mut self.pressure,
         });
-        let mut back = [0.; SIDE];
-        for (z, faces) in self.edges.chunks_exact_mut(SIDE).enumerate() {
-            let row = z * SIDE;
-            let (current, next) = self.height[row..].split_at_mut(SIDE);
-            let border = z.min(SIDE - 1 - z).min(14);
-            let mut left = 0.;
-            for (x, e) in faces.iter_mut().enumerate() {
-                let damping = decay[border.min(x.min(SIDE - 1 - x))];
-                let h = current[x];
-                let right = if x + 1 < SIDE {
-                    ((e[0].speed - accel * (current[x + 1] - h)) * damping).clamp(-3., 3.)
-                } else {
-                    0.
-                };
-                let forward = if next.is_empty() {
-                    0.
-                } else {
-                    ((e[1].speed - accel * (next[x] - h)) * damping).clamp(-3., 3.)
-                };
-                e[0].speed = right;
-                e[1].speed = forward;
-                let change = (left - right + back[x] - forward) * (ACTIVE_DEPTH_M * dt_dx);
-                current[x] = (h + change) * 0.996;
-                back[x] = forward;
-                left = right;
-            }
+        match result {
+            wakes::Publication::Transfers(count) => self.through += count,
+            wakes::Publication::Crests if publish => self.publish_crests(pitch_m),
+            wakes::Publication::Crests => {}
         }
     }
 
+    #[cfg(test)]
     fn step(&mut self, publish: bool) {
-        self.wind_pressure();
-        let waves = self.weather_driven || self.wind != Vec2::ZERO;
-        let feedback = if waves { 0. } else { 0.13 };
-        let edge = voxel_size() as f32;
-        let dt_dx = STEP / edge;
-        let time = (self.age / LIFE).clamp(0., 1.);
-        let friction = 0.996 - 0.032 * time * time;
-        if waves && self.uniform_sea && self.wind == Vec2::ZERO && self.target_wind == Vec2::ZERO {
-            self.sea_step(friction, dt_dx);
-            if publish {
-                self.publish_crests(edge);
-            }
-            return;
-        }
-        self.step_height.fill(0.);
-        for (i, row) in self.edges.iter_mut().enumerate() {
-            for (axis, e) in row.iter_mut().enumerate() {
-                if e.section == 0. {
-                    continue;
-                }
-                let j = if axis == 0 { i + 1 } else { i + SIDE };
-                let lhs = self.height[i]
-                    + self.pressure[i]
-                    + feedback * edge * f32::from(self.occupied[i]);
-                let rhs = self.height[j]
-                    + self.pressure[j]
-                    + feedback * edge * f32::from(self.occupied[j]);
-                e.speed = ((e.speed - (rhs - lhs) * 9.81 * dt_dx) * friction).clamp(-3.0, 3.0);
-                let current = self.current[axis];
-                let advection = current
-                    * if current >= 0. {
-                        self.height[i]
-                    } else {
-                        self.height[j]
-                    };
-                let transfer = (e.speed * e.section + advection) * dt_dx;
-                self.step_height[i] -= transfer;
-                self.step_height[j] += transfer;
-                if waves {
-                    continue;
-                }
-                e.credit = (e.credit + transfer / edge).clamp(-2.0, 2.0);
-                let s: i8 = if e.credit >= 1. {
-                    1
-                } else if e.credit <= -1. {
-                    -1
-                } else {
-                    continue;
-                };
-                let (out, into) = if s > 0 { (i, j) } else { (j, i) };
-                let donor = self.columns[out]
-                    .depth
-                    .saturating_sub(1)
-                    .min(MAX_LIFT as u8) as i8;
-                if self.occupied[out] <= -donor
-                    || self.occupied[into] >= self.columns[into].room as i8
-                {
-                    e.credit = 0.98 * f32::from(s);
-                    continue;
-                }
-                self.occupied[out] -= 1;
-                self.occupied[into] += 1;
-                e.credit -= f32::from(s);
-                self.through += 1;
-            }
-        }
-        for (height, change) in self.height.iter_mut().zip(&self.step_height) {
-            *height = (*height + change) * 0.996;
-        }
-        if waves && publish {
-            self.publish_crests(edge);
-        }
+        self.step_with::<EarthWakeSolver>(publish);
     }
 
     fn bounds(&self) -> Option<Bounds> {
@@ -1377,9 +1242,53 @@ mod tests {
     }
 
     #[test]
+    fn alternate_solver_advances_all_regions_and_publishes_native_cells() {
+        // This fixture moves one cell per tick through the first face.
+        // Exercise both kinds of publication in one two-tick batch.
+        struct OneFace;
+        impl wakes::Solver<SIDE> for OneFace {
+            fn step(f: wakes::Frame<'_, SIDE>) -> wakes::Publication {
+                assert!(f.edges[0][0].section > 0.);
+                f.height[0] -= f.pitch_m;
+                f.height[1] += f.pitch_m;
+                if f.target_wind != Vec2::ZERO {
+                    assert_eq!(f.occupied[0], 0, "wind rounds only after the batch");
+                    return wakes::Publication::Crests;
+                }
+                f.occupied[0] -= 1;
+                f.occupied[1] += 1;
+                wakes::Publication::Transfers(1)
+            }
+        }
+
+        let region = |x, wind| {
+            let mut p = flat();
+            p.age = 0.;
+            p.origin = [x, 0];
+            p.target_wind = wind;
+            Surface { patch: Some(p), ..Default::default() }
+        };
+        let mut live = region(0, Vec2::ZERO);
+        let remote = 2 * SIDE as i64;
+        live.satellites.push(region(remote, Vec2::X));
+        live.advance_with::<OneFace>(2. * STEP);
+
+        assert_eq!(live.transfers, 4);
+        assert_eq!(live.regions().count(), 2);
+        for (s, x) in live.regions().zip([0, remote]) {
+            let (generation, bounds, cells) = s.frame().unwrap();
+            assert_eq!(generation, 1);
+            assert_eq!(bounds.origin, [x, 0]);
+            assert_eq!(&cells[..2], &[-2, 2]);
+            assert_eq!(live.occupancy(Cell { x, y: -2, z: 0 }), Some(false));
+            assert_eq!(live.occupancy(Cell { x: x + 1, y: 1, z: 0 }), Some(true));
+        }
+    }
+
+    #[test]
     #[ignore = "Earth-only native watercraft survey"]
     fn earth_ocean_launch_matches_exact_wake_scan_and_respects_edits() {
-        let mut world = crate::highlands::world(1139517886);
+        let mut world = frontier_habitat::world(1139517886);
         let launch = crate::ocean_launch::survey(&world).unwrap();
         let c = Cell::from_meters(launch.to_array());
         let fast = Patch::build(&world, launch, 0.);
@@ -1755,7 +1664,12 @@ mod tests {
     fn fused_sea_tick_matches_snapshot_at_every_face() {
         let mut p = flat();
         let dt_dx = STEP / voxel_size() as f32;
-        let friction = 0.973;
+        p.depth.fill(ACTIVE_DEPTH_M);
+        p.build_edges();
+        assert!(p.uniform_sea);
+        p.weather_driven = true;
+        p.age = LIFE * 0.5;
+        let friction: f32 = 0.996 - 0.032 * 0.5 * 0.5;
         for i in 0..COUNT {
             p.height[i] = (i % 47) as f32 * 0.007 - 0.18;
             p.edges[i][0].speed = (i % 31) as f32 * 0.23 - 3.5;
@@ -1763,7 +1677,7 @@ mod tests {
         }
         let old = p.height.clone();
         let speeds = p.edges.clone();
-        p.sea_step(friction, dt_dx);
+        p.step(false);
         for i in 0..COUNT {
             let (x, z) = (i % SIDE, i / SIDE);
             let distance = x.min(SIDE - 1 - x).min(z).min(SIDE - 1 - z);
