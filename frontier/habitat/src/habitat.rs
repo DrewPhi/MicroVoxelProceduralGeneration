@@ -108,13 +108,48 @@ const MODELS: [u8; 64] = [
     4,
 ];
 pub const ATLAS_VARIANTS: usize = MODELS.len();
-fn source(id: usize) -> Vec<PlantVoxel> {
-    let tree = primary(id);
-    if matches!(id, 45..=50 | 53..=63) && super::field::earth::enabled() {
-        coppice::grow(id, tree)
-    } else {
-        tree
+
+/// Deterministic native geometry for the engine's fixed atlas slots.
+/// Models are in root-relative cells. Keep each slot's material role,
+/// attachment and stand radius. The shared packer checks the bounds and
+/// derives clearance, pigment, foam distances and shadow inputs.
+pub trait ModelSource {
+    fn model(id: usize) -> Vec<PlantVoxel>;
+
+    /// Optional growth below the primary model in paint order.
+    fn shoots(_id: usize, _model: &[PlantVoxel]) -> Vec<PlantVoxel> {
+        Vec::new()
     }
+}
+
+pub struct NativeModels;
+
+impl ModelSource for NativeModels {
+    fn model(id: usize) -> Vec<PlantVoxel> {
+        let tree = primary(id);
+        if matches!(id, 45..=50 | 53..=63) && super::field::earth::enabled() {
+            coppice::grow(id, tree)
+        } else {
+            tree
+        }
+    }
+
+    fn shoots(id: usize, model: &[PlantVoxel]) -> Vec<PlantVoxel> {
+        if super::field::earth::enabled() && matches!(id, 2 | 3 | 4 | 5 | 7 | 8) {
+            Vec::new()
+        } else {
+            sprays(model, id)
+        }
+    }
+}
+
+// One selection for the CPU atlas, renderer and edited crown shadows.
+// A change in native occupancy also requires a Highlands source version bump.
+type GameModels = NativeModels;
+
+#[cfg(test)]
+fn source(id: usize) -> Vec<PlantVoxel> {
+    GameModels::model(id)
 }
 
 fn primary(id: usize) -> Vec<PlantVoxel> {
@@ -570,6 +605,12 @@ fn model_clearance(atlas: &mut [u32], id: usize, rows: &[u128], height: usize) {
 }
 
 pub fn models(highlands: bool) -> Vec<u32> {
+    models_with::<GameModels>(highlands)
+}
+
+/// Build a standalone atlas for paired native queries and renderer uploads.
+/// The live game always uses the same source via [`models`] and [`crate::atlas`].
+pub fn models_with<S: ModelSource>(highlands: bool) -> Vec<u32> {
     let variants = &MODELS[..if highlands { MODELS.len() } else { 4 }];
     let mut atlas = vec![0; PAGES * variants.len()];
     // The fixed page directory is followed by the four-way root lookup.
@@ -582,7 +623,7 @@ pub fn models(highlands: bool) -> Vec<u32> {
     let mut surf = Vec::<u32>::new();
     let mut rows = vec![0u128; 112 * 224];
     for id in 0..variants.len() {
-        let model = source(id);
+        let model = S::model(id);
         if (28..=31).contains(&id) {
             let distances = surf_distances(&model);
             surf.extend(
@@ -591,13 +632,7 @@ pub fn models(highlands: bool) -> Vec<u32> {
                     .map(|v| u32::from_le_bytes(v.try_into().unwrap())),
             );
         }
-        let shoots = if highlands
-            && !(super::field::earth::enabled() && matches!(id, 2 | 3 | 4 | 5 | 7 | 8))
-        {
-            sprays(&model, id)
-        } else {
-            vec![]
-        };
+        let shoots = if highlands { S::shoots(id, &model) } else { Vec::new() };
         bounds.push(stamp_model(&mut atlas, id, highlands, &shoots, &model, &mut rows));
         let height = (bounds[id] >> 8) as usize;
         model_clearance(&mut atlas, id, &rows, height);
@@ -1545,6 +1580,54 @@ fn atlas_rows_match_independent_native_rays() {
     assert_eq!(atlas[PAGES], (5 << 26) | 0xff0000);
     assert_eq!(atlas[PAGES + 64 + 32], (31 << 24) | 0xff00);
     assert_eq!(atlas[atlas[first - 3] as usize], (24 << 24) | 0xff);
+}
+
+#[test]
+fn atlas_preserves_native_occupancy_for_alternate_model_source() {
+    use frontier_world::Material::{Leaf, Wood};
+
+    struct Sapling;
+    impl ModelSource for Sapling {
+        fn model(id: usize) -> Vec<PlantVoxel> {
+            let wood = PlantVoxel {
+                cell: Cell { x: 0, y: 0, z: 0 },
+                material: Wood,
+                color: [1., 0., 0.],
+            };
+            let mut model = vec![wood];
+            if id == 1 {
+                model.push(PlantVoxel {
+                    cell: Cell { x: 1, y: 0, z: 0 },
+                    material: Leaf,
+                    color: [0., 1., 0.],
+                });
+            }
+            model
+        }
+    }
+
+    let mut atlas = models_with::<Sapling>(true);
+    let maps = atlas.len() - ATLAS_VARIANTS;
+    shadow_maps(&mut atlas, glam::Vec3::Y);
+    let root = IVec3::new(-17, 71, 23);
+    for flip in 0..8 {
+        let site = Site { kind: 1, h: flip << 16, root };
+        let axis = if flip & 1 == 0 { IVec3::X } else { IVec3::Z };
+        let tip = if flip & 2 == 0 { axis } else { -axis };
+        assert_eq!(site.extent(&atlas), (1, 1));
+        assert_eq!(site.pigment(root, &atlas).unwrap() & 0x1ff_ffff, 0xff);
+        assert_eq!(site.pigment(root + tip, &atlas).unwrap() & 0x1ff_ffff, 0x0100_ff00);
+        assert!(!site.occupied(root - tip, &atlas));
+        // Overhead light uses X as the horizontal axis and X cross Y = +Z
+        // as the row axis. At y = 0 the packed depth is -112 + 128.
+        let depth = |offset: IVec3| {
+            let index = site.orientation_key() * 128 * 256
+                + (128 + offset.z) as usize * 128 + (64 + offset.x) as usize;
+            atlas[maps + index / 4].to_le_bytes()[index % 4]
+        };
+        assert_eq!(depth(tip), 16, "leaf in orientation {flip}");
+        assert_eq!(depth(-tip), 0, "empty side in orientation {flip}");
+    }
 }
 
 #[test]

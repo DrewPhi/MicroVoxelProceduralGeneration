@@ -17,6 +17,7 @@ mod highlands_shoots;
 pub use gameplay::{airfield, atlas, edited_crowns, forest_slices, world, EditedCrown};
 pub use habitat::climate::climate;
 pub use habitat::{
-    earth_climate, models, shadow_maps, Audit, Cursor, Site, ATLAS_VARIANTS, CLIMATE_SIDE,
+    earth_climate, models, models_with, shadow_maps, Audit, Cursor, ModelSource, NativeModels, Site,
+    ATLAS_VARIANTS, CLIMATE_SIDE,
 };
 pub use highlands_shoots::shoot;
