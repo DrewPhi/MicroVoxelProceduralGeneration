@@ -10,7 +10,7 @@ pub mod machine;
 mod mass;
 mod presentation;
 pub use hold::Hold;
-pub use presentation::{Presentation, SceneTime};
+pub use presentation::{FrameAdmission, FrameRequest, Presentation, SceneTime};
 mod rotation;
 pub use mass::Mass;
 pub use rotation::{point_inertia, Rotation};
