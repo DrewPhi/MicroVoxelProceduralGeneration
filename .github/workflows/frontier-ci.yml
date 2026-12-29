@@ -54,11 +54,11 @@ jobs:
           key: frontier-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('frontier/rust-toolchain.toml') }}-${{ hashFiles('frontier/Cargo.lock') }}
           restore-keys: |
             frontier-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('frontier/rust-toolchain.toml') }}-
-      - name: Check the active launcher and native Earth fixtures
+      - name: Check the active launcher, native Earth fixtures and creatures
         if: env.QUICK_BRANCH == 'true'
         run: |
           cargo check --locked -p frontier-tools --bin frontier
-          ./eval quick earth
+          ./eval quick earth creatures creature-game
       - name: Check formatting
         if: env.QUICK_BRANCH != 'true'
         run: cargo fmt --all -- --check

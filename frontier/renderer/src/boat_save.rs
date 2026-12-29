@@ -2,7 +2,8 @@
 //! Persist the load, hull edits and ocean. Camera and keys are transient.
 use super::*;
 use crate::{mining::Mining, ocean::Ocean, spillway::checkpoint::fingerprint, Result};
-use std::{io::Read, path::Path};
+use frontier_world::World;
+use std::{io::Read, path::PathBuf};
 
 // 06 prefixes the ordinary 03/05 body with both dynamic sweeps. One
 // checksum covers the entire payload. Refuse to discard live motion when
@@ -18,13 +19,39 @@ const AIR: &[u8; 8] = b"FVHULL08";
 const SHELL: &[u8; 8] = b"FVHULL07";
 const HINGES: &[u8; 8] = b"FVHULL06";
 const SESSION: &[u8; 8] = b"FVHULL04";
-const MAX_SESSION: usize = 1 << 20;
 const MAGIC: &[u8; 8] = b"FVHULL03";
 // Keep the original body bytes when no overflow has occurred. The wake
 // envelope (04) carries a length-delimited body of either version.
 const WITH_OVERFLOW: &[u8; 8] = b"FVHULL05";
 
+#[derive(Clone, Copy)]
+enum Launch {
+    Trial,
+    Shared,
+    Earth { seed: u64, origin: DVec3 },
+}
+
+fn earth_ocean(world: &World) -> bool {
+    world.is_highlands() && frontier_world::volume_fbm::earth::enabled()
+}
+
+fn session_limit(world: &World) -> usize {
+    // Four separate wake regions occupy 4 × 128² × 21 bytes before
+    // the hull and ocean state. Retain the original legacy file bound.
+    if earth_ocean(world) { 2 << 20 } else { 1 << 20 }
+}
+
 impl Boat {
+    fn checkpoint_path(&self, world: &World) -> PathBuf {
+        if earth_ocean(world) {
+            PathBuf::from("output/earth-rowboat").join(format!("{}.bin", world.seed()))
+        } else if self.stage() > 0. {
+            "output/play64/channel.bin".into()
+        } else {
+            "output/play64/hull.bin".into()
+        }
+    }
+
     pub(crate) fn encode(&self, ocean: &Ocean) -> Result<Vec<u8>> {
         // A stand-alone hull record has no walking-controller state. A
         // seated record would duplicate the detached passenger on reload.
@@ -151,11 +178,11 @@ impl Boat {
     }
 
     pub(super) fn decode_mode(bytes: &[u8], allow_hinges: bool) -> Result<(Self, Mining, Ocean)> {
-        Self::decode_record(bytes, allow_hinges, false)
+        Self::decode_record(bytes, allow_hinges, Launch::Trial)
     }
 
     pub(crate) fn from_world_record(bytes: &[u8], seed: u64) -> Result<(Self, Mining)> {
-        let (boat, mut models, _) = Self::decode_record(bytes, oar_hinge::enabled(), true)?;
+        let (boat, mut models, _) = Self::decode_record(bytes, oar_hinge::enabled(), Launch::Shared)?;
         let expected = if boat.start == Self::highlands_start() {8}
             else if boat.stage() > 0. {19} else {7};
         if seed != expected {
@@ -170,7 +197,7 @@ impl Boat {
     fn decode_record(
         bytes: &[u8],
         allow_hinges: bool,
-        shared: bool,
+        launch: Launch,
     ) -> Result<(Self, Mining, Ocean)> {
         let (payload, check) = bytes
             .split_at_checked(bytes.len().saturating_sub(8))
@@ -281,9 +308,22 @@ impl Boat {
             *d = f64::from_le_bytes(bytes);
         }
         let start = DVec3::from_array(start);
-        let island = shared && start == Self::highlands_start();
-        let seed = if island {8} else if start.y > 0. { 19 } else { 7 };
-        if start != START {
+        let island = matches!(launch, Launch::Shared) && start == Self::highlands_start();
+        let seed = match launch {
+            // Compare the recorded launch, not the boat's current position,
+            // against the location already surveyed when this game opened.
+            Launch::Earth { seed, origin } => {
+                if start != origin || start.y != 0. {
+                    return Err("Wrong Earth ocean launch".into());
+                }
+                boat.launch_at_sea(start);
+                seed
+            }
+            _ if island => 8,
+            _ if start.y > 0. => 19,
+            _ => 7,
+        };
+        if !matches!(launch, Launch::Earth { .. }) && start != START {
             let river =
                 seed == 19 && (start - DVec3::new(1844., 159., 3640.)).abs().max_element() < 90.;
             let beach = start.y == 0. && start.x == -1051. && (-1075. ..=-984.).contains(&start.z);
@@ -398,7 +438,7 @@ impl Boat {
         boat.peak_tilt = f[16];
         boat.capsize = (f[17] >= 0.).then_some(f[17]);
         boat.initialized = true;
-        let ocean = if shared {
+        let ocean = if matches!(launch, Launch::Shared) {
             let mut tag = [0];
             data.read_exact(&mut tag)?;
             match tag[0] {
@@ -442,17 +482,18 @@ impl Boat {
         bytes.extend(body);
         surface.write_wakes(world, &mut bytes)?;
         bytes.extend(fingerprint(&bytes).to_le_bytes());
-        if bytes.len() > MAX_SESSION {
+        if bytes.len() > session_limit(world) {
             return Err("Oversized trial checkpoint".into());
         }
         Ok(bytes)
     }
 
-    pub(crate) fn decode_session(
-        world: &frontier_world::World,
+    fn decode_session(
+        &self,
+        world: &World,
         bytes: &[u8],
     ) -> Result<(Self, Mining, crate::voxel_waves::Surface)> {
-        if bytes.len() > MAX_SESSION {
+        if bytes.len() > session_limit(world) {
             return Err("Oversized trial checkpoint".into());
         }
         let (boat, models, mut surface, ocean) = if bytes.starts_with(MAGIC)
@@ -461,6 +502,9 @@ impl Boat {
             || bytes.starts_with(SHELL)
             || bytes.starts_with(AIR)
         {
+            if earth_ocean(world) {
+                return Err("Earth hull checkpoints require a seeded wake record".into());
+            }
             let (boat, models, ocean) = Self::decode(bytes)?;
             (boat, models, crate::voxel_waves::Surface::default(), ocean)
         } else {
@@ -473,14 +517,21 @@ impl Boat {
                 .ok_or("Unsupported hull session")?;
             let n = usize::try_from(crate::spillway::checkpoint::word(&mut input)?)?;
             let (body, mut tail) = input.split_at_checked(n).ok_or("Missing hull payload")?;
-            let (boat, models, ocean) = Self::decode(body)?;
+            let launch = if earth_ocean(world) {
+                Launch::Earth { seed: world.seed(), origin: self.start }
+            } else {
+                Launch::Trial
+            };
+            let (boat, models, ocean) = Self::decode_record(body, oar_hinge::enabled(), launch)?;
+            // This verifies the stored seed, even when two surveyed
+            // worlds happen to share the same clear anchorage.
             let surface = crate::voxel_waves::Surface::read_wakes(world, &mut tail)?;
             if !tail.is_empty() {
                 return Err("Unexpected wake data".into());
             }
             (boat, models, surface, ocean)
         };
-        if world.seed() != if boat.stage() > 0. { 19 } else { 7 } {
+        if !earth_ocean(world) && world.seed() != if boat.stage() > 0. { 19 } else { 7 } {
             return Err("Wrong trial seed".into());
         }
         surface.ocean = ocean;
@@ -498,18 +549,14 @@ impl Boat {
         if !self.aboard() {
             return Err("Reboard before using the hull checkpoint".into());
         }
-        let path = Path::new(if self.stage() > 0. {
-            "output/play64/channel.bin"
-        } else {
-            "output/play64/hull.bin"
-        });
+        let path = self.checkpoint_path(world);
         if restore {
-            let mut bytes = Vec::new();
-            std::fs::File::open(path)?
-                .take((MAX_SESSION + crate::save_file::EXTRA + 24) as u64 + 1)
-                .read_to_end(&mut bytes)?;
+            let bytes = crate::save_file::read_bounded(
+                &path,
+                (session_limit(world) + crate::save_file::EXTRA + 24) as u64,
+            )?;
             let (payload, climate) = crate::save_file::split_play(&bytes)?;
-            let (next, bodies, mut restored) = Self::decode_session(world, payload)?;
+            let (next, bodies, mut restored) = self.decode_session(world, payload)?;
             if (next.stage() > 0.) != (self.stage() > 0.) {
                 return Err("Wrong trial seed".into());
             }
@@ -522,8 +569,41 @@ impl Boat {
         } else {
             let bytes = self.encode_session(world, surface)?;
             std::fs::create_dir_all(path.parent().unwrap())?;
-            sky.publish(path, &bytes)?;
+            sky.publish(&path, &bytes)?;
         }
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "Earth-only native watercraft survey"]
+fn earth_ocean_launch_round_trips_a_seeded_hull_and_rejects_other_worlds() {
+    use crate::voxel_waves::Surface;
+    use glam::Vec2;
+
+    let world = crate::highlands::world(44);
+    let launch = crate::ocean_launch::survey(&world).unwrap();
+    let (mut boat, _) = Boat::configured(false, true);
+    let legacy = World::new(7);
+    assert_eq!(boat.checkpoint_path(&legacy), PathBuf::from("output/play64/hull.bin"));
+    boat.launch_at_sea(launch);
+    assert_eq!(boat.checkpoint_path(&world), PathBuf::from("output/earth-rowboat/44.bin"));
+
+    let mut water = Surface::default();
+    water.ocean.advance(launch, world.seed(), 1. / 30., |_| Vec2::new(6., 9.));
+    boat.advance(&water.ocean.field, Vec3::ZERO, 1. / 30., [1., 1.]);
+    let bytes = boat.encode_session(&world, &mut water).unwrap();
+    let (mut restored, mut models, sea) = boat.decode_session(&world, &bytes).unwrap();
+    assert_eq!(restored.position(), boat.position());
+    assert!(sea.ocean.field == water.ocean.field);
+    restored.reset(&mut models);
+    assert_eq!(restored.position(), launch);
+    assert_eq!(restored.start_rot, boat.start_rot);
+
+    let other = crate::highlands::world(45);
+    assert_ne!(boat.checkpoint_path(&world), boat.checkpoint_path(&other));
+    assert!(boat.decode_session(&other, &bytes).is_err());
+    assert!(boat.decode_session(&world, &boat.encode(&water.ocean).unwrap()).is_err());
+    boat.launch_at_sea(launch + DVec3::X);
+    assert!(boat.decode_session(&world, &bytes).is_err());
 }

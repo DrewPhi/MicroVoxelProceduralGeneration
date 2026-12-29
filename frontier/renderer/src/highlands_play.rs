@@ -62,6 +62,71 @@ impl CaveSurvey {
 
 type Pose = (Option<[f64; 3]>, Option<[f64; 3]>);
 
+fn waterfall_view(world: &World, lip: Cell, pool: Cell) -> Option<(DVec3, DVec3)> {
+    let edge = frontier_world::voxel_size();
+    let crest = DVec3::from_array(lip.center_m());
+    let drop = (lip.y - pool.y) as f64 * edge;
+    let basin = world.highlands_watershed.as_ref()?;
+    let [base, top] = basin.water_span(lip.x, lip.z)?;
+    let throw = (2. * drop * (top - base + 1) as f64 * edge).sqrt();
+    let aim = crest + DVec3::new(0., -0.5 * drop, throw * 0.7);
+    // Aim just above each lane's own nominal landing. Near-bank foliage
+    // can conceal the splash even with a clear view of the entire crest.
+    let landing = |dx: i64| {
+        let [bed, surface] = basin.water_span(lip.x + dx, lip.z).unwrap_or([base, top]);
+        let fall = drop - 0.25;
+        let run = edge + (2. * fall * (surface - bed + 1) as f64 * edge).sqrt();
+        crest + DVec3::new(dx as f64 * edge, -fall, run)
+    };
+    let rim = crest + DVec3::new(0., 0.12, 0.12);
+    let lane = (4 * basin.lip_radius + 2) / 5;
+    let side = DVec3::X * (lane as f64 * edge);
+    let probes = [aim, landing(0), rim, landing(-lane), landing(lane), rim - side, rim + side];
+    let distance = (1.4 * drop).max(4.5);
+    let mut best = None;
+    // Fit the entire falling sheet at a 60 degree vertical field of view.
+    // Test the actual planted and edited world, including non-solid leaves
+    // which can completely veil an otherwise clear rock-to-eye ray.
+    let preferred = 0.35;
+    let first = if world.seed() & 2 == 0 { -0.42_f64 } else { 0.42 };
+    for (scale, rise) in [(1., preferred), (1.25, 0.55), (0.85, 0.65), (1.5, 1.25)] {
+        for (i, x) in [first, -first, 0., -0.72, 0.72, -0.2, 0.2].into_iter().enumerate() {
+            // Compare both banks before accepting an unobstructed view.
+            if i == 2 && best.is_some_and(|(cost, _)| cost < 0.01) {
+                return best.map(|(_, eye)| (eye, aim));
+            }
+            let offset = DVec3::new(x, 0., (1. - x * x).sqrt()) * (distance * scale);
+            let mut eye = aim + offset;
+            let cell = Cell::from_meters(eye.to_array());
+            let roof = highlands::column(world.seed(), cell.x, cell.z).visible_top as f64 * edge;
+            eye.y = (aim.y + rise * drop).max(roof + 2.);
+            if world.material(Cell::from_meters(eye.to_array())) != Material::Air {
+                continue;
+            }
+            let mut score = ((eye.y - aim.y) / drop - preferred).abs()
+                + (scale - 1.).abs() + 0.4 * (x.abs() - 0.42).abs();
+            if i >= 2 && best.is_some_and(|(cost, _)| cost <= score) {
+                continue;
+            }
+            for point in probes {
+                let delta = point - eye;
+                if frontier_world::raycast(world, eye.to_array(), delta.to_array(), delta.length()).is_some() {
+                    score += if point == aim { 32. } else { 4. };
+                    if best.is_some_and(|(cost, _)| cost <= score) {
+                        break;
+                    }
+                }
+            }
+            if best.is_none_or(|(cost, _)| score < cost)
+                && !crate::walking::aabb_blocked(eye.to_array(), |c| world.material(c))
+            {
+                best = Some((score, eye));
+            }
+        }
+    }
+    best.map(|(_, eye)| (eye, aim))
+}
+
 fn overlook(world: &World, focus: DVec3, close: bool) -> DVec3 {
     // Look towards the lip from the downstream side. Clear the whole
     // eye column, even on a cliff with a projecting roof.
@@ -142,6 +207,10 @@ pub(crate) fn prepare(
     let mut pose = (eye, target);
     if matches!(mode.as_str(), "random" | "waterfall") {
         let close = mode == "waterfall";
+        let tour = close
+            && frontier_world::volume_fbm::earth::enabled()
+            && std::env::var_os("FRONTIER_WORLD_SAVE").is_none();
+        let cascade = tour && std::env::var_os("FRONTIER_EARTH_SPILLWAY").is_none();
         let seed = world.seed();
         // Several basins can cover the origin. Search increasingly distant
         // terrain before accepting an open ocean start.
@@ -160,7 +229,7 @@ pub(crate) fn prepare(
                 break;
             }
         }
-        if close && seed == 44 {
+        if close && !cascade && seed == 44 {
             land = [53204, -94475];
         }
         // Original Highland checkpoints already contain their stream edits.
@@ -175,10 +244,11 @@ pub(crate) fn prepare(
         // Saved worlds must replay the original watershed verbatim.
         let mut basin = if old {
             None
-        } else if close
-            && frontier_world::volume_fbm::earth::enabled()
-            && std::env::var_os("FRONTIER_WORLD_SAVE").is_none()
-        {
+        } else if cascade {
+            highlands_water::waterfall_watershed(world, land)
+                .or_else(|| highlands_water::wet_watershed(world))
+                .or_else(|| highlands_water::generate_watershed(world, land))
+        } else if tour {
             highlands_water::wet_watershed(world)
                 .or_else(|| highlands_water::generate_watershed(world, land))
         } else {
@@ -190,10 +260,12 @@ pub(crate) fn prepare(
         let focus = if let Some(spring) = legacy.or_else(|| {
             basin.as_mut().map(|b| {
                 eprintln!(
-                    "Highlands drainage: {} tributaries, {} lakes, {} spillways",
+                    "Highlands drainage: {} tributaries, {} lakes, {} spillways, {:.2} m wide, {:.2} m drop",
                     b.tributaries.len(),
                     b.lakes.len(),
-                    b.spillways.len()
+                    b.spillways.len(),
+                    (2 * b.lip_radius + 1) as f64 * frontier_world::voxel_size(),
+                    (b.spring.lip.y - b.spring.pool.y) as f64 * frontier_world::voxel_size(),
                 );
                 let edits = std::mem::take(&mut b.spring.edits);
                 highlands_water::Spring {
@@ -226,7 +298,10 @@ pub(crate) fn prepare(
         };
         if eye.is_none() {
             let desktop = std::env::var_os("FRONTIER_DESKTOP").is_some();
-            let (start, aim) = if desktop && !close {
+            let (start, aim) = if cascade {
+                let [_, lip, pool] = world.highlands_spring.ok_or("Missing surveyed sill")?;
+                waterfall_view(world, lip, pool).ok_or("No clear downstream waterfall view")?
+            } else if desktop && !close {
                 // Choose a downhill view instead of pointing into the spring
                 // or an uphill snow bank. Only sample 24 columns at launch.
                 let c = Cell::from_meters(focus.to_array());
@@ -277,18 +352,20 @@ pub(crate) struct Stream {
     clock: f64,
     frame: Option<u64>,
     revision: u64,
-    supplied: u16,
-    speed: [f64; 15],
-    wet_depth: [u8; 15],
+    source: Option<frontier_world::EditCursor>,
+    supplied: u64,
+    radius: i64,
+    speed: Vec<f64>,
+    wet_depth: Vec<u8>,
     obstacles: JetObstacles,
     impact: Rebound,
+    contacts: Arc<Vec<(Cell, f64)>>,
 }
 // The ballistic sweep revisits most air cells every 1/30 s. Cache
 // exactly the visited material predicates until a terrain or water edit.
-// Each trajectory lies in one of 15 X lanes. Two bits per lane encode
-// unknown / clear / blocked, leaving an unqueried cell distinct from air.
+// Independent known and blocked bitsets cover up to 63 native X lanes.
 #[derive(Default)]
-struct JetObstacles(Vec<u32>);
+struct JetObstacles(Vec<[u64; 2]>);
 
 impl Clone for JetObstacles {
     fn clone(&self) -> Self {
@@ -299,28 +376,48 @@ impl Clone for JetObstacles {
 
 impl JetObstacles {
     fn blocked(&mut self, world: &World, lip: Cell, p: Cell) -> bool {
-        let (lane, drop, run) = (p.x - lip.x + 7, lip.y - p.y, p.z - lip.z);
-        if !(0..15).contains(&lane) || !(0..96).contains(&drop) || !(0..72).contains(&run) {
+        let (lane, drop, run) = (p.x - lip.x + 31, lip.y - p.y, p.z - lip.z);
+        if !(0..63).contains(&lane) || !(0..192).contains(&drop) || !(0..72).contains(&run) {
             return world.material(p) != Material::Air;
         }
         if self.0.is_empty() {
-            self.0.resize(96 * 72, 0);
+            self.0.resize(192 * 72, [0; 2]);
         }
-        let mask = &mut self.0[(drop * 72 + run) as usize];
-        let bit = 1u32 << (2 * lane);
-        if *mask & bit == 0 {
-            *mask |= bit;
+        let [known, blocked] = &mut self.0[(drop * 72 + run) as usize];
+        let bit = 1u64 << lane;
+        if *known & bit == 0 {
+            *known |= bit;
             if world.material(p) != Material::Air {
-                *mask |= bit << 1;
+                *blocked |= bit;
             }
         }
-        *mask & (bit << 1) != 0
+        *blocked & bit != 0
     }
 }
 
 // Recheck the actual wet path after an edit. A dam across the channel
 // must shut off the jet, even when the old lip is still wet.
-fn supplied_lanes(world: &World, head: Cell, lip: Cell) -> u16 {
+fn supplied_lanes(world: &World, head: Cell, lip: Cell, radius: i64) -> u64 {
+    let all = (1u64 << (2 * radius + 1)) - 1;
+    let run = lip.z - head.z;
+    let rise = head.y - lip.y;
+    // Certify a face-connected path from the actual head along the centre
+    // of the stepped channel, then across the crest. Usually this takes at
+    // most 183 probes. One missing cell falls back to the full wet search,
+    // so a bypass around a newly placed rock still supplies the sheet.
+    if head.x == lip.x && run > 0 && (0..=run).contains(&rise) {
+        let mut y = lip.y;
+        let connected = (1..=run).all(|d| {
+            let p = Cell { y: lip.y + rise * d / run, z: lip.z - d, ..lip };
+            let wet = world.contains_water(p)
+                && (p.y == y || world.contains_water(Cell { y, ..p }));
+            y = p.y;
+            wet
+        });
+        if connected && (-radius..=radius).all(|dx| world.contains_water(Cell { x: lip.x + dx, ..lip })) {
+            return all;
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     let mut stack = Vec::new();
     for dx in -5..=5 {
@@ -329,21 +426,21 @@ fn supplied_lanes(world: &World, head: Cell, lip: Cell) -> u16 {
             ..head
         });
     }
-    let mut lanes = 0u16;
+    let mut lanes = 0u64;
     while let Some(c) = stack.pop() {
-        if (c.x - lip.x).abs() > 16
+        if (c.x - lip.x).abs() > radius + 9
             || c.z < head.z - 11
             || c.z > lip.z
-            || c.y < lip.y - 6
+            || c.y < lip.y - 8
             || c.y > head.y
             || !seen.insert(c)
             || !world.contains_water(c)
         {
             continue;
         }
-        if c.z == lip.z && c.y == lip.y && (c.x - lip.x).abs() <= 7 {
-            lanes |= 1 << (c.x - lip.x + 7);
-            if lanes == 0x7fff {
+        if c.z == lip.z && c.y == lip.y && (c.x - lip.x).abs() <= radius {
+            lanes |= 1 << (c.x - lip.x + radius);
+            if lanes == all {
                 break;
             }
         }
@@ -370,7 +467,7 @@ struct Drop {
 struct Rebound {
     drops: Vec<Drop>,
     visible: Arc<Vec<(Cell, glam::Vec3)>>,
-    residual: [f64; 15],
+    residual: Vec<f64>,
 }
 impl Clone for Rebound {
     fn clone(&self) -> Self {
@@ -382,7 +479,7 @@ impl Clone for Rebound {
     }
 }
 impl Rebound {
-    fn step(&mut self, world: &World, elapsed: f64, lip: Cell, obstacles: &mut JetObstacles) {
+    fn step(&mut self, world: &World, elapsed: f64, lip: Cell, pool: Cell, obstacles: &mut JetObstacles) {
         let gravity = DVec3::new(0., -9.81, 0.);
         self.drops.retain_mut(|d| {
             let mut remaining = elapsed;
@@ -404,7 +501,7 @@ impl Rebound {
                 if (next.x != cell.x && obstacles.blocked(world, lip, Cell { x: next.x, ..cell }))
                     || (next.z != cell.z
                         && obstacles.blocked(world, lip, Cell { y: cell.y, ..next }))
-                    || next.y < lip.y - 96
+                    || next.y < pool.y - 24
                     || obstacles.blocked(world, lip, next)
                 {
                     return false;
@@ -431,6 +528,9 @@ impl Rebound {
         // Per-lane volume flux in native cells per second. The normal
         // component supplies the energy that can break the surface.
         let flux = horizontal * f64::from(depth) / frontier_world::voxel_size();
+        if self.residual.len() <= k {
+            self.residual.resize(k + 1, 0.);
+        }
         self.residual[k] += elapsed * flux * 0.085 * fall * fall / energy;
         let volume = self.residual[k].floor();
         self.residual[k] -= volume;
@@ -482,6 +582,12 @@ impl Rebound {
 }
 
 impl Stream {
+    /// Wet landing cells in lane order and their incoming vertical
+    /// momentum per second in N, before rebound.
+    pub fn impacts(&self) -> &[(Cell, f64)] {
+        &self.contacts
+    }
+
     pub fn velocity(&self, lip: Cell, c: Cell) -> glam::Vec3 {
         if let Some(v) = self.impact.velocity(c) {
             return v;
@@ -490,7 +596,7 @@ impl Stream {
         glam::Vec3::new(
             0.,
             -(2. * 9.81 * drop).sqrt(),
-            self.speed[(c.x - lip.x + 7).clamp(0, 14) as usize] as f32,
+            self.speed[(c.x - lip.x + self.radius).clamp(0, 2 * self.radius) as usize] as f32,
         )
     }
     // Correlated inlet variations travel with the jet. Sample at the
@@ -526,9 +632,17 @@ impl Stream {
         // The obstacle cache uses coordinates relative to the lip.
         // A relocated or removed source invalidates even a matching
         // revision and simulation frame, including the published spray.
-        if self.spring != world.highlands_spring {
+        let radius = world.highlands_spring.map_or(0, |_| {
+            world.highlands_watershed.as_ref().map_or(7, |w| w.lip_radius)
+        });
+        if self.spring != world.highlands_spring || self.radius != radius {
+            assert!((0..=31).contains(&radius));
+            let lanes = (2 * radius + 1) as usize;
             *self = Self {
                 spring: world.highlands_spring,
+                radius,
+                speed: vec![0.; lanes],
+                wet_depth: vec![0; lanes],
                 ..Self::default()
             };
         }
@@ -537,10 +651,11 @@ impl Stream {
         };
         self.clock += dt.max(0.) as f64;
         let frame = (self.clock * 30.) as u64;
-        if self.frame == Some(frame) && self.revision == world.revision() {
+        // Independent worlds can have the very same spring and revision.
+        let same_source = self.source.as_ref().is_some_and(|s| world.matches_edit_source(s));
+        if same_source && self.frame == Some(frame) && self.revision == world.revision() {
             return;
         }
-        let initial = self.frame.is_none();
         let elapsed = (frame - self.frame.unwrap_or(frame)).min(30) as f64 / 30.;
         self.frame = Some(frame);
         let mut sources = Vec::new();
@@ -563,13 +678,17 @@ impl Stream {
         if !sources.is_empty() {
             world.set_fluid_occupancy(sources);
         }
-        if initial || self.revision != world.revision() {
-            self.obstacles.0.fill(0);
-            self.supplied = supplied_lanes(world, head, lip);
+        if !same_source || self.revision != world.revision() {
+            if !same_source {
+                self.impact = Rebound::default();
+                self.source = Some(world.edit_cursor());
+            }
+            self.obstacles.0.fill([0; 2]);
+            self.supplied = supplied_lanes(world, head, lip, self.radius);
             // Critical shallow flow at a free overfall. Resolve each lane's
             // wet depth against the edited sill so a stone splits the sheet.
             for (i, speed) in self.speed.iter_mut().enumerate() {
-                let x = lip.x + i as i64 - 7;
+                let x = lip.x + i as i64 - self.radius;
                 let depth = (0..12)
                     .take_while(|dy| {
                         world.contains_water(Cell {
@@ -587,36 +706,55 @@ impl Stream {
         if self.supplied == 0 {
             self.impact = Rebound::default();
         } else {
-            self.impact.step(world, elapsed, lip, &mut self.obstacles);
+            self.impact.step(world, elapsed, lip, pool, &mut self.obstacles);
         }
         let cells = Arc::make_mut(&mut self.cells);
         cells.clear();
         let mut lo = lip;
         let mut hi = lip;
-        for lane in -7..=7 {
+        let contacts = Arc::make_mut(&mut self.contacts);
+        contacts.clear();
+        let edge = frontier_world::voxel_size();
+        // The extended sill is at most 152 cells above the pool. 320 Hz
+        // keeps even the last ballistic substep below one native cell.
+        let (steps, hz) = if self.radius > 7 { (512, 320.) } else { (320, 240.) };
+        for lane in -self.radius..=self.radius {
+            let k = (lane + self.radius) as usize;
             let start = Cell {
                 x: lip.x + lane,
                 ..lip
             };
-            if self.supplied & (1 << (lane + 7)) == 0 {
+            if self.supplied & (1 << k) == 0 {
                 continue;
             }
             // Subcell integration avoids tunnelling through a one-cell dam.
             let mut last = start;
-            for step in 1..=320 {
-                let age = step as f64 / 240.;
-                let speed = self.speed[(lane + 7) as usize] * Self::surge(self.clock - age, lane);
+            for step in 1..=steps {
+                let age = step as f64 / hz;
+                let speed = self.speed[k] * Self::surge(self.clock - age, lane);
                 let c = Cell {
                     x: start.x,
-                    y: start.y - (0.5 * 9.81 * age * age * 16.).round() as i64,
-                    z: start.z + 1 + (speed * age * 16.) as i64,
+                    y: start.y - (0.5 * 9.81 * age * age / edge).round() as i64,
+                    z: start.z + 1 + (speed * age / edge) as i64,
                 };
                 if c == last {
                     continue;
                 }
-                if c.y < pool.y - 24 || self.obstacles.blocked(world, lip, c) {
+                if c.y < pool.y - 24 {
+                    break;
+                }
+                // A diagonal landing must not transmit impact through a
+                // stone overhanging the pool by a single native cell.
+                let diagonal = c.y != last.y && c.z != last.z;
+                let between = Cell { y: last.y, ..c };
+                if diagonal && self.obstacles.blocked(world, lip, between) {
+                    break;
+                }
+                if self.obstacles.blocked(world, lip, c) {
                     if c.y < last.y && world.contains_water(c) && last != start {
-                        let k = (lane + 7) as usize;
+                        let flux = f64::from(self.wet_depth[k]) * edge * edge * speed;
+                        let load = 1000. * flux * 9.81 * age;
+                        contacts.push((c, load));
                         self.impact.eject(
                             k,
                             self.wet_depth[k],
@@ -629,11 +767,7 @@ impl Stream {
                     }
                     break;
                 }
-                if c.y != last.y && c.z != last.z {
-                    let between = Cell { y: last.y, ..c };
-                    if self.obstacles.blocked(world, lip, between) {
-                        break;
-                    }
+                if diagonal {
                     cells.push(between);
                 }
                 cells.push(c);
@@ -643,7 +777,7 @@ impl Stream {
                 // faster falling jet thins to a single native cell.
                 let fall = 9.81 * age;
                 let total = speed.hypot(fall);
-                let thickness = self.wet_depth[(lane + 7) as usize] as f64 * speed / total;
+                let thickness = self.wet_depth[k] as f64 * speed / total;
                 let mut prev = c;
                 for k in 1..thickness.round() as i64 {
                     let offset = k as f64 / total;
@@ -685,10 +819,74 @@ impl Stream {
             if self.impact.velocity(c).is_some() {
                 return 63;
             }
-            let k = (c.x - lip.x + 7) as usize;
+            let k = (c.x - lip.x + self.radius) as usize;
             Self::scattering(lip, c, self.clock, self.speed[k], self.wet_depth[k])
         }));
         self.bounds = (!cells.is_empty()).then_some((lo, hi));
+    }
+}
+
+#[test]
+fn highlands_spring_wide_jet_lands_across_the_pool_and_obeys_a_dam() {
+    let mut world = World::highlands(44);
+    let mut basin = highlands_water::waterfall_watershed(&world, [53204, -94475]).unwrap();
+    let (lip, pool, radius) = (basin.spring.lip, basin.spring.pool, basin.lip_radius);
+    world.highlands_spring = Some([basin.spring.source, lip, pool]);
+    world.replay_terrain_edits(std::mem::take(&mut basin.spring.edits));
+    world.highlands_watershed = Some(Arc::new(basin));
+    let (eye, aim) = waterfall_view(&world, lip, pool).unwrap();
+    assert!(eye.z > aim.z && eye.distance(aim) > 4.);
+    assert!(!crate::walking::aabb_blocked(eye.to_array(), |c| world.material(c)));
+    assert_eq!(world.material(Cell::from_meters(eye.to_array())), Material::Air);
+    let mut jet = Stream::default();
+    jet.advance(&mut world, 0.);
+    assert_eq!(jet.impacts().len(), (2 * radius + 1) as usize);
+    for (i, &(c, load)) in jet.impacts().iter().enumerate() {
+        assert_eq!((c.x, c.y), (lip.x - radius + i as i64, pool.y));
+        assert!(world.contains_water(c) && load > 0. && load.is_finite());
+    }
+    assert!(jet.cells.iter().all(|&p| world.material(p) == Material::Air));
+    // Explicitly exercise a supplied lane above bit 31.
+    let edge = Cell { x: lip.x + radius, ..lip };
+    world.set_batch([(edge, Material::Stone)]);
+    jet.advance(&mut world, 0.);
+    assert_eq!(jet.impacts().len(), (2 * radius) as usize);
+    assert!(!jet.cells.iter().any(|p| p.x == edge.x));
+    world.set_batch([(edge, Material::Water)]);
+    jet.advance(&mut world, 0.);
+    assert_eq!(jet.impacts().len(), (2 * radius + 1) as usize);
+
+    // A missing centreline cell breaks the short supply proof, but water
+    // can pass around it through neighbouring native wet cells.
+    let rock = Cell { z: lip.z - 1, ..lip };
+    assert!(world.contains_water(rock));
+    world.set_batch([(rock, Material::Stone)]);
+    jet.advance(&mut world, 0.);
+    assert_eq!(jet.impacts().len(), (2 * radius + 1) as usize);
+    let contact = jet.impacts()[radius as usize].0;
+    let cap = Cell { y: contact.y + 1, ..contact };
+    world.set_batch([(cap, Material::Stone)]);
+    jet.advance(&mut world, 0.);
+    assert!(!jet.impacts().iter().any(|(c, _)| c.x == lip.x));
+    assert!(!jet.cells.contains(&cap));
+    world.set_batch([(cap, Material::Air)]);
+    jet.advance(&mut world, 0.);
+    assert_eq!(jet.impacts()[radius as usize].0, contact);
+}
+
+#[test]
+fn highlands_spring_never_reuses_cells_across_independent_worlds() {
+    // An elevated test bed keeps the two sources identical except for the
+    // player placing stone instead of water in the first edit transaction.
+    let lip = Cell { x: -110, y: 80_000, z: -24 };
+    let mut jet = Stream::default();
+    for material in [Material::Water, Material::Stone] {
+        let mut world = World::highlands(381);
+        world.highlands_spring = Some([lip, lip, Cell { y: lip.y - 80, ..lip }]);
+        world.set_batch((-5..=5).map(|dx| (Cell { x: lip.x + dx, ..lip }, material)));
+        assert_eq!(world.revision(), 1);
+        jet.advance(&mut world, 0.);
+        assert_eq!(jet.cells.is_empty(), material == Material::Stone);
     }
 }
 
@@ -757,7 +955,7 @@ fn highlands_spring_obeys_a_dam_and_resumes_after_removal() {
     }
     world.set_batch(dam.iter().map(|&c| (c, Material::Stone)));
     jet.advance(&mut world, 0.1);
-    assert!(jet.cells.is_empty());
+    assert!(jet.cells.is_empty() && jet.impacts().is_empty());
     world.set_batch(dam.iter().map(|&c| (c, Material::Water)));
     jet.advance(&mut world, 0.1);
     assert!(!jet.cells.is_empty());

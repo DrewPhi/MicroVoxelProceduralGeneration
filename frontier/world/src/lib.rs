@@ -138,11 +138,15 @@ impl Material {
 // parent snapshots. Eviction affects query cost, never authoritative edits.
 const CHANGE_JOURNAL_CELLS: usize = 4096;
 const CHANGE_JOURNAL_RECORDS: usize = 256;
+// Retain at most one large edit (1.5 MiB). Ordinary collision and support
+// caches still see the small journal's normal miss above 4096 candidates.
+const DENSE_CHANGE_CELLS: usize = 65536;
 #[derive(Debug, Default)]
 struct ChangeJournal {
     next: u64,
     cells: usize,
     records: BTreeMap<u64, (u64, Vec<Cell>)>,
+    dense: Option<(u64, u64, Arc<[Cell]>)>,
 }
 impl ChangeJournal {
     fn record(&mut self, parent: u64, cells: Vec<Cell>) -> u64 {
@@ -157,6 +161,8 @@ impl ChangeJournal {
             }
             self.cells += cells.len();
             self.records.insert(token, (parent, cells));
+        } else if cells.len() <= DENSE_CHANGE_CELLS {
+            self.dense = Some((parent, token, cells.into()));
         }
         token
     }
@@ -716,6 +722,17 @@ impl World {
         self.changes.lock().unwrap().candidates(self.change_token, cursor.token)
     }
 
+    /// A single large batch between two exact snapshots of the same source.
+    /// This shortcut never spans a skipped revision, rollback or branch.
+    pub fn dense_edit_candidates(&self, cursor: &EditCursor) -> Option<Arc<[Cell]>> {
+        if !self.matches_edit_source(cursor) {
+            return None;
+        }
+        let journal = self.changes.lock().unwrap();
+        let (parent, child, cells) = journal.dense.as_ref()?;
+        (*parent == cursor.token && *child == self.change_token).then(|| Arc::clone(cells))
+    }
+
     pub fn changed_terrain_overrides(&self, other: &Self) -> Vec<Cell> {
         if self.shares_terrain_edits(other) {
             return Vec::new();
@@ -1109,6 +1126,21 @@ impl World {
             }
         }
         self.apply_terrain_overrides(updates);
+    }
+
+    /// Excavate solids in one revision. The hit list preserves sample order
+    /// (including repeats). The journal receives each changed cell only once.
+    pub fn excavate_batch(&mut self, cells: impl IntoIterator<Item = Cell>) -> Vec<Cell> {
+        let hits: Vec<_> = cells.into_iter().filter(|&c| {
+            !matches!(self.material_without_fluid(c), Material::Air | Material::Water)
+        }).collect();
+        // Fluid cannot mask a solid in this snapshot. Avoid set_batch's
+        // second query and column sort. Every write is the same material.
+        let mut edits: Vec<_> = hits.iter().map(|&c| (c, Material::Air)).collect();
+        edits.sort_unstable_by_key(|e| e.0);
+        edits.dedup_by_key(|e| e.0);
+        self.apply_terrain_overrides(edits);
+        hits
     }
 
     /// Replay the stored ownership of a checkpoint. A placed block may look
@@ -1831,6 +1863,28 @@ mod tests {
         let revision = world.revision();
         world.set_batch([(b, Material::Air), (b, Material::Stone)]);
         assert_eq!(world.revision(), revision);
+    }
+
+    #[test]
+    fn excavate_batch_preserves_fluid_and_distinct_changes() {
+        let mut world = World::empty(8);
+        let a = Cell { x: -17, y: 21, z: 99 };
+        let b = Cell { x: 1, ..a };
+        let c = Cell { z: 7, ..a };
+        let d = Cell { y: -32, ..a };
+        world.set_fluid_occupancy([(a, true)]);
+        world.set_batch([(a, Material::Stone), (b, Material::Water), (c, Material::Wood)]);
+        let before = world.clone();
+        assert_eq!(world.excavate_batch([d, c, b, a, c]), [c, a, c]);
+        assert_eq!(world.revision(), before.revision() + 1);
+        assert_eq!(world.changed_edit_cells(&before), [c, a]);
+        assert_eq!(before.material(a), Material::Stone);
+        assert_eq!(world.material(a), Material::Water);
+        assert_eq!(world.material(b), Material::Water);
+        assert_eq!(world.material(c), Material::Air);
+        let rev = world.revision();
+        assert!(world.excavate_batch([a, b, c, d]).is_empty());
+        assert_eq!(world.revision(), rev);
     }
 
     #[test]

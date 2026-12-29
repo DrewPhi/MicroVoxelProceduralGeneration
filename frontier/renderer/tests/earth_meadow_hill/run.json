@@ -1,0 +1,16 @@
+{
+  "description": "Fast oblique approach across the Flowers channel. Compare flower coverage, ridge silhouettes, moving shading and trees with a spatial reference.",
+  "earth": true,
+  "spawn": false,
+  "sun": [
+    298,
+    24
+  ],
+  "far": 6000,
+  "width": 1280,
+  "height": 720,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 12,
+  "requested": 12
+}

@@ -63,6 +63,7 @@ pub use ocean::{Field as OceanField, Ocean};
 mod collision_cache;
 mod rowboat;
 mod frigate;
+mod ocean_launch;
 mod boarding;
 mod shore;
 mod water_voxel_gpu;
@@ -83,6 +84,8 @@ mod procedural_water_live;
 mod rolling_terrain;
 mod native_lattice;
 mod highlands;
+#[cfg(any(test,feature="worktree-shaders"))]
+mod unified;
 mod highlands_play;
 mod highland_edits;
 mod rolling_walk;
@@ -947,11 +950,17 @@ impl Gpu {
             if let Some(display)=&mut self.mining_display { display.clear(); }
             return;
         };
+        if !mining.creature_models().is_empty()
+            && self.highlands.as_mut().is_some_and(|terrain|terrain.enable_moving_shadows(&self.device)) {
+            // Rebind even if a held tool already allocated the body display
+            // before an animal spawned or was restored from a checkpoint.
+            self.mining_display = None;
+        }
+        let receiver = self.rolling.as_ref().map(|rolling| &rolling.woodland_shadow().receiver)
+            .or_else(||self.highlands.as_ref().map(|terrain| &terrain.moving.receiver));
         if self.mining_display.as_ref().is_none_or(|display| display.samples != self.sample_count) {
-            let receiver = self.rolling.as_ref().map(|rolling| &rolling.woodland_shadow().receiver);
             self.mining_display = Some(mining_gpu::Display::new(&self.device, self.scene_format, self.sample_count, receiver));
         }
-        let receiver = self.rolling.as_ref().map(|rolling| &rolling.woodland_shadow().receiver);
         self.mining_display.as_mut().unwrap().update(&self.device, &self.queue, mining, vessel, camera, aspect, active, now, receiver);
     }
 
@@ -1032,7 +1041,13 @@ impl Gpu {
             }
         }
         if let Some(mining) = &self.mining_display {
-            mining.prepare(&self.queue, *camera, width as f32 / height as f32, self.visual_settings.as_ref());
+            mining.prepare(
+                &self.queue,
+                *camera,
+                width as f32 / height as f32,
+                self.visual_settings.as_ref(),
+                self.camera_submerged.get(),
+            );
         }
         if let Some(fragments) = &self.fragments {
             let sun = self
@@ -1581,14 +1596,20 @@ impl Gpu {
         }
     }
 
-    fn observe_water_camera(&self, camera: &Camera, world: &World, elapsed: f32) {
-        self.camera_submerged
-            .set(world.contains_water(Cell::from_meters(camera.position.to_array())));
+    fn observe_water_camera(
+        &self, camera: &Camera, world: &World, water: Option<&play_water::Interactions>, elapsed: f32,
+    ) {
+        let cell = Cell::from_meters(camera.position.to_array());
+        self.camera_submerged.set(water.map_or_else(
+            || world.contains_water(cell),
+            |w| w.voxels.contains(cell) || medium::Water { world, surface: Some(&w.motion) }.wet(cell),
+        ));
         self.water_time.set(elapsed);
     }
 
     fn capture_viewport(
         &mut self, world: &World, camera: Camera, display: Camera, path: &Path, width: u32, height: u32,
+        water: Option<&play_water::Interactions>,
     ) -> Result<()> {
         // A capture can arrive between the resize event and the first redraw.
         if self.rolling.as_mut().and_then(|r| r.lattice.as_mut())
@@ -1596,7 +1617,7 @@ impl Gpu {
         {
             self.update_rolling(world, camera)?;
         }
-        self.capture(world, &display, path, width, height)
+        self.capture_with_post(world, &display, path, width, height, true, &mut None, water)
     }
 
     fn capture(
@@ -1619,7 +1640,7 @@ impl Gpu {
         height: u32,
         diagnostics: bool,
     ) -> Result<()> {
-        self.capture_with_post(world, camera, path, width, height, diagnostics, &mut None)
+        self.capture_with_post(world, camera, path, width, height, diagnostics, &mut None, None)
     }
 
     // A batch can reuse the postprocess pipeline while device, resolution
@@ -1633,10 +1654,11 @@ impl Gpu {
         height: u32,
         diagnostics: bool,
         post: &mut Option<atmosphere::Atmosphere>,
+        water: Option<&play_water::Interactions>,
     ) -> Result<()> {
         // F12 must capture the wave phase on screen. Standalone stills start at zero.
         let elapsed = self.water_time.get();
-        self.observe_water_camera(camera, world, elapsed);
+        self.observe_water_camera(camera, world, water, elapsed);
         self.prepare_ground_light(world, *camera);
         let texture = self.texture(width, height, false);
         let depth = self.texture(width, height, true);
@@ -2123,6 +2145,27 @@ fn edit_target_in(
     let hit = frontier_world::raycast(world, origin, direction, EDIT_REACH)?;
     if !owns(hit.cell) {
         return None;
+    }
+    if place && hit.material == Material::Water && play_water::in_channel(world, hit.cell) {
+        // Build from a real bed or bank through one continuous surveyed wet
+        // run. Each click advances a supported wall by one native cell.
+        let mut entered = false;
+        let bed = frontier_world::raycast_cells(origin, direction, EDIT_REACH, |c| {
+            let material = world.material(c);
+            if !entered && material == Material::Air {
+                return None;
+            }
+            entered = true;
+            if material == Material::Water && owns(c) && play_water::in_channel(world, c) {
+                None
+            } else {
+                Some(material)
+            }
+        });
+        let bed = bed.filter(|h| h.material.is_blocking() && owns(h.cell))?;
+        let c = player_edit::neighbor(bed)?;
+        return (owns(c) && play_water::in_channel(world, c) && world.contains_water(c))
+            .then_some((c, bed.distance));
     }
     let cell = if place { player_edit::neighbor(hit)? } else { hit.cell };
     // A tied DDA crossing skips the cells touched only at an edge. The
@@ -2755,7 +2798,15 @@ impl Viewer {
     fn edit(&mut self, place: bool) {
         if self.rolling_terrain {
             if let Some(cell) = self.pick_edit_target(place) {
-                self.world.set(cell, if place { Material::Stone } else { Material::Air });
+                if place && self.world.contains_water(cell) {
+                    let Some(water) = &mut self.play_water else { return };
+                    if let Err(error) = water.place_channel_stone(&mut self.world, cell) {
+                        eprintln!("Wet placement rejected: {error}");
+                        return;
+                    }
+                } else {
+                    self.world.set(cell, if place { Material::Stone } else { Material::Air });
+                }
                 self.mining.get_or_insert_with(Default::default).terrain_changed(
                     &self.world, vec![cell], Vec3::ZERO);
             }
@@ -3201,8 +3252,11 @@ impl Viewer {
             if key == KeyCode::KeyB && !repeat && self.can_mine()
                 && self.visual_settings.native_lattice {
                 let (eye, direction) = highlands::pick_ray(&self.world, self.camera);
-                let changed = settings::PlacedTorch::toggle(&mut self.visual_settings.torches,
-                    &mut self.world, eye.to_array(), direction.as_dvec3().to_array());
+                let Some(edit) = settings::PlacedTorch::plan(
+                    &self.visual_settings.torches, &self.world, eye.to_array(), direction.as_dvec3().to_array(),
+                    |distance, place| self.actors_block_edit(eye, direction, distance, place),
+                ) else { return };
+                let changed = edit.apply(&mut self.visual_settings.torches, &mut self.world);
                 if !changed.is_empty() {
                     self.mining.get_or_insert_with(Default::default).terrain_changed(
                         &self.world, changed, Vec3::ZERO);
@@ -3315,6 +3369,7 @@ impl Viewer {
                         &path,
                         config.width,
                         config.height,
+                        self.play_water.as_ref(),
                     ) {
                         eprintln!("capture failed: {error}");
                     }
@@ -3528,7 +3583,7 @@ impl Viewer {
                         }
                         m.prepare_foot_contact(before, [horizontal.x as f64, horizontal.z as f64], dt, self.walking.crouch_offset());
                     }
-                    let mining = self.mining.as_ref();
+                    let mut mining = self.mining.as_ref().map(|m| m.walking_query());
                     let hull = self.rowing.as_mut().and_then(|(boat,models)|
                         models.detached.first_mut().map(|body| (boat, body.model_collider())));
                     let collider = shared_world::Reach::near(before, None, self.parked_aircraft.as_ref());
@@ -3545,7 +3600,7 @@ impl Viewer {
                                 if collider.parked_solid(cell) {
                                     return frontier_world::Material::Stone;
                                 }
-                                if let Some(material) = mining.and_then(|m|m.walking_material(cell)) {
+                                if let Some(material) = mining.as_mut().and_then(|sample| sample(cell)) {
                                     return material;
                                 }
                                 self.world.blocking_material(cell)
@@ -3579,12 +3634,13 @@ impl Viewer {
         record(1);
         self.destruction.advance_in_air(&mut self.world, self.camera.position, dt, air,
             self.play_water.as_ref().map(|water| &water.motion));
-        if let Some(mining) = self.mining.as_mut() {
-            self.destruction.release_ejecta(mining);
-        }
         if let Some(cuts) = self.destruction.support_cuts.as_mut().filter(|c| !c.is_empty()) {
-            self.mining.get_or_insert_with(Default::default).terrain_changed(
-                &self.world, std::mem::take(cuts), Vec3::ZERO);
+            let cuts = std::mem::take(cuts);
+            let mining = self.mining.get_or_insert_with(Default::default);
+            // Transfer the old cracks before clearing the standing faces,
+            // including the first impact in a flight with no mining tool.
+            self.destruction.release_ejecta(mining);
+            mining.terrain_changed(&self.world, cuts, Vec3::ZERO);
         }
         let pose = self.route.pose_at(
             if !self.adaptive_route_started {
@@ -3628,14 +3684,14 @@ impl Viewer {
                 if let Some(m) = &mut self.mining {
                     m.prepare_foot_contact(before, velocity, dt, self.walking.crouch_offset());
                 }
-                let mining = self.mining.as_ref();
+                let mut mining = self.mining.as_ref().map(|m| m.walking_query());
                 self.camera.position = DVec3::from_array(self.walking.advance_presented_sampled(
                     self.camera.position.to_array(),
                     velocity,
                     false,
                     dt as f64,
                     self.visual_settings.step_smoothing,
-                    |cell| mining.and_then(|m|m.walking_material(cell))
+                    |cell| mining.as_mut().and_then(|sample| sample(cell))
                         .unwrap_or_else(||self.world.blocking_material(cell)),
                 ));
                 if let Some(water) = &mut self.play_water {
@@ -3738,6 +3794,11 @@ impl Viewer {
             mining.rotor_trial(&self.world, dt, air, if self.visual_settings.walking {
                 self.walking.occupied_bounds()
             } else { None })?;
+            if self.pending_teleport.is_none() {
+                let walker = self.visual_settings.walking && self.aircraft.is_none()
+                    && self.rowing.as_ref().is_none_or(|(boat, _)| !boat.aboard());
+                mining.creature_trial(&self.world, self.camera, dt, air, walker.then_some(&mut self.walking), surface);
+            }
             mining.interactive_contacts = physics::enabled() && !shared_world::enabled()
                 && !self.fixed_replay && self.control_trace.is_none() && !self.pick_replay;
             mining.track_wreckage(!self.destruction.bodies.is_empty()
@@ -3746,6 +3807,9 @@ impl Viewer {
                 &mut self.world, self.camera, mining_active, dt, surface,
                 self.rowing.as_mut(), Some(air), self.parked_aircraft.as_ref(),
             );
+            if let Some(water) = self.play_water.as_mut().filter(|_| play_water::physical_surface(&self.world)) {
+                mining.creature_wakes(&self.world, &mut water.motion);
+            }
             if physics::enabled() && dt > 0. {
                 if let Some((plane, pose)) = &mut self.parked_aircraft {
                     plane.strike_debris(parked_start.unwrap_or(*pose), pose,
@@ -3889,6 +3953,8 @@ impl Viewer {
                     for (body, (pivot, rotation)) in models.detached.iter_mut().zip(boat.poses()) {
                         body.set_model_pose(pivot, rotation);
                     }
+                    // Publish the same pose for water exclusions and timber.
+                    water.dry_hull = boat.dry_hull();
                     // Orbit the centre of mass without inheriting the boat's roll.
                     if boat.aboard() {
                         self.camera.pitch = self.camera.pitch.clamp(-1.3, -0.23);
@@ -4399,6 +4465,7 @@ impl Viewer {
             gpu.observe_water_camera(
                 &self.camera,
                 &self.world,
+                self.play_water.as_ref(),
                 visual_time.unwrap_or_else(|| self.visual_started.elapsed().as_secs_f32()),
             );
             let target = frame.texture.create_view(&Default::default());
@@ -4444,12 +4511,9 @@ impl Viewer {
         gpu.observe_water_camera(
             &display,
             &self.world,
+            self.play_water.as_ref(),
             visual_time.unwrap_or_else(|| self.visual_started.elapsed().as_secs_f32()),
         );
-        if let Some(water)=&self.play_water {
-            let cell=Cell::from_meters(display.position.to_array());
-            gpu.camera_submerged.set(water.voxels.contains(cell) || water.motion.is_water(&self.world,cell));
-        }
 
         gpu.prepare_ground_light(&self.world, display);
         let target = frame.texture.create_view(&Default::default());
@@ -4938,6 +5002,13 @@ impl ApplicationHandler for Viewer {
                             }
                         }
                     } else if state == ElementState::Pressed {
+                        // The Earth rowboat starts without a mining tool. Keep
+                        // a seated click from creating one via terrain edits.
+                        if self.rowing.as_ref().is_some_and(|(boat, _)| boat.aboard())
+                            && self.world.is_highlands() && frontier_world::volume_fbm::earth::enabled()
+                        {
+                            return;
+                        }
                         self.edit(button == MouseButton::Right);
                     }
                 }
@@ -5029,6 +5100,8 @@ pub fn run() -> Result<()> {
     mining::configure_bomb_strength()?;
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        #[cfg(feature="worktree-shaders")]
+        Some("--unified") => return unified::run(args),
         Some("--model-preview") => return model_preview::run(args),
         Some("--pickaxe-demo") => return pickaxe_demo::run(args),
         _ => {}
@@ -5255,7 +5328,17 @@ pub fn run() -> Result<()> {
         .with_vegetation_enabled(visual_settings.vegetation)
         .with_module_flora(visual_settings.module_flora);
 
-    let (eye, explicit_target) = if highlands && spec.is_none() {
+    let ocean_launch = if highlands && spec.is_none()
+        && frontier_world::volume_fbm::earth::enabled()
+        && (sail_trial || jet_trial || std::env::var_os("FRONTIER_ROWBOAT").is_some())
+    {
+        Some(ocean_launch::survey(&world)?)
+    } else {
+        None
+    };
+    let (eye, explicit_target) = if let Some(p) = ocean_launch {
+        (Some((p + DVec3::new(2.9, 2.5, 3.5)).to_array()), Some((p + DVec3::Y * 0.45).to_array()))
+    } else if highlands && spec.is_none() {
         highlands_play::prepare(&mut world, eye, explicit_target)?
     } else { (eye, explicit_target) };
     let mut project = spec
@@ -6101,6 +6184,12 @@ pub fn run() -> Result<()> {
         adaptive_view.is_none() && !(rolling_terrain && adaptive_wait_quality);
     let mut mining = project.as_mut().and_then(|host| host.restored_mining.take())
         .or_else(|| mining_enabled.then(|| mining::Mining::new(red_pickaxe)));
+    if benchmark_input_lock && world.is_highlands()
+        && (mining::conure_enabled() || mining::has_walkers() || mining::koi_enabled())
+    {
+        // Explicit companion previews also run under replay input lock.
+        mining.get_or_insert_with(Default::default);
+    }
     if mining::bombs_enabled() && mining.is_some() {
         eprintln!("Earth bombs enabled. Click to capture input. G throws, G again detonates early.");
     }
@@ -6350,18 +6439,20 @@ pub fn run() -> Result<()> {
         }
     }
     // The original seed puts the launch 115 m inside rock in Highlands.
-    let open_ocean = viewer.world.seed() == if highlands { 8 } else { 7 };
+    let open_ocean = ocean_launch.is_some() || viewer.world.seed() == if highlands { 8 } else { 7 };
     if let Ok(mode) = std::env::var("FRONTIER_ROWBOAT") {
         let river = !highlands && mode=="river" && viewer.world.seed()==19;
         if !(river || (matches!(mode.as_str(), "head" | "beam") && open_ocean))
             || viewer.play_water.is_none() || !play_water::physical_surface(&viewer.world)
             || play_path.is_some() || water_path.is_some() || viewer.mining.is_some()
             || viewer.aircraft.is_some() || std::env::var("FRONTIER_OCEAN").as_deref()==Ok("0")
-            || !ocean::coastal() || (!river && viewer.camera.position.distance(DVec3::new(0.,0.,-5500.))>15.) {
+            || !ocean::coastal() || (!river && viewer.camera.position.distance(ocean_launch.unwrap_or(DVec3::new(0.,0.,-5500.)))>15.) {
             return Err("Use tools/rowboat_63.sh or tools/hull_64.sh without player saves".into());
         }
         let (mut boat, pieces) = rowboat::Boat::from_launch(mode=="beam")?;
-        if river {
+        if let Some(p) = ocean_launch {
+            boat.launch_at_sea(p);
+        } else if river {
             boat.launch_river(&viewer.world)?;
         } else if boat.trial() && woodland_volume::render_option("FRONTIER_HULL_BEACH", false) {
             boat.launch_beach(&viewer.world)?;
@@ -6377,7 +6468,7 @@ pub fn run() -> Result<()> {
             || (jet_trial && sail_trial) || std::env::var_os("FRONTIER_SKIP_TRIAL").is_some() {
             return Err("Use tools/jetski_64.sh or tools/constitution_64.sh for the open ocean".into());
         }
-        viewer.voyage = Some(frigate::Trial::new(&viewer.world, jet_trial, &mut viewer.camera));
+        viewer.voyage = Some(frigate::Trial::new(&viewer.world, jet_trial, &mut viewer.camera, ocean_launch));
     }
     if let Ok(mode) = std::env::var("FRONTIER_SKIP_TRIAL") {
         if !matches!(mode.as_str(), "flat" | "steep" | "round" | "slow" | "nospin")
@@ -6473,7 +6564,8 @@ pub fn run() -> Result<()> {
                     }
                 }
             }
-            gpu.capture_viewport(&viewer.world, viewer.camera, display, &path, config.width, config.height)?;
+            gpu.capture_viewport(&viewer.world, viewer.camera, display, &path, config.width, config.height,
+                viewer.play_water.as_ref())?;
             if let Some(adaptive) = &viewer.adaptive_view {
                 let metadata_path = path.with_extension("capture.json");
                 let mut metadata = std::fs::read_to_string(&metadata_path)?;
@@ -6832,10 +6924,15 @@ pub fn run() -> Result<()> {
             let (name, data) = voyage.report();
             json.push_str(&format!(r#","{name}":{data}"#));
         }
+        if let Some(p) = ocean_launch {
+            json.push_str(&format!(r#","ocean_launch_m":{:?}"#, p.to_array()));
+        }
         if let Some(water) = &viewer.play_water {
-            if let Some([_,lip,_])=viewer.world.highlands_spring {
+            if let Some([_,lip,pool])=viewer.world.highlands_spring {
                 let cells=water.motion.stream.cells.len();
-                json.push_str(&format!(r#","highlands_spring":{{"lip_cells":[{},{},{}],"airborne_cells":{cells}}}"#,lip.x,lip.y,lip.z));
+                let drop_m = (lip.y - pool.y) as f64 * voxel_size();
+                json.push_str(&format!(r#","highlands_spring":{{"lip_cells":[{},{},{}],"pool_cells":[{},{},{}],"drop_m":{drop_m},"airborne_cells":{cells}}}"#,
+                    lip.x, lip.y, lip.z, pool.x, pool.y, pool.z));
             }
             let [supplied, airborne, returned] = water.voxels.counts();
             let (sources, columns, ticks) = water.voxels.spillway_work();
@@ -6890,6 +6987,15 @@ pub fn run() -> Result<()> {
             viewer.destruction.report()
         ));
         if let Some(mining) = &viewer.mining {
+            for (name, enabled, species) in mining::report_species() {
+                let (count, ticks) = mining.creature_stats(species);
+                if enabled || count>0 {
+                    let (weak,cut,paddling)=mining.creature_condition(species);
+                    let positions = mining.creature_positions(species);
+                    json.pop();
+                    json.push_str(&format!(",\"{name}_parts\":{count},\"{name}_ticks\":{ticks},\"{name}_positions\":{positions:?},\"{name}_weak_motors\":{weak},\"{name}_broken_joints\":{cut},\"{name}_paddling\":{paddling}}}"));
+                }
+            }
             json.pop();
             json.push_str(&format!(",\"mining\":{}}}", mining.report()));
         }

@@ -231,23 +231,18 @@ pub(crate) fn sweep_segment(
     if length < 1e-7 {
         return None;
     }
-    // Slow motion often stays entirely inside one native cell. Strict
-    // interior endpoints prove the segment cannot cross a grid plane.
-    // Leave ties, large coordinates and decimal grids to the canonical DDA.
-    let edge = frontier_world::voxel_size();
-    let hit = if length < edge && edge.to_bits() & ((1u64 << 52) - 1) == 0 {
-        let a = lo / edge;
-        let b = hi / edge;
-        let cell = a.floor();
-        let lower = a.min(b) - cell;
-        let upper = a.max(b) - cell;
-        if lower.min_element() > 1e-9 && upper.max_element() < 1. - 1e-9
-            && cell.abs().max_element() < (1u64 << 50) as f64
-        {
-            let cell = Cell { x: cell.x as i64, y: cell.y as i64, z: cell.z as i64 };
-            RayHit { cell, material: sample(cell)?, distance: 0., normal: [0; 3] }
+    let hit = if let Some((first, last)) = short_segment_cells(lo, hi, length) {
+        if let Some(material) = sample(first) {
+            RayHit { cell: first, material, distance: 0., normal: [0; 3] }
         } else {
-            frontier_world::raycast_cells(lo.to_array(), delta.to_array(), length, sample)?
+            // An unobstructed step needs no plane distances. On contact
+            // retain the canonical distance arithmetic, without repeating
+            // either callback (the opening-face sampler carries state).
+            let last = last?;
+            let material = sample(last)?;
+            frontier_world::raycast_cells(lo.to_array(), delta.to_array(), length, |c| {
+                (c == last).then_some(material)
+            })?
         }
     } else {
         frontier_world::raycast_cells(lo.to_array(), delta.to_array(), length, sample)?
@@ -267,6 +262,35 @@ pub(crate) fn sweep_segment(
         local,
         node,
     })
+}
+
+// On a binary lattice, strict interior endpoints in the same cell or two
+// face neighbours determine the entire ordered list of cells. A linear
+// segment is monotone in each coordinate. The margin keeps endpoint
+// rounding out of the decision. Leave all ties, multi-axis crossings,
+// very large coordinates and decimal grids to the general traversal.
+#[inline]
+fn short_segment_cells(lo: DVec3, hi: DVec3, length: f64) -> Option<(Cell, Option<Cell>)> {
+    let edge = frontier_world::voxel_size();
+    if !(length < 2. * edge) || edge.to_bits() & ((1u64 << 52) - 1) != 0 {
+        return None;
+    }
+    let a = lo / edge;
+    let first = a.floor();
+    let interior = |p: DVec3| p.min_element() > 1e-9 && p.max_element() < 1. - 1e-9;
+    if !interior(a - first) || first.abs().max_element() >= (1u64 << 50) as f64 {
+        return None;
+    }
+    let cell = |p: DVec3| Cell { x: p.x as i64, y: p.y as i64, z: p.z as i64 };
+    let end = hi / edge - first;
+    if interior(end) {
+        return Some((cell(first), None));
+    }
+    let step = end.floor();
+    if step.abs().element_sum() == 1. && interior(end - step) {
+        return Some((cell(first), Some(cell(first + step))));
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -342,6 +366,13 @@ pub fn collide(
 }
 
 pub(crate) use frontier_world::mechanics::toughness;
+
+// Earth interactive play owns the same native detached-body solver as
+// the fleet. Leave standalone exports and classic fixture policy intact.
+pub(crate) fn retain_ejecta(world: &World) -> bool {
+    crate::shared_world::enabled()
+        || (world.is_highlands() && frontier_world::volume_fbm::earth::enabled())
+}
 
 /// Excavate a connected patch below the actual contact. Each removed voxel
 /// spends fracture work scaled by its physical volume and remaining support.
@@ -750,16 +781,18 @@ impl CollisionCells {
 struct ImpactWork {
     contact_j: f64,
     excavation_j: f64,
+    ejection_j: f64,
     joints_j: f64,
     heat_j: f64,
 }
 
 impl ImpactWork {
-    fn book(&mut self, input: f32, terrain: f64, remaining: f64) {
-        let spent = f64::from(input) - terrain - remaining;
+    fn book(&mut self, input: f32, terrain: f64, launch: f64, remaining: f64) {
+        let spent = f64::from(input) - terrain - launch - remaining;
         debug_assert!(spent >= -1e-6 && remaining >= 0.);
         self.contact_j += f64::from(input);
         self.excavation_j += terrain;
+        self.ejection_j += launch;
         self.joints_j += spent.max(0.);
         self.heat_j += remaining;
     }
@@ -825,19 +858,25 @@ impl Scene {
         format!(
             concat!("{{\"removed_terrain_cells\":{},\"fragments\":[{}],",
                 "\"secondary_contact_j\":{},\"secondary_excavation_j\":{},",
-                "\"terrain_ejection_j\":{},\"secondary_joints_j\":{},\"secondary_heat_j\":{},\"wreckage_pair_loss_j\":{}}}"),
+                "\"terrain_ejection_j\":{},\"secondary_ejection_j\":{},",
+                "\"secondary_joints_j\":{},\"secondary_heat_j\":{},\"wreckage_pair_loss_j\":{}}}"),
             self.removed_cells, bodies.join(","), self.work.contact_j,
-            self.work.excavation_j, self.ejecta_j, self.work.joints_j, self.work.heat_j, self.pair_loss_j
+            self.work.excavation_j, self.ejecta_j, self.work.ejection_j,
+            self.work.joints_j, self.work.heat_j, self.pair_loss_j
         )
     }
 
     pub fn receive(&mut self, world: &mut World, damage: &mut crate::aircraft_damage::Damage) {
         for impact in damage.impacts.drain(..) {
+            let retain = self.support_cuts.is_some() && retain_ejecta(world);
+            // An earlier queued hit or an edit can have replaced the target.
+            if retain && world.blocking_material(impact.contact.hit.cell) != impact.contact.hit.material {
+                continue;
+            }
             let span = crate::aircraft_damage::asset_for(damage.kind).probes[impact.contact.node]
                 .iter()
                 .map(|p| p.distance(impact.contact.local))
                 .fold(0_f32, f32::max);
-            let retain = self.support_cuts.is_some() && crate::shared_world::enabled();
             let (count, _, launch) = excavate_into(world, impact, span, |cell| {
                 if let Some(cuts) = &mut self.support_cuts { cuts.push(cell); }
             }, retain.then_some(&mut self.ejecta));
@@ -942,7 +981,7 @@ impl Scene {
                         let struck = (hit.energy > 280. && body.source.is_some()
                             && (world.is_highlands() || world.cell_overrides(hit.contact.hit.cell).0.is_some()))
                             .then_some(hit.contact.node);
-                        let retain = self.support_cuts.is_some() && crate::shared_world::enabled();
+                        let retain = self.support_cuts.is_some() && retain_ejecta(world);
                         let (removed, terrain_j, launch) = excavate_into(world, hit, body.shape.size.max_element(),
                             |cell| {
                                 self.collision_cells.mark_excavated(cell);
@@ -954,7 +993,7 @@ impl Scene {
                         if hit.energy > 280. {
                             crate::aircraft_damage::fracture_fragment(body, hit, struck, &mut remaining_j, &mut spawned);
                         }
-                        self.work.book(hit.energy, terrain_j, remaining_j + launch);
+                        self.work.book(hit.energy, terrain_j, launch, remaining_j);
                         // Use actual motion around a contact. A one-point
                         // impulse can leave residual angular velocity while
                         // a small cubical shard is visibly staying in place.
@@ -1073,6 +1112,58 @@ mod contact_work_tests {
         }
     }
 
+    #[test]
+    fn short_sweeps_match_dda_visits_and_hit_bits() {
+        let edge = frontier_world::voxel_size();
+        let mut adjacent = 0;
+        for base in [-16_000_000_000., -33., -1., 0., 15., 16_000_000_000., (1u64 << 50) as f64] {
+            for axis in 0..3 {
+                for sign in [-1., 1.] {
+                    for end in [0.375, 0.75, 1. - 5e-10, 1., 1. + 5e-10, 1.125, 1.875, 2.125] {
+                        for drift in [0., 0.125, end - 0.25, end - 0.25 + 1e-10] {
+                            let mut a = DVec3::splat(base + 0.25);
+                            let mut b = a;
+                            a[axis] = base + sign * 0.25;
+                            b[axis] = base + sign * end;
+                            b[(axis + 1) % 3] += drift;
+                            a *= edge;
+                            b *= edge;
+                            let length = a.distance(b);
+                            if length < 1e-7 {
+                                continue;
+                            }
+                            if matches!(short_segment_cells(a, b, length), Some((_, Some(_)))) {
+                                adjacent += 1;
+                            }
+                            // A stateful callback exposes skipped, repeated and
+                            // reordered cells as well as the final contact.
+                            for stop in [1, 2, 3, usize::MAX] {
+                                let mut oracle = Vec::new();
+                                let mut visited = Vec::new();
+                                let expected = frontier_world::raycast_cells(
+                                    a.to_array(), (b - a).to_array(), length, |c| {
+                                        oracle.push(c);
+                                        (oracle.len() == stop).then_some(Material::Stone)
+                                    },
+                                );
+                                let hit = sweep_segment(a, b, 0, Vec3::ZERO, |c| {
+                                    visited.push(c);
+                                    (visited.len() == stop).then_some(Material::Stone)
+                                });
+                                let key = |h: RayHit| (h.cell, h.material, h.distance.to_bits(), h.normal);
+                                assert_eq!(visited, oracle, "{a:?} -> {b:?}");
+                                assert_eq!(hit.map(|h| key(h.hit)), expected.map(key), "{a:?} -> {b:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if edge == 0.0625 {
+            assert!(adjacent > 0);
+        }
+    }
+
     fn contact(cell: Cell) -> Contact {
         Contact {
             hit: RayHit {
@@ -1087,6 +1178,58 @@ mod contact_work_tests {
             node: 0,
             fraction: 0.,
         }
+    }
+
+    #[test]
+    fn highlands_clearance_aircraft_transfers_terrain_once_in_earth_play() {
+        let mut world = World::highlands(44);
+        let cell = Cell { x: -8, y: 1_000_000, z: 7 };
+        let volume = frontier_world::voxel_size().powi(3);
+        let bulk = toughness(Material::Stone) * volume as f32;
+        let impact = Impact {
+            contact: Contact { point: DVec3::from_array(cell.center_m()), ..contact(cell) },
+            impulse: Vec3::Y * 8.,
+            energy: bulk * 1.125 / 0.055,
+        };
+        let mut scene = Scene::interactive();
+        let mut damage = crate::aircraft_damage::Damage::default();
+        let mut mining = crate::mining::Mining::default();
+        world.set(cell, Material::Stone);
+        damage.impacts.extend([impact, impact]);
+        scene.receive(&mut world, &mut damage);
+        assert_eq!(scene.removed_cells, 1);
+        assert_eq!(world.material(cell), Material::Air);
+        assert_eq!(scene.support_cuts.as_deref().unwrap(), [cell]);
+        scene.release_ejecta(&mut mining);
+        scene.release_ejecta(&mut mining);
+        if !frontier_world::volume_fbm::earth::enabled() && !crate::shared_world::enabled() {
+            assert!(mining.detached.is_empty());
+            return;
+        }
+        assert_eq!(mining.detached.len(), 1);
+        let piece = &mining.detached[0];
+        let node = piece.node();
+        let mass = frontier_world::mechanics::density(Material::Stone) * volume;
+        assert_eq!(piece.native_cells(), 1);
+        assert_eq!(piece.local_material(Cell::default()), Some(Material::Stone));
+        assert!((node.inverse_mass.recip() - mass).abs() < 1e-6);
+        assert!(node.velocity.y > 0. && node.spin == DVec3::ZERO);
+        assert!((0.5 * mass * node.velocity.length_squared() - scene.ejecta_j).abs() < 1e-4);
+        assert!(scene.ejecta_j <= f64::from(bulk * 0.425));
+        // A delayed stone strike must leave a newly placed wood cell intact.
+        world.set(cell, Material::Wood);
+        damage.impacts.push(impact);
+        scene.receive(&mut world, &mut damage);
+        assert_eq!(world.material(cell), Material::Wood);
+        assert_eq!(scene.removed_cells, 1);
+    }
+
+    #[test]
+    fn highlands_clearance_wreckage_launch_is_paid_once() {
+        let mut work = ImpactWork::default();
+        work.book(100., 16., 8., 64.);
+        assert_eq!((work.joints_j, work.heat_j), (12., 64.));
+        assert_eq!(work.contact_j, work.joints_j + work.heat_j + work.excavation_j + work.ejection_j);
     }
 
     #[test]

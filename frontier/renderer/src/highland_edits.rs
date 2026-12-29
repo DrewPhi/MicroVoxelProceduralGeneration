@@ -200,6 +200,48 @@ fn leaf_flags(words: &[u32]) -> u32 {
     LEAF | full | (mask & 0xf0)
 }
 
+// A zeroed extremum can shrink an 8³ page. Refit once after all writes.
+// Empty leaves keep reversed bounds inside their own page, so the key
+// survives suffix merges and the first insertion expands to one cell.
+fn live_bounds(p: Point, words: &[u32]) -> (Point, Point) {
+    let base = p.map(|v| v & !7);
+    let mut lo = base.map(|v| v + 7);
+    let mut hi = base;
+    for (i, &word) in words.iter().enumerate() {
+        if word == 0 { continue; }
+        let i = i as i32;
+        let x = base[0] + 4 * (i & 1);
+        let y = base[1] + ((i >> 1) & 7);
+        let z = base[2] + (i >> 4);
+        lo[0] = lo[0].min(x + (word.trailing_zeros() / 8) as i32);
+        hi[0] = hi[0].max(x + 3 - (word.leading_zeros() / 8) as i32);
+        lo[1] = lo[1].min(y);
+        hi[1] = hi[1].max(y);
+        lo[2] = lo[2].min(z);
+        hi[2] = hi[2].max(z);
+    }
+    (lo, hi)
+}
+
+// meadowSupport uses the actual root extent for its filtering weight.
+// Retired pages must contribute neither flags nor bounds. The runway
+// header still describes only the analytic strip.
+fn include(node: &mut [u32; WORDS], child: &[u32]) {
+    let mask = child[3] & 0xf0;
+    if mask == 0 { return; }
+    if node[3] & RUNWAY == 0 {
+        for k in 0..3 {
+            if node[3] == 0 || (child[k] as i32) < (node[k] as i32) {
+                node[k] = child[k];
+            }
+            if node[3] == 0 || (child[k + 4] as i32) > (node[k + 4] as i32) {
+                node[k + 4] = child[k + 4];
+            }
+        }
+    }
+    node[3] |= mask;
+}
+
 /// Conservative native Y interval [bottom, top) and solid ownership for
 /// one half-open flight core. Water and cut-only leaves cannot add solids.
 #[derive(Debug, PartialEq, Eq)]
@@ -207,6 +249,14 @@ pub(super) struct FlightBounds {
     pub(super) bottom: i32,
     pub(super) top: i32,
     pub(super) placed: bool,
+}
+
+// A wake can change the ocean clip or the meadow's first retained shoot.
+// Only those decisions affect reuse of stationary dry hits.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DryGuard {
+    opaque: bool,
+    meadow: Option<[Point; 2]>,
 }
 
 // The initial save tree stays in place. New pages form a forest of balanced
@@ -222,6 +272,9 @@ pub(super) struct Edits {
     roots: Vec<(usize, usize)>, // word offset, number of pages
     dirty: Vec<std::ops::Range<usize>>,
     empty: usize,
+    // A transient overlay on top of the journal. Changes here do not
+    // advance the world cursor.
+    displaced: HashMap<Cell, bool>,
     lighting: Vec<u32>,
     relight: bool,
 }
@@ -262,6 +315,7 @@ impl Edits {
             roots: Vec::new(),
             dirty: Vec::new(),
             empty: 0,
+            displaced: HashMap::new(),
             lighting: Vec::new(),
             relight: false,
         };
@@ -280,6 +334,12 @@ impl Edits {
         let mut lo = pages[0].lo;
         let mut hi = pages[0].hi;
         for page in &pages[1..] {
+            // Appending may merge a suffix containing reusable empty pages.
+            if page.lo[0] > page.hi[0] { continue; }
+            if lo[0] > hi[0] {
+                (lo, hi) = (page.lo, page.hi);
+                continue;
+            }
             for i in 0..3 {
                 lo[i] = lo[i].min(page.lo[i]);
                 hi[i] = hi[i].max(page.hi[i]);
@@ -366,25 +426,23 @@ impl Edits {
                 0,
             ];
         }
-        for (index, &(start, _)) in self.roots.iter().enumerate() {
-            let node = &self.words[start..start + WORDS];
-            header[3] |= node[3] & 0xf0;
-            if self.strip.is_none() {
-                for k in 0..3 {
-                    if index == 0 || (node[k] as i32) < (header[k] as i32) {
-                        header[k] = node[k];
-                    }
-                    if index == 0 || (node[k + 4] as i32) > (header[k + 4] as i32) {
-                        header[k + 4] = node[k + 4];
-                    }
-                }
-            }
+        for &(start, _) in &self.roots {
+            include(&mut header, &self.words[start..start + WORDS]);
         }
         header[7] = (self.words.len() / WORDS) as u32;
         if self.words[ROOT..ROOT + WORDS] != header {
             self.words[ROOT..ROOT + WORDS].copy_from_slice(&header);
             self.dirty.push(ROOT..ROOT + WORDS);
         }
+    }
+
+    pub(super) fn dry_guard(&self, opaque: bool, meadow: bool) -> DryGuard {
+        let root = &self.words[ROOT..ROOT + WORDS];
+        let meadow = (meadow && self.strip.is_none() && root[3] != 0).then(|| [
+            std::array::from_fn(|k| root[k] as i32),
+            std::array::from_fn(|k| root[k + 4] as i32),
+        ]);
+        DryGuard { opaque, meadow }
     }
 
     fn rebuild(&mut self, world: &World) {
@@ -429,10 +487,22 @@ impl Edits {
     }
 
     pub(super) fn update(&mut self, world: &World) -> bool {
-        let Some(changes) = world
-            .edit_candidates(&self.cursor)
-            .filter(|_| self.strip == world.fbm_terrain().and_then(|t| t.dirt_runway()))
-        else {
+        if self.strip != world.fbm_terrain().and_then(|t| t.dirt_runway()) {
+            self.rebuild(world);
+            return true;
+        }
+        let small = world.edit_candidates(&self.cursor);
+        let dense;
+        let changes = if let Some(ref cells) = small {
+            cells.as_slice()
+        } else if let Some(cells) = world.dense_edit_candidates(&self.cursor)
+            .filter(|c| c.len() * 4 <= world.terrain_edits().len() + world.fluid_edits().len())
+        {
+            // A large cut in a much larger save can update touched pages
+            // only. Prefer a linear rebuild for the first large excavation.
+            dense = cells;
+            dense.as_ref()
+        } else {
             self.rebuild(world);
             return true;
         };
@@ -440,16 +510,64 @@ impl Edits {
             return false;
         }
         self.cursor = world.edit_cursor();
+        let changed = self.apply_cells(world, changes.iter().map(|&c| (c, None)));
+        // Compact tombstones after substantial rollback or fluid migration.
+        // A rebuild resets the transient overlay, which is applied next.
+        if self.needs_compaction() {
+            self.rebuild(world);
+            return true;
+        }
+        changed
+    }
+
+    fn needs_compaction(&self) -> bool {
+        self.empty > 64 && self.empty > self.leaves.len() / 4
+    }
+
+    /// Apply only changed wet/dry cells. A departing wake restores the
+    /// current journal value, including any edit made during its lifetime.
+    pub(super) fn update_water(
+        &mut self,
+        world: &World,
+        cells: &HashMap<Cell, bool>,
+        edited: bool,
+    ) {
+        // Migrating wakes also retire pages when there are no solid edits.
+        // Compact before diffing so the whole current wake gets reapplied
+        // without turning a temporary displacement into a camera cut.
+        if self.needs_compaction() {
+            self.rebuild(world);
+        }
+        if self.displaced.is_empty() && cells.is_empty() { return; }
+        if !edited && &self.displaced == cells { return; }
+        let mut previous = std::mem::take(&mut self.displaced);
+        let removed = previous.keys().copied().filter(|c| !cells.contains_key(c))
+            .map(|c| (c, None));
+        let moved = cells.iter().filter_map(|(&c, &wet)| {
+            (edited || previous.get(&c) != Some(&wet)).then_some((c, Some(wet)))
+        });
+        self.apply_cells(world, removed.chain(moved));
+        previous.clone_from(cells);
+        self.displaced = previous;
+    }
+
+    fn apply_cells(
+        &mut self,
+        world: &World,
+        changes: impl Iterator<Item = (Cell, Option<bool>)>,
+    ) -> bool {
         let mut added = Pages::new();
-        let mut touched = std::collections::HashSet::new();
-        for c in changes {
+        let mut refit_added = false;
+        let mut touched = HashMap::new();
+        for (c, displaced) in changes {
             let Some(p) = point(c) else { continue };
             let (m, wet) = world.cell_overrides(c);
             let base = m.map(terrain).unwrap_or(0);
-            let code = wet.map_or(base, |wet| fluid(base, wet, self.strip, c));
+            let code = wet.or(displaced).map_or(base, |wet| fluid(base, wet, self.strip, c));
             let key = p.map(|v| v >> 3);
             let Some(&leaf) = self.leaves.get(&key) else {
                 if code != 0 || added.contains_key(&key) {
+                    refit_added |= code == 0;
                     put(&mut added, p, |_| code);
                 }
                 continue;
@@ -464,7 +582,8 @@ impl Edits {
                 self.words[leaf + 3] = LEAF;
                 self.words[leaf + 4] = ((self.words[leaf] as i32) - 1) as u32;
                 self.dirty.push(leaf..leaf + WORDS);
-                touched.insert(leaf);
+                touched.insert(leaf, false);
+                refit_added |= code == 0;
                 added.insert(
                     key,
                     Box::new(Page {
@@ -479,24 +598,36 @@ impl Edits {
             }
             let (word, shift) = address(p);
             let value = &mut self.words[leaf + WORDS + word];
-            if (*value >> shift) as u8 == code {
+            let old = (*value >> shift) as u8;
+            if old == code {
                 continue;
             }
             *value = (*value & !(255 << shift)) | (u32::from(code) << shift);
-            // Bounds may remain conservative on removal, never on insertion.
-            for (k, v) in p.into_iter().enumerate() {
-                self.words[leaf + k] = (self.words[leaf + k] as i32).min(v) as u32;
-                self.words[leaf + k + 4] = (self.words[leaf + k + 4] as i32).max(v) as u32;
+            let shrink = touched.entry(leaf).or_insert(false);
+            if code == 0 && !*shrink {
+                *shrink = (0..3).any(|k| self.words[leaf + k] as i32 == p[k]
+                    || self.words[leaf + k + 4] as i32 == p[k]);
+            } else if old == 0 {
+                for (k, v) in p.into_iter().enumerate() {
+                    self.words[leaf + k] = (self.words[leaf + k] as i32).min(v) as u32;
+                    self.words[leaf + k + 4] = (self.words[leaf + k + 4] as i32).max(v) as u32;
+                }
             }
-            touched.insert(leaf);
         }
         if touched.is_empty() && added.is_empty() {
             return false;
         }
         let mut inner = std::collections::BTreeSet::new();
-        for i in touched {
+        for (i, shrink) in touched {
             if self.words[i + 7] as usize * WORDS != i + WORDS {
                 let flags = leaf_flags(&self.words[i + WORDS..i + LEAF_WORDS]);
+                if shrink {
+                    let p = std::array::from_fn(|k| self.words[i + k] as i32);
+                    let end = if flags == LEAF { i + WORDS } else { i + LEAF_WORDS };
+                    let (lo, hi) = live_bounds(p, &self.words[i + WORDS..end]);
+                    self.words[i..i + 3].copy_from_slice(&lo.map(|v| v as u32));
+                    self.words[i + 4..i + 7].copy_from_slice(&hi.map(|v| v as u32));
+                }
                 self.empty -= usize::from(self.words[i + 3] == LEAF);
                 self.empty += usize::from(flags == LEAF);
                 self.words[i + 3] = flags;
@@ -507,26 +638,21 @@ impl Edits {
                 node = self.parents[&node];
             }
         }
-        self.empty += added
-            .values()
-            .filter(|p| p.cells.as_ref().is_some_and(|c| c.iter().all(|&w| w == 0)))
-            .count();
-        // Compact tombstones after substantial rollback or fluid migration.
-        if self.empty > 64 && self.empty > self.leaves.len() / 4 {
-            self.rebuild(world);
-            return true;
+        // Reversing a compressed page can remove cells as the replacement
+        // is materialized. Ordinary new pages have only nonzero inserts.
+        if refit_added {
+            for page in added.values_mut() {
+                (page.lo, page.hi) = live_bounds(page.lo, page.materialize());
+                self.empty += usize::from(page.lo[0] > page.hi[0]);
+            }
         }
         // Reverse preorder ensures both children are current before refit.
         for i in inner.into_iter().rev() {
             let a = i + WORDS;
             let b = self.words[a + 7] as usize * WORDS;
             let mut node = [0; WORDS];
-            for k in 0..3 {
-                node[k] = (self.words[a + k] as i32).min(self.words[b + k] as i32) as u32;
-                node[k + 4] =
-                    (self.words[a + k + 4] as i32).max(self.words[b + k + 4] as i32) as u32;
-            }
-            node[3] = (self.words[a + 3] | self.words[b + 3]) & 0xf0;
+            include(&mut node, &self.words[a..a + WORDS]);
+            include(&mut node, &self.words[b..b + WORDS]);
             node[7] = self.words[i + 7];
             if self.words[i..i + WORDS] != node {
                 self.words[i..i + WORDS].copy_from_slice(&node);
@@ -779,7 +905,161 @@ fn highlands_edits_preserve_ownership_and_full_cut_proofs() {
 }
 
 #[test]
-fn highlands_incremental_edits_match_fresh_traversal() {
+fn highlands_edits_preserve_meadow_bounds_after_rollback() {
+    let empty = World::highlands(17);
+    let at = |x| Cell { x, y: 123, z: -21 };
+    let mut one = empty.clone();
+    one.replay_terrain_edits([(at(1024), Material::Air)]);
+    let mut both = one.clone();
+    both.replay_terrain_edits([
+        (at(-1024), Material::Stone),
+        (at(-1032), Material::Water),
+        // Remove two extrema of the surviving page at the same time.
+        (Cell { x: 1027, y: 120, z: -24 }, Material::Wood),
+        (Cell { x: 1031, y: 127, z: -17 }, Material::Air),
+    ]);
+
+    // The signed gap drives meadowSupport. At the midpoint it crosses
+    // both ends of the 256..512 ramp when the left edits are withdrawn.
+    let gap = |tree: &Edits| {
+        let [lo, hi] = tree.dry_guard(true, true).meadow.unwrap();
+        let p = point(at(0)).unwrap();
+        (0..3).map(|k| (lo[k] - p[k]).max(p[k] - hi[k])).max().unwrap()
+    };
+    let mut tree = Edits::new(&both);
+    assert!(gap(&tree) <= 256);
+    let mut gpu = tree.words.clone();
+    tree.ranges();
+    for world in [&one, &empty, &one, &both, &one] {
+        assert!(tree.update(world));
+        assert_eq!(tree.words.len(), gpu.len());
+        for r in tree.ranges() {
+            gpu[r.clone()].copy_from_slice(&tree.words[r]);
+        }
+        assert_eq!(gpu, tree.words);
+        let fresh = Edits::new(world);
+        // Skip addresses differ because the incremental tree keeps slots.
+        assert_eq!(&gpu[ROOT..ROOT + 7], &fresh.words[ROOT..ROOT + 7]);
+        assert_eq!(tree.light_flags(0), fresh.light_flags(0));
+        for x in [-1032, -1024, 1024] {
+            assert_eq!(tree.flight_bounds(x, -24, 8), fresh.flight_bounds(x, -24, 8));
+        }
+    }
+    assert_eq!(gap(&tree), 1024);
+}
+
+#[test]
+fn highlands_edits_preserve_extrema_on_compressed_rollback() {
+    let at = |i: i64| Cell { x: -8 + (i & 7), y: -16 + ((i >> 3) & 7), z: -8 + (i >> 6) };
+    let mut one = World::highlands(18);
+    one.replay_terrain_edits([(at(317), Material::Air)]);
+    let mut full = one.clone();
+    full.replay_terrain_edits((0..512).map(|i| (at(i), Material::Air)));
+    let mut tree = Edits::new(&full);
+    assert_eq!(tree.words.len(), 4 * WORDS);
+    for world in [&one, &full, &one] {
+        assert!(tree.update(world));
+        let fresh = Edits::new(world);
+        assert_eq!(&tree.words[ROOT..ROOT + 7], &fresh.words[ROOT..ROOT + 7]);
+        assert!(tree.cuts_deep_water(point(at(317)).unwrap(), 1.));
+    }
+    // Every byte lane can be the last live cell, including the high bit.
+    for i in 0..512 {
+        let p = point(at(i)).unwrap();
+        let (word, shift) = address(p);
+        let mut cells = [0; 128];
+        cells[word] = u32::from([WET, DRY, PLACED | 3][i as usize % 3]) << shift;
+        assert_eq!(live_bounds(point(at(0)).unwrap(), &cells), (p, p));
+    }
+}
+
+#[test]
+fn highlands_edits_preserve_moving_water_without_retaining_its_entire_path() {
+    let world = World::empty(3);
+    let mut tree = Edits::new(&world);
+    for x in 0..240 {
+        let c = Cell { x: x * 8, y: 1, z: 1 };
+        let wake = HashMap::from([(c, true)]);
+        assert!(!tree.update(&world));
+        let old = tree.dry_guard(true, true);
+        let native = tree.dry_guard(true, false);
+        tree.update_water(&world, &wake, false);
+        assert!(tree.leaves.len() <= 66);
+        let p = point(c).unwrap();
+        assert_ne!(old, tree.dry_guard(true, true));
+        assert_eq!(tree.dry_guard(true, true).meadow, Some([p, p]));
+        assert_eq!(native, tree.dry_guard(true, false));
+        let i = tree.leaves[&p.map(|v| v >> 3)];
+        let (word, shift) = address(p);
+        assert_eq!((tree.words[i + WORDS + word] >> shift) as u8, WET);
+        tree.ranges();
+    }
+    tree.update_water(&world, &HashMap::new(), false);
+    assert!(tree.displaced.is_empty());
+    assert_eq!(tree.dry_guard(true, true).meadow, None);
+    assert_eq!(world.terrain_edits().len(), 0);
+}
+
+#[test]
+fn highlands_edits_preserve_dry_reuse_for_equivalent_water_guards() {
+    let world = World::highlands(20);
+    let mut tree = Edits::new(&world);
+    let cell = Cell { x: -4, y: -2, z: 3 };
+    let eye = point(cell).unwrap();
+    let wake = |wet| HashMap::from([(cell, wet)]);
+    let key = |t: &Edits| t.dry_guard(!t.cuts_deep_water(eye, 100.), true);
+    tree.update_water(&world, &wake(true), false);
+    let wet = key(&tree);
+    assert!(wet.opaque);
+    tree.update_water(&world, &wake(false), false);
+    assert_eq!(wet.meadow, key(&tree).meadow);
+    assert!(!key(&tree).opaque);
+    tree.update_water(&world, &wake(true), false);
+    assert_eq!(wet, key(&tree));
+    tree.ranges();
+    tree.update_water(&world, &wake(true), false);
+    assert!(tree.ranges().is_empty());
+}
+
+#[test]
+fn highlands_edits_preserve_new_obstructions_when_water_recedes() {
+    let mut world = World::highlands(44);
+    let low = Cell { x: -9, y: 159, z: 12 };
+    let high = Cell { x: -8, y: 160, ..low };
+    world.replay_terrain_edits([(low, Material::Water), (high, Material::Air)]);
+    let mut tree = Edits::new(&world);
+    let read = |tree: &Edits, c: Cell| {
+        let p = point(c).unwrap();
+        let i = tree.leaves[&p.map(|v| v >> 3)];
+        let (word, shift) = address(p);
+        (tree.words[i + WORDS + word] >> shift) as u8
+    };
+    let moved = HashMap::from([(low, false), (high, true)]);
+    tree.update_water(&world, &moved, false);
+    assert_eq!(read(&tree, low), CUT | DRY);
+    assert_eq!(read(&tree, high), CUT | WET);
+    tree.ranges();
+    assert!(!tree.update(&world));
+    tree.update_water(&world, &moved, false);
+    assert!(tree.ranges().is_empty());
+    world.set(high, Material::Stone);
+    assert!(tree.update(&world));
+    tree.update_water(&world, &HashMap::new(), true);
+    assert_eq!(read(&tree, low), CUT | WET);
+    assert_eq!(read(&tree, high), PLACED | Material::Stone as u8);
+}
+
+#[cfg(test)]
+impl Edits {
+    // Model one flush with enough existing capacity and no lighting data.
+    pub(super) fn take_queued_edit_bytes(&mut self) -> usize {
+        self.ranges().iter().map(|r| r.len() * 4).sum()
+    }
+
+    pub(super) fn assert_terrain_edit(&self, c: Cell, material: Material) {
+        assert_eq!(Self::read(&self.words, c) as u8, terrain(material), "packed edit at {c:?}");
+    }
+
     // Mirror the shader's stackless walk including skip links and bounds.
     fn read(words: &[u32], c: Cell) -> u32 {
         let p = point(c).unwrap();
@@ -806,7 +1086,11 @@ fn highlands_incremental_edits_match_fresh_traversal() {
         }
         0
     }
+}
 
+#[test]
+fn highlands_incremental_edits_match_fresh_traversal() {
+    let read = Edits::read;
     let cell = |x| Cell { x, y: 3, z: -1 };
     for mut world in [
         World::highlands(8),
@@ -835,7 +1119,7 @@ fn highlands_incremental_edits_match_fresh_traversal() {
             }
             assert_eq!(gpu, edits.words);
             let fresh = pack(&world);
-            assert_eq!(gpu[ROOT + 3], fresh[ROOT + 3]);
+            assert_eq!(&gpu[ROOT..ROOT + 7], &fresh[ROOT..ROOT + 7]);
             for &c in &probes {
                 assert_eq!(read(&gpu, c), read(&fresh, c));
             }
@@ -843,9 +1127,83 @@ fn highlands_incremental_edits_match_fresh_traversal() {
         }
         assert!(edits.update(&snapshot));
         let fresh = pack(&snapshot);
+        assert_eq!(&edits.words[ROOT..ROOT + 7], &fresh[ROOT..ROOT + 7]);
         for c in probes {
             assert_eq!(read(&edits.words, c), read(&fresh, c));
         }
+    }
+
+    // A cut larger than the ordinary journal inside an already built world.
+    // Compare only the uploaded ranges, including cross-page holes and a
+    // complete rollback. A stale or branched cursor must force a rebuild.
+    let mut world = World::empty(17);
+    let at = |i: i64| Cell { x: i % 64 - 32, y: i / 4096, z: i / 64 % 64 - 32 };
+    world.replay_terrain_edits((0..32768).map(|i| (at(i), Material::Stone)));
+    let base = world.clone();
+    let mut edits = Edits::new(&world);
+    let mut gpu = edits.words.clone();
+    edits.ranges();
+    let cursor = world.edit_cursor();
+    let cut = (0..6144).map(|i| at(5 + i % 12 + 64 * (i / 12)));
+    assert_eq!(world.excavate_batch(cut).len(), 6144);
+    assert!(world.edit_candidates(&cursor).is_none());
+    assert_eq!(world.dense_edit_candidates(&cursor).unwrap().len(), 6144);
+    assert!(edits.update(&world));
+    let writes = edits.ranges();
+    assert!(writes.iter().map(|r| r.len()).sum::<usize>() < gpu.len());
+    for r in writes {
+        gpu[r.clone()].copy_from_slice(&edits.words[r]);
+    }
+    let fresh = pack(&world);
+    for i in 0..32768 {
+        assert_eq!(read(&gpu, at(i)), read(&fresh, at(i)));
+    }
+    let mut branch = base.clone();
+    branch.set(at(7), Material::Wood);
+    assert!(world.dense_edit_candidates(&branch.edit_cursor()).is_none());
+    assert!(base.dense_edit_candidates(&world.edit_cursor()).is_none());
+    assert!(edits.update(&base));
+    assert_eq!(edits.words, pack(&base));
+    world.set(at(9000), Material::Wood);
+    assert!(world.dense_edit_candidates(&cursor).is_none());
+
+    // Recreate F9's fork from the authored world with enough edits to
+    // overflow both journals. Reuse the old GPU allocation, including
+    // its unmodified tail. The new root must hide every retired leaf.
+    let water = |x, y| Cell { x, y, z: -1 };
+    let mut source = World::highlands(44);
+    source.replay_terrain_edits([-9, -8].into_iter().flat_map(|x| [
+        (water(x, 159), Material::Water), (water(x, 160), Material::Air),
+    ]));
+    let far = |i: i64| Cell { x: i % 64 + 512, y: 128 + i / 4096, z: i / 64 % 64 };
+    let mut saved = source.clone();
+    saved.replay_terrain_edits((0..65_537).map(|i| (far(i), Material::Air)));
+    let mut live = saved.clone();
+    live.replay_terrain_edits((0..65_537).map(|i| (far(i), Material::Stone)));
+    let mut restored = source.clone();
+    restored.replay_terrain_edits(saved.terrain_edits());
+    let mut tree = Edits::new(&live);
+    assert!(restored.edit_candidates(&tree.cursor).is_none());
+    assert!(restored.dense_edit_candidates(&tree.cursor).is_none());
+    let mut allocation = Vec::new();
+    let wave = |x| HashMap::from([(water(x, 159), false), (water(x, 160), true)]);
+    for (world, moved) in [(&live, wave(-9)), (&restored, wave(-8)), (&restored, HashMap::new())] {
+        let changed = tree.update(world);
+        tree.update_water(world, &moved, changed);
+        allocation.resize(allocation.len().max(tree.words.len()), u32::MAX);
+        for range in tree.ranges() {
+            allocation[range.clone()].copy_from_slice(&tree.words[range]);
+        }
+        let end = allocation[ROOT + 7] as usize * WORDS;
+        let mut expected = world.clone();
+        expected.restore_fluid_edits(moved.into_iter().collect());
+        let fresh = pack(&expected);
+        assert_eq!(&allocation[ROOT..ROOT + 7], &fresh[ROOT..ROOT + 7]);
+        for c in [water(-9,159), water(-9,160), water(-8,159), water(-8,160),
+                  far(0), far(63), far(64), far(65_535), far(65_536)] {
+            assert_eq!(read(&allocation[..end], c), read(&fresh, c), "{c:?}");
+        }
+        assert_eq!(world.fluid_edits().len(), 0);
     }
 }
 
@@ -1124,3 +1482,7 @@ fn highlands_edits_preserve_lighting_payload_when_fluid_compacts_the_forest() {
     let runway = Edits::new(&crate::highlands::airfield(11, strip));
     assert_eq!(runway.light_flags(3), (3 | LIGHT_STRIP) as f32);
 }
+
+#[cfg(test)]
+#[path = "construction_regression.rs"]
+mod construction_regression;

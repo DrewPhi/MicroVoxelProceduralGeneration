@@ -32,6 +32,9 @@ struct Prepared {
 #[derive(Default)]
 pub(crate) struct ImpactSupport {
     pending: Vec<Cut>,
+    // Do not transfer material while a blast is still removing cells.
+    // Keep older jobs for ordinary revalidation after the final cut.
+    pub(crate) cutting: bool,
     cache: SupportCache,
     load_delay: f32,
     sampled_load: Option<(u64, Cell, f64)>,
@@ -43,6 +46,20 @@ pub(crate) struct ImpactSupport {
 }
 
 impl ImpactSupport {
+    // The single-batch blast is a complete sphere in this exact snapshot.
+    // Keep the full list for retries and mixed impulses. If the queue is
+    // busy or a publication fails, run the ordinary support search.
+    pub(crate) fn request_sphere(&mut self, world: &World, cells: Vec<Cell>, center: Cell, squared: i64) {
+        if self.cutting || self.active() || !world.is_highlands()
+            || !frontier_world::volume_fbm::earth::enabled()
+        {
+            self.request(world, cells, Vec3::ZERO);
+        } else if !cells.is_empty() {
+            self.pending.push(Cut { cells, impulse: Vec3::ZERO });
+            self.submit(world, None, Some((center, squared)));
+        }
+    }
+
     pub(crate) fn request(&mut self, world: &World, cells: Vec<Cell>, impulse: Vec3) {
         if !cells.is_empty() {
             self.pending.push(Cut { cells, impulse });
@@ -60,7 +77,7 @@ impl ImpactSupport {
         carried_kg: f64,
     ) {
         self.load_delay = (self.load_delay - dt).max(0.);
-        if dt <= 0. || self.load_delay > 0. || self.active() {
+        if dt <= 0. || self.load_delay > 0. || self.cutting || self.active() {
             return;
         }
         self.load_delay = 0.1;
@@ -82,18 +99,19 @@ impl ImpactSupport {
                     cell,
                     newtons: (crate::walking::PLAYER_KG + carried_kg) * 9.80665,
                 }),
+                None,
             );
         }
     }
 
     fn start(&mut self, world: &World) {
-        if self.worker.is_some() || self.pending.is_empty() {
+        if self.cutting || self.worker.is_some() || self.pending.is_empty() {
             return;
         }
-        self.submit(world, None);
+        self.submit(world, None, None);
     }
 
-    fn submit(&mut self, world: &World, load: Option<BeamLoad>) {
+    fn submit(&mut self, world: &World, load: Option<BeamLoad>, sphere: Option<(Cell, i64)>) {
         debug_assert_eq!(load.is_some(), self.pending.is_empty());
         let cuts = Arc::new(std::mem::take(&mut self.pending));
         let task_cuts = cuts.clone();
@@ -107,6 +125,10 @@ impl ImpactSupport {
                     .iter()
                     .flat_map(|cut| cut.cells.iter().copied())
                     .collect();
+                if let Some((center, squared)) = sphere {
+                    debug_assert_eq!(task_cuts.len(), 1);
+                    crate::mining::retain_boundary(&mut changed, center, squared);
+                }
                 changed.sort_unstable();
                 changed.dedup();
                 #[cfg(test)]
@@ -122,9 +144,13 @@ impl ImpactSupport {
                 };
                 #[cfg(test)]
                 let split = std::time::Instant::now();
+                // A blast frontier can join queued placements or impact cuts.
+                // When they agree, no pivot needs to search the entire crater.
+                let common = task_cuts.first().map_or(Vec3::ZERO, |cut| cut.impulse);
+                let uniform = task_cuts.iter().skip(1).all(|cut| cut.impulse == common);
                 let impulse = |cell: Cell| {
-                    if task_cuts.len() == 1 {
-                        return task_cuts[0].impulse;
+                    if uniform {
+                        return common;
                     }
                     let pivot = DVec3::from_array(cell.center_m());
                     task_cuts
@@ -247,6 +273,9 @@ impl ImpactSupport {
     }
 
     pub(crate) fn poll(&mut self, world: &mut World, bodies: &mut Vec<FallingBody>) {
+        if self.cutting {
+            return;
+        }
         if self
             .worker
             .as_ref()
@@ -265,6 +294,11 @@ impl ImpactSupport {
         world: &mut World,
         bodies: &mut Vec<FallingBody>,
     ) -> crate::Result<()> {
+        // Replays can drain at the end of each frame of a single blast.
+        // Checkpointing has a separate barrier in Mining::check_bomb_save.
+        if self.cutting {
+            return Ok(());
+        }
         // The barrier exclusively owns the world and the queue. Only
         // the already-running job can be stale. A second job starts at
         // the current revision with every remaining cut and must commit.

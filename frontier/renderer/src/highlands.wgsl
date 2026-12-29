@@ -26,6 +26,14 @@ struct Output { @location(0) color:vec4f, @builtin(frag_depth) depth:f32 }
     let day=camera.weather.x;
     let moon=camera.weather.y;
     let rain=camera.weather.z;
+    // Apply moving occlusion to the current surface, after reconstruction.
+    // Keep an ambient floor, fade with overcast and leave sky rays alone.
+    if range>0. && range<48. && woodland_shadow_active() {
+        let direct=day*(1.-.80*clamp(camera.sun.w,0.,1.));
+        let shade=1.-woodland_sun_visibility(ray*z);
+        let fade=1.-smoothstep(32.,48.,range);
+        rgb*=1.-vec3f(.76,.70,.62)*(shade*direct*fade);
+    }
     if rain>0. && camera.eye.y>=-1440. {
         // Integrate rain only below the cloud deck, up to the first hit.
         let stop=select(range,far,range<0.);

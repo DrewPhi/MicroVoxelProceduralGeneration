@@ -34,10 +34,19 @@ const SKY_PREFIX=true;
 override WALK_ONLY:bool=false;
 var<private> walked:u32;
 override LAST_WAVE:bool=false;
-// Additional steps allowed in the first continuation. Zero disables
-// the second reordering, useful for comparing identical views.
-const TAIL_STEPS=96u;
+// Compact the sparse moving workload earlier. The final wave resumes
+// at the exact crossing. Native and reference dispatches keep the
+// original schedule. Zero disables the second reordering.
+fn tailSteps()->u32 {
+    return select(96u,24u,INTEGRATE_MEADOW && AA_MODE==AA_ADAPTIVE);
+}
 override INTERLEAVED:bool=false;
+override AA_MODE:u32=0u;
+// These values mirror the sampling modes in highlands_sampling.rs.
+const AA_STABLE=4u;
+const AA_ADAPTIVE=6u;
+const AA_CHECKER=7u;
+const AA_FLIGHT=8u;
 // Each resumed lane consumes a pair and may write a *different* pair
 // in the same slot. Distinct scalar members prevent storage races.
 // Paged mode stores linear RGB and rank in the same four words.
@@ -46,9 +55,12 @@ struct Queue {count:atomic<u32>,demand:array<atomic<u32>,32>,jobs:array<Work>}
 // One scalar per address so neighbouring instances have independent
 // writers. The viewer uses the same storage for its vec4 history.
 @group(0) @binding(6) var<storage,read_write> geometry:array<i32>;
+override HULL_MASK:bool=false;
+const HULL_BASE:i32=4*4100;
+const OCEAN_BASE:i32=HULL_BASE+408;
 fn instanceBase(slot:i32)->i32 {
-    // Four signed byte wake tiles with headers and the 512² ocean tile.
-    return 4*4100+512*512+128*slot;
+    // Four wakes, the rowboat interior and the 512² ocean tile.
+    return OCEAN_BASE+512*512+128*slot;
 }
 @group(0) @binding(7) var<storage,read_write> work:Queue;
 // Low bit records a solid hit, the next bit a queue continuation.
@@ -1443,6 +1455,9 @@ struct Proof {g:vec3i,budget:i32,reverse:vec3i,limit:i32}
 // a continuous band of air. Soil color never substitutes for a flower.
 // Keep the integer recipe synchronized with highlands_shoots.rs.
 const TURF_BAND=9984;
+// Experimental local display only. The normal renderer, query paths,
+// and native audit retain the full shoot classifier.
+override INTEGRATE_MEADOW:bool=false;
 const MAX_SHOOT=11;
 const SHOOT=536870912;
 fn coverBand(y:i32)->i32 {
@@ -1584,6 +1599,60 @@ fn flowerSite(col:vec2i,flush:i32,water:i32)->vec2u {
     }
     return best;
 }
+// The native hit and the display estimate share the same integer
+// palette. Bud opening varies along the spike, from zero to three.
+struct FlowerClimate {thermal:i32,rain:i32,tuft:i32,stand:i32,growth:i32,colony:i32,chance:i32}
+struct FlowerPigments {rim:vec3i,centre:vec3i}
+fn flowerPigments(site:u32,spike:bool,bud:i32,air:FlowerClimate)->FlowerPigments {
+    let niche=air.rain+air.tuft/2-air.thermal/4+i32(site>>28u)+i32((site>>20u)&15u)-7;
+    var rim=select(vec3i(183,13,2),vec3i(243,88,3),air.stand+air.tuft> -16);
+    if niche>64 {rim=vec3i(246,170,15);}
+    if niche>88 {rim=select(vec3i(48,19,132),vec3i(113,52,164),air.growth> -16);}
+    if air.thermal+i32((site>>1u)&15u)<86 {rim=vec3i(157,18,54);}
+    if (site>>28u)==0u || niche>135 {rim=vec3i(218,204,161);}
+    var centre=select(vec3i(51,14,1),vec3i(249,135,10),niche>88);
+    if spike {centre=(rim*(9-bud)+vec3i(211,152,223)*bud)/9;}
+    return FlowerPigments(rim,centre);
+}
+
+// Shared by native stem classification and by display filtering after
+// visibility has been resolved. Keep the same integer rounding in both.
+fn flowerClimate(col:vec3i,humidity:i32,thermal:i32)->FlowerClimate {
+    let growth=meadowNoise(col+vec3i(853,198,738),9u,0u,MEADOW_GROWTH)>>8u;
+    let tuft=scalar(col+vec3i(109,41,57),5u,64)>>5u;
+    let stand=meadowNoise(col+vec3i(711,1179,5513),11u,MEADOW_OFFSET,MEADOW_STAND)>>10u;
+    let rain=humidity+growth/3+tuft/3;
+    // Open gaps can support a dense flush of stems and taller
+    // flower heads. No colour is painted onto bare ground.
+    let opening=clamp((-stand-growth/2-18)*3,0,154);
+    let flush=min(humidity-40,206-humidity)*5;
+    let colony=min(opening,max(0,flush));
+    let chance=min(flush,clamp(24-growth-stand-tuft+colony,0,216));
+    return FlowerClimate(thermal,rain,tuft,stand,growth,colony,chance);
+}
+
+fn bladePigment(h:u32,climate:FlowerClimate)->vec3i {
+    let thermal=climate.thermal;
+    let rain=climate.rain;
+    let tuft=climate.tuft;
+    let stand=climate.stand;
+    let growth=climate.growth;
+    let tone=i32((h>>16u)&15u);
+    var pigment=vec3i(11+tone,27+tone,4+tone/3);
+    // Stagger senescence across slopes, drainage and individual tufts.
+    // Blend pigments in integer space to keep simulation colours exact.
+    let dry=clamp(109-rain,0,36);
+    let wet=clamp(rain-139,0,36);
+    let straw=vec3i(53+tone,43+tone,9+tone/2);
+    let fern=vec3i(5+tone/2,24+tone,7+tone/3);
+    pigment=(pigment*(36-dry-wet)+dry*straw+wet*fern)/36;
+    let chill=thermal+stand/4+growth/6+tuft/4+tone-8;
+    let fall=clamp(65-chill,0,42);
+    let amber=select(vec3i(84,25,5),vec3i(112,56,14),tuft+growth>0);
+    pigment=(pigment*(42-fall)+amber*fall)/42;
+    return pigment;
+}
+
 fn coverPigment(p:vec3i,density:i32,vertical:i32,ceiling:i32,soilBase:i32,baseOnly:bool,certified:i32)->i32 {
     if AUDIT_HITS && !PAGED {auditQueries.x++;}
     if p.y<= -1440 {return 0;}
@@ -1601,15 +1670,11 @@ fn coverPigment(p:vec3i,density:i32,vertical:i32,ceiling:i32,soilBase:i32,baseOn
     let thermal=air.x-max(0,p.y+1120)/157;
     if thermal<10 || draw>=min(225,thermal*5) {return 0;}
     stemLimit=0;
-    let growth=meadowNoise(col+vec3i(853,198,738),9u,0u,MEADOW_GROWTH)>>8u;
-    let tuft=scalar(col+vec3i(109,41,57),5u,64)>>5u;
-    let stand=meadowNoise(col+vec3i(711,1179,5513),11u,MEADOW_OFFSET,MEADOW_STAND)>>10u;
-    let rain=air.y+growth/3+tuft/3;
-    // Open gaps can support a dense flush of stems and taller
-    // flower heads. No colour is painted onto bare ground.
-    let opening=clamp((-stand-growth/2-18)*3,0,154);
-    let flush=min(air.y-40,206-air.y)*5;
-    let colony=min(opening,max(0,flush));
+    let habitat=flowerClimate(col,air.y,thermal);
+    let stand=habitat.stand;
+    let rain=habitat.rain;
+    let tuft=habitat.tuft;
+    let colony=habitat.colony;
     let cover=clamp(27+rain+tuft+stand/3+colony/2+i32((h>>10u)&63u),0,225);
     if draw>=cover || rain<31 {return 0;}
     // Stable stochastic rounding varies individual stems without
@@ -1618,7 +1683,7 @@ fn coverPigment(p:vec3i,density:i32,vertical:i32,ceiling:i32,soilBase:i32,baseOn
     let limit=5+bonus;
     var height=2+i32((h>>8u)&3u)+clamp((rain+tuft-54)/33,0,min(5,bonus));
     // Seed heads form colonies with ragged margins among the grasses.
-    let chance=min(flush,clamp(24-growth-stand-tuft+colony,0,216));
+    let chance=habitat.chance;
     let proposal=flowerSite(p.xz,chance,rain+stand/4);
     let site=proposal.y;
     let centre=proposal.x==0u;
@@ -1736,37 +1801,12 @@ fn coverPigment(p:vec3i,density:i32,vertical:i32,ceiling:i32,soilBase:i32,baseOn
         }
     }
     let rise=1+(-density)/896;
-    let tone=i32((h>>16u)&15u);
-    var pigment=vec3i(11+tone,27+tone,4+tone/3);
-    // Stagger senescence across slopes, drainage and individual tufts.
-    // Blend pigments in integer space to keep simulation colours exact.
-    let dry=clamp(109-rain,0,36);
-    let wet=clamp(rain-139,0,36);
-    let straw=vec3i(53+tone,43+tone,9+tone/2);
-    let fern=vec3i(5+tone/2,24+tone,7+tone/3);
-    pigment=(pigment*(36-dry-wet)+dry*straw+wet*fern)/36;
-    let chill=thermal+stand/4+growth/6+tuft/4+tone-8;
-    let fall=clamp(65-chill,0,42);
-    let amber=select(vec3i(84,25,5),vec3i(112,56,14),tuft+growth>0);
-    pigment=(pigment*(42-fall)+amber*fall)/42;
+    var pigment:vec3i;
     if tip {
-        // Warm, dry colonies favor poppies and asters. Cool moist
-        // swales favor bellflowers and heather. Pale seed heads persist.
-        let niche=rain+tuft/2-thermal/4+i32(site>>28u)+i32((site>>20u)&15u)-7;
-        pigment=select(vec3i(183,13,2),vec3i(243,88,3),stand+tuft> -16);
-        if niche>64 {pigment=vec3i(246,170,15);}
-        if niche>88 {pigment=select(vec3i(48,19,132),vec3i(113,52,164),growth> -16);}
-        if thermal+i32((site>>1u)&15u)<86 {pigment=vec3i(157,18,54);}
-        if (site>>28u)==0u || niche>135 {pigment=vec3i(218,204,161);}
-        if spike {
-            // Pale buds open from the base of the raceme.
-            let bud=clamp(3+rise-height,0,3);
-            pigment=(pigment*(9-bud)+vec3i(211,152,223)*bud)/9;
-        } else if centre {
-            pigment=select(vec3i(51,14,1),vec3i(249,135,10),niche>88);
-        }
+        let flower=flowerPigments(site,spike,clamp(3+rise-height,0,3),habitat);
+        pigment=select(flower.rim,flower.centre,centre || spike);
     } else {
-        pigment=pigment*(4+rise*7/height)/9;
+        pigment=bladePigment(h,habitat)*(4+rise*7/height)/9;
     }
     return SHOOT | select(0x1f000000,0x1e000000,tip) | dot(pigment,vec3i(1,256,65536));
 }
@@ -2009,6 +2049,52 @@ fn surveyPatch(@builtin(global_invocation_id) id:vec3u) {
 // valid only on one monotone walk, clipped to the density stencil.
 // The radial walk resets the certificate at its turning point.
 var<private> crownEnd:vec3i;
+// The first shoot contributes a residual over the same background
+// used by fully filtered rays. Carry its native crossing and pigment
+// through queue splits. Zero means no residual on this ray.
+var<private> meadowFront:vec2u;
+var<private> meadowActive:bool;
+const HAS_SHOOT=0x80000000u;
+fn meadowSupport(p:vec3i,pad:i32)->f32 {
+    let root=reports[EDIT_ROOT];
+    if (root.hit&RUNWAY)!=0u {return 0.;}
+    if (root.hit&(CUT|PLACED|WET|DRY))==0u {return 1.;}
+    let gap=max(root.cell-p,p-root.ray);
+    return smoothstep(256.,512.,f32(max(gap.x,max(gap.y,gap.z))-pad));
+}
+
+// Projected width in native cells. Keep resolved stems through two
+// cells and retire their residual beyond a flower proposal spacing.
+const MEADOW_START=2.;
+const MEADOW_FULL=4.5;
+fn cellsAcross(z:f32)->f32 {
+    return 2.*z*length(view.up.xyz)/f32(view.size.y);
+}
+fn meadowVector(p:vec3i)->vec3f {
+    return vec3f(p-view.cell.xyz)+.5-vec3f(view.phase.xyz)*(1./524288.);
+}
+// Slabs only bound work. A proof can retire the shoot classifier
+// when every cell's residual is already zero. A partially covered
+// slab uses exactly the same per-hit transfer on either side.
+fn skipShoots(p:vec3i,sg:vec3i)->bool {
+    let center=(p&vec3i(-256))+128;
+    // Only cells ahead of the cursor can be visited in this stencil.
+    // Minimise projected depth over that axis-aligned box. A predicting
+    // walk can sweep backwards too, so keep the entire stencil then.
+    let farCell=(p&vec3i(-256))+select(vec3i(0),vec3i(255),sg>vec3i(0));
+    let back=select(p,farCell,vec3f(sg)*view.forward.xyz<vec3f(0.));
+    let test=select(back,center,PREDICT);
+    let slack=select(1.,129.,PREDICT);
+    let z=dot(vec3f(test-view.cell.xyz),view.forward.xyz)-slack*dot(abs(view.forward.xyz),vec3f(1.));
+    // Retain the full edit guard, including runway and wet/dry edits.
+    return (meadowFront.x!=0u || cellsAcross(z)>=MEADOW_FULL) && meadowSupport(center,128)>=1.;
+}
+fn meadowWeight(p:vec3i)->f32 {
+    let width=cellsAcross(dot(meadowVector(p),view.forward.xyz));
+    if width<=MEADOW_START {return 0.;}
+    return smoothstep(MEADOW_START,MEADOW_FULL,width)*meadowSupport(p,0);
+}
+
 fn classify(p:vec3i,sg:vec3i,w:vec3i,known:vec3i)->Proof {
 
     // Use integer weights w to stretch the proven box along the ray.
@@ -2114,7 +2200,9 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i,known:vec3i)->Proof {
                     }
                 }
             }
-            if stemCache() && coverBand(p.y)>0 {
+            if stemCache() && coverBand(p.y)>0
+               && ((p.y<= -1440 && !PREDICT) || (u32(bricks[address+2])&flag)!=0u)
+               && !(INTEGRATE_MEADOW && meadowActive && skipShoots(p,sg)) {
                 if p.y<= -1440 && !PREDICT {
                     // The sea plane crosses a 16 m stencil. All cells
                     // through that plane exclude ground shoots. End an
@@ -2124,7 +2212,7 @@ fn classify(p:vec3i,sg:vec3i,w:vec3i,known:vec3i)->Proof {
                     soilBase=address+4-(bit>>5u);
                     let heights=u32(bricks[soilBase+16]);
                     let level=(heights>>u32(2*(bit&15)))&3u;
-                    band=select(0,(5+2*i32(level))*896,(u32(bricks[address+2])&flag)!=0u);
+                    band=(5+2*i32(level))*896;
                 }
             }
         }
@@ -2543,30 +2631,60 @@ struct OceanField {
 struct SeaHit {cell:vec3i, t:f32, steps:u32, submerged:bool, axis:u32}
 // --wind supplies one constant velocity over the whole field. Every
 // node therefore carries identical energy, including after recentering.
+// Packed as in Surface::pack_surface. The bottom five bits are the
+// signed native lift. Pressure residue may only tilt reflected light.
+fn wakeByte(j:i32)->i32 {
+    let word=geometry[16+(j>>2u)];
+    return (word<<u32(24-8*(j&3)))>>24u;
+}
+fn wakeLift(value:i32)->i32 {
+    return (value<<27u)>>27u;
+}
+fn wakeHeight(j:i32)->f32 {
+    let value=wakeByte(j);
+    return f32(wakeLift(value))+.125*f32(value>>5u);
+}
 // Lift and Chebyshev radius safe for the analytic wave interval.
 // Keep the first published tile for overlaps, as in Surface::highlands_head.
 fn wakeAt(q:vec2i)->vec2i {
     var radius=32000000;
     for(var i=0;i<i32(view.up.w);i++){
+        // Elevated water has independent wet and dry voxels in the
+        // journal. Its pressure field must never move the sea below.
+        if geometry[4*i+2]!=0 {continue;}
         let local=q-vec2i(geometry[4*i],geometry[4*i+1]);
         let distance=max(-local,local-127);
         let k=max(distance.x,distance.y);
         if k<=0 {
-            let j=local.x+128*local.y;
-            let word=geometry[16+i*4096+(j>>2u)];
-            let value=(word<<u32(24-8*(j&3)))>>24u;
-            return vec2i(value,0);
+            let j=local.x+128*local.y+16384*i;
+            return vec2i(wakeLift(wakeByte(j)),0);
         }
         radius=min(radius,k-1);
     }
     return vec2i(0,radius);
+}
+// Native heights divided by native horizontal distance give metres per
+// metre. Taper the optical gradient at the patch perimeter, never lift.
+fn wakeSlope(q:vec2i,channel:bool)->vec2f {
+    if !GAME_EDITS || view.up.w==0. {return vec2f(0.);}
+    for(var i=0;i<i32(view.up.w);i++){
+        if (geometry[4*i+2]!=0)!=channel {continue;}
+        let local=q-vec2i(geometry[4*i],geometry[4*i+1]);
+        let edge=min(local,127-local);
+        let margin=min(edge.x,edge.y);
+        if margin<1 {continue;}
+        let j=local.x+128*local.y+16384*i;
+        let slope=vec2f(wakeHeight(j+1)-wakeHeight(j-1),wakeHeight(j+128)-wakeHeight(j-128));
+        return .5*smoothstep(0.,8.,f32(margin))*slope;
+    }
+    return vec2f(0.);
 }
 // Thousands of rays can visit one nearby ocean column. Evaluate each
 // oscillator once per cell in the 32 m square. Far cells use identical math.
 @compute @workgroup_size(8,8)
 fn waterTile(@builtin(global_invocation_id) id:vec3u) {
     let q=view.cell.xz+vec2i(i32(id.x)*4,i32(id.y))-256;
-    let j=16400u+4u*id.x+512u*id.y;
+    let j=u32(OCEAN_BASE)+4u*id.x+512u*id.y;
     geometry[j]=ocean_fixed(q);
     geometry[j+1u]=ocean_fixed(q+vec2i(1,0));
     geometry[j+2u]=ocean_fixed(q+vec2i(2,0));
@@ -2575,7 +2693,7 @@ fn waterTile(@builtin(global_invocation_id) id:vec3u) {
 fn gameSwell(q:vec2i)->i32 {
     let local=q-view.cell.xz+256;
     if abs(view.cell.y+1440)<=256 && all(vec2u(local)<vec2u(512)) {
-        return geometry[16400+local.x+512*local.y];
+        return geometry[OCEAN_BASE+local.x+512*local.y];
     }
     return ocean_fixed(q);
 }
@@ -2716,10 +2834,28 @@ fn wetAt(p:vec3i,peak:i32)->bool {
     if y< -peak {return true;}
     return y<((swellFixed(p.xz)+524288)>>20u);
 }
+// Same cell-centre test as medium::Water::wet. The transform addresses
+// a native hold in its moving local frame, with up to 12,288 dry bits.
+fn hullRow(i:i32)->vec4f {
+    return bitcast<vec4f>(vec4i(geometry[i],geometry[i+1],geometry[i+2],geometry[i+3]));
+}
+fn dryHold(offset:vec3i)->bool {
+    if any(abs(offset)>vec3i(32)) {return false;}
+    let p=vec4f(vec3f(offset),1.);
+    let pos=vec3f(dot(p,hullRow(HULL_BASE+4)),dot(p,hullRow(HULL_BASE+8)),dot(p,hullRow(HULL_BASE+12)));
+    let first=HULL_BASE+16;
+    let extent=first+4;
+    let lo=vec3i(geometry[first],geometry[first+1],geometry[first+2]);
+    let size=vec3u(vec3i(geometry[extent],geometry[extent+1],geometry[extent+2]));
+    let c=vec3u(vec3i(floor(pos+.5))-lo);
+    if any(c>=size) || pos.y<=bitcast<f32>(geometry[extent+3]) {return false;}
+    let j=c.x+size.x*(c.y+size.y*c.z);
+    return (u32(geometry[extent+4+i32(j>>5u)])&(1u<<(j&31u)))!=0u;
+}
 // March only inside the bounded crest slab. The same Q22 crossings as
 // terrain give an integer ordering even when a ray grazes two surfaces.
 fn seaHit(eye:vec3i,sg:vec3i,d:vec3u,w:vec3i,stop:i32,eligible:bool)->SeaHit {
-    let peak=lattice_view.ocean_grid.z+select(0,8,GAME_EDITS && view.up.w>0.);
+    var peak=lattice_view.ocean_grid.z+select(0,8,GAME_EDITS && view.up.w>0.);
     let startWet=wetAt(eye,peak);
     var below=startWet;
     var limit=stop;
@@ -2730,6 +2866,15 @@ fn seaHit(eye:vec3i,sg:vec3i,d:vec3u,w:vec3i,stop:i32,eligible:bool)->SeaHit {
             let flags=editAt(eye);
             if (flags&(WET|DRY))!=0u {below=(flags&WET)!=0u;}
         }
+    }
+    let hasHull=HULL_MASK && geometry[HULL_BASE+3]!=0;
+    var anchor=vec3i(0);
+    if hasHull {
+        anchor=vec3i(geometry[HULL_BASE],geometry[HULL_BASE+1],geometry[HULL_BASE+2]);
+        if dryHold(eye-anchor) {below=false;}
+        // Only an immersed eye needs to find the dry hold before the
+        // next wave crossing. Keep the whole compartment in the slab.
+        if below {peak=max(peak,abs(anchor.y+1440)+33);}
     }
     var miss=SeaHit(eye,32000000.,0u,below,0u);
     // The first flight page initializes every pixel. If the ray missed
@@ -2787,7 +2932,8 @@ fn seaHit(eye:vec3i,sg:vec3i,d:vec3u,w:vec3i,stop:i32,eligible:bool)->SeaHit {
         // Its sign is known exactly, so emit that crossing before exit.
         if v>=peak || v< -peak {
             if (v< -peak)==below {break;}
-            if GAME_EDITS && edited && (editAt(p)&select(DRY,WET,below))!=0u {
+            if (GAME_EDITS && edited && (editAt(p)&select(DRY,WET,below))!=0u)
+                || (hasHull && !below && dryHold(p-anchor)) {
                 let next=advance(q,d);
                 q=next.delta;t=next.t;axis=next.axis;
                 continue;
@@ -2802,6 +2948,12 @@ fn seaHit(eye:vec3i,sg:vec3i,d:vec3u,w:vec3i,stop:i32,eligible:bool)->SeaHit {
             h=gameSwell(p.xz)+wake.x*1048576;
         } else {h=swellFixed(p.xz);}
         let gap=v*1048576+524288-h;
+        if hasHull && gap<=0 && dryHold(p-anchor) {
+            if below {return SeaHit(p,t,u32(steps),true,axis);}
+            let next=advance(q,d);
+            q=next.delta;t=next.t;axis=next.axis;
+            continue;
+        }
         if (gap<=0)!=below {
             if GAME_EDITS && edited && (editAt(p)&select(DRY,WET,below))!=0u {
                 let next=advance(q,d);
@@ -2818,6 +2970,11 @@ fn seaHit(eye:vec3i,sg:vec3i,d:vec3u,w:vec3i,stop:i32,eligible:bool)->SeaHit {
         var edge=q+vec3i(span.x,up,span.z);
         if GAME_EDITS && view.up.w>0. {
             edge=min(edge,q+vec3i(radius,32000000,radius));
+        }
+        if hasHull && below {
+            let delta=abs(p-anchor);
+            let safe=max(0,max(delta.x,max(delta.y,delta.z))-33);
+            edge=min(edge,q+vec3i(safe));
         }
         let next=advance(edge,d);
         q=next.delta;t=next.t;axis=next.axis;
@@ -4231,6 +4388,162 @@ fn rockAlbedo(p:vec3i,face:vec3f,broad:vec3f,normal:vec3f,rockGrad:vec3f,
     }
     return vec4f(base,soil);
 }
+// Approximate the box integral of each octave at the projected footprint.
+// Separate weights along the bedding normal avoid erasing fine rock
+// layers viewed edge-on across a wide, nearly horizontal pixel.
+fn horizonWeights(width:f32,periods:vec4f)->vec4f {
+    let w=vec4f(width)/periods;
+    return inverseSqrt(vec4f(1.)+w*w);
+}
+
+// Integrate the same integer slope tolerance used by soilMargin over
+// all 32 site tolerances. Outside the stored 16 m stencil estimate its
+// cost from the local tangent plane using the same octagonal norm.
+fn horizonSoil(p:vec3i,n:vec3f,resident:f32)->f32 {
+    let d=abs(n.xz);
+    let slope=(8.*max(d.x,d.y)+3.25*min(d.x,d.y))/max(.01,n.y);
+    let estimate=clamp((44.-4.*slope)/32.,0.,1.);
+    if resident<=0. {return estimate;}
+    let b=tileSlot(index3(p>>vec3u(10)));
+    if b<0 {return estimate;}
+    let base=slotHeader()+2+bricks[slotHeader()+1]+strideWords()*b+99;
+    let margin=soilMargin(base,p,0u).x;
+    let valid=clamp(31+((margin+4194303)>>22u),0,32);
+    return mix(estimate,f32(valid)/32.,resident);
+}
+
+// Reconstruct low-frequency fluctuations in the actual proposal field.
+// A site covers 4x4 columns. Bilinear weights have mean squared sum
+// 4/9, so their standard deviation is 2/3 that of one proposal. Match
+// the 1/sqrt(area) attenuation of independent sites at larger widths.
+// The analytic expectation supplies the rest and the long-range limit.
+fn meadowSites(col:vec2i,shift:vec2f,threshold:f32,water:f32)->f32 {
+    let uv=(vec2f(col&vec2i(3))-shift-1.5)*.25;
+    let base=(col>>vec2u(2))+vec2i(floor(uv));
+    let f=fract(uv);
+    var area=0.;
+    for(var j=0;j<4;j++) {
+        let offset=vec2i(j&1,j>>1u);
+        let q=base+offset;
+        let site=hash(vec3i(q.x,0,q.y),272u);
+        let draw=f32((site>>8u)&255u);
+        let spike=(site&64u)==0u && water>102.+f32((site>>24u)&127u);
+        let cells=select(5.+4.*f32((site>>7u)&1u),1.,spike);
+        let w=select(1.-f,f,offset!=vec2i(0));
+        area+=w.x*w.y*cells*smoothstep(draw,draw+1.,threshold);
+    }
+    return area/16.;
+}
+
+// Expected pigment and first-hit probability of the native shoot field.
+// World-anchored colonies, dry tufts and flower heads follow coverPigment.
+// Only the subpixel hash draws and vertical column crossings are averaged.
+fn horizonShoots(p:vec3i,regional:vec2f,n:vec3f,dir:vec3f,width:f32,resident:f32)->vec4f {
+    if coverBand(p.y)==0 || p.y<= -1440 {return vec4f(0.);}
+    let air=regional*255.;
+    let thermal=air.x-max(0.,f32(p.y+1120))/157.;
+    if air.x<18. || air.y<26. || thermal<10. {return vec4f(0.);}
+    let col=vec3i(p.x,0,p.z);
+    let band=horizonWeights(width,vec4f(2.,32.,128.,512.));
+    let growth=f32(scalar(col+vec3i(853,198,738),9u,64))*band.y/256.;
+    let tuft=f32(scalar(col+vec3i(109,41,57),5u,64))*band.x/32.;
+    let stand=f32(scalar(col+vec3i(711,1179,5513),11u,64))*band.z/1024.;
+    let rain=air.y+(growth+tuft)/3.;
+    let opening=clamp((-stand-.5*growth-18.)*3.,0.,154.);
+    let flush=max(0.,min(air.y-40.,206.-air.y)*5.);
+    let colony=min(opening,flush);
+    let density=clamp(27.+rain+tuft+stand/3.+colony*.5+31.5,0.,225.);
+    let chance=min(density,thermal*5.)*smoothstep(22.,40.,rain)/256.;
+    if chance<=0. {return vec4f(0.);}
+    let bonus=f32(shootBonus(i32(air.y)))/256.;
+    let height=3.5+clamp((rain+tuft-54.)/33.,0.,min(5.,bonus));
+    // Count crossed stalk columns through a tangent layer H cells high.
+    // The support predicate is shared across the local footprint.
+    let crossings=height*(abs(dir.x)+abs(dir.z))*max(0.,n.y)/max(.10,-dot(n,dir));
+    let soil=horizonSoil(p,n,resident);
+    var coverage=soil*(1.-pow(1.-chance,1.+crossings));
+    if INTEGRATE_MEADOW {
+        // Slope tolerance is drawn per column. A ray crossing several
+        // columns gets several chances to find a supported shoot.
+        coverage=1.-pow(1.-chance*soil,1.+crossings);
+    }
+    let dry=clamp(109.-rain,0.,36.);
+    let wet=clamp(rain-139.,0.,36.);
+    var blade=(vec3f(18.5,34.5,6.)*(36.-dry-wet)
+               +vec3f(60.5,50.5,12.5)*dry+vec3f(8.5,31.5,9.)*wet)/36.;
+    let chill=thermal+stand*.25+growth/6.+tuft*.25-.5;
+    let amber=mix(vec3f(84.,25.,5.),vec3f(112.,56.,14.),smoothstep(-14.,14.,tuft+growth));
+    blade=mix(blade,amber,clamp((65.-chill)/42.,0.,1.));
+    var headShare=1.;
+    if INTEGRATE_MEADOW && AA_MODE==AA_ADAPTIVE {
+        // Given a shoot hit, the chance it was within the head layer
+        // is A(h)/A(H), where A(z) is occupancy across z vertical
+        // cells. Use the same supported-column probability at both
+        // heights. A vertical view has no lateral crossings.
+        let top=1.-pow(1.-chance*soil,1.+.75*crossings/height);
+        headShare=saturate(top/max(.00001,coverage));
+        // Native bladePigment is brighter near the tip. Dampen its
+        // height factor since adjacent blades have different heights.
+        blade*=mix(.925,10./9.,headShare);
+    }
+    let niche=rain+tuft*.5-thermal*.25+8.;
+    // A smoothstep CDF with half-width h has variance h²/5. The
+    // two four-bit site draws contribute 42.5. Approximate unresolved
+    // tuft variance by its lost power, scaled by (1/3+1/2)² in niche.
+    // 64-amplitude uniform knots, mean squared simplex weights 2/5.
+    let spread=select(11.,sqrt(5.*(42.5+379.*(1.-band.x*band.x))),INTEGRATE_MEADOW);
+    var bloom=mix(vec3f(183.,13.,2.),vec3f(243.,88.,3.),smoothstep(-30.,-2.,stand+tuft));
+    bloom=mix(bloom,vec3f(246.,170.,15.),smoothstep(64.-spread,64.+spread,niche));
+    let violet=mix(vec3f(48.,19.,132.),vec3f(113.,52.,164.),smoothstep(-30.,-2.,growth));
+    bloom=mix(bloom,violet,smoothstep(88.-spread,88.+spread,niche));
+    bloom=mix(bloom,vec3f(157.,18.,54.),1.-smoothstep(70.,87.,thermal));
+    bloom=mix(bloom,vec3f(218.,204.,161.),.0625+.9375*smoothstep(135.-spread,135.+spread,niche));
+    let centre=mix(vec3f(51.,14.,1.),vec3f(249.,135.,10.),smoothstep(88.-spread,88.+spread,niche));
+    bloom=mix(bloom,centre,1./7.);
+    // A centre can fall in any of 16 phases. Average the probability
+    // of at least one petal across interior, edge and corner columns.
+    // Axial neighbours contribute one and diagonal neighbours half.
+    // A spike only contributes its own centre. The distribution is a
+    // display estimate. The native query resolves the actual overlap.
+    let spike=.5*clamp((rain+.25*stand-102.)/128.,0.,1.);
+    let centreChance=min(flush,clamp(24.-growth-stand-tuft+colony,0.,216.))/4096.;
+    let petal=centreChance*(1.-spike);
+    let interior=1.-centreChance-6.*petal;
+    let edge=(1.-centreChance-4.*petal)*(1.-2.*petal);
+    let corner=(1.-centreChance-2.5*petal)*(1.-.5*petal)*(1.-1.5*petal)*(1.-1.5*petal);
+    let miss=.25*(interior+corner)+.5*edge;
+    var tips=select(0.,1.-pow(miss,1.+min(2.,.125*crossings)),thermal>24. && thermal<225.);
+    if INTEGRATE_MEADOW && tips>0. {
+        let shift=dir.xz*(height*n.y/max(.10,-dot(n,dir)));
+        let local=meadowSites(p.xz,shift,centreChance*4096.,rain+.25*stand);
+        let rms=inverseSqrt(1.+pow(width/.375,2.));
+        // Stems below the head can hide a bloom at grazing angles.
+        tips=headShare*mix(1.-miss,local,rms);
+    }
+    return vec4f(mix(blade,bloom,tips)/255.,coverage);
+}
+
+// Integrate the projected shoot layer on the native terrain hit. This
+// estimates survival and light, so it cannot certify geometric coverage.
+fn meadowDisplay(p:vec3i,n:vec3f,ground:vec3f,exposure:f32)->vec3f {
+    let v=meadowVector(p);
+    let dir=normalize(v);
+    let width=.125*dot(v,view.forward.xyz)*length(view.up.xyz)
+             *inverseSqrt(max(.10,-dot(n,dir)))/f32(view.size.y);
+    let shoots=horizonShoots(p,vec2f(coverClimate(p))/255.,n,dir,width,1.);
+    if shoots.w<=0. {return ground;}
+    let sun=view.sunlight.xyz;
+    let visible= -dir/dot(abs(dir),vec3f(1.));
+    let incidence=visible*sun;
+    let wrap=.33+.50*dot(max(incidence,vec3f(0.)),vec3f(1.))
+             +.18*dot(max(-incidence,vec3f(0.)),vec3f(1.));
+    let ambient=vec3f(.19,.25,.39)*(.72+.28*visible.y)*(1.-.40*airMass());
+    let light=ambient+sunlight()*wrap*exposure;
+    let lit=1.02*shoots.rgb*light;
+    let peak=max(lit.x,max(lit.y,lit.z));
+    return mix(ground,lit/(1.+.62*max(0.,peak-.5)),shoots.w);
+}
+
 fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f,woodLight:f32,cut:vec2f)->vec3f {
     let coarse=sample3(p,10u,64);
     var grad=vec3f(0.);
@@ -4354,6 +4667,24 @@ fn color(p:vec3i,face:vec3f,t:f32,sky:vec3f,woodLight:f32,cut:vec2f)->vec3f {
         if OCEAN {lit*=mix(vec3f(1.),vec3f(.51,.59,.68),damp);}
         let peak=max(lit.x,max(lit.y,lit.z));
         let toned=lit/(1.+.62*max(0.,peak-.5));
+        if INTEGRATE_MEADOW && meadowActive && coverBand(p.y)>0 && p.y> -1440 && cut.y<0. {
+            var w=meadowWeight(p);
+            // A front shoot already supplies the native term. Applying
+            // its filter twice would create a dark strip during approach.
+            if meadowFront.x!=0u {w=meadowSupport(p,0);}
+            if w>0. {
+                // Share the native stem exposure model. A terrain
+                // face can be dark while the blades are backlit.
+                let opening=scalar(p+vec3i(1024.*sun),10u,64);
+                var exposure=0.;
+                if opening<44000 {
+                    exposure=smoothstep(-44000.,175000.,-f32(opening))
+                        *min(lightAt(p).z,ridgeLight(p,sun))*woodLight*cloudShade(vec3f(p));
+                }
+                let estimated=meadowDisplay(p,broad,toned,exposure);
+                return atmosphere(mix(toned,estimated,w),sky,p,t);
+            }
+        }
         if HIGHLANDS {return atmosphere(toned,sky,p,t);}
         let mist=mix(vec3f(.115,.256,.526),sky,smoothstep(8000.,83000.,t));
         return mix(toned,mist,1.-exp(-t*.0000087));
@@ -4492,7 +4823,67 @@ override WIDTH:u32=0u;
 struct BeamState { eye:vec3i, until:i32, low:vec3i, pad:i32, high:vec3i, valid:i32 }
 @group(0) @binding(4) var<storage,read_write> prefix:array<BeamState>;
 fn spatialSide()->u32 {
-    return select(1u,select(2u,4u,SPATIAL_SAMPLES==16u),SPATIAL_SAMPLES>1u);
+    // Survey counts are powers of four. Each axis gets half the bits.
+    return 1u << (firstTrailingBit(SPATIAL_SAMPLES) >> 1u);
+}
+fn historyPlane()->u32 {return (u32(view.phase.w)>>16u)&1u;}
+// A moving 2x2 (adaptive, checker) or 3x3 (flight) group has one
+// guaranteed address and at most one complementary diagonal address.
+// Each 8x8 beam saves the shared decision for all later dispatches.
+fn pairedTaps()->bool {
+    let paired=AA_MODE==AA_ADAPTIVE || AA_MODE==AA_CHECKER || AA_MODE==AA_FLIGHT;
+    return paired && view.cell.w>1 && (view.phase.w&(1<<17u))==0;
+}
+// The alternate phase always differs on both axes. The opposite
+// diagonal also complements the ascending base phases of the 3x3 grid.
+fn alternatePhase(p:vec2u)->vec2u {
+    if AA_MODE==AA_FLIGHT {return (p+vec2u(1u,2u))%vec2u(3u);}
+    return vec2u(1u)-p;
+}
+const EXTRA_TAP=1<<24u;
+// A moving Adaptive workgroup sees an 8 by 8 quadrant of this tile.
+// All four beam records in it carry the same optional-sample decision.
+const ADAPTIVE_TILE=16u;
+// Keep the beam width fixed through resets and stops. Projection
+// epochs and the stored direction extrema must have identical domains.
+fn localBeamWidth()->u32 {return select(max(1u,WIDTH),8u,AA_MODE>=AA_STABLE);}
+fn extraTap(id:vec2u)->bool {
+    if AA_MODE==AA_CHECKER {return true;}
+    let w=localBeamWidth();
+    let tiles=(view.size.x+w-1u)/w;
+    return (prefix[id.x/w+(id.y/w)*tiles].pad&EXTRA_TAP)!=0;
+}
+// Previous display information only decides where to spend a second ray.
+// Both rays still traverse the current native scene. Low 24 bits of pad
+// belong exclusively to the certified XYZ margins in prove().
+fn extraDetail(first:vec2u)->bool {
+    let size=view.size.xy;
+    let start=(2u+historyPlane())*size.x*size.y;
+    var low=vec3f(1.);var high=vec3f(0.);
+    var near=1e6;var far= -1.;
+    // A secondary workgroup spans 8x8 samples in a strided image.
+    // Coherent choices keep lanes active together on a divergent walk.
+    let side=select(ADAPTIVE_TILE,24u,AA_MODE==AA_FLIGHT);
+    let corner=(first/side)*side+side/4u;
+    for(var j=0u;j<4u;j++) {
+        let p=min(corner+vec2u(j&1u,j>>1u)*(side/2u),size-1u);
+        let tap=pixels[start+p.x+size.x*p.y];
+        let col=unpack4x8unorm(tap.y).rgb;
+        low=min(low,col);high=max(high,col);
+        let d=bitcast<f32>(tap.x);
+        near=min(near,d);far=max(far,d);
+    }
+    let delta=high-low;
+    // Bias the extra sample toward visible, high-frequency detail
+    // near the camera. Far patches use the ordinary quarter lattice.
+    let footprint=cellsAcross(max(near,0.)*16.);
+    let contrast=dot(delta,delta);
+    if AA_MODE==AA_FLIGHT {
+        return far>=0. && (near<0. || contrast>.090 || far-near>.22+.21*near);
+    }
+    return far>=0. && (near<0. || (footprint<1.6 &&
+        (contrast>mix(.028,.16,smoothstep(.25,1.6,footprint)) ||
+        (far-near)>.18+.18*near)));
 }
 fn denseTemporal()->bool {return INTERLEAVED && (view.phase.w&(1<<21u))!=0;}
 fn shiftedSample()->bool {
@@ -4626,7 +5017,8 @@ fn tileCount(w:u32)->vec2u {return (view.size.xy+w-1u)/w;}
 fn parentCount()->u32 {let n=tileCount(max(WIDTH,1u));return n.x*n.y;}
 @compute @workgroup_size(8,8)
 fn beam(@builtin(global_invocation_id) id:vec3u) {
-    let first=id.xy*WIDTH;
+    let w=localBeamWidth();
+    let first=id.xy*w;
     if any(first>=view.size.xy){return;}
     if NEAR_VOLUME && SKY_PREFIX && !PAGED && MATERIAL_PASS && all(first==vec2u(0u)) {
         // One invocation advances the census before either trace pass.
@@ -4636,7 +5028,12 @@ fn beam(@builtin(global_invocation_id) id:vec3u) {
         let area=view.size.x*view.size.y;
         atomicStore(&work.demand[2],u32(prior*1536u>=area));
     }
-    prove(first,WIDTH,id.x+id.y*tileCount(WIDTH).x,0,false);
+    let slot=id.x+id.y*tileCount(w).x;
+    prove(first,w,slot,0,false);
+    if (AA_MODE==AA_ADAPTIVE || AA_MODE==AA_FLIGHT) && pairedTaps() {
+        let keep=prefix[slot].pad&0xffffff;
+        prefix[slot].pad=keep|select(0,EXTRA_TAP,extraDetail(first));
+    }
 }
 @compute @workgroup_size(8,8)
 fn refine(@builtin(global_invocation_id) id:vec3u) {
@@ -4713,6 +5110,8 @@ fn walkFront(eye:vec3i,d:vec3u,sg:vec3i,start:vec3i,i:u32,split:u32) {
                    !editablePath(eye,p) {
                     var face=vec3f(0.,1.,0.);
                     if any(q!=vec3i(0)) {face=hitFace(q,d,sg);}
+                    // A shoot with a nonzero filter needs its background.
+                    if INTEGRATE_MEADOW && meadowActive && reach.x< -2 && reach.x!= -32 && meadowWeight(p)>0. {break;}
                     // Negative material tags -1..-15 denote placements.
                     if reach.x== -32 {plant= -255;}
                     else if reach.x< -2 {plant=reach.x-254;}
@@ -4827,16 +5226,16 @@ fn march(eye:vec3i,dir:vec3f,d:vec3u,sg:vec3i,start:vec3i,deep:i32,rangeLimit:f3
     }
     var forecast=vec3i(0);
     var emptyUntil=vec3i(-1);
-    var steps=select(0u,splitAfter+select(0u,TAIL_STEPS,LAST_WAVE),primary && RESUME);
-    let split=select(splitAfter,splitAfter+TAIL_STEPS,RESUME);
+    var steps=select(0u,splitAfter+select(0u,tailSteps(),LAST_WAVE),primary && RESUME);
+    let split=select(splitAfter,splitAfter+tailSteps(),RESUME);
     // A handoff continues the same ray with its traversal budget intact.
     if primary && !RESUME && firstWindow() {steps=walked;}
 
     loop {
         if t>rangeLimit {break;}
-        if primary && (!RESUME || (REQUEUE && !LAST_WAVE && TAIL_STEPS!=0u))
+        if primary && (!RESUME || (REQUEUE && !LAST_WAVE && tailSteps()!=0u))
            && SPLIT>0u && steps==split {
-            if REQUEUE && TAIL_STEPS!=0u {
+            if REQUEUE && tailSteps()!=0u {
                 // All cursors were produced by a crossing on the same
                 // quantized ray. One axis and its crossing count suffice
                 // to recover the whole cell, including simultaneous ties.
@@ -4855,6 +5254,7 @@ fn march(eye:vec3i,dir:vec3f,d:vec3u,sg:vec3i,start:vec3i,deep:i32,rangeLimit:f3
                 let slot=atomicAdd(&work.count,1u);
                 work.jobs[slot]=Work(u32(q.x),u32(q.y),u32(q.z),i);
             }
+            if INTEGRATE_MEADOW {pixels[i]=meadowFront;}
             if AUDIT_HITS && !PAGED {
                 let counts=min(auditQueries,vec4u(65535u));
                 pixels[i]=counts.xy|(counts.zw<<vec2u(16));
@@ -4935,6 +5335,21 @@ fn march(eye:vec3i,dir:vec3f,d:vec3u,sg:vec3i,start:vec3i,deep:i32,rangeLimit:f3
                             continue;
                         }
                     }
+                    if INTEGRATE_MEADOW && meadowActive && plant>0 && (plant&SHOOT)!=0 {
+                        let weight=meadowWeight(p);
+                        if weight>0. {
+                            if meadowFront.x==0u && weight<1. {
+                                let axis=vec3i(abs(hitFace(q,d,sg)));
+                                let key=(u32(dot(q,axis))<<2u)|u32(dot(axis,vec3i(1,2,3)));
+                                meadowFront=vec2u(key,u32(plant));
+                            }
+                            // This cell was exact air in the terrain
+                            // classifier. Continue from its first exit.
+                            let next=advance(q,d);
+                            plant=0;q=next.delta;t=next.t;
+                            continue;
+                        }
+                    }
                     depth=t*.0625;break;
                 }
                 if TREES {wall=min(wall,q+min(treeWall,treeStep));}
@@ -4980,6 +5395,10 @@ fn march(eye:vec3i,dir:vec3f,d:vec3u,sg:vec3i,start:vec3i,deep:i32,rangeLimit:f3
             // Game geometry does not reuse plant pigment. A negative
             // marker carries the placed material through this invocation.
             plant= -i32(editAt(p)&15u);
+            if INTEGRATE_MEADOW && meadowFront.x!=0u {
+                let axis=vec3i(vec3u(meadowFront.x&3u)==vec3u(1,2,3));
+                if u32(dot(placed.delta,axis))<(meadowFront.x>>2u) {meadowFront=vec2u(0u);}
+            }
         }
     }
     // At a simultaneous crossing, different empty boxes can exit on
@@ -5122,6 +5541,182 @@ fn leafPigment(c:vec3f,p:vec3i,climate:vec2f,h:f32,seed:f32,cold:f32,
     return material;
 }
 
+// Local colour estimate on a confirmed shoot. Use the same 4x4 proposal
+// lattice, centre offsets and tie rule as flowerSite. It never supplies
+// opacity or changes the decision that a stem is present.
+var<private> meadowDirection:vec3f;
+// Fraction of a confirmed shoot's colour already filtered over the
+// pixel footprint. This only influences the display sample's confidence.
+var<private> petalFraction:f32;
+
+fn tuftWeights(xz:vec2i,weight:vec3f,base:i32,limit:i32,margin:i32)->vec3f {
+    let h=vec3u(hash(vec3i(xz.x-1,0,xz.y),271u),hash(vec3i(xz.x,0,xz.y),271u),
+                hash(vec3i(xz.x+1,0,xz.y),271u));
+    let draw=vec3i(h&vec3u(255));
+    let cover=min(vec3i(limit),vec3i(base)+vec3i((h>>vec3u(10))&vec3u(63)));
+    let slope=vec3i(((h*0x9e3779b9u)>>vec3u(19))&vec3u(31));
+    return select(vec3f(0.),weight,(draw<cover)&(vec3i(margin)+(slope<<vec3u(22))>vec3i(0)));
+}
+fn combineSites(m:vec4u)->u32 {return m.x|m.y|m.z|m.w;}
+fn petalArea(mask:u32,a:vec3f,b:vec3f,c:vec3f)->f32 {
+    let m=vec3u(mask);
+    return dot(a,vec3f((m>>vec3u(6,7,8))&vec3u(1)))
+          +dot(b,vec3f((m>>vec3u(11,12,13))&vec3u(1)))
+          +dot(c,vec3f((m>>vec3u(16,17,18))&vec3u(1)));
+}
+// Match the native snow tint and highlight compression. Apply both
+// before averaging with the directly observed stem.
+fn petalEnergy(base:vec3i,gain:vec3f,snowMix:f32)->vec3f {
+    let lit=mix(vec3f(base)*(1./255.),vec3f(.73,.84,.96),snowMix)*gain;
+    let peak=max(lit.x,max(lit.y,lit.z));
+    return lit/(1.+.62*max(0.,peak-.5));
+}
+fn petalFootprint(p:vec3i,native:vec3f,tip:bool,v:vec3f,width:f32,
+                  gain:vec3f,snowMix:f32,drop:f32)->vec3f {
+    let d=meadowDirection;
+    // Horizontal slice through the top of the sampled cell. The box is
+    // aligned with XZ, an approximation for oblique and rotated pixels.
+    let phase=(v.y+.5)*(d.xz/d.y)-v.xz;
+    // A top hit has zero drop. Fade by the actual entry height on
+    // the side, where the horizontal slice is less representative.
+    let blend=(.5+.3*smoothstep(.70,.98,-d.y))*smoothstep(.75,1.8,width)
+             *(1.-smoothstep(2.2,3.85,width))*smoothstep(.62,.85,-d.y)
+             *(1.-.57*smoothstep(0.,.90,drop))
+             *meadowSupport(p,MAX_SHOOT+2);
+    if blend<=0. {return native;}
+    let air=coverClimate(p);
+    let thermal=air.x-max(0,p.y+1120)/157;
+    if thermal<=24 || thermal>=225 {return native;}
+    let col=vec3i(p.x,0,p.z);
+    let habitat=flowerClimate(col,air.y,thermal);
+    let chance=habitat.chance;
+    if chance<=0 {return native;}
+    let stand=habitat.stand;
+    let rain=habitat.rain;
+    let w=min(2.,width);
+    let f=clamp(phase,vec2f(-.5),vec2f(.5));
+    let lo=max(vec2f(0.),(.5*w-.5-f)/w);
+    let hi=max(vec2f(0.),(.5*w-.5+f)/w);
+    let mid=1.-lo-hi;
+    let u=vec3f(lo.x,mid.x,hi.x);
+    // Three columns plus a one-cell rim span at most two sites per
+    // axis. The centre bit and its four edge and corner neighbours
+    // encode the point, cross or disc in a 5x5 bit field.
+    let q=(p.xz-2)>>vec2u(2);
+    let sites=vec4u(hash(vec3i(q.x,0,q.y),272u),hash(vec3i(q.x+1,0,q.y),272u),
+                    hash(vec3i(q.x,0,q.y+1),272u),hash(vec3i(q.x+1,0,q.y+1),272u));
+    let x=vec4i(4*q.x-p.x)+vec4i(0,4,0,4)+vec4i((sites>>vec4u(16))&vec4u(3));
+    let z=vec4i(4*q.y-p.z)+vec4i(0,0,4,4)+vec4i((sites>>vec4u(18))&vec4u(3));
+    let live=(vec4i((sites>>vec4u(8))&vec4u(255))<vec4i(chance))
+           &(abs(x)<=vec4i(2))&(abs(z)<=vec4i(2));
+    if !any(live) {return native;}
+    let spike=(vec4i(rain+stand/4)>102+vec4i((sites>>vec4u(24))&vec4u(127)))
+             &((sites&vec4u(64))==vec4u(0));
+    let dots=vec4u(live)<<(vec4u(12+x+5*z)&vec4u(31));
+    let broad=select(dots,vec4u(0),spike);
+    let across=(broad<<vec4u(1))|(broad>>vec4u(1));
+    let crossMask=across|(broad<<vec4u(5))|(broad>>vec4u(5));
+    let rim=select(vec4u(0),(across<<vec4u(5))|(across>>vec4u(5)),(sites&vec4u(128))!=vec4u(0));
+    // Preserve the central observation, even for a partially hidden tip.
+    // Bits 6–8, 11–13 and 16–18 are the inner 3x3. If the native
+    // sample is a stalk beneath its head, keep that observation in
+    // b.y and still integrate the other eight columns.
+    let neighbours=0x739c0u&~(1u<<12u);
+    let mask=combineSites(dots|crossMask|rim);
+    if (mask&0x739c0u)==0u {return native;}
+    // The packed tip does not retain the underlying blade height.
+    // Approximate the adjacent grass by an upper blade in this habitat.
+    var blade=native;
+    if tip {blade=petalEnergy(bladePigment(hash(col,271u),habitat)*10/9,gain,snowMix);}
+    // Evaluate the actual seeded density draw and slope tolerance of
+    // each column under locally constant habitat and support slope.
+    let slot=tileSlot(index3(p>>vec3u(10)));
+    if slot<0 {return native;}
+    let addr=slotHeader()+2+bricks[slotHeader()+1]+strideWords()*slot+99;
+    let margin=soilMargin(addr,p,0u).x;
+    let base=27+rain+habitat.tuft+stand/3+habitat.colony/2;
+    let limit=min(225,thermal*5);
+    let a=tuftWeights(p.xz-vec2i(0,1),u*lo.y,base,limit,margin);
+    var b=tuftWeights(p.xz,u*mid.y,base,limit,margin);
+    b.y=mid.x*mid.y; // The central stem was already observed.
+    let c=tuftWeights(p.xz+vec2i(0,1),u*hi.y,base,limit,margin);
+    let mass=dot(a+b+c,vec3f(1.));
+    var rgb=b.y*native+(mass-b.y)*blade;
+    for(var j=0u;j<4u;j++) {
+        if !live[j] {continue;}
+        let site=sites[j];
+        let earlier=select(vec4u(0),vec4u(0xffffffffu),sites<vec4u(site));
+        let edge=crossMask[j]&~(combineSites(dots)|combineSites(earlier&crossMask));
+        let diag=rim[j]&~(combineSites(dots|crossMask)|combineSites(earlier&rim));
+        let heart=petalArea(dots[j]&neighbours,a,b,c);
+        let area=petalArea((edge|diag)&neighbours,a,b,c);
+        if heart+area<=0. {continue;}
+        let flower=flowerPigments(site,spike[j],3,habitat);
+        rgb+=heart*(petalEnergy(flower.centre,gain,snowMix)-blade)
+            +area*(petalEnergy(flower.rim,gain,snowMix)-blade);
+    }
+    petalFraction=blend;
+    return mix(native,rgb/max(.001,mass),blend);
+}
+fn shadeShoot(p:vec3i,face:vec3f,t:f32,sky:vec3f,packed:u32,h:f32,access:f32,
+              skyLight:f32,exposure:f32,clouds:f32,woodLight:f32)->vec3f {
+    let sun=view.sunlight.xyz;
+    let wrap=.33+.50*max(0.,dot(face,sun))+.18*max(0.,-dot(face,sun));
+    let indirect=vec3f(.19,.25,.39)*(.72+.28*face.y)*(1.-.40*airMass());
+    let direct=wrap*exposure*sunlight()*clouds;
+    let c=unpack4x8unorm(packed).rgb;
+    var blade=c;
+    var snowMix=0.;
+    if EARTH {
+        let load=snowLoad(p,weather(p),access,.32+.36*face.y+.27*h);
+        snowMix=load*(.74+.26*face.y);
+        blade=mix(blade,vec3f(.73,.84,.96),snowMix);
+    }
+    let lit=blade*(indirect*skyLight+direct*woodLight)*(.84+.36*h);
+    let peak=max(lit.x,max(lit.y,lit.z));
+    var toned=lit/(1.+.62*max(0.,peak-.5));
+    if INTEGRATE_MEADOW && AA_MODE==AA_ADAPTIVE && !AUDIT_HITS && meadowActive && meadowDirection.y< -.62 {
+        let v=meadowVector(p);
+        let width=cellsAcross(dot(v,view.forward.xyz));
+        if width>.75 && width<3.85 {
+            // A cube's visible faces project in proportion to |d_i|.
+            // Approximate the neighbours' incidence that way, retaining
+            // the sampled shadow and sky access. The centre keeps its
+            // native face, snow load and height modulation.
+            let visible= -meadowDirection/dot(abs(meadowDirection),vec3f(1.));
+            let incidence=visible*sun;
+            let wrapN=.33+.50*dot(max(incidence,vec3f(0.)),vec3f(1.))
+                     +.18*dot(max(-incidence,vec3f(0.)),vec3f(1.));
+            let ambient=vec3f(.19,.25,.39)*(.72+.28*visible.y)*(1.-.40*airMass());
+            let gain=(ambient*skyLight+wrapN*sunlight()*exposure*clouds*woodLight)*(.93+.18*h);
+            let tip=(packed&0x1000000u)==0u;
+            let drop=saturate(v.y+.5-t*meadowDirection.y);
+            toned=petalFootprint(p,toned,tip,v,width,gain,snowMix,drop);
+        }
+    }
+    return atmosphere(toned,sky,p,t);
+}
+
+fn frontShoot(p:vec3i,face:vec3f,t:f32,sky:vec3f)->vec3f {
+    let sun=view.sunlight.xyz;
+    let glow=lightAt(p);
+    let opening=scalar(p+vec3i(1024.*sun),10u,64);
+    var exposure=0.;
+    var clouds=0.;
+    var woodLight=1.;
+    if glow.z>0. && opening<44000 {
+        exposure=smoothstep(-44000.,175000.,-f32(opening))*min(glow.z,ridgeLight(p,sun));
+        clouds=cloudShade(vec3f(p));
+        woodLight=placedVisibility(p,face,false);
+        if woodLight>0. {woodLight*=plantShadow(p,sun);}
+    }
+    let cut=excavationLight(p,vec3f(0.));
+    let skyLight=select(1.,.006+.994*cut.x,cut.x>=0.);
+    let h=f32(hash(p>>vec3u(2),17u)&255u)/255.;
+    return shadeShoot(p,face,t,sky,meadowFront.y,h,glow.x,
+                      skyLight,exposure,clouds,woodLight);
+}
+
 fn shadeSurface(dir:vec3f,input:vec3f,p:vec3i,face:vec3f,t:f32,depth:f32,sky:vec3f,transmission:f32)->vec3f {
     var rgb=input;
     // One canopy walk for the entire wave, before the soil, stem and
@@ -5186,19 +5781,7 @@ fn shadeSurface(dir:vec3f,input:vec3f,p:vec3i,face:vec3f,t:f32,depth:f32,sky:vec
             }
             var key=exposure*clouds*(.17+.73*max(0.,dot(face,sun)));
             if GAME_EDITS && (plant&SHOOT)!=0 {
-                // Thin grass transmits backlight. Keep the native face
-                // and real crown shadows for each sampled stem.
-                let wrap=.33+.50*max(0.,dot(face,sun))+.18*max(0.,-dot(face,sun));
-                let indirect=vec3f(.19,.25,.39)*(.72+.28*face.y)*(1.-.40*airMass());
-                let direct=wrap*exposure*sunlight()*clouds;
-                var blade=c;
-                if EARTH {
-                    let load=snowLoad(p,weather(p),glow.x,.32+.36*face.y+.27*h);
-                    blade=mix(blade,vec3f(.73,.84,.96),load*(.74+.26*face.y));
-                }
-                let lit=blade*(indirect*skyLight+direct*woodLight)*(.84+.36*h);
-                let peak=max(lit.x,max(lit.y,lit.z));
-                return atmosphere(lit/(1.+.62*max(0.,peak-.5)),sky,p,t);
+                return shadeShoot(p,face,t,sky,u32(plant),h,glow.x,skyLight,exposure,clouds,woodLight);
             }
             key*=woodLight;
             let ambient=vec3f(.19,.25,.39)*(.72+.28*face.y)*(1.-.40*airMass());
@@ -5307,12 +5890,23 @@ fn reflectedLight(surface:vec3i,water:f32,ray:vec3f)->vec3f {
 // edit token. No dependent read from the continuation queue is needed.
 // Axis zero denotes eye, sky, or traversal failure. The diagnostic
 // counters use the existing independent hit-audit record.
+// A trace owns its eventual measurement address until shading. Match
+// compact single-tap, paired and dense output layouts, including stops.
+fn shootAddress(i:u32)->u32 {
+    var j=i;
+    if INTERLEAVED && view.cell.w>1 && !pairedTaps() && !denseTemporal() {j/=u32(view.cell.w);}
+    return view.size.x*view.size.y+j;
+}
 fn saveDryHit(i:u32,p:vec3i,eye:vec3i,face:vec3f,depth:f32,steps:u32) {
     var key=0u;
     if depth<0. {key=select(4u,8u,depth== -2.);}
     else if any(p!=eye) {
         let axis=vec3i(abs(face));
         key=(u32(dot(abs(p-eye),axis))<<2u)|u32(dot(axis,vec3i(1,2,3)));
+    }
+    if INTEGRATE_MEADOW && meadowFront.x!=0u {
+        pixels[shootAddress(i)]=meadowFront;
+        key|=HAS_SHOOT;
     }
     pixels[i]=vec2u(key,bitcast<u32>(plant));
     if AUDIT_HITS {
@@ -5331,7 +5925,13 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     var id=gid;
     if INTERLEAVED && !RESUME && view.cell.w>1 {
         let offset=vec2u(u32(view.phase.w)&255u,(u32(view.phase.w)>>8u)&255u);
-        id=vec3u(gid.xy*u32(view.cell.w)+offset,0u);
+        let phase=select(offset,alternatePhase(offset),gid.z!=0u);
+        id=vec3u(gid.xy*u32(view.cell.w)+phase,0u);
+        // A compacted job may be anywhere on screen. Select only on
+        // the original dispatch and on the matching shade dispatch.
+        if gid.z!=0u && (WALK_ONLY || SHADE_HITS || !firstWindow()) {
+            if any(id.xy>=view.size.xy) || !extraTap(id.xy) {return;}
+        }
     }
     if PAGED {id+=vec3u(view.size.w&65535u,view.size.w>>16u,0u);}
     // Neighboring slots came from lanes that stalled together. Consume
@@ -5341,7 +5941,8 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     if !WALK_ONLY && !RESUME && !SHADE_HITS && firstWindow() {
         let spacing=select(1u,u32(view.cell.w),INTERLEAVED && view.cell.w>1);
         let columns=(view.size.x+8u*spacing-1u)/(8u*spacing);
-        let slot=64u*(group.x+group.y*columns)+lane;
+        let rows=(view.size.y+8u*spacing-1u)/(8u*spacing);
+        let slot=64u*(group.x+(group.y+group.z*rows)*columns)+lane;
         if slot>=atomicLoad(&work.demand[1]) {return;}
         let index=work.jobs[slot].pixel;
         cursor=work.jobs[slot].c;
@@ -5350,11 +5951,11 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     if RESUME {
         var index=0u;
         if LAST_WAVE {
-            if TAIL_STEPS==0u || job>=atomicLoad(&work.demand[0]) {return;}
+            if tailSteps()==0u || job>=atomicLoad(&work.demand[0]) {return;}
             index=work.jobs[job].pixel;
         } else {
             if job>=atomicLoad(&work.count){return;}
-            if !REQUEUE || TAIL_STEPS==0u {index=work.jobs[job].pixel;}
+            if !REQUEUE || tailSteps()==0u {index=work.jobs[job].pixel;}
             else {index=work.jobs[job].b;}
         }
         if AUDIT_HITS && !PAGED {
@@ -5366,7 +5967,14 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     if any(id.xy>=view.size.xy){return;}
     let i=id.x+id.y*view.size.x;
     if REFLECTIONS && (pixels[i].y>>31u)!=0u {return;}
+    if INTEGRATE_MEADOW {
+        // Fall back to native visibility on devices without history.
+        meadowActive=arrayLength(&pixels)>=4u*view.size.x*view.size.y;
+        if RESUME {meadowFront=pixels[i];}
+    }
     let dir=pixelDir(id.xy);
+    if INTEGRATE_MEADOW && AA_MODE==AA_ADAPTIVE && !REFLECTIONS &&
+       view.cell.w>=1 && (view.phase.w&(1<<17u))==0 {meadowDirection=dir;}
     let ray=vec3i(round(dir*4194304.));
     let d=vec3u(abs(ray));
     let sg=select(vec3i(-1),vec3i(1),ray>=vec3i(0));
@@ -5375,7 +5983,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     let reuse=REFLECTIONS || (TEMPORAL && (view.origin.w&1)!=0);
     var until=0;
     if !SHADE_HITS && !PAGED && WIDTH>0u && !reuse && (!RESUME || (AUTO_SPLIT && (view.size.w>0u || AUDIT_HITS))) {
-        let width=max(WIDTH,1u);
+        let width=localBeamWidth();
         until=prefix[id.x/width+(id.y/width)*tileCount(width).x].until;
         if ADAPTIVE {
             let child=max(width/2u,1u);
@@ -5388,7 +5996,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     if RESUME {
         // Only in-range cursors enter the queue. The final hit cell
         // determines depth and face even on the first resumed iteration.
-        if !REQUEUE || TAIL_STEPS==0u {
+        if !REQUEUE || tailSteps()==0u {
             q=vec3i(i32(work.jobs[job].a),i32(work.jobs[job].b),i32(work.jobs[job].c));
         } else {
             var token=0u;
@@ -5438,7 +6046,7 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
     if HIGHLANDS {sky=vec3f(0.);}
 
     var rgb=sky;var depth=-1.;var p=eye;var steps=0u;
-    if reuse {
+    if reuse && !INTEGRATE_MEADOW {
         var g:vec4i;
         if GAME_EDITS {
             let k=view.size.x*view.size.y+3u*i;
@@ -5494,8 +6102,19 @@ fn trace(@builtin(global_invocation_id) gid:vec3u, @builtin(local_invocation_ind
             }
         }
     }
-    if SHADE_HITS && !reuse {
-        let dry=pixels[i];
+    if SHADE_HITS && (!reuse || INTEGRATE_MEADOW) {
+        var dry=pixels[i];
+        if INTEGRATE_MEADOW {
+            // Identical cameras can replay the packed crossing directly.
+            // Archive it separately, leaving N+i for the matching shoot.
+            let archive=2u*view.size.x*view.size.y+i;
+            if reuse {dry=pixels[archive];}
+            if (view.origin.w&4)!=0 {pixels[archive]=dry;}
+            if (dry.x&HAS_SHOOT)!=0u {
+                meadowFront=pixels[shootAddress(i)];
+                dry.x&=~HAS_SHOOT;
+            }
+        }
         plant=bitcast<i32>(dry.y);
         let axis=vec3u(dry.x&3u)==vec3u(1,2,3);
         if any(axis) {
@@ -5587,7 +6206,8 @@ fn channelFacet(surface:vec3i)->vec4f {
     // its highlights along the same +Z supply as the wet channel.
     let uv=vec2f(surface.xz)-vec2f(0.,22.4*view.weather.w);
     let ripple2=vec2f(cloudNoise(uv*.13),cloudNoise(uv*.08+17.))-.5;
-    let facets=normalize(vec3f(.13*ripple2.x,1.,.16*ripple2.y));
+    let slope=wakeSlope(surface.xz,true);
+    let facets=normalize(vec3f(.13*ripple2.x-slope.x,1.,.16*ripple2.y-slope.y));
     return vec4f(facets,.12*smoothstep(.2,.49,ripple2.x));
 }
 fn waterSun(surface:vec3i,eye:vec3i,sun:vec3f,access:vec4f,base:f32)->f32 {
@@ -5608,7 +6228,7 @@ fn waterSun(surface:vec3i,eye:vec3i,sun:vec3f,access:vec4f,base:f32)->f32 {
 fn waterFacet(surface:vec3i,side:vec3f,ripple:f32,wave:f32,swell:f32,chop:f32,
               gap:f32,touch:f32)->vec4f {
     let q=surface.xz;
-    let gradient=waveSlope(q);
+    let gradient=waveSlope(q)+wakeSlope(q,false);
     let crest=f32(surface.y+1440);
     let wind=smoothstep(1.,22.,length(view.drift.zw));
     let drift=view.drift.xy;
@@ -5680,6 +6300,41 @@ fn waterColumn(surface:vec3i,region:vec2f,deposit:vec4f,swell:f32,chop:f32,gap:f
 // The offline frame has four vec2u words per pixel. The running sum
 // occupies [N,3N). The extended reference uses [0,N) and [3N,4N)
 // for this subray's depth and native radiance until shadeHorizon.
+// Project an axis-aligned cell into the unit square of a destination
+// pixel. Each of the three coordinate planes gives two support planes
+// through the eye. Across one pixel their signed distances are affine.
+// Integrate a single plane exactly: the distribution of x*dx+y*dy over
+// the square is trapezoidal, with a quadratic CDF near either extreme.
+// The tightest such integral is an upper bound on the isolated cube's
+// coverage. Multiple edges and closer occluders may reduce it further.
+fn pixelHalfspace(c:vec3f,dx:vec3f,dy:vec3f)->vec3f {
+    let a=max(max(abs(dx),abs(dy)),vec3f(1e-10));
+    let b=max(min(abs(dx),abs(dy)),vec3f(1e-10));
+    let tail=max(vec3f(0.),.5*(a+b)-abs(c));
+    let minority=select(.5-abs(c)/a,tail*tail/(2.*a*b),tail<b);
+    return select(minority,1.-minority,c>=vec3f(0.));
+}
+fn cellCoverage(i:u32,p:vec3i)->f32 {
+    let centre=vec3f(p-view.cell.xyz)+.5-vec3f(view.phase.xyz)*(1./524288.);
+    let signDir=select(vec3f(-1.),vec3f(1.),centre>=vec3f(0.));
+    let lo=abs(centre)-.5;
+    let hi=lo+1.;
+    // With reflected axes a nonnegative near face uses the other
+    // axis's far extent. When the near face contains the eye's axis
+    // its support plane uses the other near extent instead.
+    let a=select(hi.yzx,lo.yzx,lo<vec3f(0.));
+    let b=select(hi.zxy,lo.zxy,lo<vec3f(0.));
+    let step=2./vec2f(view.size.xy);
+    let uv=(vec2f(vec2u(i%view.size.x,i/view.size.x))+.5)*step-1.;
+    let d=signDir*(view.forward.xyz+view.right.xyz*uv.x-view.up.xyz*uv.y);
+    let dx=signDir*view.right.xyz*step.x;
+    let dy=signDir*view.up.xyz*step.y;
+    let left=pixelHalfspace(a*d-lo*d.yzx,a*dx-lo*dx.yzx,a*dy-lo*dy.yzx);
+    let right=pixelHalfspace(b*d-lo*d.zxy,b*dx-lo*dx.zxy,b*dy-lo*dy.zxy);
+    let bound=min(select(vec3f(1.),left,a>vec3f(0.)),select(vec3f(1.),right,b>vec3f(0.)));
+    return min(bound.x,min(bound.y,bound.z));
+}
+
 fn storeRadiance(i:u32,depth:f32,signal:vec3f) {
     var rgb=signal;
     if SPATIAL_SAMPLES>1u {
@@ -5746,7 +6401,7 @@ fn displayRay(i:u32,eye:vec3i,dir:vec3f,ray:vec3i,p:vec3i,face:vec3f,t:f32,
             }
         }
     }
-    if GAME_EDITS && (view.origin.w&4)!=0 {
+    if GAME_EDITS && !INTEGRATE_MEADOW && (view.origin.w&4)!=0 {
         // Keep the dry hit independent of the animated water depth.
         let k=view.size.x*view.size.y+3u*i;
         let axis=dot(vec3i(abs(face)),vec3i(1,2,3));
@@ -5905,6 +6560,30 @@ fn displayRay(i:u32,eye:vec3i,dir:vec3f,ray:vec3i,p:vec3i,face:vec3f,t:f32,
     }
     if REFLECTIONS && reflectionFailed {depth=-2.;}
     if GAME_EDITS && wet && !sea.submerged {depth=water*.0625;}
+    let backFraction=select(petalFraction,0.,wet);
+    var residualCoverage=0.;
+    var residualWeight=0.;
+    if INTEGRATE_MEADOW && meadowFront.x!=0u {
+        let axis=vec3u(meadowFront.x&3u)==vec3u(1,2,3);
+        let edge=select(vec3i(32000000),vec3i(i32(meadowFront.x>>2u)-1),axis);
+        let hit=advance(edge,vec3u(abs(ray)));
+        let sign=select(vec3i(-1),vec3i(1),ray>=vec3i(0));
+        let front=eye+sign*hit.delta;
+        if !wet || hit.t<water {
+            let normal= -vec3f(sign)*vec3f(axis);
+            let blend=meadowWeight(front);
+            petalFraction=0.;
+            var native=frontShoot(front,normal,hit.t,sky);
+            native=nearAir(displaySky(native,dir,hit.t,i),dir,hit.t);
+            rgb=mix(native,rgb,blend);
+            // Reprojection follows the weighted disparity. A far
+            // background cannot drag a nearly opaque flower with it.
+            let back=select(view.eye.w,depth*16.,depth>0.);
+            depth=.0625/mix(1./hit.t,1./back,blend);
+            residualWeight=1.-blend;
+            if AA_MODE>=AA_STABLE {residualCoverage=cellCoverage(i,front);}
+        }
+    }
     if SPATIAL_SAMPLES>1u && !PAGED && view.right.w!=0. {
         // The local horizon is dispatched for this subray. Do not
         // quantize its native fallback or add its sky contribution yet.
@@ -5912,7 +6591,25 @@ fn displayRay(i:u32,eye:vec3i,dir:vec3f,ray:vec3i,p:vec3i,face:vec3f,t:f32,
         pixels[3u*view.size.x*view.size.y+i]=bitcast<vec2u>(rgb.gb);
         return;
     }
-    if denseTemporal() {
+    // An Adaptive meadow reset has a full set of current taps. Save
+    // them in the existing sample plane until the spatial pass finishes.
+    if AA_MODE>=AA_STABLE && (denseTemporal() || view.cell.w>1 ||
+       (INTEGRATE_MEADOW && AA_MODE==AA_ADAPTIVE && view.cell.w==1)) && (view.phase.w&(1<<17u))==0 {
+        var coverage=1.;
+        if !wet && depth>=0. {
+            coverage=cellCoverage(i,p);
+        }
+        if INTEGRATE_MEADOW {coverage=mix(coverage,residualCoverage,residualWeight);}
+        if INTEGRATE_MEADOW && AA_MODE==AA_ADAPTIVE {
+            // A tap that already covers several columns needs less
+            // reconstruction. Use the same front/back weights as colour.
+            let filtered=mix(backFraction,petalFraction,residualWeight);
+            coverage=mix(coverage,1.,filtered);
+        }
+        let j=select(i/u32(view.cell.w),i,denseTemporal() || pairedTaps());
+        let color=pow(max(rgb,vec3f(0.)),vec3f(.454545));
+        pixels[view.size.x*view.size.y+j]=vec2u(bitcast<u32>(depth),pack4x8unorm(vec4f(color,coverage)));
+    } else if denseTemporal() {
         storeRadiance(view.size.x*view.size.y+i,depth,rgb);
     } else if INTERLEAVED && view.cell.w>1 {
         // Each row has one measured column per stride and measured

@@ -9,13 +9,16 @@ arguments. Existing scripts with arguments still enter the engine directly.
 Leave the seed blank or choose a 32-bit unsigned integer. Go resolves the
 seed and leaves it in the launcher so you can repeat the world. A new
 process owns each world. This keeps seed, terrain version and tool settings
-separate. Worlds are unsaved. The launcher writes a game log to
+separate. The launcher writes a game log to
 `.microvoxel/latest.log` under LocalAppData, XDG_CACHE_HOME or the home
 directory. The game needs a compatible desktop GPU and driver. Linux
 requires X11 or XWayland. Aircraft audio currently uses PulseAudio on Linux.
 
 * Wilderness begins in free flight above the terrain. Click to capture the pointer.
   Move with WASD, press F to walk or fly, and Escape to release the cursor.
+* **Fox + bird** opens the dunes with a fox and a sun conure. **Koi**
+  opens underwater near a swimming fish. These use fixed locations and
+  preserve any seed you entered for Wilderness or Runway.
 * Runway chooses a seeded, graded airfield for every aircraft. Start
   beside the aircraft or choose cockpit or chase. Use V to board or
   leave a stopped aircraft. Shift and Ctrl change power. W/S control
@@ -23,8 +26,25 @@ requires X11 or XWayland. Aircraft audio currently uses PulseAudio on Linux.
 * Ground equipment includes bare hands, the reinforced pickaxe and
   quarry saw (Z or X), or a throwable bomb (G, then G again).
   Strength multiplies blast volume. Large edits can stall or exhaust memory.
-  The blast affects terrain and plants. Vehicles and detached bodies
-  are outside the blast query.
+
+## Checkpoints and impacts
+
+Worlds start fresh with autosave off. Press **F5** on foot to save your
+position, edits, loose pieces, creatures and local water. Reopen the same seed and
+start mode, then press **F9** on foot. While piloting, these keys use a
+separate flight checkpoint. Use the same aircraft and terrain edits. The desktop
+launcher stores both under `.microvoxel/output/earth-play/`.
+
+A bomb can stick to a moving piece. Detonation strikes that piece once
+and can split it. The surrounding blast cuts standing terrain, placed
+blocks and plants. It can knock over a creature or break joints.
+Other loose pieces and vehicles receive no radial
+blast. Wait for the blast to finish before saving.
+See [construction and checkpoints](COLLISIONS_68.md).
+
+The [waterfall, ship, rowboat and jet ski](WATER_68.md) launch separately
+from the command line. Try `./tools/play_earth.sh waterfall --seed 44`
+from `frontier/`.
 
 ## Verification and packaging
 

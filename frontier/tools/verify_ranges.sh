@@ -50,16 +50,26 @@ if [[ $frames == 3031 ]]; then
     flight basalt-after "$new" 2529891409 37170.062493,625.250000,9243.161437 37076.093231,619.250000,9208.959423
     exit 0
 fi
-if [[ $workload == stream ]]; then
+if [[ $workload == stream || $workload == sonic || $workload == sonic40 ]]; then
     # Twelve seconds at 30 Hz. Stay on the same side of sea level,
     # turn across the window in both axes, then stress straight flight.
-    frames=360 step=0.0333333333 speed=240
+    # Both sonic routes cover four simulated seconds from the same poses.
+    step=0.0333333333
+    if [[ $workload == sonic40 ]]; then
+        speed=1000 frames=160 step=0.025
+    elif [[ $workload == sonic ]]; then
+        speed=1000
+    else
+        frames=360 speed=240
+    fi
     flight sound-before "$old" 1139517886 -44002.622518,369.190000,-64728.256629 -44089.225059,368.190000,-64678.256629
     flight sound-after "$new" 1139517886 -44002.622518,369.190000,-64728.256629 -44089.225059,368.190000,-64678.256629
-    route=bank-return speed=220
+    route=bank-return
+    if [[ $workload == stream ]]; then speed=220; fi
     flight saddle-after "$new" 1100272788 16496.832397,1480.880000,38090.937507 16531.034411,1477.880000,38184.906769
     flight saddle-before "$old" 1100272788 16496.832397,1480.880000,38090.937507 16531.034411,1477.880000,38184.906769
-    route=fly speed=425
+    route=fly
+    if [[ $workload == stream ]]; then speed=425; fi
     flight dash-before "$old" 3278674121 -29411.62088,3000,-145.84489 -29385.7021,2991.284,-55.5208
     flight dash-after "$new" 3278674121 -29411.62088,3000,-145.84489 -29385.7021,2991.284,-55.5208
     exit 0
@@ -76,6 +86,14 @@ if [[ $workload == terrain ]]; then
     speed=80
     flight cliffs-before "$old" 686158150 -30551.065658,1309.11,25642.065658 -30619.037130,1281.546264,25710.037130
     flight cliffs-after "$new" 686158150 -30551.065658,1309.11,25642.065658 -30619.037130,1281.546264,25710.037130
+    exit 0
+fi
+if [[ $workload == meadow ]]; then
+    # Look down at the slow part of the bloom ascent. Fly moves forward
+    # along the look vector, so this timing route descends through the band.
+    speed=0.75 step=0.0333333333
+    flight overhead-before "$old" 3744885251 11148,84.95,19126 11154.162846,-14.66947,19132.162846
+    flight overhead-after "$new" 3744885251 11148,84.95,19126 11154.162846,-14.66947,19132.162846
     exit 0
 fi
 if [[ $workload == motion ]]; then

@@ -1,0 +1,16 @@
+{
+  "description": "Three five-frame traverses at different heights over Flowers, then a banked Sound pass at 1000 m/s at 40 Hz. These are camera poses for visual comparisons only.",
+  "earth": true,
+  "spawn": false,
+  "sun": [
+    298,
+    24
+  ],
+  "far": 6000,
+  "width": 640,
+  "height": 360,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 1,
+  "requested": 20
+}

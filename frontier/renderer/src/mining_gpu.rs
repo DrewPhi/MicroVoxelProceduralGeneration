@@ -189,12 +189,13 @@ impl Display {
             .iter()
             .chain(&mining.detached)
             .chain(mining.rotor_models())
+            .chain(mining.creature_models())
             .collect();
         let count = bodies.len();
         if self.shadows.is_none() && count != 0 {
             self.shadows = receiver
                 .filter(|r| r.texture.width() > 1)
-                .map(|r| falling_shadow::Shadows::new(device, r));
+                .map(|_| falling_shadow::Shadows::new(device));
         }
         // Group small immutable grids into a single draw and one transform
         // upload. Keep large bodies isolated so splitting one twig never
@@ -355,6 +356,7 @@ impl Display {
         camera: Camera,
         aspect: f32,
         settings: Option<&crate::settings::VisualSettings>,
+        submerged: bool,
     ) {
         if self.grids.grid.is_empty() && !self.bodies.iter().any(|body| body.visible) {
             return;
@@ -366,7 +368,7 @@ impl Display {
         let uniform = View {
             eye: split_position(camera.position),
             clip: camera.matrix(camera.position, aspect).to_cols_array_2d(),
-            forward: forward.extend(0.).to_array(),
+            forward: forward.extend(f32::from(submerged)).to_array(),
             right: (right * (half * aspect)).extend(0.).to_array(),
             up: (up * half).extend(0.).to_array(),
             light: settings
@@ -408,6 +410,39 @@ impl Display {
             && self.bodies.iter().any(|b| b.caster)
     }
 
+    fn casters(&self) -> impl Iterator<Item = (&wgpu::BindGroup, u32)> + Clone {
+        self.bodies
+            .iter()
+            .filter(|b| b.caster)
+            .filter_map(|b| b.shadow.as_ref().map(|bind| (bind, b.count)))
+    }
+
+    pub(crate) fn earth_shadows(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        projection: ShadowProjection,
+        receiver: &AircraftShadow,
+    ) -> bool {
+        let Some(shadow) = &self.shadows else {
+            return false;
+        };
+        let casters = self.casters();
+        if casters.clone().next().is_none() {
+            return false;
+        }
+        shadow.draw(
+            queue,
+            encoder,
+            projection,
+            receiver,
+            self.eye,
+            casters,
+            wgpu::LoadOp::Clear(1.),
+        );
+        true
+    }
+
     pub(crate) fn encode_shadows(
         &self,
         queue: &wgpu::Queue,
@@ -425,10 +460,7 @@ impl Display {
                 refreshed,
                 self.pose_revision,
                 self.eye,
-                self.bodies
-                    .iter()
-                    .filter(|b| b.caster)
-                    .filter_map(|b| b.shadow.as_ref().map(|bind| (bind, b.count))),
+                self.casters(),
             );
         }
     }

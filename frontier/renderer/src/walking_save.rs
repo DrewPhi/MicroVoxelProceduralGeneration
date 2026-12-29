@@ -141,12 +141,15 @@ pub(crate) struct Slot {
     spawn: Camera,
     red: bool,
     path: PathBuf,
+    // Read-only fallback for Earth saves made before manual slots were split.
+    legacy_path: Option<PathBuf>,
     // An input-locked benchmark owns its camera, never the player on disk.
     deferred_player: Option<Player>,
 }
 
 impl Slot {
     pub(crate) fn new(world: &World, spawn: Camera, red: bool, path: Option<&Path>) -> Self {
+        let mut legacy_path = None;
         let path = path.map(Path::to_owned).unwrap_or_else(|| {
             let directory = if world.is_highlands() && world.fbm_terrain().is_some_and(|t| t.dirt_runway().is_some()) {
                 "output/highlands-play/runway"
@@ -155,23 +158,42 @@ impl Slot {
             } else {
                 "output/play64"
             };
-            Path::new(directory).join(format!("mining-{}.bin", world.seed()))
+            let fallback = Path::new(directory).join(format!("mining-{}.bin", world.seed()));
+            if let Some(key) = mining::session::earth_checkpoint_key(world) {
+                legacy_path = Some(fallback);
+                Path::new("output/earth-play").join(format!("mining-{}-{key:016x}.bin", world.seed()))
+            } else {
+                fallback
+            }
         });
         Self {
             base: world.clone(),
             spawn,
             red,
             path,
+            legacy_path,
             deferred_player: None,
         }
+    }
+
+    fn restore_path(&self) -> Result<&Path> {
+        if let Some(old) = &self.legacy_path {
+            // Never bypass a current generation, even a damaged one. start()
+            // verifies the old slot's full Earth identity before accepting it.
+            if !mining::session::has_generation(&self.path)? && mining::session::has_generation(old)? {
+                return Ok(old);
+            }
+        }
+        Ok(&self.path)
     }
 }
 
 impl Viewer {
     pub(crate) fn load_mine(&mut self, interactive: bool) -> Result<()> {
         let slot = self.mine_slot.as_mut().ok_or("No native play slot")?;
+        let path = slot.restore_path()?.to_owned();
         let (world, mining, mut water, mut player) = mining::session::start(
-            &slot.path,
+            &path,
             &slot.base,
             slot.red,
             slot.spawn.position,
@@ -226,7 +248,7 @@ impl Viewer {
             self.queued_player_action = None;
             self.pointer = None;
             self.torch_check_revision = None;
-            eprintln!("Mining restored at {}", slot.path.display());
+            eprintln!("Mining restored at {}", path.display());
             self.throw_started = None;
             // The new scene owns its solver debts. Discard wall time from the abandoned session.
             self.presentation = Default::default();
@@ -236,6 +258,9 @@ impl Viewer {
     }
 
     pub(crate) fn save_mine(&mut self, interactive: bool) -> Result<()> {
+        // Exit autosaves and manual checkpoints must both reject a transient
+        // charge before advancing the previous generation on disk.
+        self.mining.as_mut().ok_or("No mining session")?.check_bomb_save()?;
         if let Some(water) = &mut self.play_water {
             water.voxels.finish_frame(&mut water.falls);
         }
@@ -330,6 +355,74 @@ mod tests {
         let mut b = Vec::new();
         snapshot(camera, c).write(&mut b).unwrap();
         b
+    }
+
+    #[test]
+    fn highlands_save_identity_respects_named_slots_and_the_classic_default() {
+        let world = World::highlands(44);
+        let custom = Path::new("chosen/explicit.bin");
+        let named = Slot::new(&world, Camera::fixture(), false, Some(custom));
+        assert_eq!(named.path, custom);
+        assert!(named.legacy_path.is_none());
+        if !frontier_world::volume_fbm::earth::enabled() {
+            let classic = Slot::new(&world, Camera::fixture(), false, None);
+            assert_eq!(classic.path, Path::new("output/highlands-play/mining-44.bin"));
+            assert!(classic.legacy_path.is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "Earth generator selected at process startup"]
+    fn earth_spring_manual_checkpoint_preserves_the_legacy_file_and_channel() {
+        assert!(frontier_world::volume_fbm::earth::enabled());
+        let mut base = World::highlands(44);
+        let bare = Slot::new(&base, Camera::fixture(), false, None);
+        let mut basin = frontier_world::highlands_water::waterfall_watershed(&base, [53204, -94475]).unwrap();
+        let lip = basin.spring.lip;
+        let [bottom, _] = basin.water_span(lip.x, lip.z).unwrap();
+        let stone = Cell { y: bottom, ..lip };
+        base.highlands_spring = Some([basin.spring.source, lip, basin.spring.pool]);
+        base.replay_terrain_edits(std::mem::take(&mut basin.spring.edits));
+        base.highlands_watershed = Some(std::sync::Arc::new(basin));
+        let mut slot = Slot::new(&base, Camera::fixture(), false, None);
+        assert!(slot.path.starts_with("output/earth-play"));
+        assert_ne!(slot.path, bare.path);
+        assert_eq!(slot.legacy_path.as_deref(), Some(Path::new("output/highlands-play/mining-44.bin")));
+
+        let dir = std::env::temp_dir().join(format!("frontier-earth-slot-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let old = dir.join("old.bin");
+        slot.path = dir.join("new.bin");
+        slot.legacy_path = Some(old.clone());
+        let mut world = base.clone();
+        let mut mine = mining::Mining::new(false);
+        let mut water = Interactions::default();
+        water.place_channel_stone(&mut world, stone).unwrap();
+        let mut clock = Clock::new(45., SolarClock::new(45., 600.));
+        let mut settings = VisualSettings::default();
+        mining::session::save_play(
+            &old, &mut world, &mut mine, &mut water,
+            Some(Atmosphere { session: None, clock: &mut clock, settings: &mut settings }),
+            None, None,
+        ).unwrap();
+        let bytes = std::fs::read(&old).unwrap();
+        assert_eq!(slot.restore_path().unwrap(), old.as_path());
+        let (scene, _) = crate::save_file::split_play(&bytes).unwrap();
+        assert!(mining::session::load(bare.base, false, vec![], Some(scene)).is_err());
+
+        let (mut restored, mut mine, mut water, _) = mining::session::start(
+            slot.restore_path().unwrap(), &slot.base, false, DVec3::ZERO, true, false,
+            Atmosphere { session: None, clock: &mut clock, settings: &mut settings },
+        ).unwrap();
+        assert_eq!(restored.material(stone), Material::Stone);
+        assert_eq!(restored.highlands_spring, base.highlands_spring);
+        assert!(!slot.path.exists());
+        mining::session::save(&slot.path, &mut restored, &mut mine, &mut water).unwrap();
+        assert_eq!(slot.restore_path().unwrap(), slot.path.as_path());
+        assert_eq!(std::fs::read(&old).unwrap(), bytes);
+        std::fs::remove_file(old).unwrap();
+        std::fs::remove_file(slot.path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

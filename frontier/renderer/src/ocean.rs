@@ -1,7 +1,7 @@
 //! World-anchored deep-water waves. Only directional energy needs history.
 //! Native cell queries share integer phase and rounding rules with WGSL.
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec3, Vec2};
+use glam::{DVec3, Vec2, Vec3};
 
 const N: usize = 16;
 const SPACING: i32 = 16384; // 1024 metres between weather samples
@@ -10,6 +10,31 @@ const SPACING: i32 = 16384; // 1024 metres between weather samples
 // swell components and four shorter cross seas, with independent periods.
 const DX: [i32; 8] = [68, -24, -93, 19, 419, 172, -554, -257];
 const DZ: [i32; 8] = [17, 84, -13, -57, -88, 607, 229, -711];
+
+struct Band {
+    direction: Vec2,
+    k: f32,
+    omega: f64,
+    speed_per_unit: f32,
+}
+
+// The phase clock and liquid loads share one deep-water dispersion
+// relation. Derive its constants once, outside the per-contact loop.
+fn spectrum() -> &'static [Band; 8] {
+    static BANDS: std::sync::OnceLock<[Band; 8]> = std::sync::OnceLock::new();
+    BANDS.get_or_init(|| std::array::from_fn(|i| {
+        let k = std::f64::consts::TAU * (DX[i] as f64).hypot(DZ[i] as f64) / 4096.;
+        let omega = (9.81 * k).sqrt();
+        // Q8 native cells at 16 cells/m, with a quarter-strength short band.
+        let scale = if i < 4 { 1. / 4096. } else { 1. / 16384. };
+        Band {
+            direction: Vec2::new(DX[i] as f32, DZ[i] as f32).normalize(),
+            k: k as f32,
+            omega,
+            speed_per_unit: (scale * omega) as f32,
+        }
+    }))
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, PartialEq)]
@@ -57,28 +82,59 @@ impl Field {
         bed.max(level + if bed < 0 { local } else { 0 })
     }
 
-    pub(crate) fn displacement(&self, x: i64, z: i64) -> i32 {
-        let x = x as i32;
-        let z = z as i32;
-        let mut sum = 0;
+    #[inline]
+    fn amplitudes(&self, x: i32, z: i32) -> [i32; 4] {
         let u = x.wrapping_sub(self.grid[0]).clamp(0, 15 * SPACING - 1);
         let v = z.wrapping_sub(self.grid[1]).clamp(0, 15 * SPACING - 1);
         let j = (u / SPACING + 16 * (v / SPACING)) as usize;
         let mix = |a: i32, b: i32, t: i32| a + (((b - a) * (t & 16383)) >> 14);
-        for i in 0..4 {
+        std::array::from_fn(|i| {
             let row = |j: usize| mix(self.amplitude[j][i], self.amplitude[j + 1][i], u);
-            let amp = mix(row(j), row(j + 16), v);
+            mix(row(j), row(j + 16), v)
+        })
+    }
+
+    #[inline]
+    fn angle(&self, x: i32, z: i32, b: usize, i: usize) -> i32 {
+        x.wrapping_mul(self.dx[b][i])
+            .wrapping_add(z.wrapping_mul(self.dz[b][i]))
+            .wrapping_add(self.phase[b][i]) & 65535
+    }
+
+    pub(crate) fn displacement(&self, x: i64, z: i64) -> i32 {
+        let (x, z) = (x as i32, z as i32);
+        let mut sum = 0;
+        for (i, amp) in self.amplitudes(x, z).into_iter().enumerate() {
             let wave = |b: usize| {
-                let p = x
-                    .wrapping_mul(self.dx[b][i])
-                    .wrapping_add(z.wrapping_mul(self.dz[b][i]))
-                    .wrapping_add(self.phase[b][i]);
-                let s = ((p & 65535) >> 4) - 2048;
+                let s = (self.angle(x, z, b, i) >> 4) - 2048;
                 (s * (2048 - s.abs())) >> 8
             };
             sum += amp * (wave(0) + (wave(1) >> 2));
         }
         (sum + 524288) >> 20
+    }
+
+    /// Incident orbital velocity in m/s at the native column and depth.
+    /// For a locally constant amplitude A and phase θ = k·x - ωt, write
+    /// the unrounded height as A f(θ). Then ω A exp(ky) (dir f, -f')
+    /// has zero divergence below the datum and matches ∂height/∂t there.
+    /// Use the datum velocity above it. Quantized occupation stays separate.
+    pub(crate) fn orbital(&self, x: i64, y: f64, z: i64) -> Vec3 {
+        if self.limit() == 0 { return Vec3::ZERO; }
+        let (x, z) = (x as i32, z as i32);
+        let amplitudes = self.amplitudes(x, z);
+        let mut along = Vec2::ZERO;
+        let mut rise = 0.;
+        for (j, band) in spectrum().iter().enumerate() {
+            let i = j & 3;
+            let phase = self.angle(x, z, j / 4, i);
+            let s = (phase - 32768) as f32 * (1. / 16384.);
+            let attenuation = if y < 0. { (band.k * y as f32).exp() } else { 1. };
+            let scale = band.speed_per_unit * amplitudes[i] as f32 * attenuation;
+            along += band.direction * (scale * s * (2. - s.abs()));
+            rise -= scale * (4. / std::f32::consts::PI) * (1. - s.abs());
+        }
+        Vec3::new(along.x, rise, along.y)
     }
 }
 
@@ -185,9 +241,8 @@ impl Ocean {
             let slope = (gradient + 127) / 128 + 576;
             self.field.grid = [base[0], base[1], (peak * 5 + 1023) / 1024, slope];
         }
-        for i in 0..8 {
-            let k = std::f64::consts::TAU * (DX[i] as f64).hypot(DZ[i] as f64) / 4096.;
-            let turns = (9.81 * k).sqrt() * self.time / std::f64::consts::TAU;
+        for (i, band) in spectrum().iter().enumerate() {
+            let turns = band.omega * self.time / std::f64::consts::TAU;
             let offset =
                 (seed.wrapping_add(i as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 48) as i32;
             self.field.phase[i / 4][i % 4] = offset - (turns.fract() * 65536.) as i32;
@@ -201,6 +256,70 @@ impl Ocean {
 mod tests {
     use super::*;
     use frontier_world::{Cell, FbmParams, FbmRecipe, FbmTerrain, Material, World};
+
+    #[test]
+    fn highlands_contacts_use_published_wake_and_depth_attenuated_orbits() {
+        let mut sea = Ocean::default();
+        sea.advance(DVec3::ZERO, 7, 0., |_| Vec2::ZERO);
+        let f = &mut sea.field;
+        // One native cell of swell and its quarter-height short band.
+        f.amplitude.fill([256, 0, 0, 0]);
+        let velocity = |i: usize, y: f32| {
+            let wave = Vec2::new(DX[i] as f32, DZ[i] as f32) * (std::f32::consts::TAU / 4096.);
+            let frequency = (9.81 * wave.length()).sqrt();
+            let amplitude = if i < 4 { 0.0625 } else { 0.015625 };
+            let rate = amplitude * frequency * (wave.length() * y).exp();
+            (wave.normalize() * rate, rate)
+        };
+        for y in [0., -2., -40.] {
+            let (a, omega_a) = velocity(0, y);
+            let (b, omega_b) = velocity(4, y);
+            f.phase[0][0] = 49152;
+            f.phase[1][0] = 49152;
+            let v = f.orbital(0, f64::from(y), 0);
+            let crest = Vec3::new(a.x + b.x, 0., a.y + b.y);
+            assert!(v.distance(crest) < 1e-6);
+            f.phase[0][0] = 16384;
+            f.phase[1][0] = 16384;
+            assert!(f.orbital(0, f64::from(y), 0).distance(-crest) < 1e-6);
+            // At the falling zero crossing the parabola traverses two
+            // amplitudes per quarter turn. No horizontal drag remains.
+            f.phase[0][0] = 32768;
+            f.phase[1][0] = 32768;
+            let down = -Vec3::Y * (omega_a + omega_b) * (4. / std::f32::consts::PI);
+            assert!(f.orbital(0, f64::from(y), 0).distance(down) < 1e-6);
+        }
+    }
+
+    #[test]
+    fn highlands_contacts_use_published_wake_and_only_the_unedited_sea_orbits() {
+        let mut world = World::highlands(93);
+        let c = (-64..=64)
+            .map(|n| Cell { x: (-1149 + n) * 16, y: 0, z: 548 * 16 })
+            .find(|&c| world.material(c) == Material::Air && world.contains_water(Cell { y: -1, ..c }))
+            .unwrap();
+        let p = DVec3::from_array(c.center_m());
+        let mut water = crate::voxel_waves::Surface::default();
+        water.observe(&world);
+        water.ocean.advance(p, 93, 0., |_| Vec2::ZERO);
+        let f = &mut water.ocean.field;
+        f.amplitude.fill([256, 0, 0, 0]);
+        for b in 0..2 {
+            let phase = f.angle(c.x as i32, c.z as i32, b, 0);
+            f.phase[b][0] += 49152 - phase;
+        }
+        let expected = f.orbital(c.x, p.y, c.z);
+        let query = crate::medium::Water { world: &world, surface: Some(&water) };
+        let sample = query.liquid(p).unwrap();
+        assert!(expected.x > 0. && expected.y == 0.);
+        assert_eq!(sample.velocity, expected);
+        assert_eq!(sample.depth, 0.03125);
+        assert!(query.liquid(p + DVec3::Y * 0.0625).is_none());
+        world.set(c, Material::Water);
+        water.observe(&world);
+        let query = crate::medium::Water { world: &world, surface: Some(&water) };
+        assert_eq!(query.liquid(p).unwrap().velocity, Vec3::ZERO);
+    }
 
     #[test]
     fn runup_reaches_both_sides_of_the_old_beach_and_drains() {

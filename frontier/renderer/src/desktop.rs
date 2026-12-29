@@ -53,8 +53,17 @@ impl Default for Launch {
 }
 
 impl Launch {
+    // The wildlife studies use surveyed locations. Remember any previous
+    // wilderness or runway seed while browsing the two fixed starting views.
+    fn habitat(&self) -> Option<(u32, &'static str, &'static str)> {
+        match self.spawn {
+            2 => Some((1270969192, "-10531.1308,122.8,-10001.26379", "-10461.1308,101.8,-9931.26379")),
+            3 => Some((44, "-12976,-0.56,45056", "-12976,-0.66,45059.2")),
+            _ => None,
+        }
+    }
     fn validate(&self) -> Result<()> {
-        if !self.seed.trim().is_empty() {
+        if self.habitat().is_none() && !self.seed.trim().is_empty() {
             self.seed
                 .trim()
                 .parse::<u32>()
@@ -71,6 +80,7 @@ impl Launch {
 
     fn game(&self, seed: u32) -> Result<Command> {
         self.validate()?;
+        let seed = self.habitat().map_or(seed, |(seed, ..)| seed);
         let mut cmd = Command::new(std::env::current_exe()?);
         for (key, _) in std::env::vars_os() {
             if key
@@ -137,6 +147,16 @@ impl Launch {
             ]);
             if self.seat == 0 {
                 cmd.arg("--flight-walkup");
+            }
+        } else if let Some((_, eye, target)) = self.habitat() {
+            cmd.env("FRONTIER_HIGHLANDS_EXPLORE", "random")
+                .args(["--walk", "off", "--eye", eye, "--target", target]);
+            if self.spawn == 2 {
+                cmd.env("FRONTIER_FOX", "1").env("FRONTIER_CONURE", "1")
+                    .args(["--sun-azimuth", "298", "--sun-elevation", "24"]);
+            } else {
+                cmd.env("FRONTIER_KOI", "1")
+                    .args(["--sun-azimuth", "205", "--sun-elevation", "38"]);
             }
         } else {
             cmd.env("FRONTIER_HIGHLANDS_EXPLORE", "random")
@@ -222,7 +242,9 @@ struct Menu {
 impl Menu {
     fn start(&mut self) -> Result<()> {
         self.launch.validate()?;
-        let seed = if self.launch.seed.trim().is_empty() {
+        let seed = if let Some((seed, ..)) = self.launch.habitat() {
+            seed
+        } else if self.launch.seed.trim().is_empty() {
             roll()
         } else {
             self.launch.seed.trim().parse()?
@@ -242,7 +264,9 @@ impl Menu {
             .stdout(file.try_clone()?)
             .stderr(file);
         self.child = Some(cmd.spawn()?);
-        self.launch.seed = seed.to_string();
+        if self.launch.habitat().is_none() {
+            self.launch.seed = seed.to_string();
+        }
         self.status = format!("Earth   /   Seed {seed}    ·    Opening in a separate window");
         self.error = false;
         Ok(())
@@ -289,14 +313,18 @@ impl Menu {
                     ui.spacing_mut().interact_size.y=32.;
                     ui.add_enabled_ui(self.child.is_none(),|ui|{
                         let f=&mut self.launch;
+                        row(ui,"Spawn",|ui|choices(ui,&mut f.spawn,&["Wilderness","Runway","Fox + bird","Koi"]));
                         row(ui,"World seed",|ui|{
+                            if let Some((seed,..))=f.habitat() {
+                                ui.label(format!("{seed}    ·    Fixed wildlife location"));
+                                return;
+                            }
                             ui.horizontal(|ui|{
                                 let w=ui.available_width()-95.;
                                 ui.add_sized([w,32.],egui::TextEdit::singleline(&mut f.seed).hint_text("Random seed").font(egui::TextStyle::Monospace));
                                 if ui.add_sized([86.,32.],egui::Button::new("Roll seed")).clicked(){f.seed=roll().to_string();}
                             });
                         });
-                        row(ui,"Spawn",|ui|choices(ui,&mut f.spawn,&["Wilderness","Runway"]));
                         if f.spawn==1 {
                             row(ui,"Aircraft",|ui|choices(ui,&mut f.plane,&["DA62","Scout","Skyhawk","SR-71"]));
                             row(ui,"Start",|ui|choices(ui,&mut f.seat,&["Beside plane","Cockpit","Chase"]));
@@ -318,7 +346,8 @@ impl Menu {
                             else {"Click   capture mouse     ·     WASD   move     ·     F   walk or fly"};
                         ui.label(RichText::new(hints).color(MINT).size(14.));
                         if f.spawn==1 {ui.label("V   board or leave a parked plane. Tools work outside.");}
-                        ui.label("Each session starts fresh. Changes disappear when you quit.");
+                        ui.label(if f.habitat().is_some() {"F5   save world and animals     ·     F9   restore     ·     No autosave"}
+                            else {"Each session starts fresh. Use F5 to save and F9 to restore."});
                         let go=egui::Button::new(RichText::new("Go").strong().size(19.).color(INK)).fill(MINT).corner_radius(7);
                         if ui.add_sized([ui.available_width(),43.],go).clicked() {
                             if let Err(e)=self.start(){self.error=true; self.status=e.to_string();}
@@ -542,7 +571,7 @@ pub(super) fn check() -> Result<()> {
     let art = artwork(&ctx)?;
     let mut menu = Menu::default();
     menu.launch.strength = "250".into();
-    for spawn in 0..=1 {
+    for spawn in 0..=3 {
         menu.launch.spawn = spawn;
         let frame = ctx.run(egui::RawInput::default(), |ctx| menu.show(ctx, &art));
         if frame.shapes.is_empty() {
@@ -562,7 +591,11 @@ pub(super) fn check() -> Result<()> {
                     let parsed =
                         crate::options::parse_args(frontier_world::voxel_grid_args(args)?)?
                             .ok_or("Launch cancelled")?;
-                    if parsed.seed != u32::MAX as u64
+                    let flag = |key: &str| cmd.get_envs().any(|(k, v)| k == key && v == Some(std::ffi::OsStr::new("1")));
+                    if parsed.seed != f.habitat().map_or(u32::MAX, |(seed, ..)| seed) as u64
+                        || flag("FRONTIER_FOX") != (spawn == 2)
+                        || flag("FRONTIER_CONURE") != (spawn == 2)
+                        || flag("FRONTIER_KOI") != (spawn == 3)
                         || parsed.flight_parked != (spawn == 1)
                         || parsed.flight_walkup != (spawn == 1 && seat == 0)
                         || parsed.red_pickaxe != (tool == 1)

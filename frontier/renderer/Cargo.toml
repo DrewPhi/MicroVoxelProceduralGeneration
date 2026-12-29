@@ -11,6 +11,7 @@ worktree-shaders = []
 
 [dependencies]
 serde_json = "=1.0.154"
+frontier-creatures = { path = "../creatures" }
 frontier-physics = { path = "../physics" }
 frontier-world = { path = "../world" }
 frontier-habitat = { path = "../habitat" }

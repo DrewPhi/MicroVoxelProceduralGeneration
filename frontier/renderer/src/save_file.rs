@@ -223,12 +223,27 @@ fn unpack(bytes: &[u8]) -> crate::Result<(&[u8], &[u8])> {
     Ok(src.split_at(length))
 }
 
+fn flight_path(world: &frontier_world::World, model: &str, restore: bool) -> io::Result<std::path::PathBuf> {
+    let seed = world.seed();
+    let legacy = Path::new("output/play64").join(format!("flight-{seed}-{model}.bin"));
+    if let Some(key) = crate::mining::session::earth_checkpoint_key(world) {
+        let path = Path::new("output/earth-play").join(format!("flight-{seed}-{model}-{key:016x}.bin"));
+        // Old saves are read-only fallbacks. decode_flight still checks the
+        // complete terrain history before accepting any flight checkpoint.
+        if !restore || path.try_exists()? {
+            return Ok(path);
+        }
+    }
+    Ok(legacy)
+}
+
 impl crate::Viewer {
     pub(super) fn flight_checkpoint(&mut self, restore: bool) -> crate::Result<()> {
+        if let Some(mining) = &mut self.mining {
+            mining.check_bomb_save()?;
+        }
         let current = self.aircraft.as_ref().ok_or("Board an aircraft first")?;
-        let seed = self.world.seed();
-        let path =
-            Path::new("output/play64").join(format!("flight-{seed}-{:?}.bin", current.kind()));
+        let path = flight_path(&self.world, &format!("{:?}", current.kind()), restore)?;
         if restore {
             if self
                 .destruction
@@ -313,6 +328,18 @@ impl crate::Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "run with FRONTIER_EARTH=1"]
+    fn earth_flight_checkpoint_keeps_classic_slot_read_only() {
+        let world = frontier_world::World::highlands(44);
+        let key = crate::mining::session::earth_checkpoint_key(&world).unwrap();
+        let path = flight_path(&world, "Da62", false).unwrap();
+        assert_eq!(path, Path::new("output/earth-play").join(format!("flight-44-Da62-{key:016x}.bin")));
+        let old = Path::new("output/play64/flight-44-Da62.bin");
+        let expected = if path.try_exists().unwrap() { path.as_path() } else { old };
+        assert_eq!(flight_path(&world, "Da62", true).unwrap(), expected);
+    }
+
     #[test]
     fn flight_and_motion_are_one_record() {
         let mut bytes = pack(b"plane", b"waves").unwrap();

@@ -1,0 +1,16 @@
+{
+  "description": "Convergence checks at slots 24, 49, 87 and 125 of earth_reconstruction. Each view starts cold. Compare offline references at the same four poses.",
+  "earth": true,
+  "spawn": false,
+  "sun": [
+    298,
+    24
+  ],
+  "far": 6000,
+  "width": 1280,
+  "height": 720,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 1,
+  "requested": 4
+}

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MicroVoxel · Creature silhouettes</title>
+<style>
+:root{color-scheme:dark;--yellow:#ffda64;--violet:#d2b9ff;--muted:#bbb4ca}
+*{box-sizing:border-box}
+body{margin:0;background:#15131c;color:#faf8ff;font:15px system-ui,sans-serif}
+main{width:min(94vw,1180px);margin:auto;padding:20px 0}
+header,nav,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+strong{font-size:13px;letter-spacing:.15em;color:var(--yellow)}
+h1{font-size:clamp(23px,3vw,36px);margin:5px 0 0;letter-spacing:-.045em}
+nav{gap:5px}
+button{background:#302b3e;color:inherit;cursor:pointer;font:inherit;border:1px solid transparent;border-radius:6px;padding:.55em .9em}
+button:hover{border-color:var(--violet)}
+button[aria-pressed=true]{color:#211c28;background:var(--yellow);font-weight:650}
+#titles,#sheet{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+#titles{position:sticky;top:0;z-index:1;font-size:15px;background:#15131c;padding:17px 0 10px;color:var(--muted);font-weight:600}
+#titles span:last-child{color:var(--yellow)}
+#titles[hidden]{display:none}
+#titles[hidden]+#sheet{margin-top:16px}
+a{color:var(--violet);text-decoration:none}
+a:hover{text-decoration:underline}
+#sheet a{position:relative;display:block;overflow:hidden;border-radius:9px;cursor:zoom-in;background:#262334}
+#sheet a:hover{outline:2px solid var(--violet)}
+img{display:block;width:100%;aspect-ratio:16/9}
+#sheet span{position:absolute;bottom:4%;left:3%;font-weight:650;font-size:clamp(11px,1.45vw,18px);letter-spacing:-.02em;color:#342b42}
+footer{font-size:14px;color:var(--muted);padding-top:14px}
+@media(max-width:640px){#titles,#sheet{gap:5px}button{font-size:13px}footer{font-size:12px}#sheet span{font-size:10px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div><strong>MICROVOXEL &nbsp; / &nbsp; 6.8</strong><h1>Creature silhouettes</h1></div>
+  <nav aria-label="View angle"><button data-view="side">Side</button><button data-view="quarter">Three-quarter</button><button data-view="above">Above</button></nav>
+</header>
+<div id="titles" hidden><span>Before</span><span>Revised</span></div>
+<div id="sheet" aria-live="polite"></div>
+<footer><div id="details"></div><a id="orbit" hidden>Watch the 360° views ↗</a><a id="watch">Watch the movement studies ↗</a></footer>
+</main>
+<script>
+'use strict';
+const params = new URLSearchParams(location.search);
+const seed = Number(params.get('seed') ?? 68) >>> 0;
+const buttons = [...document.querySelectorAll('button')];
+const sheet = document.getElementById('sheet');
+document.getElementById('watch').href='watch.html?seed='+seed;
+const orbit=document.getElementById('orbit'),video=document.createElement('video');
+video.preload='metadata';
+video.onloadedmetadata=()=>{orbit.hidden=false};
+orbit.href=video.src='../output/engine/eval/models-'+seed+'.mp4';
+let request = 0;
+async function show(view) {
+  const id = ++request;
+  sheet.dataset.ready = '';
+  for (const button of buttons) button.setAttribute('aria-pressed',button.dataset.view===view);
+  function tile(name,old) {
+    const url = '../output/engine/eval/'+name.toLowerCase()+'-'+seed+'/'+(old?'before/':'')+view+'.jpg';
+    const link = document.createElement('a'), image = new Image(), label = document.createElement('span');
+    image.alt = name+' · '+(old?'before':'revised')+' · '+view;
+    link.href = image.src = url;
+    label.textContent = name;
+    link.append(image,label);
+    return {link,loaded:image.decode().then(()=>true,()=>false)};
+  }
+  const rows = ['Fox','Deer','Meerkat','Spider'].map(name=>[tile(name,true),tile(name,false)]);
+  const loaded = await Promise.all(rows.flat().map(t=>t.loaded));
+  if(id!==request)return;
+  const paired = loaded.every(Boolean);
+  document.getElementById('titles').hidden = !paired;
+  sheet.replaceChildren(...rows.flatMap(([old,current],i)=>paired?[old.link,current.link]:loaded[2*i+1]?[current.link]:[]));
+  const meta = 'Seed '+seed+'   ·   6.25 cm voxels   ·   '+(paired?'Matched cameras and lighting':'Standing poses');
+  document.getElementById('details').textContent = sheet.children.length ? meta : 'Run ./eval visual --creature fox --stills to capture a model.';
+  sheet.dataset.ready = view;
+}
+for (const button of buttons) button.onclick = ()=>show(button.dataset.view);
+show(buttons.find(b=>b.dataset.view===params.get('view'))?.dataset.view ?? 'quarter');
+</script>
+</body>
+</html>

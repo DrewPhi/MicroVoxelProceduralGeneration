@@ -111,8 +111,40 @@ pub(super) fn floor(x: f32, z: f32, y: f32) -> f32 {
         BERTH
     }
 }
+// The bow narrows at different rates on each deck. Share the native
+// plank rows and their truncation with the model builder.
+fn plank_rows(y: f32) -> std::ops::Range<i32> {
+    let (aft, fore) = if y == DECK {
+        (-28.5, 27.6)
+    } else if y == GUN {
+        (-28.3, 26.5)
+    } else {
+        (-24., 24.)
+    };
+    (aft / CELL) as i32..(fore / CELL) as i32
+}
+
+fn plank_row(y: f32, k: i32) -> (f32, f32, i32) {
+    let z = (k as f32 + 0.5) * CELL;
+    let edge = half(station(z), z, y);
+    (z, edge, (edge / CELL) as i32)
+}
+
+const FOOT_CLEARANCE: f32 = 0.45;
+fn deck_supports(x: f32, z: f32, y: f32) -> bool {
+    let rows = plank_rows(y);
+    let first = ((z - FOOT_CLEARANCE) / CELL).floor() as i32;
+    let end = ((z + FOOT_CLEARANCE) / CELL).ceil() as i32;
+    first >= rows.start
+        && end <= rows.end
+        && (first..end).all(|k| {
+            let (_, _, radius) = plank_row(y, k);
+            x.abs() + FOOT_CLEARANCE <= radius as f32 * CELL
+        })
+}
+
 pub(super) fn blocked(x: f32, z: f32, y: f32) -> bool {
-    if !(-27.6..=26.7).contains(&z) || x.abs() > width(z) - 0.45 {
+    if !(-27.6..=26.7).contains(&z) || x.abs() > width(z) - FOOT_CLEARANCE {
         return true;
     }
     for (center, lo, hi) in STAIRS {
@@ -124,6 +156,10 @@ pub(super) fn blocked(x: f32, z: f32, y: f32) -> bool {
                 return true;
             }
         }
+    }
+    // A ladder supplies its own support through the cutout above.
+    if !deck_supports(x, z, floor(x, z, y)) {
+        return true;
     }
     if [-16., -1., 15.]
         .iter()
@@ -166,11 +202,9 @@ fn planking(i: i32, k: i32) -> u32 {
     }
 }
 fn decks(v: &mut Model) {
-    for (y, z0, z1) in [(DECK, -28.5, 27.6), (GUN, -28.3, 26.5), (BERTH, -24., 24.)] {
-        for k in (z0 * 16.) as i32..(z1 * 16.) as i32 {
-            let z = (k as f32 + 0.5) * CELL;
-            let edge = half(station(z), z, y);
-            let r = (edge * 16.) as i32;
+    for y in [DECK, GUN, BERTH] {
+        for k in plank_rows(y) {
+            let (z, edge, r) = plank_row(y, k);
             for i in -r..r {
                 let x = (i as f32 + 0.5) * CELL;
                 if STAIRS
@@ -683,6 +717,32 @@ mod tests {
         }
         let volume = cells as f32 * CELL.powi(3);
         assert!((volume - 2200.).abs() < 22., "{volume} cubic metres");
+    }
+
+    #[test]
+    fn gun_deck_ends_inside_the_spar_deck_bow() {
+        for side in [-1., 1.] {
+            assert!(blocked(side * 1.25, 26.625, GUN));
+            assert!(blocked(side * 1.9, 26., GUN));
+        }
+        // Keep the front of the stance on timber as the centre approaches the bow.
+        assert!(blocked(0., 26.125, GUN));
+        assert!(!blocked(0., 26.625, DECK));
+
+        // Leave the stair at z = -10.125 m. Pass the masts and batteries
+        // at x = -1 m, then turn inboard at z = 24 m and reach z = 26 m.
+        for i in -33..=-16 {
+            assert!(!blocked(i as f32 * CELL, -10.125, GUN));
+        }
+        for k in -162..=384 {
+            assert!(!blocked(-1., k as f32 * CELL, GUN));
+        }
+        for i in -16..=0 {
+            assert!(!blocked(i as f32 * CELL, 24., GUN));
+        }
+        for k in 384..=416 {
+            assert!(!blocked(0., k as f32 * CELL, GUN));
+        }
     }
 
     #[test]

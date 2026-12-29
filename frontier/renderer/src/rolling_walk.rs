@@ -121,7 +121,7 @@ pub(super) fn capture(
                 native.update_waves(&gpu.queue, Some(&water.waves));
             }
         }
-        gpu.observe_water_camera(&camera, world, t as f32);
+        gpu.observe_water_camera(&camera, world, water.as_ref(), t as f32);
         gpu.update_rolling(world, camera)?;
         gpu.update_vegetation(world, camera, width, height)?;
         gpu.naadf_raster_restored = gpu.vegetation_stats.naadf_retire_unresolved == 0;

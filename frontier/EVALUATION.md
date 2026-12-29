@@ -9,18 +9,62 @@ Reserve `./eval regression` and `./eval release` for major milestones.
 | --- | --- |
 | `./eval` or `./eval quick` | Select CPU checks from changes since HEAD, including new files. Clean trees run five Earth checks. Markdown-only changes skip tests. |
 | `./eval quick earth tools` | Run the native Earth integration tests and Python tool tests explicitly. |
+| `./eval quick creatures` | Check voxel anatomy, gait, IK, physical contacts, editable terrain and deterministic replay. |
+| `./eval quick creature-game` | Check the desktop wildlife configurations, mixed Earth actors, native edits, wakes, tool impacts, fall recovery and checkpoints. |
+| `./eval visual --creature conure --in-game` | Capture a sun conure in the Earth flower field after 32 fixed frames. Use `wildlife` for all five walking rigs, `pack` for up to 16 foxes and `fox` for a fox and bird in the dunes and `koi` for the underwater camera. This builds the game, checks camera immersion and disables saves. |
+| `./eval visual --creature conure --play` | Fly the parrot with W/S, A/D, Space to climb, G to glide and L to land. Use `koi` for live swimming. |
+| `./eval visual --creature climber --film` | Record the [physics studies](creatures/README.md#physics-studies). Options include `conure`, `climber`, `koi`, `shore`, `burrow`, `pack`, `injury` and `collision`. |
+| `./eval perf --creatures` | Time 80 samples per CPU scenario at four 240 Hz ticks per sample. Includes crowds, airborne flight, swimming and joint loads. |
+| `./eval visual --turntable --seed 68` | Inspect all four standing animals from every side in one [28-second MP4](creatures/README.md#comparing-shapes). |
+| `./eval visual --creature humanoid --play` | Drive a rig on sand, a ridge and ice in a local Chrome window. W/S walk, A/D turn, Space pushes, P pushes harder, K knocks down, M toggles motors, R resets and Escape exits. |
+| `./eval visual --creature fox --seed 68` | Record eleven [creature studies](creatures/README.md) and three standing views in one WebGL 2 replay. Choose `humanoid`, `fox`, `deer`, `spider` or `meerkat`. Add `--film` to encode the eight movement cases, `--recovery` for the three falls or `--stills` for previews and [model comparisons](creatures/README.md#comparing-shapes). |
+| `./eval visual --creature deer --herd --seed 68` | Compare 20 deterministic individuals with the same camera, light and physical scale. This writes `herd.html` and `herd.jpg` separately from the replay. |
+| `./eval quick water destruction renderer tools` | Check waterfalls, hulls, terrain edits, falling bodies, native construction, projectiles, WGSL and launch options. |
+| `./eval quick physics-load` | Time optimized rigid bodies and paired Earth excavations. Explicit only. The first build can take several minutes. |
 | `./eval visual` | Capture 12 native 640×360 Earth views in one game process, with a gallery and contact sheet. |
+| `./eval visual --cached-pair REFERENCE REPLAY` | Recheck two complete, unmodified `gallery/` directories with matching cameras. Writes separate comparison files without running the game. |
+| `./eval visual --water-scene waterfall --seed 44 --ticks 60` | Capture a live game camera and simulation report after 60 fixed steps. Also accepts `ship`, `rowboat` and `jetski`. |
 | `./eval perf` | Time three fresh 120-frame Earth flights, with 30 warmup frames per flight. |
 | `./eval regression` | Run Python and engine CPU checks followed by three 240-frame flights. |
 | `./eval release` | Run regression CPU checks once, verify interactive Highlands including reload and destruction, then run three 3,031-frame Earth flights. |
 
 Quick selection is a filename heuristic. Explicit areas override it.
-Choose any combination of `earth`, `flora`, `water`, `destruction`, `aircraft`,
-`renderer`, `physics`, `runtime`, `reference`, `launcher`, `parity` and `tools`. For example, use
+Choose any combination of `earth`, `optics`, `flora`, `water`, `destruction`, `aircraft`,
+`renderer`, `physics`, `physics-load`, `creatures`, `creature-game`, `runtime`, `reference`, `launcher`, `parity`, `unified` and `tools`. For example, use
 `./eval quick water destruction` after changing a shared contact solver.
 Shared dependencies or launcher edits trigger broader checks. The quick
 renderer filters exercise CPU fixtures and parse the current shader source.
 GPU correctness and game feel still need separate evaluation.
+Use `./eval quick launcher --shaders` for the development game. Verify the
+unconfigured local Earth renderer with
+`./eval visual --water-scene waterfall --seed 44 --sampling default`.
+This live check leaves both overrides unset and checks the game report for
+Adaptive sampling and integrated meadow lighting. Ordinary evaluation
+commands still request native rendering explicitly unless overridden.
+
+See [Water in Earth](WATER_68.md), [projectiles and construction](COLLISIONS_68.md)
+and the [destruction review](DESTRUCTION_68.md) for physics boundaries and controls.
+The water scene check keeps the regular game loop active. Add
+`--meadow --sampling adaptive` for the experimental renderer.
+Check the PNG in the printed directory alongside `report.json`. In particular,
+check the free jet, the moving pool and the waterline inside the hull.
+A physical ripple can move the contact surface by less than one voxel before
+the next complete cell changes. The captured frame includes an extra readback.
+Use `./eval perf` for flight frame times.
+
+The `physics-load` excavation fixture alternates two implementations on a
+fixed Earth surface with 131,072 previous construction edits. It checks the
+order of removed cells and both resulting edit maps on every comparison.
+It reports CPU excavation and edit-page packing separately. GPU transfers,
+lighting, support searches and detached bodies are outside these two timers.
+For each size a separate control-first check compares support on the
+entire cut against its surviving six-face boundary, including pivots,
+material runs, released plants and the resulting edit maps. A 125× case
+then follows a small wooden deck through a multi-batch Earth crater,
+support publication and landing. Its synchronous checkpoint barriers
+expose worker cost. The queued byte count models dirty terrain ranges
+with enough GPU capacity. It excludes lighting and resource growth.
+The walking and rotating aircraft fixtures exercise separate physics workloads.
 
 ## Checking a renderer or generator change
 
@@ -92,19 +136,95 @@ that reads the checkout's WGSL and records its fingerprints. Keep the
 source fixed for the run. Omit the flag for embedded production shaders
 and any saved baseline. Choose a consistent mode for repeated comparisons.
 
+### Distant visibility experiments
+
+[Earth 6.8 results and limitations](OPTICS_68.md) cover the CPU prototypes,
+integrated GPU path and matched timing controls.
+
+Use `./eval quick optics` for the clipped terrain projections and layered
+visibility tests. `./eval quick flora` includes the experimental native plant
+comparisons. Both use release test builds. Their diagnostic workloads measure
+geometry and coverage separately from interactive rendering.
+
+`./eval perf --width 1920 --workload stream --cutoffs 6000 256 1024 4096 512 2048 128 64 6000`
+keeps the streaming workload and 6 km projection fixed while changing the
+renderer range. The full 6000 control uses no override. All shorter ranges
+discard geometry and can change water, cloud and miss shading. Treat the
+frame times as sensitivity measurements. The range option implies worktree
+shaders, requires native sampling and rejects saved baselines. Use the GPU
+stage medians to help locate the work. They need not add to a frame time.
+
+For a pilot of the integrated meadow shader, run
+`./eval visual --shaders --sampling reference16 --replay renderer/tests/earth_meadow/frames.jsonl`.
+Use the resulting gallery's frames.jsonl for two more visual replays, one
+with `--shaders` and one with `--meadow`. Both trace one primary per pixel.
+The latter continues through partially resolved ground cover, retaining
+the first native shoot and shading the surface behind it on the same ray.
+It changes display depth and can lose isolated stalk silhouettes.
+The option implies worktree shaders and excludes hit audits, native garden,
+extended range and supersampled references. Temporal sampling can be combined with meadow. Compare
+`./eval perf --shaders --workload stream --width 1920` with
+`./eval perf --meadow --workload stream --width 1920`. Production builds
+have neither diagnostic switch enabled.
+
+### Meadow continuity
+
+Run these from `frontier/`, substituting the local gallery IDs printed by
+the two control captures. Keep the spatial reference free of meadow filtering.
+
+```sh
+./eval visual --shaders --replay renderer/tests/earth_meadow_crossing/frames.jsonl
+./eval visual --meadow --replay output/engine/eval/visual-CROSSING/gallery/frames.jsonl
+./eval visual --shaders --sampling reference16 --replay renderer/tests/earth_meadow_hill/frames.jsonl
+./eval visual --meadow --sampling adaptive --replay output/engine/eval/visual-HILL/gallery/frames.jsonl
+```
+
+The first 40 crossing poses straddle the former six-cell threshold. The
+next 40 test the current 4.5-cell work bound. For each group of four, read
+`temporal_residual` and `peak_tile_change` in the replay's `comparison.json`
+at offsets 1, 2 and 3. Offset 2 crosses the bound. Exclude jumps between
+groups. The tile metric takes the largest absolute mean **signed** change
+error among aligned 16 × 16 pixel tiles, padding partial tiles with zero.
+It detects coherent shading changes in a small area. Use fixed single rays
+for this test so rotating AA phases cannot mask the result. The hill replay
+tests overall appearance and motion with AA enabled. See [the measurements](OPTICS_68.md#continuous-meadow-visibility).
+
 ### Display experiments
 
-Native sampling is the default. For the local Earth renderer, visual and
+Native sampling is the evaluation default. For the local Earth renderer, visual and
 perf accept `--sampling temporal1`, `--sampling temporal2` and
 `--sampling temporal3`. Temporal1 casts a new ray in every pixel every
 frame. A four-position subpixel cycle and reprojected history reduce
 aliasing. Temporal2 and temporal3 rotate through one pixel per 2×2 or
 3×3 group during motion. Each mode uses a full frame on reset. Compare
-a motion replay with `./eval visual --sampling reference4` or
-`--sampling reference16` at the same poses. Those visual-only modes average
-a fixed 2×2 or 4×4 grid of subpixel rays. Review the gallery's edge contrast,
+a motion replay with `./eval visual --sampling reference4`, `reference16`,
+`reference64` or `reference256` at the same poses. Those visual-only modes average
+shaded radiance on a fixed 2×2, 4×4, 8×8 or 16×16 grid before display encoding.
+Review the gallery's edge contrast,
 error and change between adjacent poses alongside the images. A small
 mean error can hide missing branches, trails and shimmer.
+
+For the new anti-aliasing experiments see [Sampling in motion](AA_68.md).
+Use `--sampling stable` for a jittered ray at every pixel, `fast` for
+a moving quarter-rate grid, `checker` for a half-rate control, `adaptive`
+for a second sample in selected 2×2 groups and `flight` for a sparse
+3×3 flight experiment. Use these on the local Earth path without
+`--horizon` or `--hits`. Keep the reference free of `--meadow`.
+The final approach of the meadow clip can be replayed with
+
+```sh
+./eval visual --shaders --sampling reference16 --replay renderer/tests/earth_aa/frames.jsonl
+./eval visual --meadow --sampling adaptive --replay output/engine/eval/visual-RUN/gallery/frames.jsonl
+./eval perf --meadow --sampling adaptive --workload terrain --width 1280
+./eval perf --meadow --sampling flight --workload stream --width 1920
+```
+
+Replace RUN with the first command's ID. The strong edge score uses
+the endpoints of reference luma steps of at least 48 display codes
+horizontally or vertically. Check individual frames for faint ghosting
+and examine the treeline at native resolution. Optional ray counts in
+adaptive and flight reports are upper bounds. Replay image comparisons
+do not measure presented frame times.
 
 The stop replay holds a single pose between walking and reversing.
 The first view at rest is slot 5. Check the last stationary frame
@@ -189,6 +309,26 @@ renderer/tests/earth_stream/frames.jsonl`. These fixed views also
 support shallow approach angles and climbs. The random survey keeps
 its downward looking fan and clearance filters.
 
+Use `./eval perf --workload sonic` to repeat the stream starting poses at
+1,000 m/s for 120 frames at 30 simulated Hz. This stresses the publisher and
+camera, without a physical aircraft. At 33.33 m per frame the normal
+32 m history limit forces full frames. A temporal2 benchmark with no
+interleaved frames fails validation. Use `--workload sonic40` to run the
+same four seconds at 40 simulated Hz (25 m steps). The fixed 30-frame
+warmup excludes different distances. Neither workload paces to wall time.
+
+For the experimental 48 m history limit, run
+`./eval perf --workload sonic --width 1920 --sampling temporal2 --wide-history`
+with and without `--meadow`. Both use worktree shaders. The wider history
+flag only changes the coarse motion test. Reprojection still checks depth
+and local color. To inspect the 33.33 m steps, capture
+`./eval visual --shaders --sampling reference16 --replay renderer/tests/earth_sonic/frames.jsonl`.
+Replay that gallery's frames.jsonl with `--shaders`, then with
+`--sampling temporal2 --wide-history` and optionally `--meadow`.
+The report keeps steps above 32 m and up to 48 m separate from the
+ordinary motion metric. These are two synthetic passes from the earth_pass
+fixture's Sound and Saddle poses, separate from the timed flight.
+
 For adjacent poses, capture `renderer/tests/earth_pass/frames.jsonl`
 with `./eval visual --sampling reference4 --replay` followed by the
 manifest path. Replay the resulting gallery's `frames.jsonl` with
@@ -260,13 +400,24 @@ snapshot. Detached cells leave the standing world. The survey has no debris
 simulation or save writes.
 
 Each capture waits up to 20 seconds for the normal edit-light worker.
-The run automatically audits native hits and requires identical hits, RGB
+The native run automatically audits hits and requires identical hits, RGB
 and edit-light data on return and undo. Inspect `native.garden` in each
 record for released cell counts, uploaded light fingerprints and the
 number of changed RGB pixels with identical solid first hits. These
 receiver changes can include postprocessing. Review the PNGs for physical
 plausibility. Re-run from this fixture if a generator change moves the
 tree, since paired galleries require identical cameras.
+
+For display quality, capture this same fixture with `--shaders --sampling reference64`
+and replay that gallery with `--meadow --sampling adaptive --metrics-only`.
+These runs still check the edits, lighting and exact RGB restoration.
+Only the native run checks individual hit records.
+
+If the project volume has limited space, set `EVAL_REPLAY_TMPDIR` to
+an existing local scratch directory for `./eval visual --metrics-only`.
+Temporary PNGs are removed after comparison. The reference and compact
+measurements stay in their usual locations. The scratch volume still
+needs at least 1 GiB free in addition to the images.
 
 ## Scheduling and maintenance
 
@@ -285,3 +436,230 @@ prototype, issue 74 or classifier scripts. Read the original versions at
 `git show 7605b216:frontier/tools/earth_probe.py`. Their experimental
 measurements remain historical. Check the generator and render appearance
 versions in new reports before attributing a change to performance.
+
+### Unified visibility study
+
+The fixed native-volume experiment runs inside the worktree engine build.
+Keep its component measurements separate from flight performance.
+
+```sh
+./eval quick unified
+./eval visual --unified
+./eval visual --unified --shaders
+./eval perf --unified --shaders
+```
+
+Visual and perf use the same 12 × 4 × 12 metre section of the Earth flower
+field, seed 3744885251, at the native 6.25 cm pitch. Add `--shaders` for the
+hardware Vulkan candidate alongside the CPU reference. Omit it for CPU
+only. This fixed workload takes no other flags. It does not replace the
+ordinary survey or change the interactive renderer. Visual writes enlarged
+crops in a self-contained `index.html`, raw PNGs and measurements in
+`study.json`. The crop sizes deliberately keep the visible patch inside
+the volume as the camera climbs. The 74 m pose is the original centre crop
+of the 720p diagnostic. The others track the patch. Lighting is frozen per
+face with a local shadow ray. The study omits weather, fluids, atmospheric
+transport, vehicle transforms and streaming.
+
+The accelerated CPU pass must agree with the unaccelerated display codes.
+The raw GPU candidate is checked against that reference. Overflow or more
+than one code of error in the paired crops fails the hardware visual check.
+A one-code tolerance is a numerical regression criterion only. It cannot
+certify identical display output.
+
+Perf reports wall-clock times of 30 moving crops after five warmups per
+configuration. Each GPU interval includes uniform update, submission and
+a synchronous wait. Readback is separate. CPU intervals include output
+allocation and thread startup. Source generation and shade preparation are
+separate. Vertical prefix-table figures use one million prebuilt queries
+per footprint, in nanoseconds per query. These apply to a vertical
+orthographic camera with axis-aligned footprints.
+
+The `sweep` section compiles the visibility comparisons that can change
+during a fixed translation. Visual checks both endpoints and ten
+intermediate poses against independent uncached evaluations. The short
+rises and 3 cm slide must complete. Longer moves can report rejection
+when the cache cannot fit the crop or the work budget. Perf reports
+build and upload separately from the cached and direct GPU timings.
+Each timing array lists median, p95 and maximum milliseconds.
+
+### Vertical meadow stability
+
+Run the controls first. Substitute the printed visual IDs for RISE and
+DRIFT. Replaying their output pairs the same poses and writes per-frame
+metrics to `comparison.json`.
+
+```sh
+./eval visual --shaders --sampling reference16 --replay renderer/tests/earth_meadow_rise/frames.jsonl
+./eval visual --meadow --sampling adaptive --replay output/engine/eval/visual-RISE/gallery/frames.jsonl
+./eval visual --meadow --sampling native --replay renderer/tests/earth_meadow_drift/frames.jsonl
+./eval visual --meadow --sampling adaptive --replay output/engine/eval/visual-DRIFT/gallery/frames.jsonl
+```
+
+To check drift **accuracy**, repeat the RISE commands with the drift
+manifest and the resulting reference ID. The single-ray drift control isolates
+changes from a nearly fixed viewpoint. It can alias badly. Use
+`green_current` for mean absolute change of G − (R+B)/2 in the central
+crop, `green_motion` for error in those changes and `green_error` for
+frame error against the paired capture. All are in display levels.
+Check edge contrast and strong edge errors alongside temporal statistics.
+[The AA study](AA_68.md#vertical-meadow-stability) gives the slot ranges
+that exclude camera cuts and initialization.
+
+To check the adaptive sampler in both directions near its secondary
+ray cutoff, capture the gate control and replay the resulting gallery.
+
+```sh
+./eval visual --shaders --sampling reference16 --replay renderer/tests/earth_meadow_gate/frames.jsonl
+./eval visual --meadow --sampling adaptive --metrics-only --replay output/engine/eval/visual-GATE/gallery/frames.jsonl
+```
+
+The camera revisits 53, 58, 61.75 and 62.75 m nominal clearances at
+1280 × 720. Compare slots 8–11, 16–19, 24–27 and 32–35 with 68–71,
+60–63, 52–55 and 44–47 respectively. These are the last four frames
+of each hold. Within each hold the camera rises 0.2 mm per step to keep the
+moving sampler active. The actual footprint depends on depth
+and viewing angle. This test isolates short holds and history dependence.
+For the 216-frame continuous 720p flight, substitute
+`renderer/tests/earth_meadow_climb/frames.jsonl` in the control command,
+then replay its printed gallery ID. Inspect slots 78–137 near 74 m as
+well as the faster approach and departure. This is the camera trajectory
+from the published flower ascent, with 30 poses per second.
+
+On straight vertical ascents looking down at a fixed angle,
+`ascent_streak_pp` measures excess directional contrast in percentage
+points. It samples four strips on the axes through the projected vertical vanishing point.
+For each image the score is 100 × (across − along) / (across + along)
+using summed absolute luma differences across and along the motion.
+The reported score subtracts the reference score. A positive value is
+consistent with streaks in the direction of travel. Isotropic blur can
+also yield zero, so check edge contrast and colour error alongside this
+score. Compare continuous steps separately from jumps between heights.
+
+`--metrics-only` requires a complete reference gallery from `./eval visual`.
+It runs a fresh replay, checks the frame set and saves `comparison.json`,
+`frames.jsonl`, `run.json` and `source.json` under `output/engine/eval/metrics-*`.
+The candidate images occupy temporary disk space during the comparison.
+Omit this flag to retain images for inspection or reuse as a reference.
+
+### Fixed four-scene reconstruction test
+
+The `earth_reconstruction` camera manifest has four consecutive 32-frame
+clips at 1280 × 720, each on a different seed. The clips cover the slow
+part of the 74 m flower ascent, a walk with a turn and reversal, a low
+bank over trees and water, and a fast island approach. Each seed starts
+with cold history. Keep all 128 frames and compare 124 adjacent pairs.
+The longer `earth_meadow_climb` remains a separate check for sustained
+motion before, during and after the slow section.
+
+Capture the 8 × 8 native reference once. Use the path printed by the
+first command in place of `visual-RUN` for every candidate.
+
+```sh
+./eval visual --shaders --sampling reference64 --replay renderer/tests/earth_reconstruction/frames.jsonl
+./eval visual --meadow --sampling adaptive --metrics-only --replay output/engine/eval/visual-RUN/gallery/frames.jsonl
+```
+
+See the [64-sample results](AA_68.md#development-default-and-64-sample-measurements)
+for measured errors, retained changes and timing comparisons.
+
+For a convergence check, capture `renderer/tests/earth_reconstruction_convergence/frames.jsonl`
+with `--shaders --sampling reference256`. Replay that gallery with
+`--shaders --sampling reference16 --metrics-only` and then
+`--shaders --sampling reference64 --metrics-only`. These four images
+test spatial quadrature alone. They start cold and cannot measure flicker.
+
+Reuse that gallery while the native renderer, content and lighting stay
+fixed. Regenerate if they change. The reference is a finite sample
+estimate and can itself alias. Score original lossless images before
+video compression. Each slot in `comparison.json` has `rgb_mse` over
+pixels and channels, `luma_mse` over Pillow L codes, and `gradient_mse`
+over horizontal and vertical neighbour differences of the signed luma
+error. With e(t) = replay luma − reference luma at each screen pixel,
+`temporal_mse` averages (e(t) − e(t−1))². This includes errors in
+motion, visibility and lighting. It does not measure flicker in
+isolation. Camera cuts have no temporal score. Steps over 32 m up to
+48 m use `fast_temporal_mse` separately. All MSEs are in squared
+8-bit code units. Compare each seed, edge contrast and the timing
+routes alongside the pooled means to detect excessive smoothing.
+
+`luma_bias` is the signed mean replay minus reference luma. To separate
+broader shading errors from lost texture, `block_luma_mse` scores the
+mean signed error of each fixed 8 × 8 block, squared and weighted by
+its pixel count. Subtracting it from `luma_mse` gives the mean squared
+residual within blocks. A shifted edge can affect both measurements.
+
+Both the first 32 frames of this fixture and the 216-frame climb also
+score two fixed rectangles in the original 1280 × 720 PNGs. The
+`meadow_2x` view covers x 640–1119 and y 180–539. The smaller
+`meadow_sparse` view below the tree covers x 1000–1119 and y 440–535.
+Each records RGB, gradient and temporal errors as well as the change
+in excess green G − (R + B) / 2. For the latter, subtract the reference
+change from the replay change at the same pixel. `green_change_mse`
+is the mean square of this residual. `green_outliers` is the fraction
+of pixels where its magnitude exceeds 32 code values. These crops
+follow the screen, so compare them at the same frame indices. The
+last 24 frames of the short climb correspond to frames 96–119 on the
+long climb, with different amounts of prior history.
+
+Time the overhead view separately from capture with
+`./eval perf --workload meadow --meadow --sampling adaptive`. This
+uses the same seed, 85° downward pitch and 60° vertical field of view.
+The interactive forward flight descends at 0.75 m/s along the view
+direction for 120 frames with a 1/30 s simulation step. Use this to
+measure cost around 74 m clearance. Use the ascending visual replays
+for image and motion scores. The `terrain` workload still measures the
+much shallower near-ground view among the flowers.
+
+### Independent flights and workgroup edges
+
+After choosing a candidate on the four scenes, replay the four extra
+worlds in `earth_reconstruction_holdout`. Each flight has twelve 720p
+poses. The four cuts including the first frame start cold, leaving 44
+valid changes. The seeds and poses are checked in. Keep this set out
+of tuning, and record any later use for tuning before calling it an
+independent check.
+
+```sh
+./eval visual --shaders --sampling reference16 --replay renderer/tests/earth_reconstruction_holdout/frames.jsonl
+./eval visual --meadow --sampling adaptive --metrics-only --replay output/engine/eval/visual-HOLDOUT/gallery/frames.jsonl
+```
+
+For a change that should leave the image identical, save a control
+before editing the shader. Replay it after the change, then check all
+17 slots for zero error. The 643 × 361 output has incomplete workgroups
+on the right and bottom, and the camera walks, stops and resumes.
+Repeat with `--shaders` in place of `--meadow` in both commands to
+exercise Adaptive with native vegetation.
+
+```sh
+./eval visual --meadow --sampling adaptive --replay renderer/tests/earth_sampling_edges/frames.jsonl
+./eval visual --meadow --sampling adaptive --metrics-only --replay output/engine/eval/visual-EDGES/gallery/frames.jsonl
+```
+
+Use the gallery paths printed by the first commands in place of
+`visual-HOLDOUT` and `visual-EDGES`. For the measured changes and
+tradeoffs see [the results](AA_68.md#adaptive-reconstruction-and-meadow-lighting).
+
+### Pitch and subpixel motion
+
+The `earth_reconstruction_pitch` replay isolates pure rotation. Each
+18-pose group starts with a reset view, then a starting pose and 16
+pitch increments. All nine sweeps land at the same 81° downward view.
+The intended displacement at screen centre increases from 0.5 to 4.5
+pixels per frame in half-pixel steps. For focal length f = 180√3
+pixels, the angular increment is atan(displacement / f).
+
+```sh
+./eval visual --shaders --sampling reference16 --replay renderer/tests/earth_reconstruction_pitch/frames.jsonl
+./eval visual --meadow --sampling adaptive --metrics-only --replay output/engine/eval/visual-PITCH/gallery/frames.jsonl
+```
+
+Use the first gallery ID for `visual-PITCH`. In `comparison.json`,
+inspect `centre_detail` at slots 17, 35, 53, 71, 89, 107, 125, 143
+and 161 for matched endpoints. This square has radius floor(min(width,
+height) / 12) pixels and side length twice that, giving 60 × 60 here.
+It reports RGB and gradient MSE and the reference and replay edge
+contrast. Compare the changes in all three measures. A noisy image
+can have more contrast than the reference. The rays entering history
+and terrain in previous frames still differ between sweeps.

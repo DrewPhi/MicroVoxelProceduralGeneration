@@ -456,6 +456,7 @@ impl<'a> Reader<'a> {
             stone,
             splinter: super::timber_chip(&grids),
             solid_box: super::solid_box(local_box, &pair_probes),
+            unprobed: super::unprobed_cells(&probes, &pair_probes),
             pair_probes,
             local_box,
             id: super::next_body_id(),

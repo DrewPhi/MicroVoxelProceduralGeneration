@@ -44,6 +44,7 @@ fn collider_snapshot(body: &FallingBody) -> FallingBody {
         inertia: body.inertia,
         probes: Vec::new(),
         pair_probes: Vec::new(),
+        unprobed: 0,
         overlapping: Vec::new(),
         anchors: Vec::new(),
         resting: body.resting,

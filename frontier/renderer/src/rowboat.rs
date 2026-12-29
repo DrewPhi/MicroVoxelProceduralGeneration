@@ -392,7 +392,32 @@ pub(crate) struct DryHull {
     inverse: Quat,
     interior: Interior,
 }
+
+// Binding 6 in the Earth renderer. Keep the native compartment bits
+// in hull space. Only the transform changes while a dry boat moves.
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct WaterMask {
+    anchor: [i32; 4],
+    rows: [[f32; 4]; 3],
+    interior: Interior,
+}
+
 impl DryHull {
+    pub(crate) fn water_mask(&self) -> WaterMask {
+        // Subtract the integer anchor before rounding to f32, including
+        // at negative coordinates far from the original trial launch.
+        let pivot = self.pivot / f64::from(E);
+        let cell = pivot.floor();
+        let anchor = cell.as_ivec3() - IVec3::Y * frontier_world::highlands::DATUM;
+        let offset = (cell + DVec3::splat(0.5) - pivot).as_vec3();
+        let rows = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| {
+            let row = self.inverse.conjugate() * axis;
+            row.extend(row.dot(offset)).to_array()
+        });
+        WaterMask { anchor: anchor.extend(1).to_array(), rows, interior: self.interior }
+    }
+
     pub(crate) fn contains(&self, point: DVec3) -> bool {
         let d = point - self.pivot;
         // A supported custom hull spans [-10,10] × [0,9] × [-26,26].
@@ -528,6 +553,10 @@ impl Boat {
     }
     pub fn position(&self) -> DVec3 {
         self.center
+    }
+    pub(crate) fn launch_at_sea(&mut self, point: DVec3) {
+        self.set_launch(point, self.start_rot);
+        self.wake.fill((point, Vec3::ZERO));
     }
     pub fn trial(&self) -> bool {
         !self.hull.holds.is_empty()

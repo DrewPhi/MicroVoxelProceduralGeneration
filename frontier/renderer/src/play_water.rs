@@ -367,6 +367,9 @@ fn wave_index(x: i64, z: i64) -> Option<usize> {
 struct LocalFlow {
     fluid: FluidWorld,
     activation: BTreeSet<FluidRegion>,
+    // Derived from the queue and persistent cell budget. Recheck only
+    // when new edits can add a candidate, or on checkpoint restore.
+    history_blocked: bool,
 }
 
 impl Default for LocalFlow {
@@ -377,6 +380,7 @@ impl Default for LocalFlow {
                 ..FluidConfig::default()
             }),
             activation: BTreeSet::new(),
+            history_blocked: false,
         }
     }
 }
@@ -431,6 +435,34 @@ pub(crate) struct Interactions {
 }
 
 impl Interactions {
+    /// Only surveyed channel water may be displaced by a creative placement.
+    /// A pending worker holds a private pre-edit snapshot. The terrain change
+    /// below rejects its stale answer, so stage displacement on the rollback
+    /// state as well as on the normal idle path.
+    pub(crate) fn place_channel_stone(&mut self, world: &mut World, c: Cell) -> crate::Result<()> {
+        if !in_channel(world, c) || !world.contains_water(c) {
+            return Err("The surveyed water cell is no longer wet".into());
+        }
+        let observed = self.observed.get_or_insert_with(|| world.clone());
+        if !world.shares_terrain_source_lineage(observed) {
+            return Err("The water survey belongs to another world".into());
+        }
+        let local = if let Some(job) = &mut self.flight {
+            &mut Arc::make_mut(job).state
+        } else {
+            self.local.get_or_insert_with(Default::default)
+        };
+        local.fluid.displace_supplied(c)?;
+        local.activation.insert(region_at(c));
+        self.deferred.push(c);
+        self.awake = true;
+        world.set(c, Material::Stone);
+        // A former wet override hidden by the new stone must not reappear
+        // on mining and double count the displaced mass.
+        world.set_fluid_occupancy([(c, false)]);
+        Ok(())
+    }
+
     pub fn player(
         &mut self,
         world: &World,
@@ -561,12 +593,13 @@ impl Interactions {
         // Crash excavations can be thousands of cells. Both the exact edit
         // diff and neighboring wet/solid queries belong on the fluid worker.
         let timed = crate::physics::enabled();
-        // A full sleeping pool needs no ticks until travel opens a slot.
-        let can_evict = !self.awake && self.local.as_ref().is_some_and(|tile| {
-            !tile.activation.is_empty() && tile.fluid.loaded_regions().any(|r|
-                DVec3::from_array(r.min.center_m()).distance_squared(eye) > 144.)
+        // Older saves could sleep with eight nearby tiles and a queued
+        // breach. Only a refused history allocation needs to wait for edits.
+        let pending = !self.awake && self.local.as_ref().is_some_and(|tile| {
+            !tile.activation.is_empty() && (!tile.history_blocked || tile.fluid.loaded_regions()
+                .any(|r| DVec3::from_array(r.min.center_m()).distance_squared(eye) > 144.))
         });
-        if !self.awake && !can_evict && !(timed && self.flight.is_some()) && self.deferred.is_empty()
+        if !self.awake && !pending && !(timed && self.flight.is_some()) && self.deferred.is_empty()
             && world.shares_terrain_edits(previous)
         {
             return;
@@ -608,6 +641,24 @@ pub(crate) fn physical_surface(world: &World) -> bool {
     crate::voxel_waves::enabled() && world.fbm_terrain().is_some_and(|t|t.native_lattice_enabled())
 }
 
+pub(crate) fn in_channel(world: &World, c: Cell) -> bool {
+    world.highlands_watershed.as_ref()
+        .and_then(|w| w.water_span(c.x, c.z))
+        .is_some_and(|[bottom, top]| (bottom..=top).contains(&c.y))
+}
+
+// The supplied jet already transports water across the +Z faces of its
+// surveyed sill. Duplicating that transfer in a newly activated tile puts
+// water in the first airborne cell and immediately obstructs the jet.
+// A new breach through the floor or either bank remains a local flow path.
+fn open_flow_face(world: &World, a: Cell, b: Cell) -> bool {
+    let Some([_, lip, _]) = world.highlands_spring else { return true };
+    if a.z == b.z || a.z.min(b.z) != lip.z {
+        return true;
+    }
+    !in_channel(world, if a.z == lip.z { a } else { b })
+}
+
 fn region_at(c: Cell) -> FluidRegion {
     let min = Cell {
         x: c.x.div_euclid(TILE) * TILE,
@@ -627,7 +678,10 @@ fn flow_worker() -> Option<FlowWorker> {
             deferred.extend(world.changed_terrain_overrides(&previous));
             deferred.sort_unstable();
             deferred.dedup();
-            let LocalFlow { fluid, activation } = &mut *state;
+            let LocalFlow { fluid, activation, history_blocked } = &mut *state;
+            if !deferred.is_empty() {
+                *history_blocked = false;
+            }
             let loaded: Vec<_> = fluid.loaded_regions().collect();
             for region in loaded {
                 if DVec3::from_array(region.min.center_m()).distance_squared(eye) > 144. {
@@ -637,7 +691,7 @@ fn flow_worker() -> Option<FlowWorker> {
             for c in deferred {
                 if DVec3::from_array(c.center_m()).distance_squared(eye) >= 144. { continue; }
                 let neighbors = NEIGHBORS.map(|d| offset(c, d));
-                let touching = fluid.is_loaded(c)
+                let touching = fluid.is_loaded(c) || fluid.has_displaced(c)
                     || neighbors
                         .iter()
                         .any(|&p| fluid.is_loaded(p) || world.material(p) == Material::Water);
@@ -655,35 +709,57 @@ fn flow_worker() -> Option<FlowWorker> {
                 !fluid.is_loaded(r.min)
                     && DVec3::from_array(r.min.center_m()).distance_squared(eye) <= 144.
             });
-            let mut room = false;
-            if let Some(&region) = activation.first() {
-                if fluid.loaded_regions().count() < FLOW_TILES {
-                    let mut columns = HashMap::new();
-                    if fluid.load_region(region, |c| {
-                        let col = columns
-                            .entry((c.x, c.z))
-                            .or_insert_with(|| world.column(c.x, c.z));
-                        if col.material(c.y) == Material::Water {
-                            FLUID_CAPACITY
-                        } else {
-                            0
+            // A history refusal must not block later dormant tiles. If all
+            // eligible residents are busy, tick through their last sleep step.
+            let mut pending = false;
+            if !activation.is_empty() && !*history_blocked {
+                let full = fluid.loaded_regions().count() >= FLOW_TILES;
+                let sleepers: Vec<_> = fluid.loaded_regions()
+                    .filter(|&r| full && fluid.region_asleep(r)).collect();
+                // Check history even while every tile is busy. A checkpoint
+                // rebuilds this decision from the persisted queue and cells.
+                if let Some(region) = activation.iter().copied().find(|&r| fluid.fits_history(r)) {
+                    // Never seal the supplying face to make room for a cut.
+                    // At most six of eight aligned residents can share a face.
+                    let distance = |r: &FluidRegion| {
+                        r.min.x.abs_diff(region.min.x) + r.min.y.abs_diff(region.min.y)
+                            + r.min.z.abs_diff(region.min.z)
+                    };
+                    let victim = sleepers.into_iter().filter(|r| distance(r) > TILE as u64)
+                        .max_by_key(distance);
+                    if full && victim.is_none() {
+                        pending = true;
+                    } else {
+                        if let Some(old) = victim {
+                            fluid.unload_region(old);
                         }
-                    }).is_ok() {
-                        // Do not consume a queued activation until the
-                        // solver accepts it, even at the dormant mass cap.
-                        activation.remove(&region);
-                        room = fluid.loaded_regions().count() < FLOW_TILES;
+                        let mut columns = HashMap::new();
+                        if fluid.load_region(region, |c| {
+                            let col = columns
+                                .entry((c.x, c.z))
+                                .or_insert_with(|| world.column(c.x, c.z));
+                            if col.material(c.y) == Material::Water {
+                                FLUID_CAPACITY
+                            } else {
+                                0
+                            }
+                        }).is_ok() {
+                            activation.remove(&region);
+                            pending = !activation.is_empty();
+                        }
                     }
+                } else {
+                    *history_blocked = true;
                 }
             }
             let mut columns = HashMap::new();
-            let step = fluid.step(|c| {
+            let step = fluid.step_with_faces(|c| {
                 columns
                     .entry((c.x, c.z))
                     .or_insert_with(|| world.column(c.x, c.z))
                     .canonical_material_without_fluid(c.y)
                     .is_blocking()
-            });
+            }, |a, b| open_flow_face(&world, a, b));
             let changed = step
                 .changed
                 .into_iter()
@@ -698,7 +774,7 @@ fn flow_worker() -> Option<FlowWorker> {
             debug_assert!(fluid.diagnostics().conserved());
             let answer = FlowResult {
                 changed,
-                awake: fluid.diagnostics().awake_cells > 0 || (room && !activation.is_empty()),
+                awake: fluid.diagnostics().awake_cells > 0 || pending,
                 transfers: step.transfers,
                 state,
             };
@@ -714,6 +790,254 @@ fn flow_worker() -> Option<FlowWorker> {
 mod tests {
     use super::*;
     use crate::walking::{WalkingCamera, EYE_HEIGHT};
+
+    #[test]
+    fn highlands_spring_breach_wakes_with_seven_or_eight_nearby_sleeping_tiles() {
+        let c = Cell { x: 8, y: 8, z: 8 };
+        let above = offset(c, [0, 1, 0]);
+        let eye = DVec3::from_array(c.center_m());
+        for loaded in [FLOW_TILES - 1, FLOW_TILES] {
+            let mut world = World::empty(7);
+            world.set(c, Material::Stone);
+            world.set(above, Material::Water);
+            world.set(offset(c, [0, -1, 0]), Material::Stone);
+            for d in NEIGHBORS.into_iter().filter(|d| d[1] == 0) {
+                world.set(offset(c, d), Material::Stone);
+                world.set(offset(above, d), Material::Stone);
+            }
+            let mut local = LocalFlow::default();
+            for i in 1..=loaded {
+                let r = region_at(offset(c, [i as i64 * TILE, 0, 0]));
+                local.fluid.load_region(r, |_| 0).unwrap();
+            }
+            for _ in 0..local.fluid.config().sleep_ticks {
+                local.fluid.step(|_| false);
+            }
+            assert_eq!(local.fluid.diagnostics().awake_cells, 0);
+            let mut water = Interactions {
+                observed: Some(world.clone()),
+                local: Some(Box::new(local)),
+                ..Default::default()
+            };
+            assert_eq!(world.excavate_batch([c, above]), [c]);
+            for _ in 0..16 {
+                water.flow(&mut world, eye, FLOW_TICK);
+                water.finish_local(&mut world).unwrap();
+            }
+            assert!(world.contains_water(c) && !world.contains_water(above));
+            let local = water.local.as_ref().unwrap();
+            let d = local.fluid.diagnostics();
+            assert!(d.conserved() && d.resident_mass == u64::from(FLUID_CAPACITY));
+            assert_eq!((d.dormant_mass, d.displaced_mass), (0, 0));
+            assert_eq!(local.fluid.loaded_regions().count(), FLOW_TILES);
+            assert!(local.activation.is_empty() && !water.awake);
+        }
+    }
+
+    #[test]
+    fn highlands_spring_full_history_still_admits_a_dormant_tile() {
+        let mut world = World::empty(7);
+        let c = Cell { x: 8, y: 0, z: 8 };
+        let fresh = region_at(offset(c, [-TILE, 0, 0]));
+        let saved = region_at(c);
+        let mut local = LocalFlow::default();
+        let fluid = &mut local.fluid;
+        fluid.load_region(saved, |p| if p == c { 1 } else { 0 }).unwrap();
+        fluid.unload_region(saved);
+        for i in 1..=FLOW_TILES {
+            let r = region_at(offset(c, [i as i64 * TILE, 0, 0]));
+            fluid.load_region(r, |_| 0).unwrap();
+        }
+        fluid.set_config(FluidConfig {
+            max_stored_cells: fluid.diagnostics().stored_cells,
+            ..fluid.config()
+        }).unwrap();
+        local.activation.extend([fresh, saved]);
+        let mut water = Interactions {
+            observed: Some(world.clone()),
+            local: Some(Box::new(local)),
+            awake: true,
+            ..Default::default()
+        };
+        let eye = DVec3::from_array(c.center_m());
+        for _ in 0..16 {
+            water.flow(&mut world, eye, FLOW_TICK);
+            water.finish_local(&mut world).unwrap();
+        }
+        let local = water.local.as_ref().unwrap();
+        assert!(local.fluid.is_loaded(c));
+        assert_eq!(local.fluid.mass(c), Some(1));
+        assert!(local.fluid.diagnostics().conserved());
+        assert_eq!(local.fluid.loaded_regions().count(), FLOW_TILES);
+        assert_eq!(local.activation, BTreeSet::from([fresh]));
+        assert!(!water.awake);
+        water.flow(&mut world, eye, FLOW_TICK);
+        assert!(water.flight.is_none());
+    }
+
+    #[test]
+    fn highlands_spring_breach_waits_for_a_slot_without_evicting_its_donor() {
+        let c = Cell { x: TILE - 1, y: 8, z: 8 };
+        let donor = offset(c, [1, 0, 0]);
+        let eye = DVec3::from_array(c.center_m());
+        let mut world = World::empty(7);
+        world.set(donor, Material::Water);
+        for p in [c, donor] {
+            for d in [[0, -1, 0], [0, 0, -1], [0, 0, 1]] {
+                world.set(offset(p, d), Material::Stone);
+            }
+        }
+        world.set(offset(c, [-1, 0, 0]), Material::Stone);
+        world.set(offset(donor, [1, 0, 0]), Material::Stone);
+        let mut local = LocalFlow::default();
+        for i in 0..FLOW_TILES {
+            let r = region_at(offset(donor, [i as i64 * TILE, 0, 0]));
+            local.fluid.load_region(r, |p| if p == donor { FLUID_CAPACITY } else { 0 }).unwrap();
+        }
+        for _ in 0..local.fluid.config().sleep_ticks {
+            local.fluid.step(|p| world.material(p).is_blocking());
+        }
+        // An old checkpoint may have a valid pending breach with awake=false.
+        local.activation.insert(region_at(c));
+        let mut water = Interactions {
+            observed: Some(world.clone()),
+            local: Some(Box::new(local)),
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        water.write_local(&world, &mut bytes).unwrap();
+        let mut resumed = Interactions::default();
+        resumed.read_local(&world, &mut bytes.as_slice()).unwrap();
+        let fluid = &mut resumed.local.as_mut().unwrap().fluid;
+        for i in 1..FLOW_TILES {
+            fluid.wake(offset(donor, [i as i64 * TILE + 8, 0, 0]));
+        }
+        assert!(fluid.region_asleep(region_at(donor)));
+        resumed.flow(&mut world, eye, FLOW_TICK);
+        resumed.finish_local(&mut world).unwrap();
+        let fluid = &resumed.local.as_ref().unwrap().fluid;
+        assert!(fluid.is_loaded(donor) && !fluid.is_loaded(c) && resumed.awake);
+        for _ in 0..16 {
+            resumed.flow(&mut world, eye, FLOW_TICK);
+            resumed.finish_local(&mut world).unwrap();
+        }
+        let fluid = &resumed.local.as_ref().unwrap().fluid;
+        assert!(fluid.is_loaded(donor) && world.contains_water(c));
+        assert_eq!(fluid.mass(c).unwrap() + fluid.mass(donor).unwrap(), FLUID_CAPACITY);
+        assert!(fluid.diagnostics().conserved());
+    }
+
+    #[test]
+    fn highlands_spring_tile_preserves_the_jet_and_still_flows_through_dug_rock() {
+        let mut world = World::highlands(44);
+        let mut basin = frontier_world::highlands_water::generate_watershed(
+            &world, [53204, -94475],
+        ).unwrap();
+        let lip = basin.spring.lip;
+        let [bottom, _] = basin.water_span(lip.x, lip.z).unwrap();
+        world.highlands_spring = Some([basin.spring.source, lip, basin.spring.pool]);
+        world.replay_terrain_edits(std::mem::take(&mut basin.spring.edits));
+        world.highlands_watershed = Some(Arc::new(basin));
+        let load = |c: Cell| {
+            let mut fluid = FluidWorld::new(FluidConfig::default());
+            let region = FluidRegion::new(c, offset(c, [1, 1, 2]));
+            fluid.load_region(region, |p| if p == c { FLUID_CAPACITY } else { 0 }).unwrap();
+            fluid
+        };
+        let step = |fluid: &mut FluidWorld, world: &World| {
+            fluid.step_with_faces(
+                |c| world.material(c).is_blocking(),
+                |a, b| open_flow_face(world, a, b),
+            );
+            assert!(fluid.diagnostics().conserved());
+        };
+        let next = offset(lip, [0, 0, 1]);
+        let mut fluid = load(lip);
+        let mut unguarded = fluid.clone();
+        unguarded.step(|_| false);
+        assert!(unguarded.mass(next).unwrap() > 0);
+        assert!(!open_flow_face(&world, next, lip));
+        step(&mut fluid, &world);
+        assert_eq!(fluid.mass(lip), Some(FLUID_CAPACITY));
+        assert_eq!(fluid.mass(next), Some(0));
+
+        world.set(lip, Material::Stone);
+        fluid.displace_supplied(lip).unwrap();
+        step(&mut fluid, &world);
+        assert_eq!(fluid.mass(next), Some(0));
+        assert_eq!(fluid.diagnostics().displaced_mass, u64::from(FLUID_CAPACITY));
+        world.set(lip, Material::Air);
+        fluid.notify_edit(lip, false);
+        step(&mut fluid, &world);
+        assert_eq!(fluid.mass(lip), Some(FLUID_CAPACITY));
+        assert_eq!(fluid.diagnostics().displaced_mass, 0);
+
+        let cut = Cell { y: bottom - 1, ..lip };
+        assert_eq!(world.material(cut), Material::Stone);
+        world.set(cut, Material::Air);
+        let mut leak = load(cut);
+        step(&mut leak, &world);
+        assert!(leak.mass(offset(cut, [0, 0, 1])).unwrap() > 0);
+    }
+
+    #[test]
+    fn highlands_spring_placement_displaces_once_and_rewets_after_a_checkpoint() {
+        let mut world = World::highlands(44);
+        let mut basin = frontier_world::highlands_water::generate_watershed(
+            &world, [53204, -94475],
+        ).unwrap();
+        let lip = basin.spring.lip;
+        let [bottom, _] = basin.water_span(lip.x, lip.z).unwrap();
+        let cell = Cell { y: bottom, ..lip };
+        let bed = Cell { y: bottom - 1, ..lip };
+        world.highlands_spring = Some([basin.spring.source, lip, basin.spring.pool]);
+        world.replay_terrain_edits(std::mem::take(&mut basin.spring.edits));
+        world.highlands_watershed = Some(Arc::new(basin));
+        // Also exercise a previously live wet override, which must not be
+        // counted twice when the player subsequently mines the stone.
+        world.set(cell, Material::Air);
+        world.set_fluid_occupancy([(cell, true)]);
+        let eye = Cell { y: lip.y + 16, ..lip }.center_m();
+        let pick = |w: &World, excluded| {
+            crate::edit_target_in(w, eye, [0., -1., 0.], true, false, |p| Some(p) != excluded)
+                .map(|p| p.0)
+        };
+        assert_eq!(pick(&world, Some(bed)), None);
+        assert_eq!(pick(&world, Some(cell)), None);
+        assert_eq!(pick(&world, None), Some(cell));
+        let mut water = Interactions::default();
+        let stale = Arc::new(FlowRequest {
+            state: Default::default(), deferred: vec![], eye: DVec3::from_array(eye),
+            world: world.clone(), previous: world.clone(),
+        });
+        water.flight = Some(stale.clone());
+        water.place_channel_stone(&mut world, cell).unwrap();
+        assert_eq!(world.material(cell), Material::Stone);
+        assert_eq!(pick(&world, None), Some(Cell { y: bottom + 1, ..lip }));
+        assert!(water.place_channel_stone(&mut world, cell).is_err());
+        assert_eq!(stale.state.fluid.mass(cell), None);
+        water.publish_flow(&mut world, FlowResult {
+            state: stale.state.clone(), changed: vec![], awake: false, transfers: 0,
+        });
+        let ledger = water.local.as_ref().unwrap().fluid.diagnostics();
+        assert!(ledger.conserved());
+        assert_eq!(ledger.displaced_mass, u64::from(FLUID_CAPACITY));
+        let mut bytes = Vec::new();
+        water.write_local(&world, &mut bytes).unwrap();
+        let mut resumed = Interactions::default();
+        resumed.read_local(&world, &mut bytes.as_slice()).unwrap();
+        world.set(cell, Material::Air);
+        assert!(!world.contains_water(cell));
+        for _ in 0..FLOW_TILES {
+            resumed.flow(&mut world, DVec3::from_array(eye), FLOW_TICK);
+            resumed.finish_local(&mut world).unwrap();
+            if world.contains_water(cell) { break; }
+        }
+        assert!(world.contains_water(cell));
+        let ledger = resumed.local.as_ref().unwrap().fluid.diagnostics();
+        assert!(ledger.conserved());
+        assert_eq!(ledger.displaced_mass, 0);
+    }
 
     #[test]
     fn walking_player_floats_dives_and_can_surface() {

@@ -318,15 +318,49 @@ impl SettledBodies {
         result
     }
 
+    // Hold a read-only pose for one character sweep. No slot or transform
+    // survives another physics update, fracture or worker publication.
+    pub(crate) fn active_walk<'a>(
+        &'a self,
+        bodies: &'a [FallingBody],
+    ) -> Option<impl FnMut(Cell) -> Option<Material> + 'a> {
+        if self.awake.is_empty() && !self.split_timber && self.ids.len() == bodies.len() {
+            return None;
+        }
+        let mut origin: Option<DVec3> = None;
+        let mut nearby = Vec::new();
+        let edge = voxel_size() as f32;
+        Some(move |cell: Cell| {
+            let p = DVec3::from_array(cell.center_m());
+            // Query actual swept cells so a long fall or a step-up probe
+            // can leave the first neighbourhood. Include the query cube.
+            const RANGE: f32 = 2.;
+            if origin.is_none_or(|q| q.distance_squared(p) > f64::from(RANGE).powi(2)) {
+                origin = Some(p);
+                nearby.clear();
+                for i in self.near(bodies, p, RANGE + 2. * edge) {
+                    let body = &bodies[i];
+                    if !body.resting {
+                        nearby.push((body, body.collider_axes()));
+                    }
+                }
+            }
+            nearby.iter().find_map(|(tree, axes)| {
+                BodyCollider { tree, axes }.material_at(p, edge)
+            })
+        })
+    }
+
     pub(crate) fn walking_material(&self, bodies: &[FallingBody], cell: Cell) -> Option<Material> {
-        let point = cell.center_m();
+        let point = DVec3::from_array(cell.center_m());
         let key = [
             (point[0] / 2.).floor() as i64,
             (point[2] / 2.).floor() as i64,
         ];
+        let edge = voxel_size() as f32;
         self.buckets.get(&key)?.iter().find_map(|&id| {
             let body = &bodies[id];
-            body.collider().material(cell)
+            body.collider().material_at(point, edge)
         })
     }
 
@@ -475,6 +509,52 @@ impl SettledBodies {
         }
     }
 
+    fn collect_supports(
+        &self,
+        bodies: &[FallingBody],
+        i: usize,
+        reach: f32,
+        ordered: bool,
+        candidates: &mut Vec<usize>,
+    ) {
+        candidates.clear();
+        if self.terrain_only {
+            self.shields.candidates(&bodies[i], reach, candidates);
+            return;
+        }
+        if self.buckets.is_empty() {
+            return;
+        }
+        // The buckets cover whole vertical columns. Reject distant occupants
+        // before sorting, especially falling debris above a pile. Read live
+        // poses because earlier sweeps in this step can wake a support.
+        let center = bodies[i].center;
+        let close = |&j: &usize| {
+            let other = &bodies[j];
+            j != i && other.resting && !(self.split_timber && other.splinter)
+                && center.distance_squared(other.center)
+                    <= f64::from((other.radius + reach).powi(2))
+        };
+        // For a fast sweep, a single scan costs less than looking up mostly
+        // empty buckets. The scan visits each slot exactly once, in order.
+        if reach * reach > bodies.len() as f32 {
+            candidates.extend((0..bodies.len()).filter(close));
+        } else {
+            for bucket in Self::buckets(center, reach) {
+                if let Some(occupants) = self.buckets.get(&bucket) {
+                    candidates.extend(occupants.iter().copied().filter(close));
+                }
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+        }
+        if ordered && candidates.len() > 1 {
+            // Exact TOI ties against two sleepers choose by identity,
+            // independent of storage slots and bucket insertion order.
+            candidates.sort_unstable_by_key(|&j| self.ids[j]);
+        }
+    }
+
     fn advance_one(
         &mut self,
         bodies: &mut [FallingBody],
@@ -555,51 +635,21 @@ impl SettledBodies {
             if !ordered && idle(&bodies[i], self.epoch) {
                 continue;
             }
-            let (left, tail) = bodies.split_at_mut(i);
-            let (body, right) = tail.split_first_mut().unwrap();
+            let body = &bodies[i];
             let center = body.center;
             let was_resting = body.resting;
             let reach = body.radius + body.velocity.length() * dt + 0.1;
-            candidates.clear();
-            if !self.terrain_only && !self.buckets.is_empty() {
-                // For a fast sweep consider every resting body directly if
-                // visiting all the (mostly empty) 2 m buckets costs more.
-                if reach * reach > bodies_count as f32 {
-                    candidates.extend(0..bodies_count);
-                } else {
-                    for bucket in Self::buckets(center, reach) {
-                        if let Some(occupants) = self.buckets.get(&bucket) {
-                            candidates.extend_from_slice(occupants);
-                        }
-                    }
-                }
-                candidates.sort_unstable();
-                candidates.dedup();
-            }
-            if ordered && candidates.len() > 1 {
-                // Exact TOI ties against two sleepers choose by identity,
-                // independent of storage slots and bucket insertion order.
-                candidates.sort_unstable_by_key(|&j| self.ids[j]);
-            }
-            if self.terrain_only {
-                self.shields.candidates(body, reach, &mut candidates);
-            }
+            self.collect_supports(bodies, i, reach, ordered, &mut candidates);
+            let (left, tail) = bodies.split_at_mut(i);
+            let (body, right) = tail.split_first_mut().unwrap();
             let nearby: Vec<_> = candidates
                 .iter()
                 .filter_map(|&j| {
                     if self.terrain_only {
                         return self.shields.support(j);
                     }
-                    let other = if j < i {
-                        &left[j]
-                    } else {
-                        right.get(j.checked_sub(i + 1)?)?
-                    };
-                    (other.resting
-                        && !(self.split_timber && other.splinter)
-                        && center.distance_squared(other.center)
-                            <= f64::from((other.radius + reach).powi(2)))
-                    .then(|| SolidBody::new(j, other))
+                    let other = if j < i { &left[j] } else { &right[j - i - 1] };
+                    Some(SolidBody::new(j, other))
                 })
                 .collect();
             let before = moving::State::from_body(body);
@@ -680,6 +730,113 @@ impl SettledBodies {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walking_sweep_stops_at_current_airborne_cells_without_kicking_them() {
+        let cell = Cell { x: -8, y: 11, z: 0 };
+        let stone = |pivot| FallingBody::new(
+            DetachedVoxelBody {
+                pivot,
+                module: None,
+                voxels: vec![PlantVoxel {
+                    cell: pivot,
+                    material: Material::Stone,
+                    color: Material::Stone.color(),
+                }],
+            },
+            Vec3::ZERO,
+            7,
+        );
+        let edge = voxel_size();
+        let mut bodies = vec![stone(cell)];
+        let mut scene = SettledBodies::default();
+        let neighbour = Cell { x: cell.x - 1, ..cell };
+        bodies[0].rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        bodies[0].velocity = -Vec3::Y;
+        {
+            // A fresh body has no settled bucket or cached axes. Its
+            // rotated corner occupies the cell beside its centre.
+            let mut active = scene.active_walk(&bodies).unwrap();
+            assert_eq!(active(Cell { x: 150, ..cell }), None);
+            let mut walk = crate::walking::WalkingCamera::default();
+            let eye = walk.advance_presented_sampled(
+                [-20. * edge, crate::walking::EYE_HEIGHT, 0.5 * edge],
+                [4., 0.], false, 0.25, false,
+                |c| active(c).unwrap_or(if c.y < 0 { Material::Stone } else { Material::Air }),
+            );
+            assert!((eye[0] + 0.225 - neighbour.x as f64 * edge).abs() < 1e-6);
+        }
+        assert_eq!(bodies[0].velocity, -Vec3::Y);
+        assert!(bodies[0].contact_axes.is_none());
+
+        // Same ID, new pose. Then a different body reuses the slot.
+        bodies[0].rotation = Quat::IDENTITY;
+        scene.ids.push(bodies[0].id);
+        scene.wake(0, &bodies[0]);
+        assert_eq!(scene.active_walk(&bodies).unwrap()(neighbour), None);
+        assert_eq!(scene.active_walk(&bodies).unwrap()(cell), Some(Material::Stone));
+        bodies[0] = stone(Cell { x: 100, ..cell });
+        scene.edited();
+        assert_eq!(scene.active_walk(&bodies).unwrap()(cell), None);
+    }
+
+    #[test]
+    fn supports_match_live_sphere_scan_after_removal_and_reordering() {
+        let pivot = Cell::default();
+        let stone = FallingBody::new(
+            DetachedVoxelBody {
+                pivot,
+                module: None,
+                voxels: vec![PlantVoxel {
+                    cell: pivot,
+                    material: Material::Stone,
+                    color: Material::Stone.color(),
+                }],
+            },
+            Vec3::ZERO,
+            7,
+        );
+        let mut scene = SettledBodies::default();
+        let mut bodies = vec![stone; 48];
+        for (i, body) in bodies.iter_mut().enumerate() {
+            body.id = 100 - i as u64;
+            // Many of these overlap several buckets across the negative
+            // coordinate seam. Higher layers share those buckets.
+            body.center = DVec3::new(
+                -2. + (i % 4) as f64 / 8.,
+                (i / 16) as f64 * 4.,
+                (i / 4 % 4) as f64 / 8.,
+            );
+            body.resting = true;
+            body.splinter = i % 5 == 2;
+            scene.ids.push(body.id);
+            scene.update(i, body.center, body.radius, true);
+        }
+        let mut got = Vec::new();
+        for split in [false, true] {
+            scene.split_timber = split;
+            for ordered in [false, true] {
+                for i in [0, 11, 18, 47] {
+                    for reach in [0.0625, 0.25, 4., 10.] {
+                        scene.collect_supports(&bodies, i, reach, ordered, &mut got);
+                        let mut expected: Vec<_> = (0..bodies.len()).filter(|&j| {
+                            let b = &bodies[j];
+                            i != j && b.resting && !(split && b.splinter)
+                                && bodies[i].center.distance_squared(b.center)
+                                    <= f64::from((b.radius + reach).powi(2))
+                        }).collect();
+                        if ordered {
+                            expected.sort_unstable_by_key(|&j| bodies[j].id);
+                        }
+                        assert_eq!(got, expected);
+                    }
+                }
+            }
+            bodies[1].resting = false;
+            scene.wake(1, &bodies[1]);
+        }
+    }
+
     #[test]
     fn local_cut_retains_two_thousand_remote_sleepers() {
         let mut world = World::new(7);
@@ -848,6 +1005,7 @@ mod tests {
                     let start = Instant::now();
                     // Walk back and forth across supporting native blocks.
                     let line = if j % 80 < 40 { 0.35 } else { -0.35 };
+                    let mut active = scene.active_walk(&bodies);
                     eye = DVec3::from_array(walker.advance_presented_sampled(
                         eye.to_array(),
                         [line, 0.],
@@ -855,7 +1013,9 @@ mod tests {
                         f64::from(STEP),
                         false,
                         |c| {
-                            if let Some(m) = scene.walking_material(&bodies, c) {
+                            if let Some(m) = scene.walking_material(&bodies, c)
+                                .or_else(|| active.as_mut().and_then(|sample| sample(c)))
+                            {
                                 occupied += 1;
                                 m
                             } else {

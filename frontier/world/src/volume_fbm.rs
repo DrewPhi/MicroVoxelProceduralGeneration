@@ -862,3 +862,7 @@ fn curve_is_face_local_bounded_and_affine_exact() {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "beam_coverage.rs"]
+mod beam_coverage;

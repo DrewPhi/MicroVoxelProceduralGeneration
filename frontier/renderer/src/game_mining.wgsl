@@ -74,6 +74,19 @@ struct Fragment {
 
 const FRESH_ROCK=false;
 
+// Native bodies are drawn after Earth's water pass. Apply the same
+// optical coefficients here, converted from 6.25 cm cells to metres.
+fn through_water(rgb:vec3f, ray:vec3f, distance_m:f32)->vec3f {
+    if view.forward.w<.5 { return rgb; }
+    var path=max(0.,distance_m);
+    let eye_y=view.eye_high.y+view.eye_low.y;
+    if eye_y<0. && ray.y>0. {
+        // Approximate exit at the mean sea surface for upward rays.
+        path=min(path,-eye_y/ray.y);
+    }
+    return mix(vec3f(.004,.075,.097),rgb,exp(-path*vec3f(.192,.064,.048)));
+}
+
 // Keep the native pigment on the fragment as it rotates and fractures.
 // Each surviving cell has the same body-local address after a split.
 fn mineral_tint(cell:vec3i) -> vec3f {
@@ -114,10 +127,10 @@ fn fragment(input: Vertex) -> Fragment {
             }
         }
         if FRESH_ROCK && material==3u {
-            return Fragment(clip.z / clip.w, vec4(rgb*mineral_tint(hit.cell)*light,1.));
+            return Fragment(clip.z / clip.w, vec4(through_water(rgb*mineral_tint(hit.cell)*light,ray,hit.distance),1.));
         }
-        return Fragment(clip.z / clip.w, vec4(rgb * light, 1.0));
+        return Fragment(clip.z / clip.w, vec4(through_water(rgb*light,ray,hit.distance),1.));
     }
     let light = 0.52 + 0.38 * max(0.0, dot(hit.normal, view.light.xyz)) + 0.10 * max(0.0, hit.normal.y);
-    return Fragment(clip.z / clip.w, vec4(rgb * light, 1.0));
+    return Fragment(clip.z / clip.w, vec4(through_water(rgb*light,ray,hit.distance),1.));
 }

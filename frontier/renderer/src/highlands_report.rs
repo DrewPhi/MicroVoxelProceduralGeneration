@@ -22,6 +22,9 @@ struct Publication {
 pub(super) struct Activity {
     pub(super) encoded: u64,
     pub(super) reused: u64,
+    pub(super) wake_frames: u64,
+    pub(super) displaced_frames: u64,
+    pub(super) peak_displaced: usize,
     cold_bytes: u64,
     shifts: u64,
     shift_bytes: u64,
@@ -83,9 +86,13 @@ impl Highlands {
         json!({
             "source_version": highlands::source_version(),
             "render_appearance_version": appearance_version(),
+            "integrated_meadow": self.integrated_meadow,
+            "history_limit_m": sampling::history_limit_m(),
             "sampling": match self.reference {
                 4 => "reference4",
                 16 => "reference16",
+                64 => "reference64",
+                256 => "reference256",
                 _ => sampling::name(self.sampling),
             },
             "spatial_samples": self.reference,
@@ -156,6 +163,7 @@ impl Highlands {
             "worktree_shader":cfg!(feature = "worktree-shaders"),
             "condensate_texture_bytes": self.clouds.as_ref().map_or(0, |_| sky_water::Volume::BYTES),
             "display_sampling":sampling::name(self.sampling),
+            "history_limit_m":sampling::history_limit_m(),
             "display_horizon":{
                 "active":s.horizon.active, "native_depth_unchanged":true,
                 "variant":HORIZON_VERSION, "terrain_radius_m":147456,
@@ -173,6 +181,14 @@ impl Highlands {
             "pitch_m":frontier_world::voxel_size(), "datum_cells":highlands::DATUM,
             "paged":self.paged, "curved":self.paged && long_range::curved(),
             "encoded_frames":a.encoded, "stationary_hit_reuse_frames":a.reused,
+            "water_surface":{
+                "ocean_excursion_bound_cells":land.peak.get(),
+                "active_wake_regions":land.regions.get(),
+                "wake_frames":a.wake_frames,
+                "channel_motion_frames":a.displaced_frames,
+                "peak_channel_changed_cells":a.peak_displaced,
+                "channel_changed_cells":s.displaced.len()
+            },
             "resident_pages":pages, "local_window":s.grid.is_some(),
             "active_buffer_bytes":{
                 "terrain":terrain, "plants":atlas, "edits":edits, "frame":frame,
@@ -200,6 +216,20 @@ impl Highlands {
                 "initial_update_cpu_us":a.cold_wait_us, "max_shift_update_cpu_us":a.max_shift_wait_us
             }
         });
+        if matches!(self.sampling, sampling::ADAPTIVE | sampling::FLIGHT) {
+            let counters = report["native_volume"]["reconstruction"].as_object_mut().unwrap();
+            counters.remove("primary_samples_including_seeds");
+            counters.insert("minimum_primary_samples_including_seeds".into(), json!(s.sequence.samples));
+            counters.insert("maximum_additional_samples".into(), json!(s.sequence.optional_samples));
+        }
+        #[cfg(feature = "worktree-shaders")]
+        if self.integrated_meadow {
+            report["native_volume"]["integrated_meadow"] = json!(true);
+        }
+        #[cfg(feature = "worktree-shaders")]
+        if let Some(m) = diagnostic_range_m() {
+            report["native_volume"]["diagnostic_range_m"] = json!(m);
+        }
         *raw = serde_json::to_string(&report)?;
         Ok(())
     }

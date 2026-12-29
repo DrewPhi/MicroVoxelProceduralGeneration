@@ -55,11 +55,23 @@ impl Water<'_> {
     }
 
     pub fn current(self, p: DVec3, stage: f64) -> Vec3 {
-        let base = if stage == 0. {
-            Vec3::ZERO
-        } else {
+        let base = if stage != 0. {
             let [x, z] = crate::play_water::surface_flow(self.world, p, Some(stage)).velocity_mps;
             Vec3::new(x as f32, 0., z as f32)
+        } else if let Some(s) = self.surface.filter(|s| {
+            self.world.is_highlands() && s.ocean.field.limit() != 0
+        }) {
+            // Only unedited sea participates in the global wave field.
+            // Local pressure perturbations enter once, below. Buoyancy
+            // still uses the actual number of immersed native cells.
+            let c = Cell::from_meters(p.to_array());
+            if self.world.has_cell_override(c) {
+                Vec3::ZERO
+            } else {
+                s.ocean.field.orbital(c.x, p.y, c.z)
+            }
+        } else {
+            Vec3::ZERO
         };
         base + self
             .surface
@@ -76,7 +88,14 @@ impl Water<'_> {
                 if let Some(s) = self.surface.filter(|s| s.stream.cells.binary_search(&c).is_ok()) {
                     return s.stream.velocity(lip,c);
                 }
-                if (c.y > 0 && self.world.highlands_watershed.is_some()) || (c.y>=lip.y-6 && c.y<=head.y+1) {
+                if let Some(basin) = &self.world.highlands_watershed {
+                    if let Some([bottom, top]) = basin.water_span(c.x, c.z) {
+                        let crest = c.y > top && self.surface.is_some_and(|s| s.occupancy(c) == Some(true));
+                        if (bottom..=top).contains(&c.y) || crest {
+                            return self.current(p, (top + 1) as f64 * voxel_size());
+                        }
+                    }
+                } else if c.y>=lip.y-6 && c.y<=head.y+1 {
                     return self.current(p,(c.y+1) as f64*voxel_size());
                 }
             }
@@ -164,9 +183,10 @@ pub(crate) fn character(
         let end = Cell::from_meters(eye.to_array()).y + 2;
         let top = (start + 1..=end).find(|&y| !query.wet(Cell { y, ..cell }));
         let head = top.unwrap_or(end) as f64 * size;
-        let stage = top
-            .filter(|h| h.unsigned_abs() > (water.motion.ocean.field.limit() + crate::voxel_waves::MAX_LIFT) as u64)
-            .map_or(0., |_| head);
+        // The swimmer floats at the displaced head. Sample current and
+        // inject momentum at the original layer so a crest does not feed
+        // its own vertical offset back into the next wake survey.
+        let stage = top.map_or(0., |_| water.motion.coupled_stage(world, eye, head).unwrap_or(head));
         let v = query.current(eye, stage);
         return FootWater {
             surface: Some(head),

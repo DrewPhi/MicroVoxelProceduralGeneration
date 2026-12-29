@@ -1,0 +1,16 @@
+{
+  "description": "Fourteen groups of ten 3 cm vertical steps. Slots 140–239 ascend, drift, stop, strafe and turn.",
+  "earth": true,
+  "spawn": false,
+  "sun": [
+    298,
+    24
+  ],
+  "far": 6000,
+  "width": 640,
+  "height": 360,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 240,
+  "requested": 240
+}

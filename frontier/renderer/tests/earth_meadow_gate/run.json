@@ -1,0 +1,16 @@
+{
+  "description": "Adaptive extra tap near 1.6 cells per pixel at 720p. Warm up at slots 0–3 and turn at 36–39. Holds at nominal clearances of 53, 58, 61.75 and 62.75 m start at slots 4, 12, 20 and 28 on ascent and 64, 56, 48 and 40 on descent. Drift 0.2 mm per frame to keep moving sampling active. Compare the last four frames of each hold to the same phases on the return. Inspect the first four for response to the previous view. Actual tile depths vary with slope and angle.",
+  "earth": true,
+  "spawn": false,
+  "sun": [
+    298,
+    24
+  ],
+  "far": 6000,
+  "width": 1280,
+  "height": 720,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 72,
+  "requested": 72
+}

@@ -9,10 +9,136 @@ import unittest
 from unittest.mock import patch
 
 from evaluate import (check_sampling, diagnostics, digest, flight_settings, quick, reusable,
-                      select, survey_options, timings)
+                      select, survey_options, timings, water_scene)
 
 
 class Evaluation(unittest.TestCase):
+    def test_development_launcher_is_explicit(self):
+        with patch("evaluate.build") as build, patch("builtins.print"):
+            quick({"launcher"}, shaders=True)
+            build.assert_called_once_with(True)
+            quick({"launcher"})
+            build.assert_called_with(False)
+
+    def test_water_capture_uses_live_camera_and_a_private_ship_checkpoint(self):
+        def run(command, env, **kwargs):
+            self.assertIn("--benchmark-input-lock", command)
+            self.assertNotIn("--capture", command)
+            self.assertEqual(command[command.index("--frames") + 1], "72")
+            default = args.sampling == "default"
+            if default:
+                self.assertNotIn("FRONTIER_SAMPLING", env)
+                self.assertNotIn("FRONTIER_EVAL_MEADOW", env)
+            else:
+                self.assertEqual(env["FRONTIER_SAMPLING"], args.sampling)
+            self.assertEqual(env["FRONTIER_FIXED_REPLAY"], "1")
+            path = Path(command[command.index("--report") + 1])
+            image = Path(command[command.index("--capture-on-exit") + 1])
+            self.assertEqual(path.parent, image.parent)
+            self.assertEqual(Path(env["FRONTIER_SAIL_SAVE"]).parent, path.parent)
+            image.touch()
+            path.write_text(json.dumps({"seed": 0, "ocean_launch_m": [4, 0, 7], "fixed_replay": True,
+                                        "benchmark_requested_frames": 72, "wake_impulses": {"worker_failures": 0},
+                                        "native_volume": {"display_sampling": "adaptive" if default else args.sampling,
+                                                          "integrated_meadow": default or args.meadow},
+                                        "voxel_ripples": {"transfers": 44}}))
+
+        args = SimpleNamespace(seed=0, water_scene="ship", sampling="adaptive", ticks=72, width=640, meadow=True)
+        with tempfile.TemporaryDirectory() as tmp, patch("evaluate.OUT", Path(tmp)), \
+                patch("evaluate.subprocess.run", side_effect=run), patch("builtins.print"):
+            water_scene(args)
+            args.sampling, args.meadow = "native", False
+            water_scene(args)
+            args.sampling = "default"
+            water_scene(args)
+            args.seed = 1
+            with self.assertRaisesRegex(ValueError, "requested seed"):
+                water_scene(args)
+
+    def test_earth_watercraft_select_one_seed_and_isolate_ship_save(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorder = Path(tmp) / "frontier"
+            recorder.write_text("""#!/bin/bash
+echo "$FRONTIER_EARTH/$FRONTIER_HIGHLANDS_EXPLORE/$FRONTIER_CONSTITUTION/$FRONTIER_JETSKI/$FRONTIER_ROWBOAT"
+echo "$FRONTIER_SAIL_SAVE"
+printf '%s\\n' "$@"
+""")
+            recorder.chmod(0o700)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("FRONTIER_")}
+            env["FRONTIER_HIGHLANDS_BIN"] = str(recorder)
+            for mode, expected in [("ship", "1//1//"), ("jetski", "1///1/"), ("rowboat", "1////head")]:
+                for args in (["--seed", "00044"], []):
+                    result = subprocess.run(["./tools/play_earth.sh", mode, *args], text=True,
+                                            capture_output=True, env=env, check=True)
+                    trial, save, *flags = result.stdout.splitlines()
+                    self.assertEqual(trial, expected)
+                    self.assertEqual(flags.count("--seed"), 1)
+                    seed = flags[flags.index("--seed") + 1]
+                    self.assertTrue(0 <= int(seed) < 2**32)
+                    if args:
+                        self.assertEqual(seed, "44")
+                    self.assertEqual(save, f"output/earth-ship/{seed}.bin" if mode == "ship" else "")
+                    self.assertNotIn("--red-pickaxe", flags)
+                    self.assertIn(f"{mode} --seed {seed}", result.stderr)
+
+    def test_earth_spillway_reopens_legacy_waterfall_seeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorder = Path(tmp) / "frontier"
+            recorder.write_text("""#!/bin/bash
+echo "$FRONTIER_EARTH/$FRONTIER_HIGHLANDS_EXPLORE/$FRONTIER_EARTH_SPILLWAY"
+printf '%s\\n' "$@"
+""")
+            recorder.chmod(0o700)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("FRONTIER_")}
+            env.update(FRONTIER_HIGHLANDS_BIN=str(recorder), FRONTIER_EARTH_SPILLWAY="1")
+            for mode, args, seed in [("spillway", [], "12"), ("spillway", ["--seed", "44"], "44"),
+                                      ("waterfall", ["--seed", "44"], "44")]:
+                result = subprocess.run(["./tools/play_earth.sh", mode, *args], text=True,
+                                        capture_output=True, env=env, check=True)
+                trial, *flags = result.stdout.splitlines()
+                self.assertEqual(trial, "1/waterfall/" + ("1" if mode == "spillway" else ""))
+                self.assertEqual(flags.count("--seed"), 1)
+                self.assertEqual(flags[flags.index("--seed") + 1], seed)
+                self.assertEqual("--eye" in flags, not args)
+                self.assertIn(f"{mode} --seed {seed}", result.stderr)
+
+    def test_earth_creature_presets_preserve_game_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorder = Path(tmp) / "frontier"
+            recorder.write_text("""#!/bin/bash
+echo "$FRONTIER_EARTH/$FRONTIER_HIGHLANDS_EXPLORE/$FRONTIER_CONURE/$FRONTIER_FOX/$FRONTIER_KOI$FRONTIER_WALKERS"
+printf '%s\\n' "$@"
+""")
+            recorder.chmod(0o700)
+            clean = {k: v for k, v in os.environ.items() if not k.startswith("FRONTIER_")}
+            clean["FRONTIER_HIGHLANDS_BIN"] = str(recorder)
+            for preset, seed, flags in [("companions", "1270969192", "1/random/1/1/"),
+                                        ("pack", "1270969192", "1/random/1/16/"),
+                                        ("wildlife", "1270969192", "1/random/1/1/meerkat,fox,humanoid,deer,spider"),
+                                        ("koi", "44", "1/random///1"), ("flowers", "3744885251", "1/random///")]:
+                result = subprocess.run(["./tools/play_earth.sh", preset, "--frames", "32"],
+                                        env=clean, text=True, capture_output=True, check=True)
+                line, *args = result.stdout.splitlines()
+                self.assertEqual(line, flags)
+                self.assertEqual(args[args.index("--seed") + 1], seed)
+                self.assertEqual(args[args.index("--frames") + 1], "32")
+                self.assertEqual(args.count("--eye"), 1)
+                self.assertEqual(args.count("--target"), 1)
+
+    def test_expensive_physics_profile_is_opt_in(self):
+        self.assertNotIn("physics-load", select({"Cargo.lock"}))
+        with patch("evaluate.run") as run, patch("builtins.print"):
+            quick({"physics-load"})
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertIn("--release", call.args)
+            self.assertIn("--ignored", call.args)
+            self.assertIn("--test-threads=1", call.args)
+            self.assertNotIn("--config", call.args)
+        self.assertTrue(run.call_args.kwargs["earth"])
+        self.assertIn("earth_blast_edit_cost", run.call_args.args)
+        self.assertIn("earth_blast_releases_supported_deck", run.call_args.args)
+
     def test_bomb_launcher_strength_and_seed(self):
         # Exercise both shell launchers with an argument recorder in place of the GPU game.
         with tempfile.TemporaryDirectory() as tmp:
@@ -45,6 +171,9 @@ printf '%s\\n' "$@"
         from survey_review import adjacent, compare_images
         pose = dict(slot=1, seed=0, eye=[1, 1, 1], direction=[0, 1, 0], far=6000, fov=60)
         self.assertTrue(adjacent(pose, dict(pose, slot=2, roll=2)))
+        jump = dict(pose, slot=2, eye=[pose["eye"][0]+33, *pose["eye"][1:]])
+        self.assertFalse(adjacent(pose, jump))
+        self.assertTrue(adjacent(pose, jump, 48))
         self.assertFalse(adjacent(pose, dict(pose, slot=2, seed=1)))
         self.assertFalse(adjacent(pose, dict(pose, slot=2, eye=[50, 1, 1])))
         with tempfile.TemporaryDirectory() as tmp:
@@ -59,9 +188,53 @@ printf '%s\\n' "$@"
             result, _ = compare_images(b, a, prior)
             self.assertEqual(result["temporal_residual"], 20)
 
+    def test_coherent_changes_are_local_and_signed(self):
+        from PIL import Image
+        from survey_review import compare_images
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a.png", Path(tmp) / "b.png"
+            image = Image.new("L", (33, 17), 100)
+            image.save(a)
+            _, prior = compare_images(a, a)
+            image.paste(124, (16, 0, 32, 16))
+            image.save(b)
+            metrics, _ = compare_images(a, b, prior)
+            self.assertEqual(metrics["peak_tile_change"], 24)
+            image.paste(76, (16, 0, 24, 16))
+            image.save(b)
+            metrics, _ = compare_images(a, b, prior)
+            self.assertEqual(metrics["peak_tile_change"], 0)
+            self.assertGreater(metrics["temporal_residual"], 0)
+
+    def test_meadow_and_clipped_frames_cannot_pass_as_native(self):
+        from evaluate import check_display
+        path = Path("renderer/tests/earth_meadow/frames.jsonl")
+        options, _ = survey_options(SimpleNamespace(replay=path, far=None, meadow=True))
+        self.assertIn("--meadow", options)
+        modes = [(None, False), (None, True), (256, False)]
+        for distance, meadow in modes:
+            report = dict(native_volume=dict(diagnostic_range_m=distance, integrated_meadow=meadow))
+            for requested in modes:
+                if requested == (distance, meadow):
+                    check_display(report, *requested)
+                else:
+                    with self.assertRaises(ValueError):
+                        check_display(report, *requested)
+
+    def test_reference_convergence_uses_identical_cameras(self):
+        root = Path("renderer/tests/earth_reconstruction")
+        sample = root.with_name("earth_reconstruction_convergence")
+        manifest = json.loads((root / "run.json").read_text())
+        subset = json.loads((sample / "run.json").read_text())
+        for field in ("width", "height", "far", "earth", "sun", "spawn"):
+            self.assertEqual(manifest[field], subset[field])
+        poses = [json.loads(line) for line in (root / "frames.jsonl").read_text().splitlines()]
+        actual = [json.loads(line) for line in (sample / "frames.jsonl").read_text().splitlines()]
+        self.assertEqual(actual, [dict(poses[i], slot=j) for j, i in enumerate((24, 49, 87, 125))])
+
     def test_spatial_reference_survives_replay_options(self):
         path = Path("renderer/tests/earth_motion/frames.jsonl")
-        for pattern in ("reference4", "reference16", "temporal1"):
+        for pattern in ("reference4", "reference16", "reference64", "reference256", "temporal1"):
             options, _ = survey_options(SimpleNamespace(replay=path, far=None, sampling=pattern))
             self.assertEqual(options[-2:], ["--sampling", pattern])
             extended, _ = survey_options(
@@ -90,6 +263,53 @@ printf '%s\\n' "$@"
             self.assertTrue(metric["identical_hits"])
             with self.assertRaises(ValueError):
                 pair(a, {0: dict(row, roll=1)}, b)
+
+    def test_motion_reports_green_residual_separately_from_real_change(self):
+        from PIL import Image
+        from survey_review import compare_images
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a.png", Path(tmp) / "b.png"
+            Image.new("RGB", (9, 6), (20, 30, 40)).save(a)
+            _, state = compare_images(a, a)
+            Image.new("RGB", (9, 6), (20, 40, 40)).save(a)
+            Image.new("RGB", (9, 6), (20, 80, 40)).save(b)
+            metrics, _ = compare_images(a, b, state)
+            self.assertEqual(metrics["green_bias"], 40)
+            self.assertEqual(metrics["green_ref"], 10)
+            self.assertEqual(metrics["green_current"], 50)
+            self.assertEqual(metrics["green_motion"], 40)
+            self.assertEqual(metrics["green_flash"], 1)
+
+    def test_ascent_streak_uses_projected_focus_and_relative_contrast(self):
+        import numpy as np
+        from survey_review import ascent_streak
+        # At fov 90 the focus projects to row 60, 12 below centre.
+        pose = dict(eye=[0, 1, 0], direction=[0, -4, 1], fov=90)
+        old = dict(pose, eye=[0, 0, 0])
+        y, x = np.indices((96, 96), dtype=np.int16)
+        ref = 10 * ((x + y) % 2)
+        trial = np.zeros_like(ref)
+        trial[56:64, 64:] = 20 * (y[56:64, 64:] % 2)
+        self.assertEqual(ascent_streak(ref, trial, old, pose), 100)
+        self.assertEqual(ascent_streak(trial, ref, old, pose), -100)
+        self.assertEqual(ascent_streak(trial, 2 * trial, old, pose), 0)
+        self.assertIsNone(ascent_streak(ref, 0 * ref, old, pose))
+        for other in (pose, dict(old, roll=1), dict(old, eye=[1, 0, 0]), dict(old, fov=60)):
+            self.assertIsNone(ascent_streak(ref, trial, other, pose))
+
+    def test_strong_edges_are_chosen_by_the_reference(self):
+        from PIL import Image
+        from survey_review import compare_images
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a.png", Path(tmp) / "b.png"
+            image = Image.new("L", (4, 3))
+            image.putpixel((1, 1), 48)
+            image.save(a)
+            Image.new("L", image.size).save(b)
+            metrics, _ = compare_images(a, b)
+            self.assertEqual(metrics["strong_edge_pixels"], 5)
+            self.assertAlmostEqual(metrics["strong_edge_luma_error"], 48 / 5)
+            self.assertNotIn("strong_edge_pixels", compare_images(b, a)[0])
 
     def test_horizon_reference_uses_native_hit_centres_and_excludes_sky(self):
         import numpy as np
@@ -217,7 +437,13 @@ printf '%s\\n' "$@"
             rows.append(row)
         self.assertEqual(rows[4]["native"]["garden"]["changed_receivers"], 1)
         check_garden(rows)
+        display_rows = [dict(row) for row in rows]
+        for row in display_rows:
+            del row["hits"]
+        check_garden(display_rows, audit=False)
         rows[6]["native"]["garden"]["light"]["tops"] = 1
+        with self.assertRaisesRegex(ValueError, "return changed light"):
+            check_garden(display_rows, audit=False)
         with self.assertRaisesRegex(ValueError, "return changed light"):
             check_garden(rows)
         rows[6]["native"]["garden"]["light"]["tops"] = 4
@@ -241,6 +467,19 @@ printf '%s\\n' "$@"
         check_sampling(dict(native_volume=native), "temporal2")
         with self.assertRaises(ValueError):
             check_sampling(dict(native_volume=native), "native")
+
+    def test_aa_modes_require_their_own_counters(self):
+        for mode in ("stable", "fast", "adaptive", "checker", "flight"):
+            with self.subTest(mode=mode):
+                data = dict(display_sampling=mode, reconstruction={})
+                report = dict(native_volume=data)
+                with self.assertRaises(ValueError):
+                    check_sampling(report, mode)
+                key = "full_resolution_frames" if mode == "stable" else "interleaved_frames"
+                data["reconstruction"][key] = 3
+                check_sampling(report, mode)
+                with self.assertRaises(ValueError):
+                    check_sampling(report, "temporal2")
 
     def test_weather_overrides_include_clear_sky_and_default_to_inheritance(self):
         path = Path("renderer/tests/earth_weather/frames.jsonl")
@@ -291,7 +530,11 @@ printf '%s\\n' "$@"
             flight_settings(report)
 
     def test_change_selection(self):
+        self.assertEqual(select({"creatures/src/locomotion.rs", "creatures/viewer.html"}), {"creatures"})
+        self.assertEqual(select({"renderer/src/creature_trial.rs", "renderer/src/creature_contact.rs"}),
+                         {"creature-game"})
         self.assertEqual(select({"EARTH_68.md"}), set())
+        self.assertEqual(select({"renderer/src/unified/visibility.wgsl"}), {"unified"})
         self.assertEqual(select({"world/src/earth.rs"}), {"earth"})
         self.assertEqual(select({"habitat/src/canopy.rs"}), {"flora"})
         self.assertEqual(select({"habitat/src/gameplay.rs"}), {"flora", "aircraft", "destruction"})
@@ -299,6 +542,88 @@ printf '%s\\n' "$@"
         self.assertEqual(select({"renderer/src/aircraft_sr71.rs"}), {"renderer", "aircraft"})
         self.assertEqual(select({"world/src/highlands_water.rs", "tools/flyover.py"}),
                          {"earth", "water", "tools"})
+
+    def test_creature_inputs_validated_before_build(self):
+        from evaluate import main
+        for flags in [["--film"], ["--stills"], ["--herd"], ["--recovery"], ["--play"],
+                      ["--creature", "humanoid", "--herd", "--recovery"],
+                      ["--creature", "humanoid", "--play", "--film"],
+                      ["--creature", "conure", "--herd"], ["--creature", "koi", "--recovery"],
+                      ["--creature", "deer", "--in-game"], ["--in-game"],
+                      ["--creature", "wildlife", "--film"],
+                      ["--creature", "koi", "--in-game", "--seed", "2"],
+                      ["--creature", "conure", "--in-game", "--seed", "42"],
+                      ["--creature", "pack", "--play"], ["--creature", "climber", "--recovery"],
+                      ["--creature", "spider", "--stills", "--film"],
+                      ["--turntable", "--creature", "deer"], ["--turntable", "--seed", "-1"],
+                      ["--turntable", "--water-scene", "ship"], ["--turntable", "--film"],
+                      ["--creature", "meerkat", "--seed", "4294967296"],
+                      ["--creature", "meerkat", "--width", "320"],
+                      ["--creature", "meerkat", "--water-scene", "waterfall"]]:
+            with self.subTest(flags=flags), patch("sys.argv", ["eval", "visual", *flags]), \
+                 patch("sys.stderr"), patch("evaluate.acquire", side_effect=AssertionError):
+                with self.assertRaises(SystemExit) as error:
+                    main()
+                self.assertEqual(error.exception.code, 2)
+
+    def test_creature_performance_does_not_build_earth(self):
+        from evaluate import main
+        with patch("sys.argv", ["eval", "perf", "--creatures"]), patch.dict(os.environ), \
+             patch("evaluate.acquire"), patch("evaluate.run") as run:
+            main()
+            calls = [c.args for c in run.call_args_list]
+            self.assertEqual(len(calls), 2)
+            self.assertIn("frontier-creatures", calls[0])
+            self.assertEqual(calls[1], ("target/release/creature_lab", "perf"))
+        with patch("sys.argv", ["eval", "perf", "--creatures", "--workload", "flight"]), \
+             patch("sys.stderr"), patch("evaluate.acquire", side_effect=AssertionError):
+            with self.assertRaises(SystemExit):
+                main()
+
+    def test_live_companions_use_a_fixed_game_build(self):
+        from evaluate import main
+        for name in ("conure", "fox"):
+            with tempfile.TemporaryDirectory() as tmp, patch("evaluate.OUT", Path(tmp)), \
+                 patch("sys.argv", ["eval", "visual", "--creature", name, "--in-game"]), \
+                 patch.dict(os.environ, FRONTIER_FOX="3", FRONTIER_CONURE="1"), \
+                 patch("evaluate.acquire"), patch("evaluate.build") as build, \
+                 patch("evaluate.creature_scene") as scene:
+                main()
+                self.assertNotIn("FRONTIER_FOX", os.environ)
+                self.assertNotIn("FRONTIER_CONURE", os.environ)
+                build.assert_called_once_with()
+                scene.assert_called_once_with(name)
+
+    def test_creature_motion_and_lineup_use_separate_outputs(self):
+        from evaluate import main
+        for mode in ("herd", "recovery", "film", "play"):
+            with tempfile.TemporaryDirectory() as tmp, patch("evaluate.OUT", Path(tmp)), \
+                 patch("sys.argv", ["eval", "visual", "--creature", "humanoid", "--"+mode]), \
+                 patch.dict(os.environ), patch("evaluate.acquire"), patch("builtins.print"), \
+                 patch("evaluate.shutil.disk_usage", return_value=SimpleNamespace(free=1024**3)), \
+                 patch("evaluate.run") as run:
+                main()
+                calls = [c.args for c in run.call_args_list]
+                folder = Path(tmp) / "humanoid-68"
+                self.assertEqual(calls[1], ("target/release/creature_lab", folder, "68", "humanoid",
+                                            *(("herd",) if mode == "herd" else ())))
+                self.assertEqual(calls[2], ("node", "creatures/record.mjs", folder, "humanoid", mode))
+
+    def test_turntable_shares_one_seed_and_one_encoder(self):
+        from evaluate import main
+        with tempfile.TemporaryDirectory() as tmp, patch("evaluate.OUT", Path(tmp)), \
+             patch("sys.argv", ["eval", "visual", "--turntable", "--seed", "0"]), \
+             patch.dict(os.environ), patch("evaluate.acquire"), patch("builtins.print"), \
+             patch("evaluate.shutil.disk_usage", return_value=SimpleNamespace(free=1024**3)), \
+             patch("evaluate.run") as run:
+            main()
+            calls = [c.args for c in run.call_args_list]
+            names = ("fox", "deer", "meerkat", "spider")
+            self.assertEqual(calls[1:-1], [
+                ("target/release/creature_lab", Path(tmp) / f"{name}-0", "0", name)
+                for name in names
+            ])
+            self.assertEqual(calls[-1], ("node", "creatures/record.mjs", Path(tmp), "0", "turntable", *names))
 
     def test_clearance_runs_in_both_packages_and_generators(self):
         with patch("evaluate.run") as run:
@@ -311,7 +636,9 @@ printf '%s\\n' "$@"
                 filters = args[args.index("--include-ignored") + 1:]
                 self.assertTrue(filters)
                 if package == "frontier-renderer":
-                    self.assertEqual(filters, ("highlands_clearance_", "desktop_runway_surface", "--show-output"))
+                    self.assertEqual(filters, ("highlands_clearance_", "desktop_runway_surface",
+                                               "earth_flight_checkpoint_", "flight_and_motion_are_one_record",
+                                               "--show-output"))
             if "highlands_clearance_" in args:
                 seen.add((package, kwargs.get("earth", False)))
         self.assertEqual(seen, {(pkg, earth)
@@ -341,3 +668,107 @@ printf '%s\\n' "$@"
         data["frames"]["sample_count"] = 5
         with self.assertRaises(ValueError):
             timings(data, 120)
+
+
+class MetricsOnlyReplay(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name).resolve()
+        # Keep the reference under OUT, like an ordinary visual capture.
+        self.ref = self.out / "replay-keep"
+        self.row = dict(slot=0, seed=12, eye=[0, 0, 0], direction=[0, 0, 1],
+                        far=6000, fov=60, file="0.png", status="ok")
+        self.capture(self.ref, self.row, 10)
+        inventory = dict(key="original", files={p.name: digest(p) for p in self.ref.iterdir()})
+        (self.ref / "complete.json").write_text(json.dumps(inventory))
+        self.args = SimpleNamespace(replay=self.ref / "frames.jsonl", far=None, horizon=False,
+                                    shaders=False, metrics_only=True, fresh=False)
+
+    def capture(self, folder, row, value):
+        from PIL import Image
+        folder.mkdir()
+        Image.new("RGB", (3, 3), (value, 0, 0)).save(folder / row["file"])
+        (folder / "run.json").write_text(json.dumps(dict(far=6000, marker=value)))
+        (folder / "frames.jsonl").write_text(json.dumps(row))
+
+    def replay(self, *, keys=None, **changes):
+        from evaluate import visual
+
+        def simulate_flyover(python, script, folder, *options):
+            self.assertEqual(script, "tools/flyover.py")
+            self.capture(folder, dict(self.row, **changes), 13)
+
+        before = {p.name: p.read_bytes() for p in self.ref.iterdir()}
+        with patch("evaluate.OUT", self.out), patch("evaluate.visual_key", return_value="trial", side_effect=keys), \
+             patch("evaluate.run", side_effect=simulate_flyover) as launch, patch("builtins.print"):
+            try:
+                visual(self.args)
+            finally:
+                self.assertEqual(before, {p.name: p.read_bytes() for p in self.ref.iterdir()})
+                if self.args.metrics_only and launch.called:
+                    self.assertFalse(launch.call_args.args[2].parent.exists())
+
+    def test_rejects_misuse_before_lock_or_build(self):
+        from evaluate import main
+        replay = ["--replay", str(self.args.replay)]
+        for flags in ([], ["--replay", "renderer/tests/earth_meadow/frames.jsonl"],
+                      ["--replay", str(self.ref / "run.json")], [*replay, "--desktop"],
+                      [*replay, "--desktop-package", "frontier"], [*replay, "--unified"]):
+            with self.subTest(flags=flags), patch("sys.argv", ["eval", "visual", "--metrics-only", *flags]), \
+                 patch("sys.stderr"), patch("evaluate.acquire", side_effect=AssertionError):
+                with self.assertRaises(SystemExit) as error:
+                    main()
+                self.assertEqual(error.exception.code, 2)
+
+    def test_regular_replay_still_keeps_a_reusable_gallery(self):
+        self.args.metrics_only = False
+        self.replay()
+        gallery, = self.out.glob("visual-*/gallery")
+        self.assertTrue(reusable(gallery, "trial"))
+        self.assertTrue((gallery / "0.png").is_file())
+        self.assertTrue((gallery / "compare.html").is_file())
+        self.args.metrics_only = True
+        self.replay()
+        report, = self.out.glob("metrics-*")
+        self.assertEqual((gallery / "comparison.json").read_bytes(), (report / "comparison.json").read_bytes())
+        self.assertTrue(reusable(gallery, "trial"))
+
+    def test_keeps_only_measurements_and_provenance(self):
+        self.replay()
+        report, = self.out.glob("metrics-*")
+        self.assertEqual({p.name for p in report.iterdir()},
+                         {"comparison.json", "source.json", "frames.jsonl", "run.json"})
+        self.assertEqual(json.loads((report / "source.json").read_text()),
+                         dict(key="trial", reference=str(self.ref)))
+        self.assertEqual(json.loads((report / "run.json").read_text())["marker"], 13)
+        self.assertEqual(json.loads((report / "frames.jsonl").read_text()), self.row)
+        self.assertEqual(json.loads((report / "comparison.json").read_text())["0"]["changed_pixels"], 9)
+
+    def test_metrics_only_can_borrow_scratch_space(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"EVAL_REPLAY_TMPDIR": temp}):
+            with patch.object(self, "capture", wraps=self.capture) as capture:
+                self.replay()
+            self.assertEqual(capture.call_args.args[0].parent.parent, Path(temp))
+            self.assertEqual(list(Path(temp).iterdir()), [])
+        report, = self.out.glob("metrics-*")
+        self.assertTrue((report / "comparison.json").is_file())
+
+    def test_incomplete_or_moved_replay_leaves_no_report(self):
+        with self.assertRaisesRegex(SystemExit, "Incomplete metrics replay"):
+            self.replay(status="rejected")
+        with self.assertRaisesRegex(ValueError, "Unmatched camera"):
+            self.replay(roll=2)
+        with self.assertRaisesRegex(SystemExit, "Worktree changed"):
+            self.replay(keys=["trial", "changed"])
+        self.assertEqual(list(self.out.iterdir()), [self.ref])
+
+    def test_requires_verified_reference_at_matching_range(self):
+        self.args.far = 10000
+        with self.assertRaisesRegex(SystemExit, "verified"):
+            self.replay()
+        self.args.far = None
+        (self.ref / "complete.json").unlink()
+        with self.assertRaisesRegex(SystemExit, "verified"):
+            self.replay()
+        self.assertEqual(list(self.out.iterdir()), [self.ref])

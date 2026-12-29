@@ -134,8 +134,8 @@ pub(super) fn run(
         }
         let mut edit = None;
         let (x, z, fixed) = if destruction {
-            if spawn || !close || hits.is_none() || (changed && garden.is_some()) {
-                return Err("garden requires a single-world native close replay with hits".into());
+            if spawn || !close || (changed && garden.is_some()) {
+                return Err("garden requires a single-world close replay".into());
             }
             if garden.is_none() {
                 garden = Some(garden::Garden::find(world, x, z)?);
@@ -186,7 +186,7 @@ pub(super) fn run(
                 gpu.highlands.as_mut().ok_or("garden requires Highlands")?
                     .settle_survey_light(world)?;
             }
-            gpu.capture_with_post(world, &camera, path, width, height, false, &mut post)?;
+            gpu.capture_with_post(world, &camera, path, width, height, false, &mut post, None)?;
             if let Some(scene) = &gpu.highlands {
                 let mut state = scene.capture_state();
                 if let Some(sky) = &gpu.weather_frame {

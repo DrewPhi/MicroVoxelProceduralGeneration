@@ -84,7 +84,15 @@ impl Mining {
     pub(crate) fn blocks_edit(
         &self, eye: DVec3, direction: Vec3, distance: f64, place: Option<Cell>,
     ) -> bool {
-        let range = (distance + 2. * voxel_size()) as f32;
+        // An upright torch can extend farther from the eye than its base.
+        // Expand the search for sleepers, keeping the actual ray at the hit.
+        let far = place.map_or(distance, |cell| distance.max(eye.distance(center(cell))));
+        let range = (far + 2. * voxel_size()) as f32;
+        if self.creature_models().iter().any(|body|
+            body.ray(eye, direction, distance).is_some()
+                || place.is_some_and(|c| body.overlaps_voxel(c))) {
+            return true;
+        }
         for index in self.contacts.near(&self.detached, eye, range) {
             let body = &self.detached[index];
             if body.ray(eye, direction, distance).is_some()
@@ -210,6 +218,7 @@ impl Mining {
             .near(&self.detached, eye, (REACH + voxel_size()) as f32)
             .into_iter()
             .map(|i| &self.detached[i])
+            .chain(self.creature_models().iter().filter(|b| b.within(eye, REACH + voxel_size())))
             .collect();
         let mut loose = Vec::new();
         self.debris.near_walk(

@@ -30,41 +30,65 @@ pub(crate) struct PlacedTorch {
     displaced: [frontier_world::Material; 5],
 }
 
+// Resolve visibility and every proposed cell against one scene before
+// changing either the terrain or the list of light sources.
+pub(crate) struct TorchEdit {
+    slot: usize,
+    next: Option<PlacedTorch>,
+    edits: Vec<(frontier_world::Cell, frontier_world::Material)>,
+}
+
+impl TorchEdit {
+    pub(crate) fn apply(
+        self, slots: &mut [Option<PlacedTorch>], world: &mut frontier_world::World,
+    ) -> Vec<frontier_world::Cell> {
+        let changed = self.edits.iter().map(|&(cell, _)| cell).collect();
+        world.set_batch(self.edits);
+        slots[self.slot] = self.next;
+        changed
+    }
+}
+
 impl PlacedTorch {
     fn geometry(head: frontier_world::Cell) -> [frontier_world::Cell; 5] {
         [0,1,2,3,4].map(|depth| frontier_world::Cell { y: head.y - depth, ..head })
     }
 
-    pub fn toggle(slots: &mut [Option<Self>], world: &mut frontier_world::World,
-                  eye: [f64; 3], direction: [f64; 3]) -> Vec<frontier_world::Cell> {
+    pub(crate) fn plan(
+        slots: &[Option<Self>], world: &frontier_world::World,
+        eye: [f64; 3], direction: [f64; 3],
+        mut blocked: impl FnMut(f64, Option<frontier_world::Cell>) -> bool,
+    ) -> Option<TorchEdit> {
         use frontier_world::{raycast, raycast_solid, Cell, Material};
         let target = raycast_solid(world, eye, direction, 4.);
         for hit in [raycast(world, eye, direction, 4.), target].into_iter().flatten() {
-            if let Some(slot) = slots.iter_mut().find(|slot| slot.is_some_and(|torch| {
+            if let Some(slot) = slots.iter().position(|slot| slot.is_some_and(|torch| {
                 Self::geometry(torch.head).contains(&hit.cell)
             })) {
-                let torch = slot.take().unwrap();
-                let edits: Vec<_> = Self::geometry(torch.head).into_iter().enumerate()
+                if blocked(hit.distance, None) { return None; }
+                let torch = slots[slot]?;
+                let edits = Self::geometry(torch.head).into_iter().enumerate()
                     .filter_map(|(i, cell)| {
                         let placed = if i == 0 { Material::Flower } else { Material::Wood };
                         (world.material(cell) == placed).then_some((cell, torch.displaced[i]))
                     }).collect();
-                let changed = edits.iter().map(|(cell,_)|*cell).collect();
-                world.set_batch(edits);
-                return changed;
+                return Some(TorchEdit { slot, next: None, edits });
             }
         }
-        let Some(hit) = target.filter(|h| h.normal == [0,1,0]) else { return Vec::new(); };
-        let Some(slot) = slots.iter_mut().find(|s| s.is_none()) else { return Vec::new(); };
+        let hit = target.filter(|h| h.normal == [0,1,0])?;
+        let slot = slots.iter().position(Option::is_none)?;
         let head = Cell { y: hit.cell.y + 5, ..hit.cell };
         let cells = Self::geometry(head);
         let displaced = cells.map(|cell| world.material(cell));
-        if displaced.iter().any(|m| m.is_blocking() || *m == Material::Water) { return Vec::new(); }
-        world.set_batch(cells.into_iter().enumerate().map(|(i, cell)| {
+        if displaced.iter().any(|m| m.is_blocking() || *m == Material::Water)
+            || cells.iter().any(|&c| blocked(hit.distance, Some(c)))
+        {
+            return None;
+        }
+        let edits = cells.into_iter().enumerate().map(|(i, cell)| {
             (cell, if i == 0 { Material::Flower } else { Material::Wood })
-        }));
-        *slot = Some(Self { head, displaced });
-        cells.to_vec()
+        }).collect();
+        Some(TorchEdit { slot, next: Some(Self { head, displaced }), edits })
     }
 
     pub fn intact(self, world: &frontier_world::World) -> bool {
@@ -377,17 +401,55 @@ mod torch_tests {
         let mut eye = base.center_m();
         eye[1] += 1.5;
         let down = [0.,-1.,0.];
-        PlacedTorch::toggle(&mut slots, &mut world, eye, down);
+        let toggle = |slots: &mut [Option<PlacedTorch>], world: &mut World| {
+            if let Some(edit) = PlacedTorch::plan(slots, world, eye, down, |_, _| false) {
+                edit.apply(slots, world);
+            }
+        };
+        toggle(&mut slots, &mut world);
         assert!(slots[0].unwrap().intact(&world));
         assert_eq!(world.material(leaf),Material::Wood);
-        PlacedTorch::toggle(&mut slots, &mut world, eye, down);
+        toggle(&mut slots, &mut world);
         assert!(slots.iter().all(Option::is_none));
         assert_eq!(world.material(leaf), Material::Leaf);
         assert_eq!(world.material(base), Material::Stone);
         let water = Cell { y: base.y + 3, ..base };
         world.set(water,Material::Water);
-        PlacedTorch::toggle(&mut slots, &mut world, eye, down);
+        toggle(&mut slots, &mut world);
         assert!(slots.iter().all(Option::is_none));
         assert_eq!(world.material(water), Material::Water);
+    }
+
+    #[test]
+    fn torch_rejects_detached_cells_on_the_ray_or_anywhere_in_the_stem() {
+        use crate::mining::Mining;
+        use frontier_world::{tree_felling::DetachedVoxelBody, vegetation::PlantVoxel, voxel_size};
+        use glam::{DVec3, Vec3};
+
+        let base = Cell { x: -17, y: 6, z: -11 };
+        let mut world = World::empty(71);
+        world.set(base, Material::Stone);
+        let mut slots = [None; 8];
+        let floor = DVec3::from_array(base.center_m()) + DVec3::Y * (0.5 * voxel_size());
+        let eye = floor + DVec3::new(20., 10., 0.) * voxel_size();
+        let dir = Vec3::new(-2., -1., 0.).normalize();
+        let plan = |mine: &Mining| PlacedTorch::plan(
+            &slots, &world, eye.to_array(), dir.as_dvec3().to_array(),
+            |distance, place| mine.blocks_edit(eye, dir, distance, place),
+        );
+        // The oblique floor ray passes through (+9,+5) and misses
+        // the upper four torch cells. Each candidate must still be clear.
+        for (dx, dy) in [(9, 5), (0, 1), (0, 2), (0, 3), (0, 4), (0, 5)] {
+            let cell = Cell { x: base.x + dx, y: base.y + dy, ..base };
+            let mut mine = Mining::new(false);
+            mine.ingest_detached(vec![DetachedVoxelBody {
+                pivot: cell, module: None,
+                voxels: vec![PlantVoxel { cell, material: Material::Stone, color: Material::Stone.color() }],
+            }], Vec3::ZERO, world.seed());
+            assert!(plan(&mine).is_none(), "obstruction at {cell:?}");
+        }
+        let edit = plan(&Mining::new(false)).unwrap();
+        assert_eq!(edit.apply(&mut slots, &mut world).len(), 5);
+        assert!(slots[0].unwrap().intact(&world));
     }
 }

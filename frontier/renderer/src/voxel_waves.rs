@@ -65,12 +65,16 @@ mod impulses;
 use impulses::{Projection, Rejection};
 #[path = "wake_checkpoint.rs"]
 mod checkpoint;
+#[path = "highlands_water.rs"]
+mod highlands;
 const COUNT: usize = SIDE * SIDE;
 // Four packed native regions fit the existing 64 KiB uniform limit.
 pub(crate) const REGIONS: usize = 4;
 pub(crate) const MAX_LIFT: i32 = 8;
 const STEP: f32 = 1. / 120.;
 const LIFE: f32 = 5.;
+pub(crate) const ACTIVE_DEPTH_M: f32 = 0.42;
+const IMPULSE_DEPTH_M: f32 = 0.085;
 // A hull and both oars can submit several impulses per 120 Hz step.
 // Keep a quarter second of eight simultaneous emitters during survey
 // construction. Allocate on demand and keep overload eviction O(1).
@@ -201,7 +205,11 @@ impl Surface {
     pub(crate) fn pack_surface(&self, out: &mut [u8]) {
         let patch = self.patch.as_ref().expect("published water patch");
         let units = 1. / voxel_size() as f32;
-        for ((byte, &cells), &height) in out.iter_mut().zip(&self.positions).zip(&patch.height) {
+        // A pressure ripple can precede the first whole-cell transfer,
+        // and persist after the last crest subsides.
+        let published = self.bounds.is_some();
+        for (i, (byte, &height)) in out.iter_mut().zip(&patch.height).enumerate() {
+            let cells = if published { self.positions[i] } else { 0 };
             let residual = ((height * units - f32::from(cells)) * 8.).round().clamp(-4., 3.) as i8;
             *byte = (cells as u8 & 31) | ((residual as u8) << 5);
         }
@@ -239,6 +247,7 @@ impl Surface {
     // regions() order. Never expose a worker's next, unpublished patch.
     fn highlands_head(&self, cell: Cell) -> i64 {
         let lift = self.regions().find_map(|region| {
+            if region.patch.as_ref()?.stage != 0. { return None; }
             let (_, bounds, cells) = region.frame()?;
             let x = cell.x.wrapping_sub(bounds.origin[0]) as usize;
             let z = cell.z.wrapping_sub(bounds.origin[1]) as usize;
@@ -250,6 +259,11 @@ impl Surface {
     pub fn stage(&self, point: DVec3, base: Option<f64>) -> Option<f64> {
         let cell = Cell::from_meters(point.to_array());
         if let Some(world) = self.source.as_ref().filter(|w| w.is_highlands()) {
+            if let Some((head, moved)) = self.channel_heads(cell) {
+                if base == Some(head as f64 * voxel_size()) {
+                    return Some(moved as f64 * voxel_size());
+                }
+            }
             if base.is_some_and(|h| h != 0.) { return base; }
             let top = self.highlands_head(cell);
             let surface = Cell { y: top - 1, ..cell };
@@ -293,6 +307,15 @@ impl Surface {
             return Some(true);
         }
         if let Some(world) = self.source.as_ref().filter(|w| w.is_highlands()) {
+            // Supplied streams are themselves native edits. Restrict
+            // movement to the surveyed, exposed water layer above its bed.
+            if world.highlands_watershed.is_some() {
+                if let Some((head, moved)) = self.channel_heads(cell) {
+                    if (head.min(moved)..head.max(moved)).contains(&cell.y) {
+                        return Some(cell.y < moved);
+                    }
+                }
+            }
             // The game shader clips the raw analytical sea against rock
             // and explicit edits. Never infer an open column from a roof.
             let field = &self.ocean.field;
@@ -396,10 +419,12 @@ impl Surface {
 
     fn deposit(&mut self, world: &World, mut event: Impulse) {
         self.observe(world);
-        if world.is_highlands()
-            && event.stage.abs() <= f64::from(self.ocean.field.limit() + MAX_LIFT) * voxel_size()
-        {
-            event.stage = 0.;
+        if world.is_highlands() {
+            let Some(stage) = self.coupled_stage(world, event.point, event.stage) else {
+                self.totals.reject(event.momentum, Rejection::OutsideSurvey);
+                return;
+            };
+            event.stage = stage;
         }
         self.contacts += 1;
         if !self.second_deposit(world,event) {self.deposit_here(world,event);}
@@ -449,6 +474,10 @@ impl Surface {
         dt: f32,
     ) {
         self.waterfall_hold = (self.waterfall_hold - dt).max(0.);
+        if world.is_highlands() {
+            self.plunge(world, dt);
+            return;
+        }
         if self.waterfall_hold > 0. {
             return;
         }
@@ -457,8 +486,6 @@ impl Surface {
             return;
         }
         self.last_wind = 0.;
-        // Highlands has no river current to add to the analytical sea.
-        if world.is_highlands() { return; }
         let Some(terrain) = world.fbm_terrain().filter(|t| t.native_lattice_enabled()) else {
             return;
         };
@@ -578,7 +605,10 @@ impl Surface {
                     .edit_boundaries_in_columns(min, max)
                     .into_iter()
                     .chain(old.edit_boundaries_in_columns(min, max))
-                    .any(|c| old.material(c) != world.material(c));
+                    .any(|c| {
+                        old.material(c) != world.material(c)
+                            || (world.is_highlands() && old.cell_overrides(c) != world.cell_overrides(c))
+                    });
                 if changed {
                     self.patch = None;
                     self.bounds = None;
@@ -691,6 +721,8 @@ impl Surface {
             if self.bounds.is_some() {
                 self.positions.resize(COUNT, 0);
                 self.positions.copy_from_slice(&p.occupied);
+            } else {
+                self.positions.clear();
             }
             self.generation = self.generation.wrapping_add(1);
         }
@@ -702,10 +734,29 @@ impl Patch {
     fn build(world: &World, point: DVec3, stage: f64) -> Self {
         let c = Cell::from_meters([point.x, stage, point.z]);
         let origin = [c.x - SIDE as i64 / 2, c.z - SIDE as i64 / 2];
-        let mut columns = vec![Column::default(); COUNT];
+        if world.is_highlands() && stage != 0. {
+            return Self::channel(world, origin, stage);
+        }
         let max = origin.map(|p| p + SIDE as i64);
-        // Edited/voxel-cavity columns stay with the solid+fluid edit solver.
-        // No dynamic surface layer can overlap an explicitly owned interval.
+        const WET_CELLS: i64 = 10;
+        // A clear slab in unedited Earth contains only water below
+        // sea level and air above. Prove the entire sampled volume,
+        // falling back to the exact scan for any uncertainty or edit.
+        if world.is_highlands() && frontier_world::highlands::open_sea_launch(
+            world,
+            frontier_world::volume_summary::CellBounds {
+                min: Cell { x: origin[0], y: -WET_CELLS, z: origin[1] },
+                max: Cell { x: max[0], y: i64::from(MAX_LIFT), z: max[1] },
+            },
+        ) {
+            let column = Column { head: 0, depth: WET_CELLS as u8, room: MAX_LIFT as u8 };
+            let depth = (WET_CELLS as f32 * voxel_size() as f32).min(ACTIVE_DEPTH_M);
+            return Self::new(origin, vec![column; COUNT], vec![depth; COUNT], [0.; 2]);
+        }
+        let mut columns = vec![Column::default(); COUNT];
+        // No dynamic surface layer can overlap an explicitly owned cell.
+        // On Earth, edits below the free surface or above its headroom
+        // need not disable the entire column.
         let edited: std::collections::HashSet<_> = world
             .edit_boundaries_in_columns(origin, max)
             .into_iter()
@@ -717,23 +768,33 @@ impl Patch {
             for x in 0..SIDE {
                 let i = z * SIDE + x;
                 let (x, z) = (origin[0] + x as i64, origin[1] + z as i64);
-                if edited.contains(&(x, z)) {
+                let pinned = edited.contains(&(x, z));
+                if pinned && !world.is_highlands() {
                     continue;
                 }
                 if world.is_highlands() {
                     // Only sample the coupled slab at sea level. A full
                     // vertical profile can end on a roof hundreds of metres
-                    // above this wave, and misses the water below it.
-                    if stage != 0. { continue; }
-                    let count = (1i64..=10)
-                        .take_while(|&dy| world.contains_water(Cell { x, y: -dy, z }))
+                    // above this wave, and misses the water below it. Stop
+                    // at the first edit in either direction even if it is
+                    // explicitly Water or Air. A seal at the head prevents
+                    // surface flow. Never let a trough drain a fixed cell.
+                    let count = (1..=WET_CELLS)
+                        .take_while(|&dy| {
+                            let c = Cell { x, y: -dy, z };
+                            (!pinned || !world.has_cell_override(c)) && world.contains_water(c)
+                        })
                         .count() as u8;
                     if count == 0 { continue; }
                     let room = (0..i64::from(MAX_LIFT))
-                        .take_while(|&y| world.material(Cell { x, y, z }) == Material::Air)
+                        .take_while(|&y| {
+                            let c = Cell { x, y, z };
+                            (!pinned || !world.has_cell_override(c)) && world.material(c) == Material::Air
+                        })
                         .count() as u8;
+                    if room == 0 { continue; }
                     columns[i] = Column { head: 0, depth: count, room };
-                    depth[i] = (f32::from(count) * metres).min(0.42);
+                    depth[i] = (f32::from(count) * metres).min(ACTIVE_DEPTH_M);
                     continue;
                 }
                 let col = world.column(x, z);
@@ -760,7 +821,7 @@ impl Patch {
                     depth: count,
                     room,
                 };
-                depth[i] = (f32::from(count) * metres).min(0.42);
+                depth[i] = (f32::from(count) * metres).min(ACTIVE_DEPTH_M);
             }
         }
         let flow = world.fbm_terrain().filter(|t| !t.is_highlands()).map_or([0.; 2], |terrain| {
@@ -804,7 +865,7 @@ impl Patch {
                 .columns
                 .iter()
                 .zip(&self.depth)
-                .all(|(c, &d)| c.head == 0 && d == 0.42);
+                .all(|(c, &d)| c.head == 0 && d == ACTIVE_DEPTH_M);
         for z in 0..SIDE {
             for x in 0..SIDE {
                 let i = z * SIDE + x;
@@ -1027,7 +1088,7 @@ impl Patch {
                     let weight = 1. - a * a - b * b;
                     if weight > 0. && face.section > 0. {
                         let before = face.speed;
-                        let layer = face.section.min(0.085);
+                        let layer = face.section.min(IMPULSE_DEPTH_M);
                         let radial = 2. * a * v.y;
                         face.speed += (along - radial) * weight * weight / layer;
                         // Count the actual stored speed change, including f32
@@ -1113,7 +1174,7 @@ impl Patch {
             let k = std::f32::consts::TAU / wavelength;
             let pitch = dir * (k * voxel_size() as f32);
             // Gravity-wave dispersion for the solver's effective depth.
-            let omega = (9.81 * k * (0.42 * k).tanh()).sqrt();
+            let omega = (9.81 * k * (ACTIVE_DEPTH_M * k).tanh()).sqrt();
             self.phase[band] = (self.phase[band] + STEP * omega) % std::f32::consts::TAU;
             let axis: [(f32, f32); SIDE] =
                 std::array::from_fn(|x| (pitch.x * (x as f32 - SIDE as f32 * 0.5)).sin_cos());
@@ -1158,7 +1219,7 @@ impl Patch {
                 };
                 e[0].speed = right;
                 e[1].speed = forward;
-                let change = (left - right + back[x] - forward) * (0.42 * dt_dx);
+                let change = (left - right + back[x] - forward) * (ACTIVE_DEPTH_M * dt_dx);
                 current[x] = (h + change) * 0.996;
                 back[x] = forward;
                 left = right;
@@ -1313,6 +1374,46 @@ mod tests {
             vec![0.4; COUNT],
             [0.; 2],
         )
+    }
+
+    #[test]
+    #[ignore = "Earth-only native watercraft survey"]
+    fn earth_ocean_launch_matches_exact_wake_scan_and_respects_edits() {
+        let mut world = crate::highlands::world(1139517886);
+        let launch = crate::ocean_launch::survey(&world).unwrap();
+        let c = Cell::from_meters(launch.to_array());
+        let fast = Patch::build(&world, launch, 0.);
+        assert!(fast.uniform_sea);
+        // A remote edit revokes the proof while leaving the local
+        // domain untouched. Compare against the independent cell walk.
+        world.set(Cell { x: c.x + SIDE as i64, ..c }, Material::Stone);
+        let exact = Patch::build(&world, launch, 0.);
+        assert_eq!(fast.origin, exact.origin);
+        assert_eq!(fast.depth, exact.depth);
+        assert_eq!(fast.current, exact.current);
+        for (a, b) in fast.columns.iter().zip(&exact.columns) {
+            assert_eq!((a.head, a.depth, a.room), (b.head, b.depth, b.room));
+        }
+        // Same-looking player-owned cells remain pinned. Preserve the
+        // connected, unowned layer in between for nearby wake impulses.
+        let mut capped = world.clone();
+        capped.replay_terrain_edits([
+            (Cell { y: -4, ..c }, Material::Water),
+            (Cell { y: 3, ..c }, Material::Air),
+        ]);
+        let mut patch = Patch::build(&capped, launch, 0.);
+        let i = patch.index([c.x, c.z]).unwrap();
+        assert_eq!((patch.columns[i].depth, patch.columns[i].room), (3, 3));
+        let dx = voxel_size() as f32;
+        for cells in [3_i8, -2] {
+            patch.height[i] = 20. * dx * f32::from(cells);
+            patch.height[i - 1] = -dx * f32::from(cells);
+            patch.publish_crests(dx);
+            assert_eq!((patch.occupied[i], patch.occupied[i - 1]), (cells, -cells));
+        }
+        world.set(c, Material::Stone);
+        let blocked = Patch::build(&world, launch, 0.);
+        assert_eq!(blocked.depth[blocked.index([c.x, c.z]).unwrap()], 0.);
     }
 
     #[test]

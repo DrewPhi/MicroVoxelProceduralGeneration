@@ -1,0 +1,16 @@
+{
+  "description": "Continuous shore meadow approach for presentation. Fixed vertical FOV, last 1.2 seconds at 30 Hz.",
+  "earth": true,
+  "spawn": false,
+  "sun": [
+    298,
+    24
+  ],
+  "far": 6000,
+  "width": 1280,
+  "height": 720,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 1,
+  "requested": 36
+}

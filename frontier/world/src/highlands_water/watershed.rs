@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 pub struct Watershed {
     /// Contains all unique edits, ready for World::replay_terrain_edits.
     pub spring: Spring,
+    /// Number of wet lanes on either side of the centre at the unedited sill.
+    pub lip_radius: i64,
     /// Wet centrelines in downstream order, including their confluences.
     pub tributaries: Vec<Vec<Cell>>,
     /// A wet point inside each impounded basin.
@@ -23,6 +25,13 @@ pub struct Watershed {
 }
 
 impl Watershed {
+    /// Original inclusive native water cells at a column. A current-world
+    /// probe must also check occupancy because the player can change the bed.
+    pub fn water_span(&self, x: i64, z: i64) -> Option<[i64; 2]> {
+        let key = [i32::try_from(x).ok()?, i32::try_from(z).ok()?];
+        self.flow.get(&key).map(|s| [i64::from(s[0]), i64::from(s[1])])
+    }
+
     fn sample(&self, cell: Cell) -> Option<[i16; 4]> {
         let key = [i32::try_from(cell.x).ok()?, i32::try_from(cell.z).ok()?];
         let span = self.flow.get(&key)?;
@@ -86,9 +95,13 @@ impl Watershed {
 
     fn new((spring, clearance): (Spring, Clearance)) -> Self {
         let mut flow = HashMap::new();
+        let mut lip_radius = 0;
         for &(c, m) in &spring.edits {
             if m != Material::Water {
                 continue;
+            }
+            if c.z == spring.lip.z && c.y == spring.lip.y {
+                lip_radius = lip_radius.max((c.x - spring.lip.x).abs());
             }
             let speed = if c.z <= spring.lip.z {
                 140
@@ -103,8 +116,17 @@ impl Watershed {
             span[0] = span[0].min(h);
             span[1] = span[1].max(h);
         }
+        if lip_radius > 7 {
+            for (&[_, z], span) in &mut flow {
+                if i64::from(z) <= spring.lip.z {
+                    let depth = f64::from(span[1] - span[0] + 1) * voxel_size();
+                    span[3] = (100. * (9.81 * depth).sqrt()).round() as i16;
+                }
+            }
+        }
         Self {
             spring,
+            lip_radius,
             tributaries: Vec::new(),
             lakes: Vec::new(),
             spillways: Vec::new(),
@@ -126,6 +148,31 @@ pub fn generate_watershed(world: &World, center: [i64; 2]) -> Option<Watershed> 
 /// direction can cross a drainage divide and emerge in the rain shadow.
 pub fn wet_watershed(world: &World) -> Option<Watershed> {
     Some(survey_watershed(world)?.finish(world))
+}
+
+/// New Earth visits can survey an extended cliff. The saved Highlands
+/// watershed and the original spillway fixture keep their own locations.
+pub fn waterfall_watershed(world: &World, land: [i64; 2]) -> Option<Watershed> {
+    if !world.is_highlands() || land.iter().any(|v| v.unsigned_abs() > 8_000_000) {
+        return None;
+    }
+    for ledge in super::cascade::sites(world, land) {
+        let Some(site) = ledge.carve(world) else { continue };
+        let mut network = Watershed::new(site);
+        // Keep the selected cliff even if the upstream fork cannot be
+        // extended without spanning a void. The spring is still supplied.
+        for pitch in [16, 12, 8] {
+            if Plan::survey(world.seed(), network.spring.source, pitch)
+                .and_then(|plan| plan.apply(world, &mut network))
+                .is_some()
+            {
+                break;
+            }
+        }
+        add_outlet(world, &mut network);
+        return Some(network.finish(world));
+    }
+    None
 }
 
 fn survey_watershed(world: &World) -> Option<Watershed> {
@@ -206,8 +253,13 @@ fn survey_watershed(world: &World) -> Option<Watershed> {
 }
 
 fn add_outlet(world: &World, network: &mut Watershed) -> bool {
+    let mut pool = network.spring.pool;
+    if network.lip_radius > 7 {
+        // Move the shared throat downstream of the longest ballistic path.
+        pool.z += 14;
+    }
     for pitch in [12, 8] {
-        if Plan::outlet(world.seed(), network.spring.pool, pitch)
+        if Plan::outlet(world.seed(), pool, pitch)
             .and_then(|plan| plan.apply(world, network))
             .is_some()
         {
@@ -637,6 +689,11 @@ impl Plan {
 
     fn apply(self, world: &World, network: &mut Watershed) -> Option<()> {
         let seed = world.seed();
+        let limit = if network.lip_radius > 7 {
+            super::cascade::EDIT_LIMIT + EDIT_LIMIT
+        } else {
+            EDIT_LIMIT
+        };
         let runway = world.fbm_terrain()?.dirt_runway();
         let bed = self.bed;
         let mut banks = BTreeMap::<Xz, i64>::new();
@@ -696,7 +753,7 @@ impl Plan {
                 [x as i32, z as i32],
                 [(floor + 1) as i16, wet.top as i16, wet.flow[0], wet.flow[1]],
             ));
-            if cuts.len() + network.spring.edits.len() > EDIT_LIMIT {
+            if cuts.len() + network.spring.edits.len() > limit {
                 return None;
             }
         }
@@ -713,7 +770,7 @@ impl Plan {
                 p.y -= 1;
             }
         }
-        if cuts.len() + network.spring.edits.len() > EDIT_LIMIT {
+        if cuts.len() + network.spring.edits.len() > limit {
             return None;
         }
         // All validation precedes modifying the original spring. A failed
@@ -739,6 +796,61 @@ impl Plan {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn surveyed_cascade_has_repeatable_support_and_a_native_plunge_pool() {
+        let mut world = World::highlands(44);
+        let land = [53204, -94475];
+        let mut network = waterfall_watershed(&world, land).expect("a supported ledge");
+        let repeat = waterfall_watershed(&world, land).unwrap();
+        let lip = network.spring.lip;
+        let pool = network.spring.pool;
+        assert_eq!(network.spring.edits, repeat.spring.edits);
+        assert_eq!(network.flow, repeat.flow);
+        assert!((64..=152).contains(&(lip.y - pool.y)));
+        assert!((17..=23).contains(&network.lip_radius));
+        let edits = std::mem::take(&mut network.spring.edits);
+        let count = edits.len();
+        world.replay_terrain_edits(edits);
+        assert_eq!(world.terrain_edits().len(), count);
+        // The disturbed bed must leave a face-connected supply from the
+        // source to the whole sill, including the rise at each upward step.
+        let mut y = lip.y;
+        for z in (network.spring.source.z..lip.z).rev() {
+            let [bottom, top] = network.water_span(lip.x, z).unwrap();
+            assert!((bottom..=top).contains(&y));
+            assert!((y..=top).all(|y| world.contains_water(Cell { y, z, ..lip })));
+            y = top;
+        }
+        assert_eq!(y, network.spring.source.y);
+        let mut depths = Vec::new();
+        for dx in -network.lip_radius..=network.lip_radius {
+            let x = lip.x + dx;
+            let [bottom, top] = network.water_span(x, lip.z).unwrap();
+            assert_eq!(top, lip.y);
+            let depth = top - bottom + 1;
+            depths.push(depth);
+            assert!((3..=8).contains(&depth));
+            assert!((bottom..=top).all(|y| world.contains_water(Cell { x, y, ..lip })));
+            assert!(world.contains_water(Cell { x, z: lip.z - 1, ..lip }));
+            let speed = (9.81 * depth as f64 * voxel_size()).sqrt();
+            assert!((network.current(Cell { x, ..lip })[1] - speed).abs() <= 0.0051);
+            assert_eq!(world.material(Cell { x, y: bottom - 1, ..lip }), Material::Stone);
+            for dz in 1..=58 {
+                let z = lip.z + dz;
+                let [bottom, top] = network.water_span(x, z).unwrap();
+                assert_eq!(top, pool.y);
+                assert!(world.contains_water(Cell { x, y: top, z }));
+                assert_eq!(world.material(Cell { x, y: bottom - 1, z }), Material::Stone);
+                for y in [top + 1, (top + lip.y) / 2, lip.y] {
+                    assert_eq!(world.material(Cell { x, y, z }), Material::Air);
+                }
+            }
+        }
+        assert_eq!(depths[network.lip_radius as usize], 8);
+        assert!(depths.windows(2).all(|p| p[0].abs_diff(p[1]) <= 1));
+        assert!(depths.iter().zip(depths.iter().rev()).any(|(a, b)| a.abs_diff(*b) >= 2));
+    }
 
     #[test]
     fn native_headwaters_lakes_and_spillways_feed_one_sill() {

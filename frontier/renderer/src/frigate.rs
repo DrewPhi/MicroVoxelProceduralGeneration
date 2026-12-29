@@ -183,7 +183,7 @@ pub(super) struct Voyage {
 
 const HELM: Vec3 = Vec3::new(-0.73, 5.5, -13.48);
 impl Voyage {
-    pub fn new(world: &World) -> Self {
+    fn legacy_launch(world: &World) -> DVec3 {
         let mut pos = DVec3::new(0., 0., -5500.);
         // Pick a deep-water launch with a clear turning circle.
         'sites: for j in 0..80 {
@@ -197,6 +197,11 @@ impl Voyage {
             }
             break;
         }
+        pos
+    }
+
+    pub fn new(world: &World, launch: Option<DVec3>) -> Self {
+        let pos = launch.unwrap_or_else(|| Self::legacy_launch(world));
         let camera_mode = match std::env::var("FRONTIER_SAIL_VIEW").as_deref() {
             Ok("helm") => 1,
             Ok("chase") => 2,

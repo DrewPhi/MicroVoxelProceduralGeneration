@@ -26,13 +26,16 @@ impl Overlay {
     }
 }
 impl Trial {
-    pub fn new(world: &World, jet: bool, camera: &mut Camera) -> Self {
+    pub fn new(world: &World, jet: bool, camera: &mut Camera, launch: Option<DVec3>) -> Self {
         if jet {
-            let j = jetski::Jet::new();
+            let mut j = jetski::Jet::new();
+            if let Some(point) = launch {
+                j.launch_at_sea(point);
+            }
             j.camera(camera);
             Self::Jet(Box::new(j))
         } else {
-            let v = Voyage::new(world);
+            let v = Voyage::new(world, launch);
             v.camera(camera, 0.);
             Self::Sail(Box::new(v))
         }

@@ -35,6 +35,8 @@ pub(crate) mod impact;
 
 #[path = "falling_geometry.rs"]
 mod geometry;
+#[path = "falling_body_construction.rs"]
+mod construction;
 #[path = "body_inspection.rs"]
 mod body_inspection;
 #[path = "rigid_rotation.rs"]
@@ -98,6 +100,7 @@ pub(crate) struct FallingBody {
     inertia: Inertia,
     probes: Vec<Vec3>,
     pair_probes: Vec<Vec3>,
+    unprobed: u64,
     overlapping: Vec<bool>,
     anchors: Vec<Support>,
     resting: bool,
@@ -226,6 +229,20 @@ fn small_body_corners(grids: &Grids, center: Vec3, count: usize) -> Vec<Vec3> {
         }
     }
     points
+}
+
+// One bit per blocking cell omitted by the extremal probes. Derive the
+// mask once from native geometry, including after a checkpoint restore.
+fn unprobed_cells(probes: &[Vec3], corners: &[Vec3]) -> u64 {
+    let half = voxel_size() as f32 * 0.5;
+    let mut mask = 0;
+    for (i, cell) in corners.chunks_exact(8).enumerate() {
+        let center = (cell[0] + cell[7]) * 0.5;
+        if !probes.iter().any(|p| (*p - center).abs().max_element() < half) {
+            mask |= 1u64 << i;
+        }
+    }
+    mask
 }
 
 // The pair probes on a small limb include every corner of every
@@ -658,6 +675,7 @@ impl FallingBody {
             inertia,
             immersion,
             overlapping: vec![false; corners.len()],
+            unprobed: unprobed_cells(&corners, &pair_probes),
             probes: corners,
             pair_probes,
             anchors: Vec::new(),
@@ -679,6 +697,12 @@ impl FallingBody {
             i32::try_from(cell.y).ok()?,
             i32::try_from(cell.z).ok()?,
         );
+        self.blocking_cell(c)
+    }
+
+    #[inline]
+    fn blocking_cell(&self, c: IVec3) -> Option<Material> {
+        // A lone brick already checks its own bounds and any interior gaps.
         let grid = if let [only] = self.grids.grid.as_slice() {
             only
         } else {
@@ -731,6 +755,13 @@ impl FallingBody {
     pub(crate) fn set_model_pose(&mut self, pivot: DVec3, rotation: Quat) {
         self.center = pivot + (rotation * self.center_local).as_dvec3();
         self.rotation = rotation;
+    }
+
+    // A kinematic model supplies its owning base's twist to the same
+    // swept native pick query used by moving debris.
+    pub(crate) fn set_model_twist(&mut self, root: DVec3, velocity: DVec3, spin: DVec3) {
+        self.velocity = (velocity + spin.cross(self.center - root)).as_vec3();
+        self.angular = spin.as_vec3();
     }
 
     pub(crate) fn model_pose(&self) -> (DVec3, Quat) {
@@ -977,6 +1008,32 @@ impl FallingBody {
         self.clock = 0.;
     }
 
+    // A narrow support can fit between the extremal probes of a bin at
+    // any speed. Append missing cells after the original probes so that
+    // equal-time contacts keep their original order.
+    fn extra_contact_corners(
+        &self,
+        world: &World,
+        cells: &mut destruction::CollisionCells,
+    ) -> Vec<Vec3> {
+        let mut mask = self.unprobed;
+        let mut extra = Vec::with_capacity(mask.count_ones() as usize * 8);
+        while mask != 0 {
+            let start = mask.trailing_zeros() as usize * 8;
+            mask &= mask - 1;
+            for &p in &self.pair_probes[start..start + 8] {
+                // As for the regular probes, an existing overlap at a cut
+                // has no entering face. Do not turn it into a new impact.
+                let start = self.center + (self.rotation * p).as_dvec3();
+                let c = Cell::from_meters(start.to_array());
+                if cells.blocking_with(c, |c| world.blocking_material(c)).is_none() {
+                    extra.push(p);
+                }
+            }
+        }
+        extra
+    }
+
     fn tick(
         &mut self,
         world: &World,
@@ -1002,6 +1059,7 @@ impl FallingBody {
             center: next_center,
         };
         let swept = (!nearby.is_empty()).then(|| self.swept_bounds(before, after));
+        let extra = self.extra_contact_corners(world, cells);
         let overlapping = &mut self.overlapping;
         for (inside, p) in overlapping.iter_mut().zip(&self.probes) {
             if *inside {
@@ -1015,6 +1073,7 @@ impl FallingBody {
                 .copied()
                 .zip(overlapping.iter())
                 .filter_map(|(p, &inside)| (!inside).then_some((0, p)))
+                .chain(extra.iter().copied().map(|p| (0, p)))
         };
         let segments = rigid_rotation::arc_segments(rotation, next_rotation, self.radius);
         let mut hit = contacts::sampled_sweep::<true>(before, after, segments, probes(), |cell| {
@@ -1031,6 +1090,11 @@ impl FallingBody {
                     target = Some(body);
                 }
             }
+        }
+        let placed = self.placement_contact(world, before, after, hit);
+        if let Some(contact) = &placed {
+            hit = Some(contact.hit);
+            target = None;
         }
         let Some(hit) = hit else {
             self.rotation = next_rotation;
@@ -1112,10 +1176,12 @@ impl FallingBody {
             }
         }
         let mut candidates = Vec::new();
-        for (&local, &inside) in self.probes.iter().zip(&self.overlapping) {
-            if inside {
-                continue;
-            }
+        if let Some(contact) = placed {
+            self.placement_supports(contact, &mut candidates);
+        }
+        let exposed = self.probes.iter().zip(&self.overlapping)
+            .filter_map(|(&p, &inside)| (!inside).then_some(p));
+        for local in exposed.chain(extra) {
             let point = self.center + (self.rotation * local).as_dvec3();
             let below = point - DVec3::Y * 0.003;
             let above = point + DVec3::Y * 0.003;
@@ -1233,6 +1299,10 @@ impl FallingBody {
     }
 
     fn rebuild_axes(&mut self) {
+        self.contact_axes = Some(self.collider_axes());
+    }
+
+    fn collider_axes(&self) -> ColliderAxes {
         let inverse = self.rotation.conjugate();
         let local = [Vec3::X, Vec3::Y, Vec3::Z];
         let world = local.map(|v| inverse * v);
@@ -1253,11 +1323,11 @@ impl FallingBody {
             };
             (a, extent)
         });
-        self.contact_axes = Some(ColliderAxes {
+        ColliderAxes {
             inverse,
             bound,
             axes,
-        });
+        }
     }
 
     pub(crate) fn collider(&self) -> BodyCollider<'_> {
@@ -1273,26 +1343,27 @@ impl FallingBody {
 
 impl BodyCollider<'_> {
     pub(crate) fn material(&self, cell: Cell) -> Option<Material> {
-        let offset = (DVec3::from_array(cell.center_m()) - self.tree.center).as_vec3();
-        if offset.length_squared() > (self.tree.radius + voxel_size() as f32).powi(2) {
+        self.material_at(DVec3::from_array(cell.center_m()), voxel_size() as f32)
+    }
+
+    #[inline]
+    fn material_at(&self, point: DVec3, edge: f32) -> Option<Material> {
+        let offset = (point - self.tree.center).as_vec3();
+        if offset.length_squared() > (self.tree.radius + edge).powi(2) {
             return None;
         }
-        let p = (self.axes.inverse * offset + self.tree.center_local) / voxel_size() as f32;
+        let p = (self.axes.inverse * offset + self.tree.center_local) / edge;
         let lo = (p - self.axes.bound + Vec3::splat(1e-5)).ceil().as_ivec3();
         let hi = (p + self.axes.bound - Vec3::splat(1e-5)).floor().as_ivec3();
         for z in lo.z..=hi.z {
             for y in lo.y..=hi.y {
                 for x in lo.x..=hi.x {
                     let c = IVec3::new(x, y, z);
-                    let Some(&index) = self.tree.bricks.get(&(c >> 4)) else {
+                    let Some(material) = self.tree.blocking_cell(c) else {
                         continue;
                     };
-                    let value = self.tree.grids.grid[index].sample(c, &self.tree.grids.cells);
-                    let material = Material::ALL[(value >> 24) as usize];
                     let delta = c.as_vec3() - p;
-                    if material.is_blocking()
-                        && self.axes.axes.iter().all(|(a, w)| delta.dot(*a).abs() < *w)
-                    {
+                    if self.axes.axes.iter().all(|(a, w)| delta.dot(*a).abs() < *w) {
                         return Some(material);
                     }
                 }

@@ -10,12 +10,13 @@ use std::cell::Cell;
 pub(super) struct Shadows {
     pub(super) pipeline: wgpu::RenderPipeline,
     pub(super) uniform: wgpu::Buffer,
-    base: wgpu::Texture,
+    device: wgpu::Device,
+    base: std::cell::OnceCell<wgpu::Texture>,
     pub(super) pose_revision: Cell<Option<u64>>,
 }
 
 impl Shadows {
-    pub(super) fn new(device: &wgpu::Device, receiver: &AircraftShadow) -> Self {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Detached voxels in directional shadow space"),
             source: wgpu::ShaderSource::Wgsl(
@@ -60,24 +61,31 @@ impl Shadows {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let base = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Cached standing canopy depth before detached shadows"),
-            size: receiver.texture.size(),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
         Self {
             pipeline,
             uniform,
-            base,
+            device: device.clone(),
+            base: Default::default(),
             pose_revision: Cell::new(None),
         }
     }
 
+    // Only Rolling has a static canopy to cache. Earth draws moving grids
+    // into a cleared map and never allocates this second depth texture.
+    fn base(&self, receiver: &AircraftShadow) -> &wgpu::Texture {
+        self.base.get_or_init(|| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Cached standing canopy depth before detached shadows"),
+                size: receiver.texture.size(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        })
+    }
     #[cfg(test)]
     pub(super) fn changed_depth_samples(
         &self,
@@ -85,7 +93,7 @@ impl Shadows {
         queue: &wgpu::Queue,
         receiver: &AircraftShadow,
     ) -> usize {
-        let size = self.base.size();
+        let size = self.base(receiver).size();
         let row = (size.width * 4).div_ceil(256) * 256;
         let plane = u64::from(row) * u64::from(size.height);
         let data = device.create_buffer(&wgpu::BufferDescriptor {
@@ -95,7 +103,10 @@ impl Shadows {
             mapped_at_creation: false,
         });
         let mut commands = device.create_command_encoder(&Default::default());
-        for (i, source) in [&self.base, &receiver.texture].into_iter().enumerate() {
+        for (i, source) in [self.base(receiver), &receiver.texture]
+            .into_iter()
+            .enumerate()
+        {
             let mut source = source.as_image_copy();
             source.aspect = wgpu::TextureAspect::DepthOnly;
             commands.copy_texture_to_buffer(
@@ -153,19 +164,42 @@ impl Shadows {
         if static_redrawn {
             encoder.copy_texture_to_texture(
                 receiver.texture.as_image_copy(),
-                self.base.as_image_copy(),
-                self.base.size(),
+                self.base(receiver).as_image_copy(),
+                self.base(receiver).size(),
             );
         } else if self.pose_revision.get() == Some(revision) {
             return;
         } else {
             encoder.copy_texture_to_texture(
-                self.base.as_image_copy(),
+                self.base(receiver).as_image_copy(),
                 receiver.texture.as_image_copy(),
-                self.base.size(),
+                self.base(receiver).size(),
             );
         }
         self.pose_revision.set(Some(revision));
+        self.draw(
+            queue,
+            encoder,
+            projection,
+            receiver,
+            eye,
+            casters,
+            wgpu::LoadOp::Load,
+        );
+    }
+
+    // Earth shades its static terrain independently, so only the native
+    // moving grids contribute to that map. It needs no static depth copy.
+    pub(super) fn draw<'a>(
+        &'a self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        projection: ShadowProjection,
+        receiver: &AircraftShadow,
+        eye: [[f32; 4]; 2],
+        casters: impl Iterator<Item = (&'a wgpu::BindGroup, u32)> + Clone,
+        load: wgpu::LoadOp<f32>,
+    ) {
         if casters.clone().next().is_none() {
             return;
         }
@@ -182,7 +216,7 @@ impl Shadows {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &receiver.depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load,
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,

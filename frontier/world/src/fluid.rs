@@ -165,6 +165,12 @@ impl FluidWorld {
     pub fn tick(&self) -> u64 {
         self.tick
     }
+    /// An edited, dormant cell can have zero stored water while it still
+    /// owns the mass displaced when its solid was placed.
+    pub fn has_displaced(&self, c: Cell) -> bool {
+        self.displaced.contains_key(&c)
+    }
+
     pub fn mass(&self, c: Cell) -> Option<u16> {
         self.cells.get(&c).copied()
     }
@@ -182,6 +188,25 @@ impl FluidWorld {
     pub fn loaded_regions(&self) -> impl Iterator<Item = FluidRegion> + '_ {
         self.regions.iter().copied()
     }
+    /// Check the persistent budget before retiring a resident region.
+    /// At the limit a fully recorded region still fits, including dry cells.
+    pub fn fits_history(&self, region: FluidRegion) -> bool {
+        let Some(n) = region.volume() else { return false };
+        let free = self.config.max_stored_cells.saturating_sub(self.cells.len());
+        n <= free || region.cells().filter(|c| !self.cells.contains_key(c)).nth(free).is_none()
+    }
+
+    /// The ordered range bounds x. Check y and z explicitly because
+    /// the lexicographic interval also spans cells outside this box.
+    pub fn region_asleep(&self, region: FluidRegion) -> bool {
+        self.regions.contains(&region)
+            && !self.awake.range(region.min..region.max).any(|(c, _)| {
+                c.x < region.max.x
+                    && (region.min.y..region.max.y).contains(&c.y)
+                    && (region.min.z..region.max.z).contains(&c.z)
+            })
+    }
+
     pub fn load_region(
         &mut self,
         region: FluidRegion,
@@ -304,6 +329,27 @@ impl FluidWorld {
         self.wake(c);
         Ok(())
     }
+    /// Displace an observed wet cell in a supplied channel before an edit
+    /// hides its original water. A tile can be dormant or not yet surveyed.
+    /// Keep any measured fractional mass. Only a confirmed external supply
+    /// can make an already recorded dry cell wet again.
+    pub fn displace_supplied(&mut self, c: Cell) -> Result<(), FluidError> {
+        match self.mass(c) {
+            None => {
+                if self.cells.len() >= self.config.max_stored_cells {
+                    return Err(FluidError::Capacity);
+                }
+                self.cells.insert(c, FLUID_CAPACITY);
+                self.initial_mass += u64::from(FLUID_CAPACITY);
+                self.dormant_mass += u64::from(FLUID_CAPACITY);
+            }
+            Some(0) => self.set_mass(c, FLUID_CAPACITY)?,
+            Some(_) => {}
+        }
+        self.notify_edit(c, true);
+        Ok(())
+    }
+
     /// Placement preserves fluid as pending displaced mass until space is
     /// available in loaded adjacent cells. Save this state with the terrain edit.
     pub fn notify_edit(&mut self, c: Cell, solid: bool) {
@@ -339,7 +385,18 @@ impl FluidWorld {
             displaced_mass: self.displaced_mass,
         }
     }
-    pub fn step(&mut self, mut solid: impl FnMut(Cell) -> bool) -> FluidStep {
+    pub fn step(&mut self, solid: impl FnMut(Cell) -> bool) -> FluidStep {
+        self.step_with_faces(solid, |_, _| true)
+    }
+
+    /// A coupled solver can own transport across particular native faces.
+    /// The symmetric predicate also governs displaced water. Releasing it
+    /// into its original cell on reopening never crosses a face.
+    pub fn step_with_faces(
+        &mut self,
+        mut solid: impl FnMut(Cell) -> bool,
+        open: impl Fn(Cell, Cell) -> bool,
+    ) -> FluidStep {
         self.tick = self.tick.saturating_add(1);
         // External edits and activation already woke their neighbors. Publish
         // their dirty cells without repeatedly waking unchanged dry interiors.
@@ -376,7 +433,7 @@ impl FluidWorld {
                 if remaining == 0 {
                     break;
                 }
-                if self.loaded.contains(&n) && !solid(n) {
+                if self.loaded.contains(&n) && (c == n || open(c, n)) && !solid(n) {
                     let m = self.cells.get_mut(&n).unwrap();
                     let amount = remaining.min((FLUID_CAPACITY - *m) as u64);
                     if amount > 0 {
@@ -409,7 +466,7 @@ impl FluidWorld {
                 continue;
             }
             if let Some(n) = offset(c, [0, -1, 0]) {
-                if self.loaded.contains(&n) && !solid(n) {
+                if self.loaded.contains(&n) && open(c, n) && !solid(n) {
                     let a = self.cells[&c].min(FLUID_CAPACITY - self.cells[&n]);
                     if a > 0 {
                         proposals.push((c, n, a));
@@ -418,7 +475,7 @@ impl FluidWorld {
             }
             for d in [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]] {
                 if let Some(n) = offset(c, d) {
-                    if self.loaded.contains(&n) && !solid(n) {
+                    if self.loaded.contains(&n) && open(c, n) && !solid(n) {
                         horizontal.insert(if c < n { (c, n) } else { (n, c) });
                     }
                 }
@@ -437,9 +494,19 @@ impl FluidWorld {
         let mut incoming: BTreeMap<Cell, u16> = BTreeMap::new();
         let mut transfers = 0;
         for (s, t, amount) in proposals {
-            let a = amount
-                .min(self.cells[&s] - outgoing.get(&s).copied().unwrap_or(0))
-                .min(FLUID_CAPACITY - self.cells[&t] - incoming.get(&t).copied().unwrap_or(0));
+            let available = self.cells[&s] - outgoing.get(&s).copied().unwrap_or(0);
+            let reserved = self.cells[&t] + incoming.get(&t).copied().unwrap_or(0);
+            let mut a = amount.min(available).min(FLUID_CAPACITY - reserved);
+            if a != 0 && s.y == t.y {
+                // Several faces can each propose the last unit. Bound each
+                // accepted lateral exchange by half the remaining gap. This
+                // strictly decreases the sum of squared masses in the layer,
+                // preventing perpetual 2,0 / 0,2 swaps. Keep both original
+                // caps so received water cannot cross two faces in one tick.
+                let from = available + incoming.get(&s).copied().unwrap_or(0);
+                let to = reserved - outgoing.get(&t).copied().unwrap_or(0);
+                a = a.min(from.saturating_sub(to) / 2);
+            }
             if a > 0 {
                 *outgoing.entry(s).or_default() += a;
                 *incoming.entry(t).or_default() += a;
@@ -843,6 +910,19 @@ mod tests {
             second.step(|p| p.x == 1 && p.y == 0);
             assert_eq!(first.persist_bytes(), second.persist_bytes());
         }
+    }
+    #[test]
+    fn alternating_shallow_pockets_reach_sleep_without_losing_mass() {
+        let mut w = FluidWorld::default();
+        w.load_region(region([0, 0, 0], [2, 1, 2]), |c| if c.x == c.z { 2 } else { 0 }).unwrap();
+        for _ in 0..=w.config().sleep_ticks {
+            w.step(|_| false);
+            assert!(w.diagnostics().conserved());
+        }
+        assert_eq!(w.diagnostics().resident_mass, 4);
+        assert_eq!(w.diagnostics().awake_cells, 0);
+        assert!(w.loaded_overrides().all(|(_, mass)| mass == 1));
+        assert_eq!(w.step(|_| false).visited_cells, 0);
     }
     #[test]
     fn sleep_and_source_wake_preserve_explicit_ledger() {

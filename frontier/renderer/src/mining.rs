@@ -27,13 +27,16 @@ mod pry;
 mod construction;
 #[path = "rotor_trial.rs"]
 mod rotor_trial;
+#[path = "creature_trial.rs"]
+mod creature_trial;
+pub(crate) use creature_trial::{conure_enabled, has_walkers, koi_enabled, report_species};
 #[path = "mining_foot.rs"]
 mod foot;
 #[path = "quarry_saw.rs"]
 mod quarry_saw;
 #[path = "mining_bomb.rs"]
 mod bomb;
-pub(crate) use bomb::{bombs_enabled, configure_bomb_strength};
+pub(crate) use bomb::{bombs_enabled, configure_bomb_strength, retain_boundary};
 #[path = "mining_salvage.rs"]
 mod salvage;
 #[path = "mining_session.rs"]
@@ -115,6 +118,7 @@ pub struct Overlay {
     pub charge: Option<f32>,
     pulse: Option<[f32; 2]>,
     bomb_label: Option<String>,
+    save_notice: Option<&'static str>,
     cracked: bool,
     bag_litres: Option<f64>,
     build_outlines: Vec<[[f32; 2]; 4]>,
@@ -124,7 +128,7 @@ pub struct Overlay {
 impl Overlay {
     pub fn draw(&self, ctx: &egui::Context) {
         use egui::{Color32, Shape, Stroke, Vec2};
-        if !self.visible {
+        if !self.visible && self.save_notice.is_none() {
             return;
         }
         let painter = ctx.layer_painter(egui::LayerId::new(
@@ -133,6 +137,13 @@ impl Overlay {
         ));
         let rect = ctx.screen_rect();
         let cursor = rect.center();
+        if let Some(notice) = self.save_notice {
+            painter.text(cursor + Vec2::new(0., -72.), egui::Align2::CENTER_BOTTOM,
+                notice, egui::FontId::proportional(16.), Color32::from_rgb(255, 217, 110));
+        }
+        if !self.visible {
+            return;
+        }
         if let Some(label) = &self.bomb_label {
             painter.text(cursor + Vec2::new(0., -48.), egui::Align2::CENTER_BOTTOM,
                 label, egui::FontId::proportional(15.), Color32::from_rgb(255, 217, 110));
@@ -643,9 +654,12 @@ mod body_labels;
 pub struct Mining {
     quarry: quarry_saw::Trial,
     bomb: bomb::State,
+    save_notice: Option<(Instant, &'static str)>,
+    bomb_water: Option<crate::play_water::WaterSweep<'static>>,
     grove: grove_trial::Trial,
     build: construction::Build,
     rotor: rotor_trial::Trial,
+    companion: creature_trial::Trial,
     labels: body_labels::Labels,
     pick: Option<Pick>,
     held: Option<Instant>,
@@ -905,7 +919,7 @@ impl Mining {
     }
 
     pub(crate) fn has_target(&self) -> bool {
-        self.aim.is_some()
+        self.aim.is_some() || !self.creature_models().is_empty()
     }
 
     // Vehicle motion is independent of the terrain and detached-body
@@ -913,7 +927,7 @@ impl Mining {
     fn visible_aim(
         &self, world: &World, camera: Camera, reach: &crate::shared_world::Reach<'_>,
     ) -> Option<Aim> {
-        let aim = self.aim?;
+        let aim = self.current_aim(world, camera)?;
         if reach.is_empty() { return Some(aim); }
         let (eye, dir) = crate::highlands::pick_ray(world, camera);
         (!reach.blocked(eye, dir, aim.hit.distance)).then_some(aim)
@@ -925,9 +939,10 @@ impl Mining {
         let pick = self.pick.as_ref()?;
         let (eye, dir) = crate::highlands::pick_ray(world, camera);
         // The moving pick already strikes the vessel in step_stroke.
-        let distance = self.aim.map_or(PICK_REACH, |aim| aim.hit.distance);
+        let target = self.current_aim(world, camera);
+        let distance = target.map_or(PICK_REACH, |aim| aim.hit.distance);
         (!reach.parked_blocks(eye, dir, distance)).then(|| {
-            Stroke::new(camera, self.aim, charge, world.revision(), pick.strike_point())
+            Stroke::new(camera, target, charge, world.revision(), pick.strike_point())
         })
     }
 
@@ -955,6 +970,7 @@ impl Mining {
             let mass = 2.2;
             let speed = 2. + 5. * charge;
             let direction = camera.direction();
+            if self.hand_contacts_creature(aim, direction * speed, mass) {return;}
             let local_normal = IVec3::from_array(aim.hit.normal).as_vec3();
             let body = aim
                 .body
@@ -1226,6 +1242,7 @@ impl Mining {
                 }
             }
         }
+        self.sweep_creature(stroke, &pick.lattice, origin, &mut hit);
         // The immersed hull owns its mass and motion. Its model supplies
         // native geometry only, never a second detached-body mass.
         let on_land = vessel
@@ -1283,6 +1300,21 @@ impl Mining {
                 return false;
             }
             return true;
+        }
+        if let Some(site) = self.creature_site(hit.body, point_world) {
+            let velocity = contact_velocity(angular_before) - site.velocity;
+            let j = pickaxe::coupled_contact_impulse(velocity, hit.normal, |j|
+                contact_velocity(impulse_to_spin(j)) + site.response(j), 0.);
+            let after = angular_before + impulse_to_spin(j);
+            stroke.motion.angular = after;
+            if j.length_squared() > 0. {
+                let loss = 0.5 * (angular_before.dot(inertia * angular_before) - after.dot(inertia * after));
+                self.transfer_to_creature(site, -j, loss);
+            }
+            // This contact ends the swing. A false return alone only
+            // interrupts the current batch of fixed instrument ticks.
+            stroke.grip_released = true;
+            return false;
         }
         let body = hit.body.and_then(|id| self.detached.iter().find(|b| b.id == id));
         let target_velocity = body.map_or(Vec3::ZERO, |b| b.world_velocity(point_world));
@@ -1399,7 +1431,12 @@ impl Mining {
         parked: Option<&(crate::aircraft::Aircraft, Camera)>,
     ) {
         self.quarry_trial(world, camera, dt);
-        self.advance_bomb(world, dt);
+        // Use the same completed pose sweep as other coupled actors.
+        // Keep existing blast batches ahead of the support publication.
+        let moving_bomb = self.bomb.tracks_motion(world);
+        if !moving_bomb {
+            self.advance_bomb(world, dt, surface);
+        }
         if !active {
             self.cancel();
         }
@@ -1458,17 +1495,23 @@ impl Mining {
         }
         let start = Self::profile_physics();
         let wrecks = std::mem::take(&mut self.track_wreckage);
-        self.contacts.track_actors((vessel.is_some() || wrecks) && crate::physics::enabled());
-        self.step_contacts(world, camera.position, dt, surface, air, vessel.is_some() || wrecks);
+        let projectile = moving_bomb && !self.detached.is_empty();
+        let coupled = vessel.is_some() || wrecks;
+        self.contacts.track_actors(projectile || (coupled && crate::physics::enabled()));
+        self.step_contacts(world, camera.position, dt, surface, air, coupled || projectile);
+        if moving_bomb {
+            self.advance_bomb(world, dt, surface);
+        }
         let contact = Self::profile_physics();
         let count = self.contacts.impacts.len();
         let mut ejecta = Vec::new();
+        let retain = count != 0 && destruction::retain_ejecta(world);
         let cuts = crate::falling_body::impact::apply_into(
             &mut self.contacts.impacts,
             world,
             &mut self.detached,
             &mut self.body_fractures,
-            crate::shared_world::enabled().then_some(&mut ejecta),
+            retain.then_some(&mut ejecta),
         );
         // Keep the current sweep indices stable. Appended bodies are
         // indexed on the next rigid tick, like newly unsupported terrain.
@@ -1486,7 +1529,8 @@ impl Mining {
         }
     }
 
-    pub(crate) fn water_impacts(&self, dt: f32) -> impl Iterator<Item = crate::play_water::WaterSweep<'_>> {
+    pub(crate) fn water_impacts<'a>(&'a self, dt: f32) -> impl Iterator<Item = crate::play_water::WaterSweep<'a>> {
+        let bomb: Option<crate::play_water::WaterSweep<'a>> = self.bomb_water;
         self.contacts.water_impacts(&self.detached).chain(self.debris.stepped.iter().filter_map(move |&i| {
             let chip = &self.fractures[i];
             let after = chip.body.pose;
@@ -1499,7 +1543,7 @@ impl Mining {
                     radius: chip.body.shape.size.length(), probes: &chip.body.shape.probes,
                 }
             )
-        }))
+        })).chain(bomb)
     }
 
     #[cfg(test)]
@@ -1519,8 +1563,11 @@ impl Mining {
         reach: &crate::shared_world::Reach<'_>,
     ) -> Overlay {
         let pulse = self.quarry.pulse(camera, aspect);
+        let save_notice = self.save_notice
+            .filter(|(at, _)| now.saturating_duration_since(*at).as_secs() < 3)
+            .map(|(_, text)| text);
         if !active {
-            return Overlay { visible: pulse.is_some(), pulse, ..Default::default() };
+            return Overlay { visible: pulse.is_some(), pulse, save_notice, ..Default::default() };
         }
         let visible = self.visible_aim(world, camera, reach);
         let outline = visible.and_then(|aim| {
@@ -1528,6 +1575,7 @@ impl Mining {
                 Some(id) => self
                     .detached
                     .iter()
+                    .chain(self.creature_models())
                     .find(|b| b.id == id)?
                     .face_pose(aim.hit.cell),
                 None => (center(aim.hit.cell), Quat::IDENTITY),
@@ -1557,6 +1605,7 @@ impl Mining {
         Overlay {
             pulse,
             bomb_label: bombs_enabled().then(|| self.bomb.label()),
+            save_notice,
             build_outlines,
             build_message,
             visible: true,
@@ -1574,6 +1623,7 @@ impl Mining {
             || !self.fractures.is_empty()
             || self.has_detached()
             || !self.rotor_models().is_empty()
+            || !self.creature_models().is_empty()
     }
 
     pub fn append_grids(

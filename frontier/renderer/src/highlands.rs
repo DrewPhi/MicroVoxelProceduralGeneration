@@ -9,6 +9,8 @@ use std::cell::RefCell;
 use wgpu::util::DeviceExt;
 #[path = "highlands_sampling.rs"]
 mod sampling;
+#[path = "highlands_shadow.rs"]
+mod shadow;
 #[path = "nearby.rs"]
 mod nearby;
 #[path = "highlands_weather.rs"]
@@ -98,10 +100,11 @@ fn local_tile_words() -> usize {
     cached_tile_words() + 21 * usize::from(field::earth::enabled())
 }
 
-// Binding 6 starts with current ocean disturbances and a generated
-// surface tile. Neither changes address when the landscape grows.
+// Binding 6 starts with current ocean disturbances, the moving hull
+// mask and a generated surface tile. Growth preserves the CPU inputs.
 const WAKE_BYTES: u64 = 64 + 4 * 128 * 128;
-const OCEAN_BYTES: u64 = WAKE_BYTES + 4 * 512 * 512;
+const SURFACE_BYTES: u64 = WAKE_BYTES + std::mem::size_of::<crate::rowboat::WaterMask>() as u64;
+const OCEAN_BYTES: u64 = SURFACE_BYTES + 4 * 512 * 512;
 const GEOMETRY_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_SRC)
     .union(wgpu::BufferUsages::COPY_DST);
@@ -123,7 +126,7 @@ fn highlands_camera_geometry_preserves_all_instances_before_allocating_masks() {
     let (side, allocated) = geometry_layout(125_000, 128 << 20).unwrap();
     assert_eq!(side, 2048);
     assert!(allocated <= 128 << 20);
-    assert_eq!(OCEAN_BYTES, 4 * (4100 * 4 + 512 * 512));
+    assert_eq!(OCEAN_BYTES, 4 * (4100 * 4 + 408 + 512 * 512));
 }
 
 struct Frame {
@@ -212,17 +215,20 @@ struct State {
     cache: Option<wgpu::Buffer>,
     edits: Option<wgpu::Buffer>,
     journal: crate::highland_edits::Edits,
+    displaced: std::collections::HashMap<frontier_world::Cell, bool>,
     bind: Option<wgpu::BindGroup>,
     frame: Option<Frame>,
     last: Option<HitKey>,
-    recorded: bool,
+    recorded: Option<crate::highland_edits::DryGuard>,
     projection_epoch: i32,
     near_side: u32,
     near_patch: Option<[i32; 4]>,
 }
 pub(super) struct Highlands {
+    pub(super) moving:shadow::Moving,
     paged: bool,
     audit_hits: bool,
+    integrated_meadow: bool,
     sampling: u32,
     reference: u32,
     seed: u64,
@@ -237,6 +243,7 @@ pub(super) struct Highlands {
 /// the same edit journal, depth resolve, camera and sky.
 struct Landscape {
     waves: wgpu::Buffer,
+    hull_mask: bool,
     geometry: RefCell<wgpu::Buffer>,
     regions: std::cell::Cell<u32>,
     peak: std::cell::Cell<i32>,
@@ -371,7 +378,7 @@ fn highlands_wgsl_is_valid() {
     check(&terrain_shader(false, true), Capabilities::empty());
     check(&terrain_shader(true, false), Capabilities::FLOAT64 | Capabilities::SHADER_INT64);
     check(&publish_shader(), Capabilities::empty());
-    check(include_str!("highlands.wgsl"), Capabilities::empty());
+    check(&shadow::source(), Capabilities::empty());
 }
 
 impl Highlands {
@@ -392,21 +399,22 @@ impl Highlands {
         let paged = generated && (initial.far > 6000.
             || std::env::var_os("FRONTIER_FORCE_PAGES").is_some());
         let audit_hits = generated && std::env::var_os("FRONTIER_RANGE_HITS").is_some();
-        let sampling = if generated && !audit_hits && !paged && field::earth::enabled() {
-            sampling::requested()
-        } else {
-            0
-        };
         let extend = generated
             && !paged
             && !audit_hits
             && initial.far == 6000.
             && field::earth::enabled()
             && horizon::requested();
-        let reference = if generated && !paged && !audit_hits && field::earth::enabled() {
+        let local_earth = generated && !paged && !audit_hits && field::earth::enabled();
+        let reference = if local_earth {
             sampling::reference_samples()
         } else {
             1
+        };
+        let (sampling, integrated_meadow) = if local_earth && reference == 1 {
+            sampling::requested(!extend && std::env::var_os("FRONTIER_FLYOVER_PIPE").is_none())
+        } else {
+            (0, false)
         };
         let horizon = if extend {
             horizon::Cache::start(world.seed(), NativeEye::from_meters(initial.position))
@@ -433,10 +441,14 @@ impl Highlands {
             label: Some("Highlands field"),
             source: wgpu::ShaderSource::Wgsl(terrain_shader(long_range::curved(), clouds.is_some()).into()),
         });
+        let hull_mask = generated && (std::env::var_os("FRONTIER_ROWBOAT").is_some()
+            || crate::shared_world::enabled());
         let make = |name: &str, resume: bool, layout: Option<&wgpu::PipelineLayout>| {
             let constants = [
                 ("EARTH", f64::from(field::earth::enabled())),
                 ("GAME_EDITS", 1.),
+                ("HULL_MASK", f64::from(hull_mask)),
+                ("INTEGRATE_MEADOW", f64::from(integrated_meadow)),
                 ("PAGED", f64::from(paged)),
                 ("LONG_EDIT_RAY", f64::from(name == "shadeHorizon")),
                 ("SPHERICAL", f64::from(paged && long_range::curved())),
@@ -458,6 +470,7 @@ impl Highlands {
                 ("DEFER_MATERIALS", f64::from(generated && !paged)),
                 ("SHADE_HITS", f64::from(name == "shadeHits")),
                 ("INTERLEAVED", f64::from(sampling > 0)),
+                ("AA_MODE", f64::from(sampling)),
                 ("TEMPORAL", 1.),
                 ("WILD", 1.),
                 ("HIGHLANDS", 1.),
@@ -499,7 +512,7 @@ impl Highlands {
         };
         let present = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Highlands scene depth"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("highlands.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(shadow::source().into()),
         });
         let display = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Highlands composite"),
@@ -532,9 +545,11 @@ impl Highlands {
             cache: None,
         });
         Self {
+            moving:shadow::Moving::new(d,&display,1),
             seed: world.seed(),
             paged,
             audit_hits,
+            integrated_meadow,
             sampling,
             reference,
             camera,
@@ -561,6 +576,7 @@ impl Highlands {
                 });
                 Landscape {
                     waves,
+                    hull_mask,
                     geometry: RefCell::new(buffer(d, OCEAN_BYTES, GEOMETRY_USAGE)),
                     regions: std::cell::Cell::new(0),
                     peak: std::cell::Cell::new(0),
@@ -625,10 +641,11 @@ impl Highlands {
                 cache: None,
                 edits: None,
                 journal: crate::highland_edits::Edits::new(world),
+                displaced: Default::default(),
                 bind: None,
                 frame: None,
                 last: None,
-                recorded: false,
+                recorded: None,
                 projection_epoch: 0,
                 near_side: 0,
                 near_patch: None,
@@ -647,6 +664,7 @@ impl Highlands {
         s.activity = Default::default();
         s.sequence = Default::default();
         s.journal = crate::highland_edits::Edits::new(world);
+        s.displaced.clear();
         s.edit_light = edit_light::Cache::new();
         s.horizon = horizon::Cache::default();
         s.grid = None;
@@ -655,7 +673,7 @@ impl Highlands {
         s.bind = None;
         s.frame = None;
         s.last = None;
-        s.recorded = false;
+        s.recorded = None;
         s.projection_epoch = 0;
         s.near_side = 0;
         s.near_patch = None;
@@ -663,13 +681,14 @@ impl Highlands {
     pub(super) fn update(&mut self, _d: &wgpu::Device, world: &World) {
         let state = self.state.get_mut();
         let changed = state.journal.update(world);
+        state.journal.update_water(world, &state.displaced, changed);
         if self.landscape.is_some() {
             state.edit_light.refresh(world, state.sky.light, &mut state.journal);
         }
         if changed {
             state.horizon.previous = None;
             state.last = None;
-            state.recorded = false;
+            state.recorded = None;
         }
     }
     pub(super) fn ocean(&self, q: &wgpu::Queue, surface: Option<&crate::voxel_waves::Surface>) {
@@ -681,21 +700,32 @@ impl Highlands {
         const _: () = assert!(REGIONS == 4 && SIDE == 128 && MAX_LIFT == 8);
         let mut origins = [[0i32; 4]; REGIONS];
         let mut count = 0;
+        let mut state = self.state.borrow_mut();
+        state.displaced.clear();
         if let Some(surface) = surface {
-            for (_, bounds, heights) in surface.regions().filter_map(|r| r.frame()) {
-                origins[count] = [bounds.origin[0] as i32, bounds.origin[1] as i32, 0, 0];
-                debug_assert_eq!(heights.len(), SIDE * SIDE);
+            surface.publish_highlands(&mut state.displaced, |header, packed| {
+                origins[count] = header;
+                debug_assert_eq!(packed.len(), SIDE * SIDE);
                 q.write_buffer(
                     &terrain.geometry.borrow(),
                     (64 + count * SIDE * SIDE) as u64,
-                    bytemuck::cast_slice(heights),
+                    packed,
                 );
                 count += 1;
-            }
+            });
         }
+        let displaced = state.displaced.len();
+        state.activity.peak_displaced = state.activity.peak_displaced.max(displaced);
+        state.activity.displaced_frames += u64::from(displaced != 0);
+        state.activity.wake_frames += u64::from(count != 0);
         terrain.regions.set(count as u32);
         if count > 0 {
             q.write_buffer(&terrain.geometry.borrow(), 0, bytemuck::cast_slice(&origins[..count]));
+        }
+        if terrain.hull_mask {
+            let mask = surface.and_then(|s| s.dry_hull.as_ref())
+                .map(|h| h.water_mask()).unwrap_or_default();
+            q.write_buffer(&terrain.geometry.borrow(), WAKE_BYTES, bytemuck::bytes_of(&mask));
         }
         let field = surface.map_or_else(Default::default, |s| s.ocean.field);
         terrain.peak.set(field.grid[2]);
@@ -710,6 +740,7 @@ impl Highlands {
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
         stages: Option<&crate::gpu_probe::VegetationTiming<'_>>,
     ) -> Result<()> {
+        self.moving.encode(gpu,encoder,camera);
         // Submit each offline subsample separately. Its uniform write must
         // precede that dispatch, with no CPU readback until the final image.
         // The game and timed runs always encode just one sample.
@@ -768,7 +799,7 @@ impl Highlands {
         if s.frame.as_ref().is_none_or(|f| f.size != size) {
             // A new buffer contains neither dry hits nor valid beam metadata.
             s.last = None;
-            s.recorded = false;
+            s.recorded = None;
             s.projection_epoch = 0;
             let pixels = buffer(d, n * if history { 32 } else { 8 } + rays,
                 storage | wgpu::BufferUsages::COPY_SRC);
@@ -835,7 +866,7 @@ impl Highlands {
                         // Growth already schedules every mixed tile for
                         // expansion. Carry only the authored wave input.
                         let next = buffer(d, size, GEOMETRY_USAGE);
-                        encoder.copy_buffer_to_buffer(&geometry, 0, &next, 0, WAKE_BYTES);
+                        encoder.copy_buffer_to_buffer(&geometry, 0, &next, 0, SURFACE_BYTES);
                         *geometry = next;
                         s.near_patch = None;
                     }
@@ -945,6 +976,10 @@ impl Highlands {
             time, wind, sun, gpu, self.landscape.as_ref().map(|t| &t.plants),
         );
         let range = if paged { camera.far } else { camera.far.min(6000.) } * 16.;
+        // Diagnostic only. Preserve the 6 km camera, stream, and simulation.
+        // Count both the shortened traversal and any change in miss shading.
+        #[cfg(feature = "worktree-shaders")]
+        let range = diagnostic_range_m().map_or(range, |m| range.min(m as f32 * 16.));
         let opaque = generated && !s.journal.cuts_deep_water(cell.to_array(), range);
         let current_patch = if generated && !paged && field::earth::enabled() {
             nearby::window(cell, forward, s.origin, s.stream.data.as_deref().unwrap(), s.near_side)
@@ -1014,12 +1049,15 @@ impl Highlands {
         );
         // A stationary temporal sequence still samples different parts
         // of each pixel. It owns both history planes until a reset.
-        let record = same && !resolve;
-        let reuse = record && s.recorded;
+        // Water alone can move the meadow guard or expose a dry tunnel.
+        // Keep the dry archive separate from the temporal sample sequence.
+        let record = (same && !resolve)
+            .then(|| s.journal.dry_guard(opaque, self.integrated_meadow));
+        let reuse = record.is_some() && record == s.recorded;
         if reuse {
             s.activity.reused += 1;
             view.origin[3] |= 1;
-        } else if record {
+        } else if record.is_some() {
             view.origin[3] |= 4;
         }
         s.last = Some(key);
@@ -1111,21 +1149,26 @@ impl Highlands {
         }
         mark(&mut p, 1);
         let stride = view.native.cell[3].max(1) as u32;
+        // Extra diagonal samples share the existing work queue. The two
+        // phases never own the same pixel. Stops use the old local archive.
+        let planes = if stride > 1 && view.native.phase[3] & (1 << 17) == 0
+            && sampling::paired(self.sampling)
+        { 2 } else { 1 };
         if !reuse {
             if let Some(walk) = &terrain.walk {
                 p.set_pipeline(walk);
-                p.dispatch_workgroups(width.div_ceil(8 * stride), height.div_ceil(8 * stride), 1);
+                p.dispatch_workgroups(width.div_ceil(8 * stride), height.div_ceil(8 * stride), planes);
             }
         }
         p.set_pipeline(&self.trace);
-        p.dispatch_workgroups(width.div_ceil(8 * stride), height.div_ceil(8 * stride), 1);
+        p.dispatch_workgroups(width.div_ceil(8 * stride), height.div_ceil(8 * stride), planes);
         mark(&mut p, 2);
         if !reuse {
             p.set_pipeline(&terrain.resume);
             // The queue cannot contain more entries than primary rays.
             // Its row stride remains the full width in the WGSL kernel.
             let groups = width.div_ceil(8);
-            let samples = width.div_ceil(stride) * height.div_ceil(stride);
+            let samples = width.div_ceil(stride) * height.div_ceil(stride) * planes;
             p.dispatch_workgroups(groups, samples.div_ceil(64 * groups), 1);
             if let Some(tail) = &terrain.tail {
                 p.set_pipeline(tail);
@@ -1143,7 +1186,7 @@ impl Highlands {
         // Regroup neighbouring pixels for material, water and lighting.
         if let Some(shade) = &terrain.shade_hits {
             p.set_pipeline(shade);
-            p.dispatch_workgroups(width.div_ceil(8 * stride), height.div_ceil(8 * stride), 1);
+            p.dispatch_workgroups(width.div_ceil(8 * stride), height.div_ceil(8 * stride), planes);
         }
         mark(&mut p, 4);
         if resolve {
@@ -1161,6 +1204,7 @@ impl Highlands {
         let state = self.state.borrow();
         pass.set_pipeline(&self.display);
         pass.set_bind_group(0, &state.frame.as_ref().unwrap().display, &[]);
+        pass.set_bind_group(1, &self.moving.bind, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -1214,4 +1258,13 @@ fn highlands_camera_reuses_only_identical_dry_hits() {
     assert!(first != HitKey::new(&v, 1));
     v.forward[3] = 100.;
     assert!(first != HitKey::new(&v, 0));
+}
+
+#[cfg(feature = "worktree-shaders")]
+fn diagnostic_range_m() -> Option<u32> {
+    static LIMIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("FRONTIER_EVAL_RANGE_M").ok()?.parse().ok()
+            .filter(|m| (1..6000).contains(m))
+    })
 }

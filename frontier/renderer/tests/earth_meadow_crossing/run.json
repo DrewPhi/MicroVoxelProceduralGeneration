@@ -1,0 +1,16 @@
+{
+  "description": "Ten slab crossings each at the former six-cell and current 4.5-cell proof thresholds. Each quartet moves in 0.2 mm steps and crosses between the middle views. Compare within quartets only.",
+  "earth": true,
+  "spawn": false,
+  "sun": [
+    298,
+    24
+  ],
+  "far": 6000,
+  "width": 1280,
+  "height": 720,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 80,
+  "requested": 80
+}

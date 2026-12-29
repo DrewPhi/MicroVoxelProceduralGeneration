@@ -20,7 +20,8 @@ case "${1:-}" in
 Usage: tools/play_highlands.sh [view NAME|random|waterfall|shared|runway|meadow|forest|shore|arch|high|rowboat|jetski|ship] [game flags]
 Try view skybridge, view pinnacle or view sandstone. Run view alone for names.
 Random picks a 32-bit world seed. Reopen it with random --seed NUMBER.
-Waterfall starts by a generated spring. Runway accepts scout or da62.
+Waterfall starts by a generated spring. Earth picks a fresh seed unless --seed NUMBER is given.
+Runway accepts scout or da62.
 Shared puts a rowboat and parked DA62 in the same saved world.
 Meadow starts on foot with the red pickaxe. Watercraft launch at sea. Other views start in flight.
 Set FRONTIER_HIGHLANDS_SAVE=off for an unsaved visit, or specify a dedicated path.
@@ -43,10 +44,13 @@ case "$mode" in
         ;;
     shared) seed=8; eye=2.9,2.5,-5471.5; aim=0,0.45,-5475; weather=clear ;;
     random|waterfall)
+        if [[ $mode == waterfall && ${1:-} == random ]]; then
+            shift
+        fi
         if [[ ${1:-} == --seed ]]; then
             seed=${2:?expected a seed}
             shift 2
-        elif [[ $mode == waterfall ]]; then
+        elif [[ $mode == waterfall && ${FRONTIER_EARTH:-0} != 1 ]]; then
             seed=44
         else
             seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
@@ -57,8 +61,10 @@ case "$mode" in
         fi
         seed=$((10#$seed))
         if [[ ${FRONTIER_EARTH:-0} == 1 ]]; then
-            if [[ $mode == waterfall ]]; then
-                echo "Earth spring. Reopen with ./tools/play_earth.sh waterfall --seed $seed" >&2
+            if [[ ${FRONTIER_EARTH_SPILLWAY:-0} == 1 ]]; then
+                echo "Earth spring. Reopen with ./tools/play_earth.sh spillway --seed $seed" >&2
+            elif [[ $mode == waterfall ]]; then
+                echo "Earth waterfall. Reopen with ./tools/play_earth.sh waterfall --seed $seed" >&2
             elif [[ ${FRONTIER_EARTH_BOMBS:-0} == 1 ]]; then
                 echo "Earth seed $seed. Reopen with ./tools/play_earth.sh bomb ${FRONTIER_BOMB_STRENGTH:-1} --seed $seed" >&2
             else
@@ -71,6 +77,10 @@ case "$mode" in
         ;;
     rowboat|jetski|ship)
         seed=8; eye=2.9,2.5,-5496.5; aim=0,0.45,-5500
+        if [[ ${FRONTIER_EARTH:-0} == 1 && ${1:-} == --seed ]]; then
+            seed=${2:?expected --seed NUMBER}
+            shift 2
+        fi
         weather=clear; wind=(--weather-wind 6,9)
         case "$mode" in
             rowboat) export FRONTIER_ROWBOAT=head ;;

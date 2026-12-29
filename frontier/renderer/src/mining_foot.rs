@@ -22,6 +22,18 @@ impl Mining {
             .or_else(|| self.foot.cells.get(&cell).copied())
     }
 
+    // The walker tests the current pose only. Stair and clearance probes
+    // must never apply impulses or wake a rigid body.
+    pub(crate) fn walking_query(&self) -> impl FnMut(Cell) -> Option<Material> + '_ {
+        let mut active = if crate::physics::enabled() {
+            self.contacts.active_walk(&self.detached)
+        } else {
+            None
+        };
+        move |cell| self.walking_material(cell)
+            .or_else(|| active.as_mut().and_then(|sample| sample(cell)))
+    }
+
     pub(crate) fn prepare_foot_contact(
         &mut self,
         eye: DVec3,

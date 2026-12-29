@@ -3,14 +3,59 @@
 See the [engine principles](MICROVOXEL_PRINCIPLES.md), the
 [6.8 overhaul findings](OVERHAUL_68.md) and the [evaluation guide](EVALUATION.md).
 
-From the frontier directory, build the release launcher and start a fresh seed.
+From `frontier/`, build the local launcher and start a fresh seed.
 
 ```bash
-cargo build --release --locked -p frontier-tools --bin frontier
+./eval quick launcher --shaders
 ./tools/play_earth.sh fjord
 ./tools/play_earth.sh
 ./tools/play_earth.sh --seed 452910505
 ```
+
+With this development build, local 6 km Earth play defaults to Adaptive
+sampling and integrated meadow lighting. For the native control use
+`FRONTIER_SAMPLING=native ./tools/play_earth.sh --seed 452910505`.
+An explicit sampling mode also needs `FRONTIER_EVAL_MEADOW=1` to enable the
+meadow filter. The embedded launcher (`./eval quick launcher`) and
+packaged builds retain their previous defaults. Both builds share the same
+executable path, so repeat the development build command after an embedded run.
+
+## Checkpoints and water in the unreleased checkout
+
+Earth starts fresh and does not autosave. On land, press **F5** to save
+your position, edits, loose pieces and local water in `output/earth-play/`.
+Relaunch the same seed and spring layout, then press **F9** to restore.
+If a bomb is armed or a blast is still cutting, wait for it to finish
+and press **F5** again. See [building and checkpoints](COLLISIONS_68.md).
+
+Try `./tools/play_earth.sh waterfall --seed 44`. Click to capture the
+cursor, fly down to the pool and press **F** to walk. In deep water
+use **Space** to rise and **Ctrl** to dive.
+For open sea, replace `waterfall` with `ship`, `rowboat` or `jetski`.
+The ship and rowboat have separate saves. The jet ski has none.
+See [watercraft controls and saves](WATER_68.md).
+
+## Wildlife
+
+`./tools/play_earth.sh companions` starts in the dunes near a fox and a
+sun conure. `./tools/play_earth.sh koi` starts just below the ocean
+surface with a swimming koi. The desktop menu has **Fox + bird** and
+**Koi** buttons for those same starting views. Try
+`./tools/play_earth.sh wildlife` for all five walking rigs and a conure
+or `./tools/play_earth.sh pack` for up to 16 foxes and a conure.
+For another location, set
+`FRONTIER_CONURE=1`, `FRONTIER_FOX=1` or `FRONTIER_KOI=1` before the
+launch command. The fox needs open dry ground and the fish needs
+enough water near the camera. The surface obscures the fish from above.
+
+For a custom group, use `FRONTIER_WALKERS=deer,meerkat,deer,humanoid ./tools/play_earth.sh companions`.
+Each entry gets a persistent ID. A missing spawn site leaves that slot
+vacant. The saved roster takes priority when you restore with **F9**.
+Manual checkpoints include actuator damage, detached limbs, motion and
+steering. Worlds without creatures still use the old file layout.
+
+For direct keyboard control of a flying or swimming creature, see the
+[motion lab and filmed examples](creatures/README.md#physics-studies).
 
 ## Throwable bombs
 
@@ -29,9 +74,12 @@ Large blasts process in batches, beginning at the impact point. The next
 bomb becomes available once the flash and all batches finish. Very large
 values can stall the game, take impractically long or exhaust memory
 as terrain edits accumulate.
-The blast queues the usual structural support check. It leaves
-water in place. Detached bodies and vehicles are outside the blast
-query. Earth sessions are unsaved.
+
+In the unreleased checkout, a bomb slows and sinks in still water.
+The blast cuts standing terrain, placed blocks and plants. It skips water
+cells and triggers a support check. A bomb can stick to a moving piece
+and strike it once on detonation, possibly breaking it. Nearby loose
+pieces and vehicles receive no radial blast.
 
 ## Caves, caverns and ravines
 
@@ -132,11 +180,15 @@ The standard game and saved Highlands worlds remain separate.
 
 ### Follow a spring
 
-`./tools/play_earth.sh waterfall --seed 44` visits a local stream. For a
-view of the outlet, use `./tools/play_earth.sh spillway` on seed 12.
-The unsaved tour surveys wet terrain for a ledge with both a low rim and
+`./tools/play_earth.sh waterfall --seed 44` visits a local stream. For the
+original view of the outlet, use `./tools/play_earth.sh spillway` on seed 12.
+To restore an older waterfall checkpoint in the local build, run
+`./tools/play_earth.sh spillway --seed 44` with your original seed
+in place of 44, then press **F9**.
+
+The tour surveys wet terrain for a ledge with both a low rim and
 lower ground downstream. Two headwaters, two pools and their spillways
-feed the lip on this seed. The search follows native rock columns, with
+feed the lip on seed 12. The search follows native rock columns, with
 a cost for cutting, filling and turning. A channel must
 descend or stay level. Its wet layers overlap through every step.
 
@@ -197,7 +249,8 @@ run `./tools/play_earth.sh` with `taiga`, `desert`, `rainforest`, `savanna`,
 [estuary](reference/earth68/estuary.jpg) · [plains](reference/earth68/plains.jpg) ·
 [canyon](reference/earth68/canyon.jpg) · [forest](reference/earth68/forest.jpg)
 
-This is an unsaved preview. It selects a process-wide generator at startup.
+The initial preview used unsaved worlds. Earth selects a process-wide
+generator at startup.
 Do not set FRONTIER_EARTH globally or reuse saves from the other generator.
 The original Highlands launcher, Studio and the authored projects retain
 their existing defaults. Earth uses the same 6.25 cm cells, 6 km range and
@@ -870,8 +923,10 @@ The launcher prints the seed, runway center and elevation. The survey samples
 both axes near the origin and at seeded alternatives within 58 km per axis,
 looking for low relief, dry ground and gentle departure corridors. It grades a
 4,200 × 60 m strip at the chosen site, raising the surface above water where
-necessary. Use `--start-xz X,Z` to change the search center. The session is
-unsaved. A runway occupies real, editable cells in this session.
+necessary. Use `--start-xz X,Z` to change the search center. A runway
+occupies real, editable cells. In the unreleased checkout, use **F5/F9**
+while piloting to save and restore a separate flight checkpoint. Restoring
+requires the same terrain edits. Save on foot to keep your ground edits.
 
 Click to capture input. Hold Shift to reach full power. Around 170 kt on
 the speed indicator, hold S to raise the nose toward 10–12 degrees, then

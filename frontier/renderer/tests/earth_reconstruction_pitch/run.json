@@ -1,0 +1,16 @@
+{
+  "description": "Nine pure pitch sweeps over the same meadow. Each 18-pose group has a reset view at 28 degrees followed by a start and 16 equal angular steps ending at 81 degrees. Centre displacement ranges from 0.5 to 4.5 pixels per step in 0.5 pixel increments. The pitch interval is atan(displacement / (180 sqrt(3))).",
+  "earth": true,
+  "spawn": false,
+  "sun": [
+    298,
+    24
+  ],
+  "far": 6000,
+  "width": 640,
+  "height": 360,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 162,
+  "requested": 162
+}

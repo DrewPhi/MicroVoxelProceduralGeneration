@@ -236,11 +236,44 @@ pub fn clear_sweep(world: &crate::World, from: [f64; 3], to: [f64; 3], radius: f
     let (Some(min), Some(max)) = (crate::checked_cell(low), crate::checked_cell(high)) else {
         return false;
     };
-    let b = CellBounds { min, max };
+    min.y >= 0 && clear_box(world, CellBounds { min, max })
+}
+
+/// Check an unedited launch volume on either side of sea level. A proof of
+/// empty rock and plant occupancy means water below zero and air above it.
+/// This deliberately rejects uncertain locations instead of probing a few
+/// points under the hull and missing a thin ridge or an overhang.
+pub fn open_sea_launch(world: &crate::World, b: crate::volume_summary::CellBounds) -> bool {
+    world.is_highlands()
+        && world.topology_base.is_none()
+        && world.rock_formations.is_empty()
+        && !world.vegetation_enabled()
+        && !world.module_flora_enabled()
+        && world.edits.is_empty()
+        && world.edits.cavities.is_empty()
+        && world.fluid.is_empty()
+        && world.fbm_terrain().is_some_and(|t| t.dirt_runway().is_none())
+        && b.min.y < 0 && b.max.y > 0
+        && b.min.y >= i64::from(FLOOR + DATUM)
+        // The fine proof spans at most eight control cubes per axis,
+        // including the vertical reach of a tree or hanging stone. Split
+        // tall rigs so they can still use the tighter 16 m bound.
+        && if b.max.y > 256 {
+            clear_box(world, crate::volume_summary::CellBounds {
+                max: Cell { y: 256, ..b.max }, ..b
+            }) && clear_box(world, crate::volume_summary::CellBounds {
+                min: Cell { y: 256, ..b.min }, ..b
+            })
+        } else {
+            clear_box(world, b)
+        }
+}
+
+fn clear_box(world: &crate::World, b: crate::volume_summary::CellBounds) -> bool {
+    let crate::volume_summary::CellBounds { min, max } = b;
     let lo = [min.x, min.y, min.z];
     let hi = [max.x, max.y, max.z];
-    if min.y < 0
-        || (0..3).any(|i| {
+    if (0..3).any(|i| {
             lo[i].unsigned_abs() > (1 << 26) || hi[i].unsigned_abs() > (1 << 26)
                 || lo[i] >= hi[i] || hi[i] - lo[i] > 4096
         })

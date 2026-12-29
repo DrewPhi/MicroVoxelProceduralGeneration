@@ -1,0 +1,16 @@
+{
+  "description": "Odd 643 by 361 output with a partial workgroup on each edge. Glade walk, four stationary frames, then motion resumes. Poses from earth_reconstruction.",
+  "earth": true,
+  "spawn": false,
+  "sun": [
+    298,
+    24
+  ],
+  "far": 6000,
+  "width": 643,
+  "height": 361,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 17,
+  "requested": 17
+}

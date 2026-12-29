@@ -29,6 +29,7 @@ impl BodySite {
 pub(super) enum Surface {
     Terrain(destruction::Contact),
     Body(BodySite),
+    Charge,
 }
 
 /// Track admitted work per simulation session. Charge large joints only
@@ -108,6 +109,16 @@ pub(crate) struct CollisionWork {
 const CONTACT_DEPTH: f32 = 0.18;
 
 impl CollisionWork {
+    // The charge has already delivered its impulse. Route only its residual
+    // work to the same native crush, bond and joint checks as a blunt hit.
+    pub(crate) fn charge(
+        body: &FallingBody, cell: Cell, point: DVec3, impulse: Vec3, speed: f32, budget: f32,
+    ) -> Option<Self> {
+        Self::new(
+            BodySite::at(body, cell, point), Surface::Charge, impulse, speed, body.radius * 2.,
+        ).limit_work(budget)
+    }
+
     pub(super) fn active(closing_speed: f32, impulse: f32) -> bool {
         // The contact solver also reports small support corrections. Their
         // velocities do not describe an impact across a native cell.
@@ -278,6 +289,9 @@ pub(crate) fn apply_into(
         let mut mover_work = work * 0.5;
         break_at(impact.mover, impact.impulse, &mut mover_work);
         match impact.surface {
+            // The spent charge vents its half of the loss. It owns neither
+            // terrain cells nor a second body in the fracture queue.
+            Surface::Charge => {}
             Surface::Body(other) => {
                 let mut target_work = work * 0.5;
                 break_at(other, -impact.impulse, &mut target_work);
@@ -367,6 +381,158 @@ mod tests {
             })
         }));
         world
+    }
+
+    #[test]
+    fn highlands_clearance_fast_slab_strikes_and_loses_a_one_cell_support() {
+        let mut world = World::highlands(19);
+        let post = Cell { x: -(1 << 25), y: 80000, z: 1 << 25 };
+        world.set(post, Material::Snow);
+        let mut slab = block(
+            Cell { x: post.x - 1, y: post.y + 4, z: post.z - 1 },
+            [3, 1, 3],
+            Material::Stone,
+        );
+        // The unrotated slab passes completely through the post in a tick
+        // unless we sweep occupied cells between the four outer columns.
+        slab.velocity = -Vec3::Y * (6. * voxel_size() as f32 / STEP);
+        let mut scene = SettledBodies::default();
+        let mut bodies = [slab];
+        scene.advance(&mut bodies, &world, STEP);
+        assert!(bodies[0].resting);
+        assert!(bodies[0].anchors.iter().all(|a| a.cell == post));
+        assert_eq!(scene.impacts.len(), 1);
+        let landed = bodies[0].center;
+        let mut fractures = fracture::Fractures::default();
+        let cuts = apply(&mut scene.impacts, &mut world, &mut bodies, &mut fractures);
+        assert_eq!(cuts, [post]);
+        assert_eq!(world.blocking_material(post), Material::Air);
+        assert_eq!(fractures.ledger.exported_cells, 1);
+        scene.advance(&mut bodies, &world, STEP);
+        assert!(!bodies[0].resting);
+        assert!(bodies[0].center.y < landed.y);
+    }
+
+    #[test]
+    fn highlands_clearance_thin_post_stops_slow_slab_and_oblique_cube() {
+        let mut world = World::highlands(19);
+        let post = Cell { x: -640, y: 80000, z: 128 };
+        world.set(post, Material::Stone);
+        for width in [1, 3, 11] {
+            let pivot = Cell { x: post.x - width / 2, y: post.y + 2, z: post.z - width / 2 };
+            let mut slab = block(pivot, [width, 1, width], Material::Stone);
+            if width == 1 {
+                slab.rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+            }
+            for _ in 0..60 {
+                slab.advance(&world, STEP);
+            }
+            assert!(slab.resting, "width {width}");
+            assert!(slab.anchors.iter().all(|a| a.cell == post));
+            let height = slab.center.y - post.center_m()[1];
+            assert!((height - voxel_size()).abs() < 0.002);
+        }
+    }
+
+    #[test]
+    fn highlands_clearance_thin_two_posts_share_the_same_landing() {
+        let mut world = World::empty(19);
+        let left = Cell { x: 1, y: 0, z: 5 };
+        let right = Cell { x: 9, ..left };
+        world.set_batch([(right, Material::Stone), (left, Material::Stone)]);
+        // Both posts fit between the Z extrema of the middle probe bin.
+        // Neither post alone carries the center at (5, 5).
+        let mut slab = block(Cell { x: 0, y: 2, z: 0 }, [11, 1, 11], Material::Stone);
+        for _ in 0..60 {
+            slab.advance(&world, STEP);
+        }
+        assert!(slab.resting);
+        assert_eq!(slab.rotation, Quat::IDENTITY);
+        for post in [left, right] {
+            assert!(slab.anchors.iter().any(|a| a.cell == post));
+        }
+        world.set(right, Material::Air);
+        slab.advance(&world, STEP);
+        assert!(!slab.resting);
+    }
+
+    #[test]
+    fn highlands_clearance_thin_post_precedes_floor_and_replacement_survives_stale_damage() {
+        let mut world = World::highlands(19);
+        let post = Cell { x: -640, y: 80000, z: 128 };
+        world.set_batch((-1..=1).flat_map(|x| (-1..=1).map(move |z| {
+            (Cell { x: post.x + x, y: post.y - 2, z: post.z + z }, Material::Stone)
+        })));
+        world.set(post, Material::Snow);
+        let mut cube = block(Cell { y: post.y + 4, ..post }, [1; 3], Material::Stone);
+        cube.rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        cube.velocity = -Vec3::Y * (8. * voxel_size() as f32 / STEP);
+        let mut scene = SettledBodies::default();
+        let mut bodies = [cube];
+        scene.advance(&mut bodies, &world, STEP);
+        assert!(bodies[0].resting);
+        assert!(bodies[0].anchors.iter().all(|a| a.cell == post));
+        assert_eq!(scene.impacts.len(), 1);
+        world.set_batch([(post, Material::Air), (post, Material::Wood)]);
+        let mut fractures = fracture::Fractures::default();
+        let cuts = apply(&mut scene.impacts, &mut world, &mut bodies, &mut fractures);
+        assert!(cuts.is_empty());
+        assert_eq!(world.blocking_material(post), Material::Wood);
+        assert_eq!(fractures.ledger.excavation_j, 0.);
+    }
+
+    #[test]
+    fn highlands_clearance_thin_post_outside_oblique_cube_is_a_miss() {
+        let mut world = World::empty(19);
+        let post = Cell { x: -640, y: 80000, z: 128 };
+        world.set(post, Material::Stone);
+        // The two world-aligned bounds intersect. The diagonal axis of
+        // the rotated cube separates it from the corner of the post.
+        let start = Cell { x: post.x + 1, y: post.y + 4, z: post.z + 1 };
+        let mut cube = block(start, [1; 3], Material::Stone);
+        cube.rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        cube.velocity = -Vec3::Y * (8. * voxel_size() as f32 / STEP);
+        cube.advance(&world, STEP);
+        assert!(cube.center.y < post.center_m()[1] - voxel_size());
+        assert!(cube.anchors.is_empty());
+    }
+
+    #[test]
+    fn highlands_clearance_cut_releases_stack_in_either_storage_order() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let mut world = World::highlands(19);
+        let floor = Cell { x: -640, y: 80000, z: 128 };
+        let remote = Cell { x: floor.x + 256, ..floor };
+        world.set_batch([(floor, Material::Stone), (remote, Material::Stone)]);
+        let stone = |p: Cell, rise| block(Cell { y: p.y + rise, ..p }, [1; 3], Material::Stone);
+        let mut bodies = [stone(floor, 2), stone(floor, 6), stone(remote, 2)];
+        let mut scene = SettledBodies::default();
+        for _ in 0..120 {
+            scene.advance(&mut bodies, &world, STEP);
+        }
+        assert!(bodies.iter().all(FallingBody::sleeping));
+        let mut reversed = bodies.clone();
+        reversed.reverse();
+        let mut second = SettledBodies::default();
+        second.advance(&mut reversed, &world, 0.);
+        let before = bodies.each_ref().map(FallingBody::world_pose);
+        world.set(floor, Material::Air);
+        for _ in 0..12 {
+            scene.advance(&mut bodies, &world, STEP);
+            second.advance(&mut reversed, &world, STEP);
+            for (a, b) in bodies.iter().zip(reversed.iter().rev()) {
+                assert_eq!(a.world_pose(), b.world_pose());
+                assert_eq!(a.sleeping(), b.sleeping());
+            }
+            for i in 0..2 {
+                assert!(!bodies[i].sleeping());
+                assert!(bodies[i].center.y < before[i].0.y);
+            }
+            assert!(bodies[2].sleeping());
+            assert_eq!(bodies[2].world_pose(), before[2]);
+        }
     }
 
     #[test]

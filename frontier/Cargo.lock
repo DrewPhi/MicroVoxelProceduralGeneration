@@ -512,6 +512,17 @@ version = "0.1.0"
 dependencies = [
  "frontier-world",
  "glam",
+ "png",
+]
+
+[[package]]
+name = "frontier-creatures"
+version = "0.1.0"
+dependencies = [
+ "frontier-physics",
+ "frontier-world",
+ "glam",
+ "serde_json",
 ]
 
 [[package]]
@@ -537,6 +548,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "frontier-creatures",
  "frontier-habitat",
  "frontier-physics",
  "frontier-runtime",

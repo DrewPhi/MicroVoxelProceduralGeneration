@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,10 +18,10 @@ TRACE = Path("renderer/src/bin/volume_fbm/trace.wgsl")
 SHADERS = (TRACE, Path("renderer/src/interleaved.wgsl"), Path("renderer/src/horizon.wgsl"),
            Path("renderer/src/nearby.wgsl"), Path("renderer/src/highlands_weather.wgsl"),
            Path("renderer/src/bin/volume_fbm/static_weather.wgsl"))
-SAMPLING = ("native", "temporal1", "temporal2", "temporal3")
+SAMPLING = ("native", "temporal1", "temporal2", "temporal3", "stable", "fast", "adaptive", "checker", "flight")
 OUT = Path("output/engine/eval")
-AREAS = ("earth", "flora", "water", "destruction", "aircraft", "renderer",
-         "physics", "runtime", "tools", "reference", "launcher", "parity")
+AREAS = ("earth", "flora", "water", "destruction", "aircraft", "renderer", "creatures", "creature-game",
+         "physics", "physics-load", "runtime", "tools", "reference", "launcher", "parity", "optics", "unified")
 # Explicit smoke fixtures. Broad prefixes like "highlands" pull the entire
 # plant atlas and six-tree destruction into every shader iteration.
 RENDERER = {
@@ -29,9 +30,17 @@ RENDERER = {
                  "new_wingtip_obstacle_blocks_flight"],
     "water": ["actual_contact_reaches_water", "thin_sheet_survives",
               "grouping_native_steps", "highlands_contacts_use_published_wake",
-              "cardinal_parcel_sweeps_match"],
-    "destruction": ["highlands_edits_preserve", "edit_light_tests::", "highlands_save_identity",
-                    "falling_body::fracture", "mining::worker", "mining::bomb::", "isolated_native_cell_changes_owner"],
+              "native_wave_transfers_whole_cells", "storm_never_moves_water",
+              "directed_wake_reconstructs", "native_patch_uses_the_actual_generated_pond",
+              "cardinal_parcel_sweeps_match", "highlands_spring_", "frigate::hull::tests::",
+              "local_flow_save::tests::", "a_generated_pond_fills_a_cut", "an_opened_barrier_admits_water"],
+    "destruction": ["highlands_edits_preserve", "edit_light_tests::", "highlands_save_identity", "settings::torch_tests::",
+                    "falling_body::fracture", "mining::worker", "mining::bomb::", "isolated_native_cell_changes_owner",
+                    "falling_body::contacts::", "falling_body::tests::", "short_sweeps_",
+                    "highlands_clearance_fast_slab", "highlands_clearance_cut_releases",
+                    "highlands_clearance_thin_", "highlands_clearance_wreckage_launch_",
+                    "retained_material_can_reenter_", "impact_work_depends_on_mass_"],
+    "unified": ["unified::tests::"],
     "renderer": ["desktop_launcher_options", "wgsl_is_valid", "local_camera_is_stable", "highlands_edits_preserve",
                  "edit_light_tests::", "highlands_incremental_edits_match_fresh_traversal", "highlands_camera_",
                  "window_tests::"],
@@ -46,11 +55,12 @@ HABITAT = {
 }
 WORLD = {
     "earth": ["inland_incision_follows_the_bed"],
-    "water": ["graph_and_external_ledger_conserve", "surveyed_spring_has_a_connected_channel"],
+    "water": ["graph_and_external_ledger_conserve", "surveyed_spring_has_a_connected_channel",
+              "surveyed_cascade_", "fluid::tests::"],
     "flora": ["coherent_meadow_and_colonies", "record_seed_drives_growth",
               "tree_clearance_crosses_negative_tile_borders"],
     "destruction": ["excavated_native_ceiling", "bridge_last_abutment", "foliage_does_not_brace",
-                    "atlas_support::"],
+                    "atlas_support::", "excavate_batch_"],
 }
 
 
@@ -77,8 +87,10 @@ def select(paths):
             areas.add("launcher")
         elif name.startswith("tools/tests/"):
             areas.add("parity")
+        elif part == "creatures":
+            areas.add("creatures")
         elif name.endswith(("Cargo.lock", "Cargo.toml", "rust-toolchain.toml")):
-            areas.update(AREAS)
+            areas.update(set(AREAS) - {"physics-load"})
         elif part in ("physics", "runtime", "tools", "reference") or name == "eval":
             areas.add("tools" if name == "eval" else part)
         elif part == "habitat":
@@ -87,10 +99,17 @@ def select(paths):
                 areas.update(("aircraft", "destruction"))
             if name == "habitat/src/lib.rs":
                 areas.add("renderer")
+        elif name in ("world/src/beam_coverage.rs", "world/src/perspective_coverage.rs",
+                      "world/src/layer_coverage.rs"):
+            areas.add("optics")
+        elif name.startswith("renderer/src/unified/"):
+            areas.add("unified")
+        elif name.startswith("renderer/src/creature_"):
+            areas.add("creature-game")
         elif part in ("world", "renderer"):
             areas.add("earth" if part == "world" else "renderer")
             for area, keywords in {
-                "water": ("water", "wave", "fluid", "ocean", "hydro", "drainage"),
+                "water": ("water", "wave", "fluid", "ocean", "hydro", "drainage", "frigate", "jetski", "boat", "highlands_play"),
                 "flora": ("plant", "flora", "tree", "vegetation", "shoots", "habitat"),
                 "aircraft": ("aircraft", "runway", "flight"),
                 "destruction": ("destr", "falling", "fracture", "mining", "support", "stone", "edit"),
@@ -131,23 +150,39 @@ def python_tests():
     run(sys.executable, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py")
 
 
-def quick(areas):
+def quick(areas, *, shaders=False):
     print("Checks", ", ".join(sorted(areas)) or "documentation only")
     if "tools" in areas:
         python_tests()
     if "launcher" in areas:
-        build()
+        build(shaders)
     if "parity" in areas:
         run("cargo", "test", "--release", "--locked", "-p", "frontier-tools", "--test", "native_parity")
     for area in sorted(areas):
         if area.startswith("bin:"):
             run("cargo", "check", "--locked", "-p", "frontier-tools", "--bin", area[4:])
     cargo = ["cargo", "test", "--locked", "--release", "-q"]
+    # Opt in explicitly. The smoke checks below turn off renderer optimization,
+    # which would make the timings printed by these fixtures misleading.
+    if "physics-load" in areas:
+        run(*cargo, "-p", "frontier-renderer", "--lib", "--", "--ignored",
+            "--show-output", "--test-threads=1",
+            "settled_and_moving_voxel_groups_with_a_walker",
+            "native_airframe_parts_rotate_and_settle_far_from_origin")
+        run(*cargo, "-p", "frontier-renderer", "--lib", "--", "--ignored",
+            "--show-output", "--test-threads=1", "earth_blast_edit_cost",
+            "earth_blast_releases_supported_deck", earth=True)
+    if "optics" in areas:
+        run(*cargo, "-p", "frontier-world", "--lib", "--", "--include-ignored",
+            "--show-output", "beam_coverage::", earth=True)
     if areas.intersection(("earth", "water")):
         run(*cargo, "-p", "frontier-world", "--test", "earth_ranges")
-    for area in ("physics", "runtime", "reference"):
+    for area in ("physics", "runtime", "reference", "creatures"):
         if area in areas:
             run(*cargo, "-p", "frontier-" + area, "--lib")
+    if "creature-game" in areas:
+        run(*cargo, "--config", "profile.release.package.frontier-renderer.opt-level=0",
+            "-p", "frontier-renderer", "--lib", "--", "creature_trial::", "desktop_launcher_options", earth=True)
     for crate, groups in [("world", WORLD), ("habitat", HABITAT), ("renderer", RENDERER)]:
         filters = sorted({f for a in areas for f in groups.get(a, [])})
         if filters:
@@ -158,23 +193,29 @@ def quick(areas):
     if areas.intersection(("flora", "aircraft")):
         filters = []
         if "flora" in areas:
-            filters.extend(["earth_stem_crosses_666m", "earth_shoot_",
+            filters.extend(["earth_stem_crosses_666m", "earth_shoot_", "earth_conifer_",
                             "empty_cubes_match_independent_summed_volumes",
                             "soil_margin_is_continuous",
                             "highlands_local_climate", "coppice_keeps_every_branch_connected_to_wood",
                             "earth_beach_grass_has_one_supported_owner", "earth_outcrop_loses_every_exposed"])
         if "aircraft" in areas:
             filters.append("highlands_clearance_")
-        run(*cargo, "-p", "frontier-habitat", "--lib", "--", "--include-ignored", *filters, earth=True)
+        run(*cargo, "-p", "frontier-habitat", "--lib", "--", "--include-ignored", "--show-output", "--test-threads=1", *filters, earth=True)
     if "destruction" in areas:
         run(*cargo, "--config", "profile.release.package.frontier-renderer.opt-level=0",
-            "-p", "frontier-renderer", "--lib", "--", "--ignored",
-            "mining::bomb::tests::earth_throw_", earth=True)
+            "-p", "frontier-renderer", "--lib", "--", "--include-ignored",
+            "mining::bomb::tests::earth_throw_", "earth_spring_manual_checkpoint_",
+            "highlands_clearance_aircraft_transfers_", "highlands_edits_preserve_a_pierced_arch_", earth=True)
+    if "water" in areas:
+        run(*cargo, "--config", "profile.release.package.frontier-renderer.opt-level=0",
+            "-p", "frontier-renderer", "--lib", "--", "--ignored", "--show-output",
+            "earth_ocean_launch_", earth=True)
     # The plant provider and the vehicle, debris and contact fixtures
     # exercise the same clearance contract in separate packages.
     if "aircraft" in areas:
         run(*cargo, "--config", "profile.release.package.frontier-renderer.opt-level=0",
-            "-p", "frontier-renderer", "--lib", "--", "--include-ignored", "highlands_clearance_", "desktop_runway_surface", "--show-output", earth=True)
+            "-p", "frontier-renderer", "--lib", "--", "--include-ignored", "highlands_clearance_",
+            "desktop_runway_surface", "earth_flight_checkpoint_", "flight_and_motion_are_one_record", "--show-output", earth=True)
 
 
 def digest(path):
@@ -267,6 +308,10 @@ def survey_options(args):
             options.extend(["--" + field.replace("_", "-"), str(value)])
     if getattr(args, "sampling", "native") != "native":
         options.extend(["--sampling", args.sampling])
+    if getattr(args, "meadow", False):
+        options.append("--meadow")
+    if getattr(args, "wide_history", False):
+        options.append("--wide-history")
     if getattr(args, "hits", False):
         options.append("--hits")
     if getattr(args, "horizon", False):
@@ -274,7 +319,188 @@ def survey_options(args):
     return options, sources
 
 
+def unified_review(folder):
+    """Keep tiny crops at integer zoom for visual inspection without interpolation."""
+    import base64
+    from PIL import Image
+
+    study = json.loads((folder / "study.json").read_text())
+    html = ["""<!doctype html><meta charset="utf-8"><title>MicroVoxel · Visibility</title>
+<style>
+body { background:#1c1b22; color:#faf8fa; font:16px system-ui; margin:3vw auto; width:94vw }
+h1, h2 { color:#ffda58 } strong {color:#c4a4ee} a{color:#eacafa}
+section { display:flex; flex-wrap:wrap; gap:14px } figure {margin:0}
+img { image-rendering:pixelated; display:block } figcaption {margin:6px 0 12px}
+</style>
+<h1>MicroVoxel · Analytic visibility</h1>
+<p>Earth 6.8 · Seed 3744885251 · Fixed face lighting · 6.25 cm native cells · 85° down</p>
+<p>These are enlarged centre crops of the same bounded meadow.
+The 74 m view uses the recorded climb camera. Other poses track the patch.
+The displayed error is mean absolute RGB difference from the analytic CPU integral on an 8-bit scale.</p>"""]
+    for label, height in (("near", 14), ("mid", 38), ("rise", 74), ("high", 135)):
+        row = study[label]
+        html.append(f"<h2>{height} m</h2><section>")
+        for key, title in (("reference1", "Centre ray"), ("reference16", "16 samples"),
+                           ("reference256", "256 samples"), ("analytic", "Analytic CPU"),
+                           ("gpu", "Vulkan candidate")):
+            path = folder / f"{label}-{key}.png"
+            if not path.exists():
+                continue
+            image = base64.b64encode(path.read_bytes()).decode("ascii")
+            with Image.open(path) as crop:
+                width = crop.width * max(1, 384 // crop.width)
+            text = f'{title} · {row[key]["rgb_mae"]:.3f}' if key in row else title
+            html.append(f'<figure><img width="{width}" alt="{title}" src="data:image/png;base64,{image}">'
+                        f'<figcaption>{text}</figcaption></figure>')
+        html.append(f'</section><p>Changed pixels after regrouping on CPU &nbsp;'
+                    f'<strong>{row["retile"]["different_pixels"]}</strong></p>')
+    cross = study["crossing"]
+    html.append(f'<h2>Banking through the previous thresholds</h2><p>'
+                f'{cross["poses"]} poses · {cross["checked"]:,} pixels · '
+                f'{cross["cpu_changed"]} CPU differences after regrouping</p>')
+    if cross["gpu_tested"]:
+        html.append(f'<p>Raw GPU vs CPU · {cross["gpu_changed"]} differing pixels · '
+                    f'{cross["gpu_max_code"]} maximum channel difference · '
+                    f'{cross["gpu_unresolved"]} unresolved pixels</p>')
+    html.append("<h2>Vertical drift at 74 m</h2><p>Mean absolute change in green excess "
+                "per 0.2 mm rise, measured over 11 intervals in 8-bit display codes. "
+                "The rotating control uses one offset sample per frame without history.</p>")
+    for mode in ("analytic", "rotating", "gpu"):
+        values = [v[mode]["green"] for v in study["drift"].values() if mode in v]
+        if not values:
+            continue
+        html.append(f'<p>{mode.capitalize()} &nbsp; <strong>{sum(values)/len(values):.5f}</strong></p>')
+        print(f"Mean 0.2 mm step green change, {mode} {sum(values)/len(values):.5f}")
+    html.append("<h2>Fixed orientation translation cache</h2>")
+    sweep_errors = []
+    for name, trial in study["sweep"].items():
+        if trial.get("rejected"):
+            html.append(f"<p>{name} exceeded the coverage or work limit</p>")
+            continue
+        text = (f'{name} · {trial["checked"]:,} evaluations · '
+                f'{trial["nodes"]:,} cuts · {trial["device_bytes"]:,} device bytes')
+        if "gpu" in trial:
+            gpu = trial["gpu"]
+            text += (f' · {gpu["unresolved"]} unresolved · '
+                     f'{gpu["worst"]} maximum channel difference')
+            sweep_errors.append(gpu["worst"])
+        html.append(f"<p>{text}</p>")
+    (folder / "index.html").write_text("\n".join(html))
+    print("Visibility report", folder / "index.html")
+    for name in ("near", "drift", "slide", "high"):
+        if study["sweep"].get(name, {}).get("checked", 0) == 0:
+            sys.exit(f"Missing required translation cache check for {name}. See study.json")
+    if cross["gpu_tested"]:
+        unresolved = cross["gpu_unresolved"] + sum(study["gpu_drift_unresolved"].values())
+        for label in ("near", "mid", "rise", "high"):
+            unresolved += study[label]["unresolved"]
+        unresolved += sum(row["gpu"]["unresolved"] for row in study["sweep"].values() if "gpu" in row)
+        if unresolved:
+            sys.exit(f"GPU left {unresolved} unresolved pixel evaluations. See study.json")
+        # This tolerance is only a numerical regression test. An answer
+        # differing by even one code cannot certify an invisible switch.
+        if max(sweep_errors + [cross["gpu_max_code"]] + [study[k]["gpu"]["max_code"]
+                                         for k in ("near", "mid", "rise", "high")]) > 1:
+            sys.exit("GPU exceeded one display code of error against analytic CPU")
+
+
+def creature_scene(species):
+    """Exercise live companions in the normal Earth image and lighting pipeline."""
+    folder = OUT / (species + "-earth")
+    folder.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        camera, seed, actors = {
+            "conure": ("flowers", 3744885251, ("conure",)),
+            "fox": ("companions", 1270969192, ("conure", "fox")),
+            "pack": ("pack", 1270969192, ("conure", "fox")),
+            "wildlife": ("wildlife", 1270969192, ("conure", "fox", "meerkat", "deer", "spider", "humanoid")),
+            "koi": ("koi", 44, ("koi",)),
+        }[species]
+        path, image = Path(tmp) / "report.json", Path(tmp) / (camera + ".png")
+        env = dict(os.environ, FRONTIER_FIXED_REPLAY="1", FRONTIER_HIGHLANDS_SAVE="off")
+        for key in ("conure", "fox", "koi"):
+            env["FRONTIER_" + key.upper()] = "1" if key in actors else "0"
+        if species == "pack":
+            env["FRONTIER_FOX"] = "16"
+        command = ["tools/play_earth.sh", camera, "--route", "static", "--route-clock", "frame",
+                   "--route-step", "0.033333333", "--benchmark-input-lock", "--uncapped",
+                   "--frames", "32", "--warmup", "0", "--report", str(path),
+                   "--capture-on-exit", str(image)]
+        subprocess.run(command, env=env, check=True, pass_fds=(9,))
+        report = json.loads(path.read_text())
+        capture = image.with_suffix(".capture.json")
+        if json.loads(capture.read_text()).get("camera_submerged") is not (species == "koi"):
+            raise ValueError(f"Unexpected camera immersion in {camera}")
+        if (not image.is_file() or not report.get("fixed_replay") or report["seed"] != seed
+                or report.get("benchmark_requested_frames") != 32):
+            raise ValueError(f"Expected the fixed {camera} camera and a 32-frame Earth replay")
+        for key in actors:
+            at = report.get(key + "_positions", [])
+            lo, hi = (4, 16) if key == "fox" and species == "pack" else (1, 1)
+            if not lo <= len(at) <= hi or any(len(p) != 3 or not all(map(math.isfinite, p)) for p in at):
+                raise ValueError(f"The {key} did not return a valid world position")
+            if len(set(map(tuple, at))) != len(at):
+                raise ValueError(f"Overlapping {key} actors")
+            if report.get(key + "_parts", 0) < 2 or report.get(key + "_ticks", 0) not in (255, 256):
+                raise ValueError(f"The {key} did not advance as expected in the live scene")
+            print(key, len(at), "actors,", report[key + "_parts"], "parts,", report[key + "_ticks"], "ticks at", at[0])
+        for p in (image, path, capture):
+            p.replace(folder / p.name)
+    print("Earth companions", folder / image.name, flush=True)
+
+
+def water_scene(args):
+    """Capture the actual window after fixed simulation ticks, including dynamic water."""
+    folder = Path(tempfile.mkdtemp(prefix="water-" + args.water_scene + "-", dir=OUT))
+    print("Water capture", folder, flush=True)
+    seed = args.seed if args.seed is not None else 44
+    width = args.width or 1280
+    env = dict(os.environ, FRONTIER_FIXED_REPLAY="1")
+    default = args.sampling == "default"
+    if not default:
+        env["FRONTIER_SAMPLING"] = args.sampling
+    if args.water_scene == "jetski":
+        env["FRONTIER_JET_DEMO"] = "1"
+    elif args.water_scene == "ship":
+        env["FRONTIER_SAIL_DEMO"] = "1"
+        env["FRONTIER_SAIL_SAVE"] = str(folder / "trial.bin")
+    path = folder / "report.json"
+    image = folder / "scene.png"
+    command = ["tools/play_earth.sh", args.water_scene, "--seed", str(seed),
+               "--width", str(width), "--height", str(width * 9 // 16),
+               "--route", "static", "--route-clock", "frame", "--route-step", "0.033333333",
+               "--benchmark-input-lock", "--uncapped", "--frames", str(args.ticks or 60),
+               "--warmup", "0", "--report", str(path), "--capture-on-exit", str(image)]
+    subprocess.run(command, pass_fds=(9,), env=env, check=True)
+    report = json.loads(path.read_text())
+    if not image.is_file() or report["seed"] != seed or "voxel_ripples" not in report:
+        raise ValueError("Expected a live Earth water capture at the requested seed")
+    volume = report.get("native_volume", {})
+    motion = volume.get("water_surface", {})
+    if (not report.get("fixed_replay") or report.get("benchmark_requested_frames") != (args.ticks or 60)
+            or volume.get("display_sampling") != ("adaptive" if default else args.sampling)
+            or volume.get("integrated_meadow", False) != (default or args.meadow)):
+        raise ValueError("The live water capture used a different clock, frame count or renderer")
+    if report["wake_impulses"]["worker_failures"]:
+        raise ValueError("The water worker failed during this capture")
+    if args.water_scene == "waterfall":
+        spring = report.get("highlands_spring")
+        if not spring or spring["airborne_cells"] <= 0 or spring["drop_m"] <= 0:
+            raise ValueError("Waterfall did not produce a free jet")
+        if (args.ticks or 60) >= 45 and motion.get("peak_channel_changed_cells", 0) <= 0:
+            raise ValueError("No native pool or channel displacement in the waterfall capture")
+        print("Waterfall", spring)
+    else:
+        if "ocean_launch_m" not in report:
+            raise ValueError("Missing surveyed ocean launch")
+        print("Ocean launch", report["ocean_launch_m"])
+    print("Water surface", motion)
+    print("Ripples", report["voxel_ripples"], image)
+
+
 def visual(args):
+    if getattr(args, "water_scene", None):
+        return water_scene(args)
     options, sources = survey_options(args)
     # A replay manifest can be a list of poses with no reference images.
     # Pair identical ranges by default. An extended native hit capture
@@ -295,23 +521,45 @@ def visual(args):
                 sys.exit("Reference gallery has changed since capture")
             reference = parent
             sources = (*sources, inventory)
+    if args.metrics_only and reference is None:
+        sys.exit("--metrics-only needs a verified ./eval gallery as --replay")
     if args.shaders:
         sources = (*sources, *SHADERS)
     key = visual_key(options, sources)
+
+    def capture(folder):
+        run(sys.executable, "tools/flyover.py", folder, *options)
+        if reference:
+            # Only write comparison files in the new gallery. Keep the
+            # reference reusable even if comparison or validation fails.
+            from survey_review import frames, pair
+            baseline = frames(reference)
+            if args.metrics_only and (not baseline or frames(folder).keys() != baseline.keys()):
+                sys.exit("Incomplete metrics replay")
+            pair(reference, baseline, folder, horizon_pair=horizon_pair)
+        if (args.shaders or args.metrics_only) and visual_key(options, sources) != key:
+            sys.exit("Worktree changed while capturing the gallery")
+
+    if args.metrics_only:
+        # Temporary PNGs can be much larger than the retained measurements.
+        # Allow a local scratch volume without relocating the reference.
+        scratch_dir = os.environ.get("EVAL_REPLAY_TMPDIR") or OUT
+        with tempfile.TemporaryDirectory(prefix="replay-", dir=scratch_dir) as scratch:
+            candidate = Path(scratch) / "gallery"
+            capture(candidate)
+            report = Path(tempfile.mkdtemp(prefix="metrics-", dir=OUT))
+            for name in ("comparison.json", "run.json", "frames.jsonl"):
+                shutil.copyfile(candidate / name, report / name)
+            (report / "source.json").write_text(json.dumps(dict(key=key, reference=str(reference))))
+            print("Saved paired measurements", report)
+        return
     if not args.fresh:
         for folder in sorted(OUT.glob("visual-*/gallery"), key=lambda p: p.stat().st_mtime, reverse=True):
             if reusable(folder, key):
                 print("Reusing", folder / "index.html")
                 return
     folder = Path(tempfile.mkdtemp(prefix="visual-", dir=OUT)) / "gallery"
-    run(sys.executable, "tools/flyover.py", folder, *options)
-    if reference:
-        # flyover writes the contact sheet. Only write comparison files
-        # in the new gallery, so the saved reference remains reusable.
-        from survey_review import frames, pair
-        pair(reference, frames(reference), folder, horizon_pair=horizon_pair)
-    if args.shaders and visual_key(options, sources) != key:
-        sys.exit("Worktree changed while capturing the gallery")
+    capture(folder)
     files = {p.name: digest(p) for p in folder.iterdir() if p.is_file()}
     (folder / "complete.json").write_text(json.dumps(dict(key=key, files=files)))
 
@@ -345,7 +593,7 @@ def check_sampling(report, expected):
     native = report.get("native_volume", {})
     if native.get("display_sampling", "native") != expected:
         raise ValueError("Requested display sampler did not run")
-    counter = "full_resolution_frames" if expected == "temporal1" else "interleaved_frames"
+    counter = "full_resolution_frames" if expected in ("temporal1", "stable") else "interleaved_frames"
     if expected != "native" and native.get("reconstruction", {}).get(counter, 0) < 1:
         raise ValueError("No moving frames used reconstruction")
 
@@ -411,19 +659,29 @@ def diagnostics(report):
     return data
 
 
+def check_display(report, cutoff, meadow):
+    native = report.get("native_volume") or {}
+    if native.get("integrated_meadow", False) != meadow:
+        raise ValueError("Meadow experiment mismatch")
+    if native.get("diagnostic_range_m") != cutoff:
+        raise ValueError("Diagnostic range mismatch")
+
+
 def perf(mode, baseline, tolerance, width=1280, shaders=False, sampling="native", workload="flight",
-         horizon=False):
+         horizon=False, cutoff=None):
     folder = Path(tempfile.mkdtemp(prefix="perf-", dir=OUT))
     out = folder / "flights"
-    print("Results", out)
+    print("Results", out, flush=True)
     frames = {"quick": 120, "short": 240, "long": 3031}[mode]
     routes = ["inlet", "trough", "basalt"] if mode == "long" else ["needles", "valley", "crest"]
     if workload == "motion":
         routes = ["glade", "canopy", "crossing"]
     elif workload == "terrain":
         routes = ["flowers", "woodland", "cliffs"]
-    elif workload == "stream":
-        frames = 360
+    elif workload == "meadow":
+        routes = ["overhead"]
+    elif workload in ("stream", "sonic", "sonic40"):
+        frames = {"stream": 360, "sonic": 120, "sonic40": 160}[workload]
         routes = ["sound", "saddle", "dash"]
     meta = dict(mode=mode, width=width, height=width * 9 // 16, candidate=digest(BIN), machine=machine_info(),
                 worktree_shaders={str(p): digest(p) for p in SHADERS} if shaders else None,
@@ -433,6 +691,19 @@ def perf(mode, baseline, tolerance, width=1280, shaders=False, sampling="native"
                 max_p95_increase_percent=tolerance, routes={})
     if sampling != "native":
         print(f"Experimental {sampling} display reconstruction. Baselines always use native rays.")
+    meadow = os.environ.get("FRONTIER_EVAL_MEADOW") == "1"
+    if meadow:
+        print("Display experiment: integrated distant shoots, approximate hits")
+        meta["integrated_meadow"] = True
+    wide_history = os.environ.get("FRONTIER_EVAL_WIDE_HISTORY") == "1"
+    if wide_history:
+        meta["history_limit_m"] = 48
+    if cutoff:
+        print(f"Diagnostic only: missing geometry beyond {cutoff} m", flush=True)
+        os.environ["FRONTIER_EVAL_RANGE_M"] = str(cutoff)
+        meta["diagnostic_range_m"] = cutoff
+    else:
+        os.environ.pop("FRONTIER_EVAL_RANGE_M", None)
     run("tools/verify_ranges.sh", baseline or "-", BIN, out, mode, str(width), sampling, workload,
         str(int(horizon)))
     if shaders and any(digest(p) != meta["worktree_shaders"][str(p)] for p in SHADERS):
@@ -442,6 +713,9 @@ def perf(mode, baseline, tolerance, width=1280, shaders=False, sampling="native"
         result = meta["routes"][route] = {}
         for label in (["after", "before"] if baseline else ["after"]):
             report = json.loads((out / f"{route}-{label}.json").read_text())
+            check_display(report, cutoff, meadow)
+            if report.get("native_volume", {}).get("history_limit_m", 32) != (48 if wide_history else 32):
+                raise ValueError("Unexpected temporal history limit")
             check_sampling(report, sampling if label == "after" else "native")
             if report.get("native_volume", {}).get("worktree_shader", False) != (shaders and label == "after"):
                 sys.exit("A baseline must be a self-contained build with embedded shaders")
@@ -451,10 +725,14 @@ def perf(mode, baseline, tolerance, width=1280, shaders=False, sampling="native"
             kind = {"glade": "WalkTurnReturn", "canopy": "BankReturn",
                     "saddle": "BankReturn"}.get(route, "Fly")
             settings = flight_settings(report, width, kind)
-            if workload == "stream":
-                expected = {"sound": 240, "saddle": 220, "dash": 425}
+            if workload == "meadow" and (settings["route_speed_mps"] != .75 or not math.isclose(
+                    settings["route_step_seconds"], 1 / 30, rel_tol=1e-6)):
+                raise ValueError("Unexpected overhead descent speed or step")
+            if workload in ("stream", "sonic", "sonic40"):
+                expected = ({"sound": 240, "saddle": 220, "dash": 425} if workload == "stream"
+                            else dict.fromkeys(routes, 1000))
                 if (settings["route_speed_mps"] != expected[route]
-                        or not math.isclose(settings["route_step_seconds"], 1 / 30, rel_tol=1e-6)):
+                        or not math.isclose(settings["route_step_seconds"], 1 / (40 if workload == "sonic40" else 30), rel_tol=1e-6)):
                     raise ValueError(f"Unexpected speed or step on {route}")
             if settings != result.setdefault("settings", settings):
                 raise ValueError(f"Unmatched camera, route or GPU for {route}")
@@ -475,7 +753,7 @@ def perf(mode, baseline, tolerance, width=1280, shaders=False, sampling="native"
             print(f"  {len(windows['windows'])} measured shifts, "
                   f"worst of {windows['intervals']} following intervals "
                   f"{windows['max_following_ms']:.2f} ms")
-        if workload == "stream" and (not windows or len(windows["windows"]) < 2):
+        if workload in ("stream", "sonic", "sonic40") and (not windows or len(windows["windows"]) < 2):
             raise ValueError(f"Expected multiple measured terrain shifts on {route}")
         if baseline:
             earlier = result["before_details"].get("source_version")
@@ -489,6 +767,33 @@ def perf(mode, baseline, tolerance, width=1280, shaders=False, sampling="native"
     (folder / "summary.json").write_text(json.dumps(meta, indent=2))
     if failures:
         sys.exit("Investigate p95 regressions on " + ", ".join(failures))
+    return folder, meta
+
+
+def range_sweep(args):
+    # Compare identical flights within one build. Stage medians are diagnostic
+    # only. They cannot be summed to reconstruct individual frame times.
+    results = []
+    for distance in args.cutoffs:
+        folder, meta = perf("quick", None, args.max_p95_increase, args.width, True,
+                            workload=args.workload, cutoff=distance if distance < 6000 else None)
+        if results:
+            control = results[0][2]
+            for key in ("worktree_shaders", "candidate"):
+                if meta[key] != control[key]:
+                    raise ValueError("Build or shader changed between ranges")
+            for route, run in meta["routes"].items():
+                if run["settings"] != control["routes"][route]["settings"]:
+                    raise ValueError(f"Flight changed between ranges on {route}")
+        results.append((distance, folder, meta))
+    print("Diagnostic only. Short ranges omit geometry and change shading.")
+    print("route range_m p50_ms p95_ms p99_ms beam_ms trace_ms resume_ms shade_ms run")
+    for distance, folder, meta in sorted(results, key=lambda row: row[0]):
+        for route, run in meta["routes"].items():
+            gpu = run["after_details"]["gpu"]
+            medians = [gpu.get(k, {}).get("p50_ms") for k in ("beam", "trace", "resume", "shade")]
+            print(route, distance, *["-" if t is None else f"{t:.2f}"
+                                     for t in (*run["after"], *medians)], folder.name)
 
 
 def main():
@@ -496,10 +801,29 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     q = modes.add_parser("quick", help="select CPU checks by working changes or explicit area")
     q.add_argument("areas", nargs="*", metavar="AREA", help=", ".join(AREAS))
+    q.add_argument("--shaders", action="store_true", help="build the local development launcher with worktree shaders")
     v = modes.add_parser("visual", help="small Earth survey and contact sheet")
+    v.add_argument("--creature", choices=["meerkat", "fox", "deer", "spider", "humanoid",
+                                          "koi", "conure", "burrow", "climber", "collision", "pack", "injury", "shore", "wildlife"],
+                   help="interactive procedural creature study")
+    capture = v.add_mutually_exclusive_group()
+    capture.add_argument("--film", action="store_true", help="also record the creature study as MP4")
+    capture.add_argument("--stills", action="store_true", help="render creature preview frames without MP4")
+    capture.add_argument("--recovery", action="store_true", help="film side, inverted and knockdown recovery tests")
+    capture.add_argument("--herd", action="store_true", help="compare 20 individuals of a species at a common scale")
+    capture.add_argument("--play", action="store_true", help="drive a creature live in a local Chrome window")
+    capture.add_argument("--in-game", action="store_true", help="see a conure, fox, pack, mixed wildlife or koi in Earth")
+    capture.add_argument("--turntable", action="store_true", help="record a 360 degree studio view of the four animals")
+    v.add_argument("--cached-pair", nargs=2, type=Path, metavar=("REFERENCE", "REPLAY"),
+                   help="re-score two complete visual gallery folders without capturing again")
+    v.add_argument("--water-scene", choices=("waterfall", "ship", "jetski", "rowboat"),
+                   help="capture a live 30 Hz Earth water scene with physics and report")
+    v.add_argument("--ticks", type=int, help="fixed simulation frames for --water-scene (default 60)")
     v.add_argument("--desktop-package", type=Path, help="test a downloaded Linux executable without rebuilding")
     v.add_argument("--desktop", action="store_true", help="verify the packaged menu and Earth spawn modes")
     v.add_argument("--fresh", action="store_true")
+    v.add_argument("--metrics-only", action="store_true",
+                   help="compare a verified replay and discard its temporary images")
     v.add_argument("--count", type=int, help="number of fresh cameras (default 12)")
     v.add_argument("--seed", type=int, help="survey seed (default 68)")
     v.add_argument("--width", type=int, choices=(320, 640, 960, 1280, 1920))
@@ -514,20 +838,31 @@ def main():
     v.add_argument("--replay", type=Path, help="repeat every accepted camera in a frames.jsonl")
     shader_help = "read the terrain shader from the checkout to avoid rebuilding Rust for WGSL edits"
     v.add_argument("--shaders", action="store_true", help=shader_help)
+    meadow_help = "experiment with projected distant shoot coverage (changes visible hits)"
+    history_help = "test a 48 m temporal history limit instead of 32 m"
+    v.add_argument("--wide-history", action="store_true", help=history_help)
+    v.add_argument("--meadow", action="store_true", help=meadow_help)
+    v.add_argument("--unified", action="store_true", help="analytic Earth visibility study on a fixed native volume")
     v.add_argument("--hits", action="store_true", help="hash native first-hit records for every view")
     horizon_help = "experimental display horizon beyond the local 6 km Earth range"
     v.add_argument("--horizon", action="store_true", help=horizon_help)
     sampling_help = "experimental moving display sampling, default native (one ray per pixel)"
-    v.add_argument("--sampling", choices=(*SAMPLING, "reference4", "reference16"), default="native",
-                   help="native, temporal reconstruction or offline 2×2 / 4×4 spatial reference")
+    v.add_argument("--sampling", choices=(*SAMPLING, "default", "reference4", "reference16", "reference64", "reference256"), default="native",
+                   help="native, temporal reconstruction, default (live water scene) or offline 2×2 / 4×4 / 8×8 / 16×16 spatial reference")
     for mode, help_text in [("perf", "three short Earth flights"),
                             ("regression", "engine CPU checks and paired-capable Earth flights"),
                             ("release", "engine checks, Highlands GPU qualification and long Earth flights")]:
         p = modes.add_parser(mode, help=help_text)
         if mode == "perf":
-            p.add_argument("--workload", choices=("flight", "motion", "terrain", "stream"),
+            p.add_argument("--wide-history", action="store_true", help=history_help)
+            p.add_argument("--meadow", action="store_true", help=meadow_help)
+            p.add_argument("--unified", action="store_true", help="time the analytic Earth visibility study")
+            p.add_argument("--creatures", action="store_true", help="time fixed 240 Hz creature simulations")
+            p.add_argument("--cutoffs", nargs="+", type=int, choices=(64, 128, 256, 512, 1024, 2048, 4096, 6000),
+                           help="diagnostic traversal range sweep in metres, 6000 is the full control")
+            p.add_argument("--workload", choices=("flight", "motion", "terrain", "meadow", "stream", "sonic", "sonic40"),
                            default="flight", help="standard flights, walking and banking, dense "
-                           "terrain and cliffs, or sustained 12-second streaming flights")
+                           "terrain and cliffs, slow meadow descent, 12-second streaming or 1000 m/s flights at 30 or 40 Hz")
             p.add_argument("--shaders", action="store_true", help=shader_help)
             p.add_argument("--sampling", choices=SAMPLING, default="native", help=sampling_help)
             p.add_argument("--horizon", action="store_true", help=horizon_help)
@@ -538,7 +873,52 @@ def main():
     args = parser.parse_args()
     if args.mode == "quick" and set(args.areas) - set(AREAS):
         parser.error("Unknown area. Choose " + ", ".join(AREAS))
+    if args.mode == "quick" and args.shaders and "launcher" not in args.areas:
+        parser.error("Use ./eval quick launcher --shaders for the development launcher")
     if args.mode == "visual":
+        if args.creature == "wildlife" and not args.in_game:
+            parser.error("Use --creature wildlife --in-game for the mixed group")
+        if args.in_game and (args.creature not in ("conure", "fox", "koi", "pack", "wildlife") or args.seed is not None):
+            parser.error("Use --creature conure, fox, pack, wildlife or koi with --in-game and the fixed Earth seed")
+        if (args.film or args.stills or args.herd or args.recovery or args.play) and not args.creature:
+            parser.error("Creature captures need --creature NAME")
+        if args.turntable and any(s.split("=")[0] not in ("--seed", "--turntable")
+                                  for s in sys.argv[2:] if s.startswith("-")):
+            parser.error("--turntable records the four animal rigs and accepts only --seed")
+        if args.creature:
+            if args.creature in ("burrow", "climber", "collision", "pack", "injury", "shore") and (args.recovery or args.play or args.herd):
+                parser.error("These physics studies accept --seed and either --film or --stills.")
+            if args.creature in ("conure", "koi") and (args.recovery or args.herd):
+                parser.error("This creature supports --seed and one of --play, --film or --stills.")
+            if any(s.split("=")[0] not in ("--seed", "--creature", "--film", "--stills", "--herd", "--recovery", "--play", "--in-game")
+                   for s in sys.argv[2:] if s.startswith("-")):
+                parser.error("Use --creature, --seed and one of --film, --stills, --herd, --recovery or --play")
+        if (args.creature or args.turntable) and args.seed is not None and not 0 <= args.seed < 2**32:
+            parser.error("Expected an unsigned 32-bit seed")
+        if args.sampling == "default":
+            if not args.water_scene or args.meadow or args.wide_history:
+                parser.error("Use --sampling default with an unmodified live --water-scene")
+            args.shaders = True
+        if args.cached_pair and (len(sys.argv) != 5 or sys.argv[2] != "--cached-pair"):
+            parser.error("--cached-pair takes exactly two saved gallery paths and no capture flags")
+        if args.water_scene:
+            if (args.desktop or args.desktop_package or args.unified or args.metrics_only or args.hits
+                    or args.replay or args.horizon or args.far or args.count is not None or args.weather
+                    or any(x is not None for x in (args.weather_phase, args.weather_age, args.cloud_coverage, args.overcast))
+                    or args.sampling.startswith("reference")):
+                parser.error("--water-scene requires a live local camera and game sampling")
+            if args.ticks is not None and args.ticks < 1:
+                parser.error("Expected a positive simulation frame count")
+            if args.seed is not None and not 0 <= args.seed < 2**32:
+                parser.error("Expected an unsigned 32-bit seed")
+        elif args.ticks is not None:
+            parser.error("--ticks requires --water-scene")
+        if args.metrics_only:
+            if args.desktop or args.desktop_package or args.unified:
+                parser.error("--metrics-only cannot be used with desktop or unified captures")
+            if (not args.replay or args.replay.resolve().name != "frames.jsonl"
+                    or not args.replay.resolve().with_name("complete.json").is_file()):
+                parser.error("--metrics-only requires --replay with a verified ./eval gallery/frames.jsonl")
         if args.count is not None and args.count <= 0:
             parser.error("Expected a positive view count")
         if args.far is not None and not 6000 <= args.far <= 800000:
@@ -562,26 +942,110 @@ def main():
                 parser.error("The selected sampling mode needs the local Earth renderer")
         if args.horizon and args.hits:
             parser.error("Use a separate local native pass for a hit audit")
+    if getattr(args, "creatures", False) and sys.argv[2:] != ["--creatures"]:
+        parser.error("Use ./eval perf --creatures on its own")
     baseline = getattr(args, "baseline", None)
     if baseline and (not os.access(baseline, os.X_OK) or not baseline.is_file() or baseline.resolve() == BIN.resolve()):
         parser.error("Save the previous executable at a separate path first")
     tolerance = getattr(args, "max_p95_increase", 10)
     if not math.isfinite(tolerance) or tolerance < 0:
         parser.error("Expected a nonnegative finite tolerance")
+    cutoffs = getattr(args, "cutoffs", None)
+    if cutoffs and (baseline or args.sampling != "native" or args.horizon):
+        parser.error("Range diagnostics require native flights without baseline or horizon")
+    meadow = getattr(args, "meadow", False)
+    if meadow:
+        if (baseline or cutoffs or args.sampling not in SAMPLING or args.horizon
+                or any(getattr(args, k, None) for k in ("desktop", "desktop_package", "hits"))):
+            parser.error("Meadow needs a local flight or visual without spatial reference or hit audit")
+        if args.mode == "visual":
+            manifest = json.loads(args.replay.with_name("run.json").read_text()) if args.replay else {}
+            if (args.far or manifest.get("far", 6000)) != 6000 or not manifest.get("earth", True):
+                parser.error("Meadow requires a 6 km Earth survey")
+            if manifest.get("destruction") and args.sampling == "native":
+                parser.error("The native garden hit audit requires unfiltered vegetation")
+        args.shaders = True
+    if getattr(args, "sampling", "") in ("stable", "fast", "adaptive", "checker", "flight") and args.horizon:
+        parser.error("The new reconstruction modes require a local view")
+    wide_history = getattr(args, "wide_history", False)
+    if wide_history:
+        if (baseline or args.sampling not in ("temporal2", "stable", "fast", "adaptive", "checker", "flight") or args.horizon
+                or any(getattr(args, k, None) for k in ("desktop", "desktop_package", "hits"))):
+            parser.error("Wide history needs temporal2 or a new local AA mode without baseline")
+        args.shaders = True
     acquire()
     for k in list(os.environ):
         if k.startswith("FRONTIER_"):
             del os.environ[k]
     os.environ.update(RUST_TEST_THREADS="1", FRONTIER_PHYSICS_64="1",
                       CARGO_TARGET_DIR=str(Path("target").resolve()))
+    if meadow:
+        os.environ["FRONTIER_EVAL_MEADOW"] = "1"
+    if wide_history:
+        os.environ["FRONTIER_EVAL_WIDE_HISTORY"] = "1"
     if args.mode == "quick":
-        quick(set(args.areas) or select(changed()))
+        quick(set(args.areas) or select(changed()), shaders=args.shaders)
+        return
+    if getattr(args, "creatures", False):
+        run("cargo", "build", "--release", "--locked", "-q", "-p", "frontier-creatures",
+            "--bin", "creature_lab")
+        run("target/release/creature_lab", "perf")
         return
     OUT.mkdir(parents=True, exist_ok=True)
+    if args.mode == "visual" and args.in_game:
+        build()
+        creature_scene(args.creature)
+        return
+    if args.mode == "visual" and (args.creature or args.turntable):
+        seed = args.seed if args.seed is not None else 68
+        if (args.film or args.turntable or args.recovery) and shutil.disk_usage(OUT).free < 512 * 1024**2:
+            parser.error("Less than 512 MiB free. Use --creature NAME for a small HTML replay.")
+        run("cargo", "build", "--release", "--locked", "-q", "-p", "frontier-creatures",
+            "--bin", "creature_lab")
+        names = ("fox", "deer", "meerkat", "spider") if args.turntable else (args.creature,)
+        for name in names:
+            folder = OUT / f"{name}-{seed}"
+            folder.mkdir(exist_ok=True)
+            run("target/release/creature_lab", folder, str(seed), name, *(["herd"] if args.herd else []))
+        if args.turntable:
+            run("node", "creatures/record.mjs", OUT, str(seed), "turntable", *names)
+            print("Creature turntable", (OUT / f"models-{seed}.mp4").resolve())
+            return
+        for mode in ("film", "stills", "herd", "recovery", "play"):
+            if getattr(args, mode):
+                try:
+                    run("node", "creatures/record.mjs", folder, args.creature, mode)
+                except KeyboardInterrupt:
+                    if mode != "play":
+                        raise
+                    print("\nClosed live creature controls.")
+                    return
+        print("Creature study", folder.resolve())
+        return
+    if args.mode == "visual" and args.cached_pair:
+        from survey_review import cached_pair
+        print("Comparison", cached_pair(*args.cached_pair))
+        return
+    if getattr(args, "unified", False):
+        if sorted(sys.argv[2:]) not in (["--unified"], ["--shaders", "--unified"]):
+            parser.error("The fixed unified fixture accepts only --shaders for hardware comparison")
+        build(True)
+        folder = Path(tempfile.mkdtemp(prefix="unified-" + args.mode + "-", dir=OUT))
+        os.environ["FRONTIER_EARTH"] = "1"
+        shaders = [Path("renderer/src/unified") / name for name in ("visibility.wgsl", "sweep.wgsl")]
+        copies = {p: p.read_bytes() for p in shaders} if args.shaders else {}
+        run(BIN, "--unified", args.mode, folder, "gpu" if args.shaders else "cpu")
+        for shader, original in copies.items():
+            if shader.read_bytes() != original:
+                sys.exit("Unified shader changed during evaluation")
+            (folder / shader.name).write_bytes(original)
+        if args.mode == "visual":
+            unified_review(folder)
+        return
     if args.mode in ("regression", "release"):
         python_tests()
         run("tools/check_66.sh")
-    shaders = getattr(args, "shaders", False)
+    shaders = getattr(args, "shaders", False) or bool(cutoffs)
     package = getattr(args, "desktop_package", None)
     if package:
         package = package.resolve(strict=True)
@@ -595,6 +1059,9 @@ def main():
         return
     if args.mode == "visual":
         visual(args)
+        return
+    if cutoffs:
+        range_sweep(args)
         return
     if args.mode == "release":
         run("tools/verify_highlands.sh", "--built")

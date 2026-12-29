@@ -198,6 +198,13 @@ impl RubbleBed {
     }
 }
 
+// Partition manual Earth checkpoints by the same generator, spring geometry
+// and settings that the loader checks. The full identity still gates restore.
+pub(crate) fn earth_checkpoint_key(world: &World) -> Option<u64> {
+    (world.is_highlands() && frontier_world::volume_fbm::earth::enabled())
+        .then(|| fingerprint(&identity(world)))
+}
+
 fn identity(world: &World) -> Vec<u8> {
     let mut bytes = MAGIC.to_vec();
     bytes.extend(world.seed().to_le_bytes());
@@ -260,6 +267,7 @@ pub(crate) fn trace_state(m: &Mining) -> Result<u64> {
     let mut bytes = Vec::new();
     crate::falling_body::checkpoint::write(&mut bytes, &m.detached, std::iter::empty());
     write_mining_state(&mut bytes, m)?;
+    m.companion.write(&mut bytes)?;
     Ok(fingerprint(&bytes))
 }
 
@@ -347,6 +355,7 @@ fn encode_player(world: &World, m: &Mining, water: &mut Interactions, player: Op
     } else if fleet.is_some() {
         return Err("A shared checkpoint requires an active player".into());
     }
+    m.companion.write(&mut out)?;
     if water.rubble.enabled {
         if !water.rubble.selected.is_empty() {
             out.extend(SURVEY);
@@ -572,6 +581,7 @@ fn load_player(
         if let Some(person) = &mut player {
             person.read_fleet(&mut reader.0, &world)?;
         }
+        m.companion = creature_trial::Trial::read(&world, &mut reader.0)?;
         if let Some(rest) = reader.0.strip_prefix(SURVEY) {
             reader.0 = rest;
             let count = reader.count(24)?;
@@ -639,7 +649,7 @@ fn intact(bytes: &[u8]) -> bool {
         && word(&mut sum).is_ok_and(|expected| fingerprint(data) == expected)
 }
 
-fn has_generation(path: &Path) -> Result<bool> {
+pub(crate) fn has_generation(path: &Path) -> Result<bool> {
     Ok(path.try_exists()? || previous(path).try_exists()?)
 }
 
@@ -759,6 +769,9 @@ pub(crate) fn save_play(
     player: Option<PlayerView<'_>>,
     fleet: Option<crate::shared_world::View<'_>>,
 ) -> Result<()> {
+    // A replay drain can deliberately leave a multi-batch cut open.
+    // Never persist a partial sphere or an unpublished support frontier.
+    m.check_bomb_save()?;
     m.finish_pending(world)?;
     water.finish_local(world)?;
     let bytes = encode_player(world, m, water, player, fleet)?;

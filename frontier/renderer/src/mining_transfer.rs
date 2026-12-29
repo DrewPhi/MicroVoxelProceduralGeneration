@@ -5,16 +5,20 @@ use crate::falling_body::FallingBody;
 
 impl Mining {
     pub(crate) fn terrain_changed(&mut self, world: &World, cells: Vec<Cell>, impulse: Vec3) {
-        self.debris.wake_near(&mut self.fractures, &cells);
+        self.invalidate_terrain(&cells);
+        self.support.request(world, cells, impulse);
+    }
+
+    pub(super) fn invalidate_terrain(&mut self, cells: &[Cell]) {
+        self.debris.wake_near(&mut self.fractures, cells);
         if !self.broken_faces.is_empty() {
-            for &c in &cells {
+            for &c in cells {
                 for axis in [IVec3::X, IVec3::Y, IVec3::Z] {
                     self.broken_faces.remove(&[c, offset(c, axis)]);
                     self.broken_faces.remove(&[offset(c, -axis), c]);
                 }
             }
         }
-        self.support.request(world, cells, impulse);
         self.aim_signature = None;
     }
 

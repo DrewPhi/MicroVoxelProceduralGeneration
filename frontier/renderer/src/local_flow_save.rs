@@ -126,7 +126,9 @@ impl Interactions {
         *bytes = rest;
         if count > 0 {
             let fluid = FluidWorld::from_bytes(payload)?;
-            self.local = Some(Box::new(LocalFlow { fluid, activation }));
+            let history_blocked = !activation.is_empty()
+                && !activation.iter().any(|&r| fluid.fits_history(r));
+            self.local = Some(Box::new(LocalFlow { fluid, activation, history_blocked }));
         } else if self.awake || !activation.is_empty() {
             return Err("Missing active tile state".into());
         }

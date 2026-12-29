@@ -153,7 +153,7 @@ def garden_delta(row, previous, hits, image):
         raise ValueError("Expected the native garden replay protocol")
     rgb = np.asarray(image.convert("RGB")).reshape((-1, 3))
     record["rgb_sha256"] = hashlib.sha256(rgb).hexdigest()
-    if row["slot"] in range(1, 5):
+    if hits is not None and row["slot"] in range(1, 5):
         old, old_rgb = previous
         moved = np.any(old[:, :3] != hits[:, :3], axis=1)
         same = np.all(old == hits, axis=1) & (hits[:, 5] == 1)
@@ -162,7 +162,7 @@ def garden_delta(row, previous, hits, image):
     return hits, rgb
 
 
-def check_garden(rows):
+def check_garden(rows, *, audit=True):
     if len(rows) != len(GARDEN) or any(r["status"] != "ok" for r in rows):
         raise ValueError("Garden requires eight unobstructed native views")
     records = [row["native"]["garden"] for row in rows]
@@ -171,7 +171,7 @@ def check_garden(rows):
         raise ValueError("Expected an untouched garden, fixed edit cameras and a departure")
     for i in range(1, 5):
         record = records[i]
-        if (not record["moved_hits"] or record["edits"] <= records[i - 1]["edits"]
+        if ((audit and not record["moved_hits"]) or record["edits"] <= records[i - 1]["edits"]
                 or record["rgb_sha256"] == records[i - 1]["rgb_sha256"]):
             raise ValueError(f"No visible new geometry change at {GARDEN[i]}")
     light = [r["light"] for r in records]
@@ -183,6 +183,8 @@ def check_garden(rows):
     for a, b in ((4, 6), (0, 7)):
         for key, pair in (("eye", rows), ("hits", rows), ("edits", records),
                           ("light", records), ("rgb_sha256", records)):
+            if key == "hits" and not audit:
+                continue
             if pair[a][key] != pair[b][key]:
                 raise ValueError(f"Garden {GARDEN[b]} changed {key} relative to {GARDEN[a]}")
 
@@ -289,7 +291,9 @@ def render(args):
                 or any(req != plan[0][2] for _, _, req in plan)):
             raise SystemExit("Use the eight garden-v1 slots with one local Earth anchor")
         env["FRONTIER_FLYOVER_GARDEN"] = "1"
-        audit = True
+        # Keep the native hit audit. A spatial average or a reconstructed
+        # display pixel does not have a single authoritative hit.
+        audit = audit or sampling == "native"
     if audit and sampling != "native":
         raise SystemExit("The hit audit requires the native sampler")
     horizon = getattr(args, "horizon", False)
@@ -297,6 +301,12 @@ def render(args):
         if audit or far != 6000 or not args.earth:
             raise SystemExit("The horizon preview needs an unaudited local Earth view at 6 km")
         env["FRONTIER_EARTH_HORIZON"] = "1"
+    if getattr(args, "meadow", False):
+        if audit or far != 6000 or not args.earth or horizon or sampling.startswith("reference"):
+            raise SystemExit("Incompatible meadow survey")
+        env["FRONTIER_EVAL_MEADOW"] = "1"
+    if args.wide_history:
+        env["FRONTIER_EVAL_WIDE_HISTORY"] = "1"
     env["FRONTIER_SAMPLING"] = sampling
     env["FRONTIER_HIGHLANDS_BIN"] = str(binary)
     if args.earth:
@@ -330,6 +340,8 @@ def render(args):
         command=cmd,
         binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
         display_sampling=sampling,
+        history_limit_m=48 if args.wide_history else 32,
+        integrated_meadow=getattr(args, 'meadow', False),
         native_hit_audit=audit,
         display_horizon=horizon,
     )
@@ -388,8 +400,14 @@ def render(args):
                             raise SystemExit("The forecast used a different interpolation fraction")
                     if horizon and (row.get("native") or {}).get("horizon", "none") == "none":
                         raise SystemExit("The requested horizon preview did not run")
-                    if sampling != "native" and (row.get("native") or {}).get("sampling") != sampling:
+                    if (row.get("native") or {}).get("integrated_meadow", False) != getattr(args, "meadow", False):
+                        raise SystemExit("Capture used a different meadow mode")
+                    if (row.get("native") or {}).get("history_limit_m", 32) != meta["history_limit_m"]:
+                        raise SystemExit("Capture used a different history limit")
+                    if (row.get("native") or {}).get("sampling", "native") != sampling:
                         raise SystemExit("Capture used a different display sampler")
+                    if sampling.startswith("reference") and (row.get("native") or {}).get("spatial_samples") != int(sampling[9:]):
+                        raise SystemExit("Capture used a different spatial sample count")
                     if audit:
                         rays = native_hits(hits, width * height)
                         row["hits"] = digest_hits(rays)
@@ -398,7 +416,7 @@ def render(args):
                         if im.size != (width, height):
                             raise SystemExit("Capture dimensions differ from request")
                         if garden:
-                            previous = garden_delta(row, previous, rays, im)
+                            previous = garden_delta(row, previous, rays if audit else None, im)
                         status, thumb = quality(im)
                         if status == "ok" and not args.keep_similar and any(
                             np.abs(t - thumb).mean() < 2 for t in seen
@@ -444,7 +462,7 @@ def render(args):
 
                 sheet(out, frames(out))
     if garden:
-        check_garden(rows)
+        check_garden(rows, audit=audit)
     meta.update(
         seconds=round(time.monotonic() - start, 3),
         counts=collections.Counter(r["status"] for r in rows),
@@ -480,8 +498,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--binary", type=Path, help="Use a saved local launcher for comparisons")
-    parser.add_argument("--sampling", choices=("native", "temporal1", "temporal2", "temporal3",
-                                               "reference4", "reference16"), default="native")
+    parser.add_argument("--wide-history", action="store_true")
+    parser.add_argument("--meadow", action="store_true")
+    parser.add_argument("--sampling", choices=("native", "temporal1", "temporal2", "temporal3", "stable", "fast", "adaptive", "checker", "flight",
+                                               "reference4", "reference16", "reference64", "reference256"), default="native")
     parser.add_argument("--hits", action="store_true", help="record per-view native first-hit hashes")
     parser.add_argument(
         "--spawn",

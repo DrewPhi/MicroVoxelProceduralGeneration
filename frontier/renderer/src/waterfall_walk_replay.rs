@@ -83,7 +83,7 @@ fn walk_from_bank_under_the_falling_water() {
             if tick%5==0 {
                 camera.set_explicit_pose(Some(eye.to_array()),Some((eye+facing).to_array()));
                 if let (Some(gpu), Some(d))=(&mut gpu,&out) {
-                    gpu.observe_water_camera(&camera,&world,tick as f32/60.);
+                    gpu.observe_water_camera(&camera,&world,None,tick as f32/60.);
                     gpu.update_rolling(&world,camera).unwrap();
                     gpu.update_vegetation(&world,camera,scale.0,scale.1).unwrap();
                     gpu.naadf_raster_restored=gpu.vegetation_stats.naadf_retire_unresolved==0;

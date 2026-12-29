@@ -1,0 +1,16 @@
+{
+  "description": "Two eight-frame high-speed passes from Earth stream cameras. Travel 1000 m/s at 30 simulated Hz. Sound goes straight and Saddle banks by a degree per frame. Synthetic poses for inspecting the 32 m history reset.",
+  "earth": true,
+  "spawn": false,
+  "sun": [
+    298,
+    24
+  ],
+  "far": 6000,
+  "width": 1920,
+  "height": 1080,
+  "format": "png",
+  "master_seed": 68,
+  "per_seed": 1,
+  "requested": 16
+}

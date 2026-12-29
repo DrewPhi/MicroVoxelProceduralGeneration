@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MicroVoxel · Movement studies</title>
+<style>
+:root {color-scheme:dark; --amber:#ffda64; --lilac:#d2b9ff; --muted:#bbb4ca; --edge:#423b53}
+* {box-sizing:border-box}
+body {margin:0; background:#15131c; color:#f8f5ff; font:15px system-ui,sans-serif}
+main {width:min(96vw,1520px,max(768px,calc((100vh - 342px)*1.76)));margin:16px auto 16px}
+header,.row,nav,footer,figcaption {display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+header,figcaption {justify-content:space-between}
+header span {font-size:13px;color:var(--muted)}
+strong {font-size:13px;letter-spacing:.16em;color:var(--amber)}
+h1 {margin:4px 0 0;font-size:clamp(22px,2vw,32px);letter-spacing:-.04em}
+nav {margin:16px 0 12px;gap:5px}
+button,select {cursor:pointer;font:inherit;font-size:14px;background:#302b3e;color:inherit;border:1px solid transparent;border-radius:6px;padding:8px 10px}
+button:hover,select:hover {border-color:var(--lilac)}
+button[aria-pressed=true],#play {background:var(--amber);color:#221c28;font-weight:600}
+#play {width:78px}
+#grid {display:grid;grid-template-columns:repeat(2,1fr);gap:14px}
+#grid.solo,#grid.player {grid-template-columns:1fr}
+#grid.recovery:not(.solo){grid-template-columns:repeat(3,1fr)}
+#grid.recovery .lineup img {display:block;width:100%;aspect-ratio:16/9;object-fit:contain;background:#211d2d}
+header a {color:var(--lilac)}
+figure {margin:0;background:#211d2d;border:1px solid var(--edge);border-radius:10px;overflow:hidden;position:relative}
+video {display:block;width:100%;aspect-ratio:16/9;background:#17151d;cursor:zoom-in}
+.solo video {cursor:zoom-out;max-height:calc(100vh - 298px)}
+figcaption {padding:8px 12px;font-weight:600;gap:6px}
+figcaption a {font-size:13px;font-weight:500;color:var(--lilac);text-decoration:none;padding:3px 4px}
+a:hover {text-decoration:underline}
+figcaption button {padding:3px 7px;font-size:12px}
+footer {padding-top:14px}
+input {accent-color:var(--amber);min-width:120px;flex:1;cursor:pointer}
+output {font:13px monospace;color:var(--amber)}
+small {display:block;margin-top:12px;color:var(--muted)}
+[hidden] {display:none}
+.error {padding:15px;background:#2a1e34;color:#f4cb95;font-size:14px}
+@media(max-width:720px) {
+  main {width:94vw}
+  #grid,#grid.recovery:not(.solo) {grid-template-columns:1fr}
+  footer {position:sticky;bottom:0;padding:10px 0;background:#15131c}
+  output {font-size:11px}
+  nav button {padding:6px 8px;font-size:13px}
+  header span {font-size:12px}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div><strong>MICROVOXEL</strong><h1>Movement studies</h1></div>
+  <div class="row"><span id="meta"></span><a id="motion">Animals</a><a id="player">Humanoid</a><a id="recovery">Getting up</a><a id="models" href="models.html">Standing models ↗</a><a id="physics" href="physics.html">Physics ↗</a></div>
+</header>
+<nav aria-label="Jump to a movement"></nav>
+<div id="grid"></div>
+<footer>
+  <button id="play">Play</button>
+  <input id="seek" type="range" min="0" max="28.4" value="0" step="0.033333333" aria-label="Seek all animals">
+  <output>0.0 / 28.4 s</output>
+  <select id="rate" aria-label="Playback speed"><option value=".25">¼×</option><option value=".5">½×</option><option value="1" selected>1×</option></select>
+</footer>
+<small>Yellow dots show loaded feet. Click a video to enlarge it. Use Space to pause or resume, and the arrow keys to step by one frame.</small>
+</main>
+<script>
+'use strict';
+const $=s=>document.querySelector(s);
+const params=new URLSearchParams(location.search);
+const seed=Number(params.get('seed')??68)>>>0;
+const recovery=params.has('recovery'),player=!recovery&&params.has('player');
+for(const name of ['motion','player','recovery']){
+  const a=$('#'+name);
+  a.href='?seed='+seed+'&'+name;
+  a.hidden=name===(recovery?'recovery':player?'player':'motion');
+}
+$('#meta').textContent='Seed '+seed+'   ·   6.25 cm voxels   ·   240 Hz physics';
+$('#models').href='models.html?seed='+seed;
+$('#physics').href='physics.html?seed='+seed;
+const chapters=recovery?[[0,'On one side'],[5,'On the back'],[10,'Knockdown']]:
+  [[0,'Walk'],[3.5,'Fast gait'],[6.8,'Ridge'],[10.8,'Shove'],[14.4,'Ice'],[19.6,'Motors off'],[21.8,'Lost footing'],[25,'Turn + skeleton']];
+const grid=$('#grid'),seek=$('#seek'),play=$('#play');
+if(player||recovery){
+  grid.classList.add(recovery?'recovery':'player');
+  $('h1').textContent=recovery?'Getting up after a fall':'Humanoid movement';
+  if(recovery)seek.max='16';
+  else $('small').textContent='Yellow dots show loaded feet. Use Space to pause or resume and the arrow keys to step by one frame.';
+}
+const tiles=[];
+let playing=false,solo=null;
+function focusOn(tile){
+  solo=solo===tile?null:tile;
+  grid.classList.toggle('solo',!!solo);
+  if(recovery)grid.querySelector('.lineup').hidden=!!solo;
+  for(const t of tiles){
+    t.hidden=!!solo&&t!==solo;
+    t.querySelector('button').textContent=solo?'Show all':'Enlarge';
+  }
+}
+const cast=['Fox','Deer','Spider','Meerkat'];
+if(recovery)cast.push('Humanoid');
+for(const name of player?['Humanoid']:cast){
+  const slug=name.toLowerCase(),base='../output/engine/eval/'+slug+'-'+seed+'/';
+  const tile=document.createElement('figure');
+  tile.innerHTML='<video playsinline muted preload="auto"></video><div class="error" hidden></div><figcaption><span></span><div class="row"><a>Interactive rig</a><a>MP4</a><button>Enlarge</button></div></figcaption>';
+  tile.querySelector('span').textContent=name;
+  const [rig,movie]=tile.querySelectorAll('a');
+  rig.href=base+'index.html';movie.href=base+slug+(recovery?'-recovery':'')+'.mp4';
+  const v=tile.querySelector('video');
+  v.muted=true;
+  v.onerror=()=>{
+    const e=tile.querySelector('.error');e.hidden=false;
+    e.textContent='Missing or unsupported video. To regenerate, run ./eval visual --creature '+slug+' --seed '+seed+(recovery?' --recovery':' --film');
+  };
+  v.src=movie.href;
+  if(player){tile.querySelector('button').hidden=true;v.style.cursor='pointer';v.onclick=()=>play.click()}
+  else v.onclick=tile.querySelector('button').onclick=()=>focusOn(tile);
+  tiles.push(tile);grid.appendChild(tile);
+}
+if(recovery){
+  const lineup=document.createElement('figure');
+  lineup.className='lineup';
+  const url='../output/engine/eval/deer-'+seed+'/herd.jpg';
+  lineup.innerHTML='<a href="'+url+'"><img src="'+url+'" alt="Twenty deer at the same scale"></a><figcaption>Deer herd<a href="'+url+'">View full size</a></figcaption>';
+  lineup.querySelector('img').onerror=()=>{lineup.querySelector('figcaption').textContent='./eval visual --creature deer --herd --seed '+seed};
+  grid.appendChild(lineup);
+}
+const videos=tiles.map(t=>t.querySelector('video'));
+const ready=()=>videos.filter(v=>!v.error);
+const time=()=>ready()[0]?.currentTime||0;
+function jump(t){
+  t=Math.min(Number(seek.max),Math.max(0,t));
+  for(const v of ready())v.currentTime=t;
+  display(t);
+}
+function pause(){
+  playing=false;
+  for(const v of videos)v.pause();
+  play.textContent='Play';
+}
+async function resume(){
+  if(!ready().length)return;
+  if(time()>=Number(seek.max)-.001)jump(0);
+  const results=await Promise.allSettled(ready().map(v=>v.play()));
+  playing=results.some(r=>r.status==='fulfilled'&&!ready().every(v=>v.paused));
+  play.textContent=playing?'Pause':'Play';
+}
+const tabs=chapters.map(([t,title])=>{
+  const b=document.createElement('button');
+  b.textContent=title;
+  b.onclick=()=>{jump(t);resume()};
+  $('nav').appendChild(b);return b;
+});
+let active=-1;
+function display(t){
+  seek.value=t;
+  $('output').textContent=t.toFixed(1)+' / '+seek.max+' s';
+  let next=0;
+  while(next+1<chapters.length&&t>=chapters[next+1][0])next++;
+  if(active!==next){
+    active=next;tabs.forEach((b,i)=>b.setAttribute('aria-pressed',i===active));
+  }
+}
+function sync(){
+  if(playing){
+    const t=time();
+    display(t);
+    const [master,...others]=ready();
+    if(!master||master.ended)pause();
+    else for(const v of others){
+      if(!v.seeking&&Math.abs(v.currentTime-t)>.075)v.currentTime=t;
+    }
+  }
+  requestAnimationFrame(sync);
+}
+play.onclick=()=>playing?pause():resume();
+seek.oninput=()=>jump(Number(seek.value));
+$('#rate').onchange=e=>{for(const v of videos)v.playbackRate=Number(e.target.value)};
+window.onkeydown=e=>{
+  if(e.target.matches('select,input,button,a'))return;
+  if(e.key===' '){e.preventDefault();play.click()}
+  if(e.key==='ArrowLeft'||e.key==='ArrowRight'){
+    e.preventDefault();pause();jump(time()+(e.key==='ArrowLeft'?-1:1)/30);
+  }
+};
+display(0);sync();
+window.addEventListener('load',resume,{once:true});
+</script>
+</body></html>

@@ -174,6 +174,11 @@ pub(crate) struct Jet {
     pose_key: Option<(i8, bool)>,
 }
 impl Jet {
+    pub(super) fn launch_at_sea(&mut self, point: DVec3) {
+        self.ride.pos = point;
+        self.restart = point;
+    }
+
     pub fn new() -> Self {
         Self {
             ride: Ride::default(),

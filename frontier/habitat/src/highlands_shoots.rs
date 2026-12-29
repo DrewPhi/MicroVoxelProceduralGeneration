@@ -670,3 +670,7 @@ mod tests {
         assert!(!present(0, &world));
     }
 }
+
+#[cfg(test)]
+#[path = "flower_optics.rs"]
+mod flower_optics;

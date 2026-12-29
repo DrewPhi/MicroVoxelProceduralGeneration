@@ -261,3 +261,7 @@ pub fn veteran(form: u8) -> Vec<PlantVoxel> {
     leaves.0.extend(wood.0);
     leaves.0
 }
+
+#[cfg(test)]
+#[path = "conifer_experiment.rs"]
+mod conifer_experiment;

@@ -1,8 +1,9 @@
 //! A surveyed spring for Highlands. The bed and static water are ordinary
 //! native terrain edits. The free fall between them belongs to the live solver.
 use crate::{highlands, Cell, Material, World};
+mod cascade;
 mod watershed;
-pub use watershed::{generate_watershed, wet_watershed, Watershed};
+pub use watershed::{generate_watershed, waterfall_watershed, wet_watershed, Watershed};
 
 const MAX_EDITS: usize = 50_000;
 const HEAD: i64 = 55;
@@ -13,7 +14,7 @@ pub struct Spring {
     pub edits: Vec<(Cell, Material)>,
     /// Top wet cells along the centreline. Flow is along positive Z.
     pub source: Cell,
-    /// Last supported water cell. The unobstructed outlet is 15 cells wide.
+    /// Last supported water cell at the centre of the sill.
     pub lip: Cell,
     /// Top cell of the basin below the free fall.
     pub pool: Cell,
