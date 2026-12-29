@@ -147,9 +147,14 @@ pub(crate) struct Slot {
     deferred_player: Option<Player>,
 }
 
-pub(crate) fn expedition_path(world: &World) -> Option<PathBuf> {
+pub(crate) fn expedition_path(world: &World, autosave: bool) -> Option<PathBuf> {
     let key = mining::session::earth_checkpoint_key(world)?;
-    Some(Path::new("output/earth-play").join(format!("expedition-{}-{key:016x}.bin", world.seed())))
+    let prefix = if autosave { "expedition" } else { "expedition-manual" };
+    Some(Path::new("output/earth-play").join(format!(
+        "{prefix}-{}-{key:016x}{}.bin",
+        world.seed(),
+        mining::wildlife_slot()
+    )))
 }
 
 impl Slot {
@@ -360,6 +365,23 @@ mod tests {
         let mut b = Vec::new();
         snapshot(camera, c).write(&mut b).unwrap();
         b
+    }
+
+    #[test]
+    fn desktop_launcher_options_expedition_manual_slot_is_independent() {
+        if !frontier_world::volume_fbm::earth::enabled() {
+            return;
+        }
+        let world = World::highlands(44);
+        let normal = Slot::new(&world, Camera::fixture(), false, None);
+        let automatic = expedition_path(&world, true).unwrap();
+        let fresh = expedition_path(&world, false).unwrap();
+        let manual = Slot::new(&world, Camera::fixture(), false, Some(&fresh));
+        assert_eq!(manual.path, fresh);
+        assert_ne!(manual.path, normal.path);
+        assert_ne!(manual.path, automatic);
+        assert!(manual.legacy_path.is_none());
+        assert_eq!(manual.restore_path().unwrap(), fresh.as_path());
     }
 
     #[test]

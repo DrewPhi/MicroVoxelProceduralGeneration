@@ -274,7 +274,9 @@ impl Population {
         let pitch = terrain.grid().size_m();
         for m in &mut self.members {
             let (lo, hi) = m.animal.water_bounds(m.water_radius, pitch);
-            if m.animal.rig().limbs.len() >= 2 && may_be_wet(m.id, lo, hi) {
+            if (m.animal.rig().limbs.len() >= 2 || m.animal.rig().is_crawler())
+                && may_be_wet(m.id, lo, hi)
+            {
                 if m.paddle.is_none() {
                     m.paddle = crate::swim::Paddling::new(&m.animal).ok().map(Box::new);
                 }

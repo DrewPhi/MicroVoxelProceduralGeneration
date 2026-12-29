@@ -198,7 +198,7 @@ impl Animal {
             f.swing = None;
             f.force = V::ZERO;
             f.replanting = false;
-            let root = self.body.point(l.socket);
+            let root = f.frame(self.body, &self.links).point(l.socket);
             let reach = l.max_length();
             let stance = l.rest.z.abs();
             let target = if biped {

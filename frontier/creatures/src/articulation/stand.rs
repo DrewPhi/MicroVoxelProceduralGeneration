@@ -42,6 +42,10 @@ impl Scene {
                 return Err("invalid fall velocity");
             }
             b.refresh();
+        }
+        // A mounted hip may precede its parent vertebra in part order.
+        // Validate anchors after every stored pose is in place.
+        for i in h.indices() {
             if let Some(j) = self.joints[i].as_ref().filter(|j| j.attached) {
                 let a = &self.bodies[i];
                 let b = &self.bodies[j.parent];
@@ -151,7 +155,8 @@ impl GetUp {
         self.elapsed += TICK;
         let ready = drive.enabled
             && self.elapsed >= 0.40 + tau
-            && animal.feet().iter().filter(|f| f.strength() > 0.).count() >= 2
+            && (animal.rig().is_crawler()
+                || animal.feet().iter().filter(|f| f.strength() > 0.).count() >= 2)
             && scene.can_resume(h, animal)
             && supported(scene, h, tau);
         if ready {
@@ -203,10 +208,14 @@ fn gather(
     let yaw = Q::from_rotation_y(heading);
     let half = 0.5 * rig.pitch;
     let weight = scene.mass(h) * f64::from(GRAVITY) * ramp;
-    let load = weight / rig.limbs.len() as f64;
+    let load = weight / rig.limbs.len().max(1) as f64;
     let mut k = 1;
     for (leg, f) in rig.limbs.iter().zip(animal.feet()) {
-        let hip = body.point(leg.socket);
+        let hip = if rig.leg_parent(leg) == 0 {
+            body.point(leg.socket)
+        } else {
+            scene.pose(h.part(k)).at
+        };
         let reach = leg.max_length();
         let mut offset = leg.rest.with_y(0.);
         if rig.limbs.len() == 2 {

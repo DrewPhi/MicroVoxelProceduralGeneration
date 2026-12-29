@@ -106,7 +106,7 @@ impl Paddler {
 impl Paddling {
     pub(crate) fn new(animal: &Animal) -> Result<Self, &'static str> {
         let rig = animal.rig();
-        if rig.limbs.len() < 2 {
+        if rig.limbs.len() < 2 && !rig.is_crawler() {
             return Err("expected a walking rig");
         }
         let mut hulls = Vec::new();
@@ -164,6 +164,30 @@ impl Paddling {
         current: V,
         mut react: impl FnMut(Reaction),
     ) {
+        if animal.rig().is_crawler() {
+            // Hydrodynamics act on the distributed spine. Feeding the sum
+            // to a single head would turn the tail into a rigid lever.
+            self.water.current = current;
+            self.displaced = 0.;
+            animal.poses_into(&mut self.poses);
+            let mut impulses = [V::ZERO; 25];
+            let speeds = std::iter::once(animal.velocity()).chain(animal.secondary_velocities());
+            for (i, (part, v)) in animal.rig().parts().zip(speeds).enumerate() {
+                let pose = self.poses[i];
+                let mut load = self.hulls[i].load(terrain, self.water, part, pose, v, V::ZERO);
+                // Point masses have no independent rotational DOF.
+                load.torque = V::ZERO;
+                if let Some(r) = load.reaction(i, pose.at, self.water) {
+                    react(r);
+                }
+                self.displaced += load.volume * self.water.density;
+                impulses[i] = load.force * TICK;
+            }
+            self.swimming = drive.enabled && self.displaced > animal.mass() * 0.7;
+            animal.wet_spine(&impulses[..self.poses.len()]);
+            animal.step(terrain, drive);
+            return;
+        }
         // The public Population::animal_mut supports removing a limb
         // between ticks. Part indices and the temporal differencing
         // history must change together when topology changes.

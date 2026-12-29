@@ -16,6 +16,7 @@ pub(crate) use part_bounds::Bounds;
 pub(crate) mod paddles;
 #[path = "recovery.rs"]
 mod recovery;
+mod spine;
 mod stand;
 
 /// One creature tick per three engine clock ticks.
@@ -80,6 +81,7 @@ pub struct Foot {
     mass: f64,
     // Immutable geometry follows this leg through detachment/reindexing.
     bounds: [Bounds; 3],
+    mount: Option<(usize, V)>,
     force: V,
     ankle_moment: V,
     grip: f64,
@@ -142,6 +144,8 @@ pub struct Animal {
     stance: injury::Stance,
     links: Vec<Link>,
     last_group: Option<usize>,
+    // Gait clock. Seconds on supporting feet for walkers, radians of
+    // traveling curvature for a legless spine (no double-stance events).
     double_support: f64,
     righting: Option<recovery::Righting>,
     settling: bool,
@@ -175,10 +179,23 @@ impl Animal {
     }
 
     /// Centre of the forwardmost native snout cell in the current solved
-    /// head pose, in world metres. Rigs without a neck return `None`.
+    /// head pose, in world metres. For an animal with a rigid head,
+    /// use the leading cell of its trunk (e.g. the adder's snout).
     pub fn muzzle(&self) -> Option<V> {
-        let (_, end, tip) = self.neck()?;
-        Some(self.links[end].pose.point(tip))
+        if let Some((_, end, tip)) = self.neck() {
+            return Some(self.links[end].pose.point(tip));
+        }
+        let tip = self
+            .rig
+            .trunk
+            .cells
+            .iter()
+            .map(|v| v.center)
+            .max_by(|a, b| {
+                a.x.total_cmp(&b.x)
+                    .then_with(|| b.length_squared().total_cmp(&a.length_squared()))
+            })?;
+        Some(self.body.point(tip))
     }
 
     /// Solve for the two axes of a browsing posture. The extended neck
@@ -290,6 +307,7 @@ impl Animal {
                 swing: None,
                 mass: l.pieces[2].mass(s),
                 bounds: [0, 1, 2].map(|i| Bounds::new(&l.pieces[i], s)),
+                mount: rig.spine_mount(l.socket),
                 force: V::ZERO,
                 ankle_moment: V::ZERO,
                 grip: 0.,
@@ -370,7 +388,26 @@ impl Animal {
         let r = Matrix::from_quat(self.body.orientation);
         r * self.inertia * r.transpose()
     }
+    /// Predict the instantaneous velocity change from `push` at this point,
+    /// before the next constraint solve propagates it through the body.
+    pub fn contact_site(&self, point: V) -> Site {
+        if self.rig.is_crawler() {
+            return self.crawler_site(point).1;
+        }
+        let arm = point - self.body.at;
+        Site {
+            arm,
+            velocity: self.velocity + self.spin.cross(arm),
+            inverse_mass: self.mass.recip(),
+            inverse_inertia: self.world_inertia().inverse(),
+        }
+    }
+
     pub fn push(&mut self, point: V, impulse: V) {
+        if self.rig.is_crawler() {
+            self.push_crawler(point, impulse);
+            return;
+        }
         self.velocity += impulse / self.mass;
         self.spin += self.world_inertia().inverse() * (point - self.body.at).cross(impulse);
     }
@@ -378,6 +415,26 @@ impl Animal {
         let foot = &mut self.feet[index];
         foot.velocity += impulse / foot.mass;
     }
+    /// Rebase the entire pose and active goals in metres. No velocity,
+    /// control phase or joint frame changes. The host owns external
+    /// targets and any water or contact history outside this animal.
+    pub fn translate_all(&mut self, delta: V) {
+        self.shift_contact(delta, V::ZERO);
+        for f in &mut self.feet {
+            if let Some(sw) = &mut f.swing {
+                sw.from += delta;
+                sw.to += delta;
+                sw.peak += delta.y;
+            }
+            if let Some(y) = &mut f.knee_floor {
+                *y += delta.y;
+            }
+        }
+        if let Some(leaf) = &mut self.browse {
+            *leaf += delta;
+        }
+    }
+
     /// Move every mass together during external contact projection.
     /// Foot targets remain in world space.
     pub(crate) fn shift_contact(&mut self, offset: V, boost: V) {
@@ -413,7 +470,7 @@ impl Animal {
             if let Some(parts) = foot.inherited.as_deref() {
                 p.extend_from_slice(parts);
             } else {
-                p.extend(foot.leg_poses(leg, self.body, yaw));
+                p.extend(foot.leg_poses(leg, foot.frame(self.body, &self.links), yaw));
             }
         }
         p.extend(self.links.iter().map(|l| l.pose));
@@ -602,7 +659,8 @@ impl Animal {
                     sw.goal()
                 } else {
                     let rest = Q::from_rotation_y(drive.heading) * (l.rest - l.socket);
-                    self.body.point(l.socket) + rest.normalize() * l.max_length()
+                    f.frame(self.body, &self.links).point(l.socket)
+                        + rest.normalize() * l.max_length()
                 };
                 // Force on the body. A moving limb receives the opposite.
                 f.force = (((f.at - goal) * 6500. + f.velocity * 125. - V::Y * G) * f.mass)
@@ -743,7 +801,9 @@ impl Animal {
                 .all(|(i, f)| i == limb || f.supporting());
         if can_reach {
             let leg = &self.rig.limbs[limb];
-            let root = self.body.point(leg.socket);
+            let root = self.feet[limb]
+                .frame(self.body, &self.links)
+                .point(leg.socket);
             let goal = root + (target - root).clamp_length_max(leg.max_length());
             // Hold a constant *goal*, never assign a new pose or velocity.
             // Releasing the request lets the ordinary stance controller
@@ -775,6 +835,10 @@ impl Animal {
         mut drive: Drive,
         controller: Option<&mut dyn FnMut(&mut Self, Drive)>,
     ) {
+        if self.rig.is_crawler() {
+            self.crawl(terrain, drive);
+            return;
+        }
         if let Some(speed) = self.stance.speed_limit {
             drive.velocity = flat(drive.velocity).clamp_length_max(speed);
         }
@@ -917,7 +981,11 @@ impl Animal {
             let was = f.grounded;
             f.grounded = false;
             // Inelastic end stop at full extension. No stance anchoring.
-            let arm = self.body.orientation * l.socket;
+            let arm = if f.mount.is_some() {
+                f.frame(self.body, &self.links).point(l.socket) - self.body.at
+            } else {
+                self.body.orientation * l.socket
+            };
             let diff = f.at - self.body.at - arm;
             let d = diff.length();
             let min = l.min_length();
@@ -973,8 +1041,9 @@ impl Animal {
         // only the IK bend. This adds no external force or pivot.
         if !drive.enabled || self.righting.is_some() {
             for (l, f) in self.rig.limbs.iter().zip(&mut self.feet) {
-                let root = self.body.point(l.socket);
-                let knee = l.knee(root, f.at, self.body.orientation);
+                let frame = f.frame(self.body, &self.links);
+                let root = frame.point(l.socket);
+                let knee = l.knee(root, f.at, frame.orientation);
                 let probe = knee.with_y(root.y.max(f.at.y));
                 f.knee_floor = terrain
                     .floor(probe, half, l.max_length() + s)
@@ -993,10 +1062,11 @@ impl Animal {
             clearance::Obstacles::new(&self.rig, self.trunk_bounds, self.body, self.links.len());
         let yaw = self.sole_yaw();
         for (leg, foot) in self.rig.limbs.iter().zip(&mut self.feet) {
+            let frame = foot.frame(self.body, &self.links);
             if foot.inherited.is_some() {
-                foot.align_leg(leg, self.body, yaw);
+                foot.align_leg(leg, frame, yaw);
             }
-            obstacles.leg(leg, foot, self.body, yaw, terrain);
+            obstacles.leg(leg, foot, frame, yaw, terrain);
         }
         let reach = self.reach_down(drive);
         let mut browse = self
@@ -1016,6 +1086,11 @@ impl Animal {
                     .clamp(-0.52 - 0.62 * reach, 0.52),
             );
         for c in &self.rig.chains {
+            let flex = if drive.enabled && c.motion == ChainMotion::Spine {
+                spine::loaded_bend(&self.rig, &self.feet, self.body, self.spin)
+            } else {
+                Q::IDENTITY
+            };
             let feeding = if c.motion == ChainMotion::Gaze {
                 browse.take()
             } else {
@@ -1044,6 +1119,8 @@ impl Animal {
                         0.69
                     };
                     Q::from_rotation_z(-reach * (rest.y.atan2(rest.x) + slope)) * *rest
+                } else if drive.enabled && c.motion == ChainMotion::Spine {
+                    Q::IDENTITY.slerp(flex, (index + 1) as f64 / c.links.len() as f64) * *rest
                 } else if drive.enabled && c.motion == ChainMotion::ArmSwing {
                     biped::arm_goal(&self.rig, &self.feet, self.body, c, index, *rest)
                 } else {
@@ -1053,13 +1130,15 @@ impl Animal {
                 let a = (target - old) * k + (v - l.velocity) * damping
                     - V::Y * G * if drive.enabled { 0.04 } else { 1. };
                 let predicted = old + (l.velocity + a * TICK) * TICK;
-                let axis = q * if bending || feeding.is_some() {
+                let axis = q * if bending || feeding.is_some() || c.motion == ChainMotion::Spine {
                     offset.normalize()
                 } else {
                     rest.normalize()
                 };
                 let mut dir = (predicted - parent).try_normalize().unwrap_or(axis);
-                let nominal = if c.motion == ChainMotion::Gaze {
+                let nominal = if c.motion == ChainMotion::Spine {
+                    0.32_f64
+                } else if c.motion == ChainMotion::Gaze {
                     0.78_f64
                 } else {
                     1.08_f64
@@ -1132,6 +1211,14 @@ impl Animal {
                 l.pose = solution.pose;
                 parent = l.pose.at;
                 v = l.velocity;
+            }
+        }
+        // A carried IK twist stores world-space poses. Bring its hip
+        // onto the solved vertebra before publishing it.
+        for (leg, f) in self.rig.limbs.iter().zip(&mut self.feet) {
+            if f.mount.is_some() && f.inherited.is_some() {
+                let frame = f.frame(self.body, &self.links);
+                f.align_leg(leg, frame, yaw);
             }
         }
     }

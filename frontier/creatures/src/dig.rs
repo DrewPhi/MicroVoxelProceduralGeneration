@@ -150,9 +150,31 @@ impl Excavator {
     /// receives work intended for another cell. Partial work is discarded
     /// on retargeting, occlusion or a world revision change.
     pub fn rake(&mut self, world: &mut World, animal: &Animal, limb: usize, aim: V) -> Dig {
+        match self.stroke(world, animal, limb, aim) {
+            Err(outcome) => outcome,
+            Ok((target, material)) => {
+                if world.excavate_batch([target]).is_empty() {
+                    Dig::Empty
+                } else {
+                    Dig::Removed(target, material)
+                }
+            }
+        }
+    }
+
+    /// Complete a work stroke without changing the world. A host that
+    /// checkpoints a group before committing edits can publish the returned
+    /// cell after staging the record. Commit only on the same snapshot.
+    pub fn stroke(
+        &mut self,
+        world: &World,
+        animal: &Animal,
+        limb: usize,
+        aim: V,
+    ) -> Result<(Cell, Material), Dig> {
         let previous = self.progress.take();
         let Some(paw) = animal.feet().get(limb) else {
-            return Dig::Unbraced;
+            return Err(Dig::Unbraced);
         };
         if paw.strength() == 0.
             || animal.recovering()
@@ -162,29 +184,29 @@ impl Excavator {
                 .enumerate()
                 .any(|(i, f)| i != limb && f.load > 0. && f.grounded)
         {
-            return Dig::Unbraced;
+            return Err(Dig::Unbraced);
         }
         let grid = world.grid();
         let Some(target) = grid.checked_cell(aim.to_array()) else {
-            return Dig::TooFar;
+            return Err(Dig::TooFar);
         };
         let direction = aim - paw.at;
         if !direction.is_finite() || direction.length() > self.radius + grid.size_m() * 3_f64.sqrt()
         {
-            return Dig::TooFar;
+            return Err(Dig::TooFar);
         }
         let material = world.material(target);
         if material == Material::Air {
-            return Dig::Empty;
+            return Err(Dig::Empty);
         }
         let Some(hit) = raycast(world, paw.at.to_array(), direction.to_array(), self.radius) else {
-            return Dig::TooFar;
+            return Err(Dig::TooFar);
         };
         if hit.cell != target {
-            return Dig::Occluded(hit.cell);
+            return Err(Dig::Occluded(hit.cell));
         }
         let Some(strength) = self.resistance_at(world, target, material) else {
-            return Dig::Hard(material);
+            return Err(Dig::Hard(material));
         };
         let cost = grid.size_m().powi(3) * strength;
         let work = self.volume_per_tick * paw.strength()
@@ -193,13 +215,9 @@ impl Excavator {
                 .map_or(0., |p| p.3);
         if work < cost {
             self.progress = Some((target, material, world.revision(), work));
-            return Dig::Working(work / cost);
+            return Err(Dig::Working(work / cost));
         }
-        if world.excavate_batch([target]).is_empty() {
-            Dig::Empty
-        } else {
-            Dig::Removed(target, material)
-        }
+        Ok((target, material))
     }
 }
 

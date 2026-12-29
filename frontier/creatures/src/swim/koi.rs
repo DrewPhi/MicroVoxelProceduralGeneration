@@ -246,6 +246,11 @@ crate::checkpoint::fields!(Swimmer => Swimmer::restore_hull; wet, center, orient
     angular_momentum, joints, stroke, effort, water);
 crate::checkpoint::fields!(Water, density, current);
 impl Swimmer {
+    /// Move an intact pose after a host-validated sweep.
+    pub fn translate_all(&mut self, delta: V) {
+        self.center += delta;
+        self.contacts.clear();
+    }
     fn restore_hull(&mut self) -> crate::checkpoint::Result<()> {
         if self.velocity.length() > 1e4 || self.water.density <= 0. || self.water.density > 1e5 {
             return Err("invalid swimmer state");

@@ -105,7 +105,7 @@ fn capture(case: Case, seed: u32, study: &Study) -> Value {
                     .iter()
                     .map(|l| (l.rest.x / s).ceil() as i64)
                     .max()
-                    .unwrap()
+                    .unwrap_or(0)
             },
         ])
     } else {
@@ -249,6 +249,8 @@ fn capture(case: Case, seed: u32, study: &Study) -> Value {
         })
         .collect();
     let label = match case {
+        Walk if rig.is_crawler() => "Sand crawl",
+        Trot if rig.is_crawler() => "Fast crawl",
         Trot if rig.limbs.len() == 8 => "Fast scuttle",
         _ => label,
     };
@@ -355,9 +357,9 @@ fn specimen(name: &str, seed: u32) -> Study {
 }
 fn rig_edges(rig: &Rig) -> Vec<[usize; 2]> {
     let mut edges = vec![];
-    for i in 0..rig.limbs.len() {
+    for (i, limb) in rig.limbs.iter().enumerate() {
         let j = 1 + 3 * i;
-        edges.extend([[0, j], [j, j + 1], [j + 1, j + 2]]);
+        edges.extend([[rig.leg_parent(limb), j], [j, j + 1], [j + 1, j + 2]]);
     }
     let mut k = 1 + 3 * rig.limbs.len();
     for c in &rig.chains {
@@ -432,6 +434,17 @@ fn main() {
         let (scale, focus) = match model.controller() {
             Controller::Fly => (1.36, [-1., 4.]),
             Controller::Swim => (1.22, [-2., 4.]),
+            Controller::Walk if rig.is_crawler() => {
+                let cells = rig.chains[0]
+                    .links
+                    .iter()
+                    .map(|(_, d)| -d.x / rig.pitch)
+                    .sum::<f64>();
+                (
+                    (cells / 16.).max(1.),
+                    [-0.45 * cells, rig.clearance / rig.pitch],
+                )
+            }
             Controller::Walk => {
                 let h = rig.clearance / rig.pitch;
                 ((h / 6.).max(1.), [0., 0.85 * h])
@@ -439,11 +452,11 @@ fn main() {
         };
         Study {
             name: "Custom",
+            elevation: if rig.is_crawler() { 0.38 } else { 0. },
             rig,
             scale,
             focus,
             pace: 1.,
-            elevation: 0.,
         }
     };
     let study = build(seed);

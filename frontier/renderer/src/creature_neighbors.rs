@@ -91,7 +91,7 @@ impl Member {
             at,
             bounds: Span::actor(a, at, 0.),
             owner: a.owner,
-            role: wildlife::role(a.species),
+            role: a.role,
             active: !a.damage.active() && !a.caught,
         }
     }

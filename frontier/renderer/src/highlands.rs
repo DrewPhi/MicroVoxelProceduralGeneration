@@ -329,6 +329,30 @@ fn highlands_camera_cloud_grid_borrows_only_completed_slots() {
     }
 }
 
+// A display-sized window can grow beyond the adapter's history binding
+// limit. The full-rate path still needs a second plane for meadowFront.
+// Its two planes fit whenever the larger continuation buffer fits.
+fn pixel_storage(n: u64, limit: u64, allow_history: bool, extra: u64, meadow: bool) -> (bool, u64) {
+    let full = n * 32 + extra;
+    if allow_history && full <= limit {
+        (true, full)
+    } else {
+        (false, n * if meadow { 16 } else { 8 })
+    }
+}
+
+#[test]
+fn highlands_camera_screen_resize_retains_meadow_hits_on_small_bindings() {
+    let limit = 128 << 20;
+    let hd = 1920 * 1080;
+    let uhd = 3840 * 2160;
+    assert_eq!(pixel_storage(hd, limit, true, 160, true), (true, hd * 32 + 160));
+    assert_eq!(pixel_storage(uhd, limit, true, 160, true), (false, uhd * 16));
+    assert!(uhd * 16 + 144 <= limit);
+    assert_eq!(pixel_storage(uhd, limit, true, 0, false), (false, uhd * 8));
+    assert_eq!(pixel_storage(uhd, limit * 2, true, 160, true), (true, uhd * 32 + 160));
+}
+
 fn terrain_shader(curved: bool, simulation: bool) -> String {
     // Read exactly the source under test between iterations. The normal
     // executable remains self-contained. Keep tools/evaluate.py SHADERS
@@ -786,12 +810,11 @@ impl Highlands {
         // The measurement plane may be full even during movement.
         let rays = hit_audit::extra_bytes(self.audit_hits, self.paged)
             + if self.sampling > 0 { 20 * 8 } else { 0 };
-        let history = generated && (!self.paged || self.audit_hits) && n * 32 + rays <= limit;
+        let (history, pixel_bytes) = pixel_storage(
+            n, limit, generated && (!self.paged || self.audit_hits), rays, self.integrated_meadow,
+        );
         if self.audit_hits && !history {
             return Err(format!("Flight hit audit needs {} bytes in one buffer", n * 32 + rays).into());
-        }
-        if self.sampling > 0 && !history {
-            return Err(format!("Temporal display needs {} bytes in one buffer", n * 32 + rays).into());
         }
         if self.reference > 1 && !history {
             return Err("Spatial reference needs 32 bytes per pixel".into());
@@ -801,7 +824,7 @@ impl Highlands {
             s.last = None;
             s.recorded = None;
             s.projection_epoch = 0;
-            let pixels = buffer(d, n * if history { 32 } else { 8 } + rays,
+            let pixels = buffer(d, pixel_bytes,
                 storage | wgpu::BufferUsages::COPY_SRC);
             let work =
                 generated.then(|| buffer(d, work_bytes, storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC));

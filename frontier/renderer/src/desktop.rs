@@ -26,11 +26,25 @@ const SIZES: [(u32, u32); 3] = [(960, 540), (1280, 720), (1920, 1080)];
 const EXPEDITION: usize = 15;
 const IMPORT: usize = 16;
 
+#[path = "desktop_creature.rs"]
+mod designer;
+
+fn user_dir() -> Result<PathBuf> {
+    let root = ["LOCALAPPDATA", "XDG_CACHE_HOME", "HOME", "USERPROFILE"]
+        .iter()
+        .find_map(std::env::var_os)
+        .map(PathBuf::from)
+        .ok_or("No writable user folder found")?;
+    Ok(root.join(".microvoxel"))
+}
+
 #[derive(Clone)]
 struct Import {
     source: String,
     name: String,
     habitat: usize,
+    key: u32,
+    wildlife: Option<frontier_creatures::blueprint::Wildlife>,
 }
 impl Import {
     fn parse(source: String) -> Result<Self> {
@@ -44,7 +58,13 @@ impl Import {
         // The launcher never installs the file. Carry the same validated
         // definition to the game, even if the file changes after the drop.
         b.build(key, frontier_world::VOXEL_SIZE)?;
-        Ok(Self { name: b.name().into(), source, habitat })
+        Ok(Self {
+            name: b.name().into(),
+            source,
+            habitat,
+            key,
+            wildlife: b.wildlife(),
+        })
     }
     fn open(path: PathBuf) -> Result<Self> {
         if !path.is_file() || !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")) {
@@ -91,7 +111,13 @@ impl Default for Launch {
 impl Launch {
     fn preset(&self) -> usize {
         if self.spawn == IMPORT {
-            self.imported.as_ref().map_or(IMPORT, |m| m.habitat)
+            self.imported.as_ref().map_or(IMPORT, |m| {
+                if m.wildlife.is_some() {
+                    EXPEDITION
+                } else {
+                    m.habitat
+                }
+            })
         } else {
             self.spawn
         }
@@ -113,7 +139,7 @@ impl Launch {
     }
     fn validate(&self) -> Result<()> {
         if self.spawn == IMPORT && self.imported.is_none() {
-            return Err("Drop a creature .json file into this window.".into());
+            return Err("Apply a design or drop a creature .json file into this window.".into());
         }
         if self.habitat().is_none() && !self.seed.trim().is_empty() {
             self.seed
@@ -187,6 +213,9 @@ impl Launch {
             "--weather",
             "clear",
         ]);
+        if self.spawn == IMPORT {
+            cmd.env("FRONTIER_DESKTOP_CREATURE", &self.imported.as_ref().unwrap().source);
+        }
         if self.spawn == 1 {
             cmd.args([
                 "--start-xz",
@@ -203,9 +232,6 @@ impl Launch {
         } else if let Some((_, eye, target)) = self.habitat() {
             cmd.env("FRONTIER_HIGHLANDS_EXPLORE", "random")
                 .args(["--walk", "off", "--eye", eye, "--target", target]);
-            if self.spawn == IMPORT {
-                cmd.env("FRONTIER_DESKTOP_CREATURE", &self.imported.as_ref().unwrap().source);
-            }
             if (10..=14).contains(&self.preset()) {
                 cmd.env("FRONTIER_ECOLOGY", "1");
             }
@@ -251,7 +277,7 @@ impl Launch {
             };
             cmd.args(["--sun-azimuth", azimuth, "--sun-elevation", elevation]);
         } else {
-            if self.spawn == EXPEDITION {
+            if self.preset() == EXPEDITION {
                 cmd.env("FRONTIER_EXPEDITION", "1").env("FRONTIER_EXPEDITION_SAVE", "1");
             }
             cmd.env("FRONTIER_HIGHLANDS_EXPLORE", "random")
@@ -329,6 +355,7 @@ fn row(ui: &mut egui::Ui, name: &str, body: impl FnOnce(&mut egui::Ui)) {
 #[derive(Default)]
 struct Menu {
     launch: Launch,
+    editor: designer::Editor,
     child: Option<Child>,
     status: String,
     error: bool,
@@ -336,23 +363,27 @@ struct Menu {
 }
 impl Menu {
     fn drop_model(&mut self, path: PathBuf) {
-        match Import::open(path) {
-            Ok(model) => {
-                self.status = format!("{} is ready. Press Go to play.", model.name);
-                self.launch.imported = Some(model);
-                self.launch.spawn = IMPORT;
-                self.error = false;
-            }
-            Err(e) => {
-                // A bad edit must not silently run the last good definition.
-                self.launch.imported = None;
-                self.error = true;
-                self.status = e.to_string();
-            }
+        // A bad drop must not silently run the last good definition.
+        self.editor = designer::Editor::default();
+        self.launch.imported = None;
+        self.launch.spawn = IMPORT;
+        let result = Import::open(path).and_then(|m| self.editor.install(&mut self.launch, m));
+        self.error = result.is_err();
+        self.status = result.err().map(|e| e.to_string()).unwrap_or_default();
+    }
+    fn previewing(&self) -> bool {
+        self.child.is_none() && self.launch.spawn == IMPORT && self.editor.animating()
+    }
+    fn apply_pending(&mut self) -> Result<()> {
+        if self.launch.spawn == IMPORT && !self.editor.prompt.trim().is_empty() {
+            self.editor.apply(&mut self.launch)?;
         }
+        Ok(())
     }
 
-    fn start(&mut self) -> Result<()> {
+    // Shared by Go and the headless check in extracted release packages.
+    fn prepare(&mut self) -> Result<(u32, Command)> {
+        self.apply_pending()?;
         self.launch.validate()?;
         let seed = if let Some((seed, ..)) = self.launch.habitat() {
             seed
@@ -361,13 +392,12 @@ impl Menu {
         } else {
             self.launch.seed.trim().parse()?
         };
-        let mut cmd = self.launch.game(seed)?;
-        let root = ["LOCALAPPDATA", "XDG_CACHE_HOME", "HOME", "USERPROFILE"]
-            .iter()
-            .find_map(std::env::var_os)
-            .map(PathBuf::from)
-            .ok_or("No writable user folder found")?;
-        let dir = root.join(".microvoxel");
+        Ok((seed, self.launch.game(seed)?))
+    }
+
+    fn start(&mut self) -> Result<()> {
+        let (seed, mut cmd) = self.prepare()?;
+        let dir = user_dir()?;
         std::fs::create_dir_all(&dir)?;
         self.log = dir.join("latest.log");
         let file = std::fs::File::create(&self.log)?;
@@ -413,15 +443,20 @@ impl Menu {
             egui::ScrollArea::vertical().show(ui,|ui|{
                 let width=ui.available_width();
                 let (area,_)=ui.allocate_exact_size(vec2(width,(width*0.235).min(182.)),egui::Sense::hover());
-                let fraction=area.height()/width*16./9.;
-                let uv=egui::Rect::from_min_size(egui::pos2(0.,0.48-fraction*0.5),egui::vec2(1.,fraction));
-                let p=ui.painter();
-                p.image(art.id(),area,uv,Color32::from_gray(205));
-                let text=area.left_bottom()+vec2(26.,-21.);
-                p.text(text,egui::Align2::LEFT_BOTTOM,"MicroVoxel",egui::FontId::proportional(40.),Color32::WHITE);
-                p.text(text-vec2(0.,51.),egui::Align2::LEFT_BOTTOM,"EARTH    /    6.8 PREVIEW",egui::FontId::monospace(13.),MINT);
-                egui::Frame::new().inner_margin(24).show(ui,|ui|{
-                    ui.spacing_mut().item_spacing=vec2(8.,10.);
+                if self.launch.spawn!=IMPORT || !self.editor.show_preview(ui,area,self.child.is_none()) {
+                    let fraction=area.height()/width*16./9.;
+                    let uv=egui::Rect::from_min_size(egui::pos2(0.,0.48-fraction*0.5),egui::vec2(1.,fraction));
+                    let p=ui.painter();
+                    p.image(art.id(),area,uv,Color32::from_gray(205));
+                    let text=area.left_bottom()+vec2(26.,-21.);
+                    p.text(text,egui::Align2::LEFT_BOTTOM,"MicroVoxel",egui::FontId::proportional(40.),Color32::WHITE);
+                    p.text(text-vec2(0.,51.),egui::Align2::LEFT_BOTTOM,"EARTH    /    6.8 PREVIEW",egui::FontId::monospace(13.),MINT);
+                }
+                // Leave room for the live editing controls and Go at
+                // the initial 656 × 700 window size, including bomb strength.
+                let designing = self.launch.spawn == IMPORT;
+                egui::Frame::new().inner_margin(if designing {16} else {24}).show(ui,|ui|{
+                    ui.spacing_mut().item_spacing=vec2(8.,if designing {6.} else {10.});
                     ui.spacing_mut().interact_size.y=32.;
                     ui.add_enabled_ui(self.child.is_none(),|ui|{
                         let f=&mut self.launch;
@@ -436,24 +471,36 @@ impl Menu {
                                     "Kingfisher over flowers", "Rainbow trout underwater",
                                     "Meadow herd + flying flock", "Grazing deer", "Fox hunting meerkats",
                                     "Sun conure flock", "Koi school", "Wildlife expedition · any seed",
-                                    f.imported.as_ref().map_or("Drop a .json file…",|m|m.name.as_str())
+                                    f.imported.as_ref().map_or("Creature designer",|m|m.name.as_str())
                                 ];
-                                egui::ComboBox::from_id_salt("animals")
-                                    .selected_text(scenes[study])
-                                    .width(ui.available_width())
-                                    .show_ui(ui,|ui|{
-                                        for (index,name) in scenes.iter().enumerate() {
-                                            ui.selectable_value(&mut study, index, *name);
-                                        }
-                                    });
+                                ui.horizontal(|ui|{
+                                    egui::ComboBox::from_id_salt("animals")
+                                        .selected_text(scenes[study])
+                                        .width((ui.available_width()-96.).max(120.))
+                                        .truncate()
+                                        .show_ui(ui,|ui|{
+                                            for (index,name) in scenes.iter().enumerate() {
+                                                ui.selectable_value(&mut study, index, *name);
+                                            }
+                                        });
+                                    if ui.add_sized([86.,32.],egui::Button::new("Design")).clicked() {
+                                        study=IMPORT-2;
+                                    }
+                                });
                             });
                             f.spawn = study + 2;
+                            if f.spawn==IMPORT {
+                                self.editor.controls(ui,f,&mut self.status,&mut self.error);
+                                if !self.status.is_empty() {
+                                    ui.colored_label(if self.error {Color32::LIGHT_RED} else {MINT},&self.status);
+                                }
+                            }
                         } else {
                             f.spawn = start;
                         }
                         row(ui,"World seed",|ui|{
                             if f.spawn==IMPORT && f.imported.is_none() {
-                                ui.label("Drop a creature .json file into this window.");
+                                ui.label("Apply a design or drop a creature JSON.");
                                 return;
                             }
                             if let Some((seed,..))=f.habitat() {
@@ -489,10 +536,11 @@ impl Menu {
                         if f.spawn==1 {ui.label("V   board or leave a parked plane. Tools work outside.");}
                         if f.spawn==5 {
                             ui.label("Watch from the entrance. A push can interrupt the dig.");
-                        } else if f.habitat().is_some() || f.spawn==EXPEDITION {
+                        } else if f.habitat().is_some() || f.preset()==EXPEDITION {
                             ui.label("Hold Q   zoom    ·    F2   select    ·    Arrows   steer    ·    F3   send    ·    F1   release");
                         }
-                        ui.label(if f.spawn == EXPEDITION {"Autosaves on exit. Use the same seed to resume.   F5   save    ·    F9   restore"}
+                        ui.label(if f.spawn == IMPORT && f.preset() == EXPEDITION {"Autosaves on exit. Use this JSON and seed to resume.   F5   save    ·    F9   restore"}
+                            else if f.preset() == EXPEDITION {"Autosaves on exit. Use the same seed to resume.   F5   save    ·    F9   restore"}
                             else if f.habitat().is_some() {"F5   save     ·     F9   restore     ·     One shared save per world"}
                             else {"Each session starts fresh. Use F5 to save and F9 to restore."});
                         let go=egui::Button::new(RichText::new("Go").strong().size(19.).color(INK)).fill(MINT).corner_radius(7);
@@ -500,7 +548,7 @@ impl Menu {
                             if let Err(e)=self.start(){self.error=true; self.status=e.to_string();}
                         }
                     });
-                    if !self.status.is_empty() {
+                    if self.launch.spawn!=IMPORT && !self.status.is_empty() {
                         ui.colored_label(if self.error {Color32::LIGHT_RED} else {MINT},&self.status);
                     }
                 });
@@ -697,7 +745,13 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            self.next = Some(now + Duration::from_millis(350));
+            let previewing = self.menu.previewing();
+            if previewing {
+                if let Some(d) = &self.display {
+                    d.window.request_redraw();
+                }
+            }
+            self.next = Some(now + Duration::from_millis(if previewing { 33 } else { 350 }));
         }
         el.set_control_flow(ControlFlow::WaitUntil(self.next.unwrap()));
     }
@@ -706,6 +760,17 @@ impl ApplicationHandler for App {
 pub(super) fn run() -> Result<()> {
     let event_loop = EventLoop::new()?;
     let mut app = App::default();
+    // Open a design directly from a local development command. The menu
+    // still requires Go or Export, even with a valid initial design.
+    if let Ok(prompt) = std::env::var("FRONTIER_DESIGN_PROMPT") {
+        let menu = &mut app.menu;
+        menu.launch.spawn = IMPORT;
+        menu.editor.prompt = prompt;
+        if let Err(err) = menu.apply_pending() {
+            menu.error = true;
+            menu.status = err.to_string();
+        }
+    }
     event_loop.run_app(&mut app)?;
     if let Some(error) = app.error {
         return Err(error.into());
@@ -779,6 +844,35 @@ pub(super) fn check() -> Result<()> {
                 }
             }
         }
+    }
+    // Exercise Go with a pending edit, using only embedded template data.
+    // No files, native graphics adapter or child process are needed here.
+    let seed = 3_907_124_685u32;
+    menu.launch.spawn = IMPORT;
+    menu.launch.seed = seed.to_string();
+    menu.editor.prompt = "teal newt group 5 name Lagoon".into();
+    let (resolved, cmd) = menu.prepare()?;
+    let frame = ctx.run(egui::RawInput::default(), |ctx| menu.show(ctx, &art));
+    let preview_uploaded = frame.textures_delta.set.iter().any(|(id, _)|
+        *id != egui::TextureId::default() && *id != art.id());
+    if !menu.previewing() || !preview_uploaded || frame.shapes.is_empty() {
+        return Err("Creature designer preview did not initialize".into());
+    }
+    let model = menu.launch.imported.as_ref().ok_or("Missing designer model")?;
+    let args = cmd.get_args().map(|s| s.to_string_lossy().into_owned());
+    let parsed = crate::options::parse_args(frontier_world::voxel_grid_args(args)?)?
+        .ok_or("Creature launch cancelled")?;
+    let value = |key: &str| cmd.get_envs().find(|(k, _)| *k == key)
+        .and_then(|(_, v)| v).and_then(|s| s.to_str());
+    if resolved != seed || parsed.seed != u64::from(seed)
+        || model.name != "Lagoon" || model.wildlife.map(|w| w.group) != Some(5)
+        || value("FRONTIER_DESKTOP_CREATURE") != Some(model.source.as_str())
+        || value("FRONTIER_DESKTOP") != Some("1")
+        || value("FRONTIER_EXPEDITION") != Some("1")
+        || value("FRONTIER_EXPEDITION_SAVE") != Some("1")
+        || value("FRONTIER_WALKERS").is_some()
+    {
+        return Err("Creature designer did not launch a seeded, autosaving expedition".into());
     }
     Ok(())
 }

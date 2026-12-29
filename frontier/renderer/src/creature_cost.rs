@@ -4,6 +4,7 @@
 use super::*;
 use std::{cell::Cell as Flag, time::Instant};
 thread_local! {
+    pub(super) static TRAVEL:Flag<(usize,f64)>=const {Flag::new((0,0.))};
     pub(super) static REFERENCE:Flag<bool>=const {Flag::new(false)};
 }
 
@@ -152,6 +153,7 @@ fn background_pass() {
     use frontier_creatures::territory::nearby;
     let (mut w, c, _) = fixture("expedition");
     let mut e = expedition::Expedition::default();
+    TRAVEL.set((0, 0.));
     let mut actors = 0;
     for anchor in nearby(w.seed(), c.position, 1000.) {
         if anchor.distance(c.position) < 300. {
@@ -191,6 +193,8 @@ fn background_pass() {
     restored.write(&mut second, Some(&w)).unwrap();
     assert!(second == bytes);
     times.sort_by(f64::total_cmp);
+    let (moves, metres) = TRAVEL.get();
+    println!("Earth wildlife queued movement {moves} group sweeps totalling {metres:.2} m");
     println!("Earth wildlife background (32 groups, {actors} actors, {ticks} group ticks, {bites} cuts) median/p95/p99/max ms {:.3}/{:.3}/{:.3}/{:.3}, {} KiB, reload {restore_ms:.2} ms", times[frames/2],times[frames*95/100],times[frames*99/100],times[frames-1],bytes.len()/1024);
 }
 

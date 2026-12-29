@@ -163,7 +163,7 @@ impl Motion for Creature {
 mod tests {
     use super::*;
     use crate::{
-        blueprint::{BEETLE, KINGFISHER, TROUT},
+        blueprint::{ADDER, BEETLE, KINGFISHER, NEWT, TROUT},
         Cell, Material, VoxelGrid,
     };
 
@@ -189,13 +189,15 @@ mod tests {
     }
 
     #[test]
-    fn one_host_loop_for_three_different_bodies_and_exact_mid_motion_resume() {
+    fn one_host_loop_for_different_bodies_and_exact_mid_motion_resume() {
         let mut out = Vec::new();
         let flow = Flow {
             wind: V::Z * 0.22,
             current: V::Z * 0.05,
         };
         for (text, at, speed, wet) in [
+            (ADDER, 0.5 / 16., 0.41, false),
+            (NEWT, 2.8 / 16., 0.36, false),
             (BEETLE, 3.6 / 16., 0.41, false),
             (KINGFISHER, 1.8, 4., false),
             (TROUT, 1., 0.62, true),

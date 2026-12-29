@@ -39,11 +39,12 @@ class Evaluation(unittest.TestCase):
             image.touch()
             path.write_text(json.dumps({"seed": 0, "ocean_launch_m": [4, 0, 7], "fixed_replay": True,
                                         "benchmark_requested_frames": 72, "wake_impulses": {"worker_failures": 0},
-                                        "native_volume": {"display_sampling": "adaptive" if default else args.sampling,
+                                        "native_volume": {"worktree_shader": False,
+                                                          "display_sampling": "adaptive" if default else args.sampling,
                                                           "integrated_meadow": default or args.meadow},
                                         "voxel_ripples": {"transfers": 44}}))
 
-        args = SimpleNamespace(seed=0, water_scene="ship", sampling="adaptive", ticks=72, width=640, meadow=True)
+        args = SimpleNamespace(seed=0, water_scene="ship", sampling="adaptive", ticks=72, width=640, meadow=True, shaders=False)
         with tempfile.TemporaryDirectory() as tmp, patch("evaluate.OUT", Path(tmp)), \
                 patch("evaluate.subprocess.run", side_effect=run), patch("builtins.print"):
             water_scene(args)
@@ -51,6 +52,10 @@ class Evaluation(unittest.TestCase):
             water_scene(args)
             args.sampling = "default"
             water_scene(args)
+            args.shaders = True
+            with self.assertRaisesRegex(ValueError, "shader source"):
+                water_scene(args)
+            args.shaders = False
             args.seed = 1
             with self.assertRaisesRegex(ValueError, "requested seed"):
                 water_scene(args)
@@ -114,6 +119,18 @@ printf '%s\\n' "$@"
             recorder.chmod(0o700)
             clean = {k: v for k, v in os.environ.items() if not k.startswith("FRONTIER_")}
             clean["FRONTIER_HIGHLANDS_BIN"] = str(recorder)
+            # An older expedition launcher ignores custom species and would
+            # otherwise open the stock wildlife save for the same world.
+            args = ["./tools/play_earth.sh", "expedition", "--species",
+                    "creatures/examples/newt.json", "--seed", "68"]
+            failed = subprocess.run(args, env=clean, text=True, capture_output=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("custom species launcher", failed.stderr)
+            self.assertEqual(failed.stdout, "")
+            with recorder.open("a") as f:
+                f.write('if [[ $FRONTIER_WILDLIFE_FILE ]]; then echo "species=$FRONTIER_WILDLIFE_FILE"; fi\n')
+            ok = subprocess.run(args, env=clean, text=True, capture_output=True, check=True)
+            self.assertIn("species=" + str(Path(args[3]).absolute()), ok.stdout)
             for preset, seed, flags in [("companions", "1270969192", "1/random/1/1/"),
                                         ("pack", "1270969192", "1/random/1/16/"),
                                         ("wildlife", "1270969192", "1/random/1/1/meerkat,fox,humanoid,deer,spider"),
@@ -647,7 +664,85 @@ printf '%s\\n' "$@"
                 patch("evaluate.build") as build, patch("evaluate.creature_scene") as scene:
             main()
             build.assert_called_once()
-            scene.assert_called_once_with("expedition", False, expedition_seed=181)
+            scene.assert_called_once_with("expedition", False, model=None, expedition_seed=181)
+
+    def test_earth_species_bounded_population_and_film_flags(self):
+        from evaluate import main
+        with tempfile.TemporaryDirectory() as tmp, patch("evaluate.OUT", Path(tmp)), \
+             patch.dict(os.environ), patch("evaluate.acquire"), patch("evaluate.build") as build, \
+             patch("evaluate.creature_scene") as scene, patch("sys.stderr"):
+            model = Path(tmp) / "new species.json"
+            args = ["eval", "visual", "--species", str(model)]
+            game = ["--creature", "expedition", "--in-game"]
+            source = b'{"name":"Azure","controller":"fly","wildlife":{"habitat":"air"}}'
+            model.write_bytes(source)
+            for flags in ([], game[:-1], ["--in-game"], ["--creature", "koi", "--in-game"],
+                          [*game, "--model", str(model)], [*game, "--play"]):
+                with patch("sys.argv", args + flags), self.assertRaises(SystemExit):
+                    main()
+            for bad in (b"{", b"x" * 16385, b'{"name":"Drake"}', b'{"name":"Drake","wildlife":[]}'):
+                model.write_bytes(bad)
+                with patch("sys.argv", args + game), self.assertRaises(SystemExit):
+                    main()
+            build.assert_not_called()
+            model.write_bytes(source)
+            with patch("sys.argv", args + game + ["--film", "--seed", "0"]):
+                main()
+            scene.assert_called_once_with("expedition", True, model=("fly", "Azure", source), expedition_seed=0)
+
+    def test_earth_population_uses_snapshot_and_counts_actual_custom_animals(self):
+        from evaluate import main
+        # A stock group with the same display name must not count towards the custom population.
+        def capture(command, env, **kwargs):
+            self.assertEqual(command[:4], ["tools/play_earth.sh", "expedition", "--fresh", "--species"])
+            self.assertEqual(Path(command[4]).read_bytes(), source)
+            self.assertEqual(command[5:7], ["--seed", "181"])
+            self.assertEqual(env["FRONTIER_HIGHLANDS_SAVE"], "off")
+            image = Path(command[command.index("--capture-on-exit") + 1])
+            image.touch()
+            image.with_suffix(".capture.json").write_text(json.dumps({"camera_submerged": controller == "swim"}))
+            report = Path(command[command.index("--report") + 1])
+            report.write_text(json.dumps({
+                "fixed_replay": True, "seed": 181, "benchmark_requested_frames": 32,
+                "native_volume": {"display_sampling": sampling, "integrated_meadow": meadow,
+                                  "worktree_shader": worktree, "reconstruction": {"interleaved_frames": 31}},
+                "wildlife": {"territories": [{}, {}], "families": [
+                    {"custom": custom, "actors": 2}, {"custom": False, "actors": 1}]},
+                key + "_models": [name] * count,
+                key + "_positions": [[x, 0, 1] for x in range(count)],
+                key + "_parts": 12, key + "_ticks": 256,
+            }))
+
+        with tempfile.TemporaryDirectory() as tmp, patch("evaluate.OUT", Path(tmp)), \
+             patch.dict(os.environ), patch("evaluate.acquire"), patch("builtins.print") as log, \
+             patch("evaluate.subprocess.run", side_effect=capture):
+            model = Path(tmp) / "wildlife.json"
+            sampling, meadow, worktree = "adaptive", True, False
+            args = ["eval", "visual", "--creature", "expedition", "--species", str(model), "--in-game", "--seed", "181"]
+            with patch("sys.argv", args), patch("evaluate.build", side_effect=lambda: model.write_text("changed")):
+                for controller, habitat, key, name in (("walk", "land", "custom", "Emerald"),
+                                                        ("fly", "air", "conure", "Conure"),
+                                                        ("swim", "water", "koi", "Koi")):
+                    count = 2 if controller == "walk" else 3
+                    source = json.dumps({"name": name, "controller": controller,
+                                         "wildlife": {"habitat": habitat, "group": 2}}).encode()
+                    custom = True
+                    model.write_bytes(source)
+                    main()
+                    log.assert_any_call(f"Custom wildlife {name} · active actors 2 · groups 1", flush=True)
+                    self.assertTrue((Path(tmp) / "species-earth-181" / "expedition.png").is_file())
+                    custom = False
+                    model.write_bytes(source)
+                    with self.assertRaisesRegex(ValueError, "No active"):
+                        main()
+                custom = True
+                for sampling, meadow, worktree, message in [
+                    ("native", True, False, "sampler"), ("adaptive", False, False, "Meadow"),
+                    ("adaptive", True, True, "embedded shaders")
+                ]:
+                    model.write_bytes(source)
+                    with self.assertRaisesRegex(ValueError, message):
+                        main()
 
     def test_creature_model_is_bounded_and_shared_with_live_controller(self):
         from evaluate import main

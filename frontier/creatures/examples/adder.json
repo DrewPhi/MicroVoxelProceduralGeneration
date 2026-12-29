@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "controller": "walk",
+  "name": "Copper adder",
+  "density": 810,
+  "clearance": 0.5,
+  "stride": 3.5,
+  "lift": 1.1,
+  "swing_seconds": 0.21,
+  "palette": {
+    "scales": ["#78512e", "#b96f39"],
+    "dark": ["#2f261e", "#6f3820"],
+    "ring": ["#ddab63", "#f3db99"],
+    "tip": ["#684d30", "#a38845"],
+    "eye": ["#181916", "#241811"]
+  },
+  "body": [
+    {"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"scales"},
+    {"center":[1,0,0],"radii":[0.5,0.5,0.5],"paint":"ring"},
+    {"center":[0,0,1],"radii":[0.5,0.5,0.5],"paint":"eye"},
+    {"center":[0,0,-1],"radii":[0.5,0.5,0.5],"paint":"eye"}
+  ],
+  "legs": [],
+  "chains": [{
+    "motion": "spine", "socket": [0,0,0], "stiffness": 80,
+    "links": [
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"dark"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"ring"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"scales"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"scales"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"dark"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"ring"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"scales"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"scales"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"dark"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"ring"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"scales"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"scales"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"dark"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"ring"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"scales"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"scales"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"dark"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"tip"}]},
+      {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"tip"}]}
+    ]
+  }]
+}

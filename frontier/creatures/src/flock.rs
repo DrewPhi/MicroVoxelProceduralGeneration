@@ -108,6 +108,9 @@ macro_rules! group {
             pub fn active(&self, index: usize) -> bool {
                 self.steering.active(index)
             }
+            pub fn elapse_unobserved(&mut self, ticks: u64) {
+                self.steering.elapse_unobserved(ticks);
+            }
             pub fn fleeing(&self) -> usize {
                 self.steering.fleeing()
             }

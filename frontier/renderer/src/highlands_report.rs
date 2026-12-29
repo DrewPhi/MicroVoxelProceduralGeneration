@@ -93,6 +93,7 @@ impl Highlands {
                 16 => "reference16",
                 64 => "reference64",
                 256 => "reference256",
+                _ if state.sequence.bypassed => "native",
                 _ => sampling::name(self.sampling),
             },
             "spatial_samples": self.reference,
@@ -162,7 +163,9 @@ impl Highlands {
         report["native_volume"] = json!({
             "worktree_shader":cfg!(feature = "worktree-shaders"),
             "condensate_texture_bytes": self.clouds.as_ref().map_or(0, |_| sky_water::Volume::BYTES),
-            "display_sampling":sampling::name(self.sampling),
+            "display_sampling":if s.sequence.bypassed { "native" } else { sampling::name(self.sampling) },
+            "reconstruction_bypassed":s.sequence.bypassed,
+            "integrated_meadow": self.integrated_meadow,
             "history_limit_m":sampling::history_limit_m(),
             "display_horizon":{
                 "active":s.horizon.active, "native_depth_unchanged":true,
@@ -221,10 +224,6 @@ impl Highlands {
             counters.remove("primary_samples_including_seeds");
             counters.insert("minimum_primary_samples_including_seeds".into(), json!(s.sequence.samples));
             counters.insert("maximum_additional_samples".into(), json!(s.sequence.optional_samples));
-        }
-        #[cfg(feature = "worktree-shaders")]
-        if self.integrated_meadow {
-            report["native_volume"]["integrated_meadow"] = json!(true);
         }
         #[cfg(feature = "worktree-shaders")]
         if let Some(m) = diagnostic_range_m() {

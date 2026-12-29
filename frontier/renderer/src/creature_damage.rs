@@ -221,8 +221,7 @@ pub(super) fn caught(actors: &mut [Actor], pack: &mut Population, id: u64) -> bo
     let Some(actor) = actors.iter_mut().find(|a| {
         a.owner == owner
             && !a.damage.active()
-            && wildlife::role(a.species)
-                == Some(frontier_creatures::population::ecology::Role::Prey)
+            && a.role == Some(frontier_creatures::population::ecology::Role::Prey)
     }) else {
         return false;
     };
@@ -317,7 +316,15 @@ pub(super) fn impact(
             }
             Owner::Walker(id) => {
                 let a = scene.animal(id);
-                if part > 0 && part <= a.feet().len() * 3 {
+                if a.feet().is_empty() {
+                    // A crawler has no actuator mask. Ordinary contact has
+                    // already applied the impulse. A fracture still transfers
+                    // the spine to articulated physics below.
+                    if shock < BREAK {
+                        return 0.;
+                    }
+                    0
+                } else if part > 0 && part <= a.feet().len() * 3 {
                     (part - 1) / 3
                 } else {
                     let d = |i: usize| a.body().point(a.rig().limbs[i].socket).distance_squared(p);
@@ -418,7 +425,7 @@ pub(super) fn step(
                 pack.insert(id, f.walker.take().unwrap())
                     .expect("suspended walker");
                 if ecological {
-                    wildlife::assign(pack, id, actor.species, actor.home);
+                    wildlife::assign_actor(pack, id, actor, actor.home);
                 }
                 if actor.returning {
                     pack.set_goal(id, Some(actor.home)).unwrap();
@@ -475,9 +482,7 @@ pub(super) fn restore(scene: &mut Scene, index: usize, input: &mut &[u8]) -> Res
     };
     if actor.damage.active()
         || (actor.caught
-            && (n == 0
-                || wildlife::role(actor.species)
-                    != Some(frontier_creatures::population::ecology::Role::Prey)))
+            && (n == 0 || actor.role != Some(frontier_creatures::population::ecology::Role::Prey)))
         || count > 16
         || (u32::from(weak) >> count) != 0
         || (n != 0 && n != actor.parts.len())
@@ -533,6 +538,39 @@ mod tests {
         }
         let s = Scene::spawn(&world, camera, fly, usize::from(!fly), false).unwrap();
         (world, s)
+    }
+
+    #[test]
+    fn a_crawler_has_no_leg_to_weaken_and_can_still_lose_a_spine_link() {
+        let w = World::empty(89);
+        let mut s = Scene::seeded(w.seed());
+        let text = frontier_creatures::blueprint::ADDER;
+        let rig = blueprint::model(
+            blueprint::Controller::Walk,
+            text,
+            individual_seed(w.seed(), 1),
+        )
+        .unwrap();
+        let at = DVec3::Y;
+        let who = Owner::Walker(1);
+        s.register(who, Species::Custom, &rig, at, w.seed());
+        s.actors[0].definition = Some(text.to_owned());
+        s.pack.insert(1, Animal::new(rig, at).unwrap()).unwrap();
+        let hit = s.animal(1).poses()[3].at;
+        assert!(s.animal(1).muzzle().unwrap().x > at.x);
+        impact(&mut s, who, 3, hit, 1., 0.);
+        assert_eq!(s.actors[0].damage.counts(), (0, 0));
+        impact(&mut s, who, 3, hit, 9., 0.01);
+        assert!(s.actors[0].damage.active());
+        let mut bytes = vec![];
+        s.write_record(&mut bytes, Some(&w)).unwrap();
+        let loaded =
+            Scene::read_record(&w, w.seed(), &mut bytes.as_slice(), Presentation::Visible).unwrap();
+        assert_eq!(
+            loaded.actors[0].damage.counts(),
+            s.actors[0].damage.counts()
+        );
+        assert_eq!(loaded.actors[0].damage.counts().1, 1);
     }
 
     #[test]

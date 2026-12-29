@@ -6,6 +6,13 @@ launcher. In a checkout use `./eval quick launcher`, then
 `MicroVoxel` or `MicroVoxel-6.8-windows-x64.exe` opens the menu with no
 arguments. Existing scripts with arguments still enter the engine directly.
 
+Ordinary 6 km Earth sessions use Adaptive sampling and integrated meadow
+filtering across wilderness, aircraft and wildlife. Shader files are
+embedded in each download. Device limits on large windows can prevent
+temporal history from fitting in a single GPU buffer. In that case Earth
+traces every pixel, keeps meadow filtering and restarts reconstruction
+when the window fits again.
+
 Leave the seed blank or choose a 32-bit unsigned integer. Go resolves the
 seed and leaves it in the launcher so you can repeat the world. A new
 process owns each world. This keeps seed, terrain version and tool settings
@@ -19,6 +26,9 @@ requires X11 or XWayland. Aircraft audio currently uses PulseAudio on Linux.
 * **Fox + bird** opens the dunes with a fox and a sun conure. **Koi**
   opens underwater near a swimming fish. These use fixed locations and
   preserve any seed you entered for Wilderness or Runway.
+* **Wildlife → Design** opens a [creature preview](docs/CREATURE_DESIGN.md).
+  Enter `newt` to try a group of three, or drop in a JSON blueprint.
+  Inspect a variant, push the preview animal, then export or press **Go**.
 * Runway chooses a seeded, graded airfield for every aircraft. Start
   beside the aircraft or choose cockpit or chase. Use V to board or
   leave a stopped aircraft. Shift and Ctrl change power. W/S control
@@ -29,7 +39,9 @@ requires X11 or XWayland. Aircraft audio currently uses PulseAudio on Linux.
 
 ## Checkpoints and impacts
 
-Worlds start fresh with autosave off. Press **F5** on foot to save your
+Wildlife expeditions autosave on exit. Use the same seed and, for custom
+wildlife, the identical exported JSON to resume. Other presets start
+fresh with autosave off. Press **F5** on foot to save your
 position, edits, loose pieces, creatures and local water. Reopen the same seed and
 start mode, then press **F9** on foot. While piloting, these keys use a
 separate flight checkpoint. Use the same aircraft and terrain edits. The desktop
@@ -50,11 +62,11 @@ from `frontier/`.
 
 Use `./eval quick renderer destruction tools`. On Linux with X11, xprop,
 xwininfo and ImageMagick, `./eval visual --desktop` opens and captures the
-menu and checks native Earth captures with launcher arguments. This run
+menu and checks Earth captures with launcher arguments. This run
 needs a display and a GPU. For a downloaded Linux package, extract it
 and run `./eval visual --desktop-package /path/to/MicroVoxel` to verify the
 no-argument entry point and render the same captures without rebuilding. `--launcher-check` in the packaged executable
-checks the embedded artwork, GUI layout and game argument combinations
+checks the embedded artwork, GUI layout, a custom newt preview and game argument combinations
 without requesting a GPU. It cannot prove graphics compatibility.
 
 ## Publishing updates

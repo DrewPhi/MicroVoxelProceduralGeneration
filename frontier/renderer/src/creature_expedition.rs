@@ -10,9 +10,17 @@ use std::collections::BTreeMap;
 
 #[path = "creature_background.rs"]
 mod background;
+#[path = "creature_travel.rs"]
+mod travel;
 
 pub(super) const LEGACY: &[u8; 8] = b"FVWILD01";
-pub(super) const HEADER: &[u8; 8] = b"FVWILD02";
+const ROTATING: &[u8; 8] = b"FVWILD02";
+const HEADER: &[u8; 8] = b"FVWILD03";
+pub(super) fn recognized(bytes: &[u8]) -> bool {
+    [HEADER, ROTATING, LEGACY]
+        .iter()
+        .any(|tag| bytes.starts_with(*tag))
+}
 // Four nearby groups, with two extra places for distant groups that
 // have not yet left the view, the shadow volume or player control.
 const LOCAL: usize = 4;
@@ -30,6 +38,7 @@ pub(crate) fn expedition_enabled() -> bool {
 }
 
 pub(super) struct Parked {
+    last_epoch: u64,
     data: Vec<u8>,
     positions: Vec<DVec3>,
 }
@@ -37,6 +46,7 @@ pub(super) struct Parked {
 impl Parked {
     fn new(scene: &Scene, data: Vec<u8>) -> Self {
         Self {
+            last_epoch: 0,
             data,
             positions: scene.actors.iter().map(|a| scene.marker_at(a)).collect(),
         }
@@ -51,6 +61,7 @@ pub(super) struct Expedition {
     previous: Option<(DVec3, DVec3)>,
     bytes: usize,
     background: background::Rotation,
+    custom: Option<std::sync::Arc<species::Definition>>,
 }
 
 impl Trial {
@@ -115,6 +126,12 @@ impl Scene {
 }
 
 impl Expedition {
+    pub(super) fn configured() -> Box<Self> {
+        Box::new(Self {
+            custom: species::configured().expect("validated expedition definition"),
+            ..Self::default()
+        })
+    }
     // Checkpoint an entire group at a tick boundary, before reclaiming
     // native models or contact caches. No interpolation, pose reset, or
     // re-seeding on return. Sleeping groups do not accrue simulation debt.
@@ -127,7 +144,8 @@ impl Expedition {
             return false;
         }
         self.bytes += data.len();
-        let parked = Parked::new(scene, data);
+        let mut parked = Parked::new(scene, data);
+        parked.last_epoch = self.background.now();
         self.background.insert(key, &parked);
         self.sleeping.insert(key, parked);
         self.live.remove(&key);
@@ -145,14 +163,12 @@ impl Expedition {
         if !src.is_empty()
             || !scene.wild.enabled
             || scene.burrow.is_some()
-            || scene.actors.len() != anchor.count
+            || scene.actors.len()
+                != scene.profile.map_or(anchor.count, |v| v.group) + scene.life.births()
             || scene.actors.iter().enumerate().any(|(i, a)| {
-                a.definition.is_some()
+                a.definition.is_some() != scene.profile.is_some()
                     || match key.habitat {
-                        Habitat::Herd => {
-                            a.owner != Owner::Walker(i as u64 + 1)
-                                || wildlife::role(a.species).is_none()
-                        }
+                        Habitat::Herd => a.owner != Owner::Walker(i as u64 + 1) || a.role.is_none(),
                         Habitat::Flock => a.owner != Owner::Flock(i),
                         Habitat::School => a.owner != Owner::School(i),
                     }
@@ -256,6 +272,11 @@ impl Expedition {
             let Some((index, _)) = self.pending.iter().enumerate().min_by_key(|(_, key)| {
                 (
                     !self.sleeping.contains_key(key),
+                    self.custom.as_ref().is_some_and(|d| {
+                        !self.live.values().any(|s| s.profile.is_some())
+                            && (key.habitat != d.habitat()
+                                || key.anchor(world.seed()).seed % 3 == 0)
+                    }),
                     self.live.keys().any(|k| k.habitat == key.habitat),
                 )
             }) else {
@@ -263,9 +284,16 @@ impl Expedition {
             };
             let key = self.pending.remove(index);
             let candidate = if let Some(parked) = self.sleeping.get(&key) {
-                let Ok(s) = Self::restore(world, key, &parked.data, Presentation::Visible) else {
+                let Ok(mut s) = Self::restore(world, key, &parked.data, Presentation::Visible)
+                else {
                     continue;
                 };
+                let elapsed = self.background.now().saturating_sub(parked.last_epoch);
+                s.elapse_unobserved(world, elapsed);
+                if key.habitat == Habitat::Herd {
+                    s.life.defer_time(elapsed);
+                }
+                s.publish();
                 s
             } else {
                 if self.live.len() + self.sleeping.len() >= HISTORY
@@ -273,7 +301,9 @@ impl Expedition {
                 {
                     continue;
                 }
-                let Some(s) = habitat::populate(world, key.anchor(world.seed())) else {
+                let Some(s) =
+                    habitat::populate_with(world, key.anchor(world.seed()), self.custom.as_deref())
+                else {
                     continue;
                 };
                 s
@@ -313,12 +343,26 @@ impl Expedition {
             key.write_motion(out);
         }
         self.background.write(out);
+        for key in self.background.keys() {
+            self.sleeping[key].last_epoch.write_motion(out);
+        }
+        self.custom.is_some().write_motion(out);
+        if let Some(d) = &self.custom {
+            blueprint::write(&d.text, out);
+        }
         Ok(())
     }
     pub(super) fn read(world: &World, input: &mut &[u8]) -> crate::Result<Self> {
         let legacy = input.starts_with(LEGACY);
+        let current = input.starts_with(HEADER);
         let mut src = input
-            .strip_prefix(if legacy { LEGACY } else { HEADER })
+            .strip_prefix(if legacy {
+                LEGACY
+            } else if current {
+                HEADER
+            } else {
+                ROTATING
+            })
             .ok_or("missing expedition header")?;
         let mut e = Self::default();
         if take(&mut src)? {
@@ -334,6 +378,7 @@ impl Expedition {
         if live > ACTIVE || asleep > HISTORY - live {
             return Err("invalid wildlife territory count".into());
         }
+        let mut imported = None;
         for i in 0..live + asleep {
             let key: Key = take(&mut src)?;
             if e.live.contains_key(&key)
@@ -348,6 +393,12 @@ impl Expedition {
                 let n = save::record_length(src)?;
                 let (data, rest) = src.split_at_checked(n).ok_or("truncated group")?;
                 let s = Self::restore(world, key, data, Presentation::Visible)?;
+                if s.profile.is_some() {
+                    let def = s.actors[0].definition.as_ref().unwrap();
+                    if imported.get_or_insert_with(|| def.clone()) != def {
+                        return Err("mixed wildlife profiles".into());
+                    }
+                }
                 if s.orders.selected() && e.live.values().any(|a| a.orders.selected()) {
                     return Err("duplicate wildlife selection".into());
                 }
@@ -362,6 +413,12 @@ impl Expedition {
                     .split_at_checked(n)
                     .ok_or("truncated sleeping territory")?;
                 let s = Self::restore(world, key, bytes, Presentation::PhysicsOnly)?;
+                if s.profile.is_some() {
+                    let def = s.actors[0].definition.as_ref().unwrap();
+                    if imported.get_or_insert_with(|| def.clone()) != def {
+                        return Err("mixed wildlife profiles".into());
+                    }
+                }
                 if s.orders.selected() {
                     return Err("selected wildlife cannot sleep".into());
                 }
@@ -391,6 +448,23 @@ impl Expedition {
         if !legacy {
             e.background.read(&mut src)?;
         }
+        for key in e.background.keys() {
+            let last = if current {
+                take(&mut src)?
+            } else {
+                e.background.now()
+            };
+            if last > e.background.now() {
+                return Err("wildlife time exceeds clock".into());
+            }
+            e.sleeping.get_mut(key).unwrap().last_epoch = last;
+        }
+        if current && take(&mut src)? {
+            e.custom = Some(std::sync::Arc::new(species::Definition::read(&mut src)?));
+        }
+        if imported.is_some() && imported.as_ref() != e.custom.as_ref().map(|d| &d.text) {
+            return Err("wildlife definition mismatch".into());
+        }
         *input = src;
         Ok(e)
     }
@@ -419,6 +493,85 @@ mod tests {
         let scene = habitat::populate(world, key.anchor(world.seed())).unwrap();
         (key, scene)
     }
+    #[test]
+    fn profiles_survive_live_and_parked_reload_without_the_source_file() {
+        use frontier_creatures::blueprint::{BEETLE, KINGFISHER, TROUT};
+        for (source, habitat, spec) in [
+            (
+                BEETLE,
+                Habitat::Herd,
+                r#"{"habitat":"grass","group":3,"diet":"plants","breed":true,"den":"nest"}"#,
+            ),
+            (KINGFISHER, Habitat::Flock, r#"{"habitat":"air","group":3}"#),
+            (TROUT, Habitat::School, r#"{"habitat":"water","group":3}"#),
+        ] {
+            let text = source.replacen('{', &format!(r#"{{"wildlife":{spec},"#), 1);
+            let d = std::sync::Arc::new(species::Definition::parse(text.clone()).unwrap());
+            let mut world = World::empty(78);
+            let a = (0..64)
+                .map(|x| Key { x, z: -31, habitat }.anchor(world.seed()))
+                .find(|a| a.seed % 3 != 0)
+                .unwrap();
+            let c = voxel_grid().checked_cell(a.at.to_array()).unwrap();
+            if habitat == Habitat::Herd {
+                world.set_batch((c.x - 90..=c.x + 90).flat_map(|x| {
+                    (c.z - 90..=c.z + 90).map(move |z| (Cell { x, y: -1, z }, Material::Grass))
+                }));
+            } else if habitat == Habitat::School {
+                world.set_batch((c.x - 64..=c.x + 64).flat_map(|x| {
+                    (c.z - 64..=c.z + 64).flat_map(move |z| {
+                        (-36..=-10).map(move |y| (Cell { x, y, z }, Material::Water))
+                    })
+                }));
+            }
+            let s = habitat::populate_with(&world, a, Some(&d)).expect(spec);
+            assert_eq!(s.profile, Some(d.spec));
+            assert_eq!(s.actors.len(), 3);
+            let mut e = Expedition {
+                custom: Some(d),
+                ..Default::default()
+            };
+            e.live.insert(a.key, s);
+            let air = Air {
+                frame: None,
+                fraction: 0.,
+                fallback: Vec3::ZERO,
+            };
+            for parked in [false, true] {
+                if parked {
+                    assert!(e.park(a.key, &world));
+                }
+                e.advance(&mut world, Camera::fixture(), 1. / 60., air, None, None);
+                let mut bytes = vec![];
+                e.write(&mut bytes, Some(&world)).unwrap();
+                let mut input = bytes.as_slice();
+                e = Expedition::read(&world, &mut input).unwrap();
+                assert!(input.is_empty());
+                assert_eq!(e.custom.as_ref().unwrap().text, text);
+                let restored;
+                let scene = if parked {
+                    restored = Expedition::restore(
+                        &world,
+                        a.key,
+                        &e.sleeping[&a.key].data,
+                        Presentation::Visible,
+                    )
+                    .unwrap();
+                    &restored
+                } else {
+                    &e.live[&a.key]
+                };
+                assert_eq!(scene.actors.len(), 3);
+                assert!(scene
+                    .actors
+                    .iter()
+                    .all(|a| a.definition.as_ref() == Some(&text)));
+                assert_eq!(scene.ticks(), if parked { 8 } else { 4 });
+                assert!(Expedition::read(&world, &mut &bytes[..bytes.len() - 1]).is_err());
+            }
+        }
+    }
+
     #[test]
     fn no_visible_eviction_or_reseeding_on_return() {
         let w = World::empty(666);
@@ -502,6 +655,37 @@ mod tests {
     }
 
     #[test]
+    fn parked_flock_can_approach_a_stationary_observer() {
+        let mut w = World::empty(756);
+        let mut e = Expedition::default();
+        let (k, s) = flock(&w, 8);
+        let v = s.wild.bird(0).velocity().with_y(0.).normalize();
+        let front = s
+            .actors
+            .iter()
+            .map(|a| s.marker_at(a))
+            .max_by(|a, b| a.dot(v).total_cmp(&b.dot(v)))
+            .unwrap();
+        let c = camera(front + v * (LOAD + 0.01), v);
+        e.previous = Some((c.position, c.direction().as_dvec3()));
+        e.live.insert(k, s);
+        assert!(e.park(k, &w));
+        let air = Air {
+            frame: None,
+            fraction: 0.,
+            fallback: Vec3::ZERO,
+        };
+        for _ in 0..8 {
+            e.advance(&mut w, c, 1. / 60., air, None, None);
+            e.stream(&w, c, 16. / 9.);
+            if e.live.contains_key(&k) {
+                return;
+            }
+        }
+        panic!("approaching flock failed to wake");
+    }
+
+    #[test]
     fn offscreen_work_rotates_by_native_ticks_and_resumes_mid_turn() {
         let mut w = World::empty(756);
         let mut e = Expedition::default();
@@ -543,6 +727,7 @@ mod tests {
         assert_eq!(e.background_counts(), (260, 0));
         for (i, k) in keys.iter().enumerate() {
             let p = &e.sleeping[k];
+            assert_eq!(p.last_epoch, [260, 120, 180, 240][i]);
             let s = Expedition::restore(&world, *k, &p.data, Presentation::PhysicsOnly).unwrap();
             assert_eq!(s.ticks(), if i == 0 { 80 } else { 60 });
             assert!(s.models.is_empty());
@@ -554,6 +739,10 @@ mod tests {
         );
         // Old files stored only the checkpoint map and pending list.
         let mut old = encode(&e);
+        old.truncate(old.len() - 1 - e.sleeping.len() * 8);
+        old[..8].copy_from_slice(ROTATING);
+        let v2 = Expedition::read(&world, &mut old.as_slice()).unwrap();
+        assert!(v2.sleeping.values().all(|p| p.last_epoch == 260));
         old[..8].copy_from_slice(LEGACY);
         old.truncate(old.len() - 5 * 8);
         let old = Trial::read(&world, &mut old.as_slice()).unwrap();

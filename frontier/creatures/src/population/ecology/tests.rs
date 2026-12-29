@@ -625,3 +625,23 @@ fn control_release_and_removal_cancel_pending_pursuits() {
     assert_eq!(p.behavior(2), Some(Behavior::Forage));
     assert_eq!(p.pop_capture(), None);
 }
+
+#[test]
+fn queued_time_advances_needs_without_inventing_a_meal() {
+    let mut p = Population::new(79);
+    add(&mut p, 1, Role::Grazer, 0., 0.);
+    p.startle(V::X, 12.).unwrap();
+    let before = p.animals().next().unwrap().1.body().at;
+    let expiry = p.members[0].fleeing_until;
+    assert!(expiry > 0);
+    p.members[0].mind.as_mut().unwrap().hunger = 0.;
+    p.elapse_unobserved(10 * 240);
+    let mind = p.members[0].mind.as_ref().unwrap();
+    assert!((mind.hunger - 10. / 21.).abs() < 1e-10);
+    assert!(p.scene.tick > expiry);
+    assert_eq!(p.animals().next().unwrap().1.body().at, before);
+    assert!(p.pop_event().is_none());
+    p.elapse_unobserved(120 * 240);
+    assert_eq!(p.members[0].mind.as_ref().unwrap().hunger, 1.);
+    assert!(p.pop_event().is_none());
+}

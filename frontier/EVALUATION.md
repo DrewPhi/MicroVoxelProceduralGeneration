@@ -23,6 +23,7 @@ Reserve `./eval regression` and `./eval release` for major milestones.
 | `./eval visual --creature ecosystem --stills` | With the reel and all six default Earth films present, check their framing, playback and mobile layout, then write `output/engine/eval/wildlife-68.html`. |
 | `./eval visual --creature nature --in-game --film` | Record six seconds of [Earth wildlife](creatures/README.md#wildlife-in-earth). The meadow must lose real plant cells. Use `hunt` to check pursuit, evasion and a catch, or `herd`, `flock` or `school` to isolate one group. |
 | `./eval visual --creature expedition --seed 68 --in-game --film` | Check seeded territory placement in Earth. Omit `--film` for a still. Explicit seeds get separate output folders. |
+| `./eval visual --creature expedition --species creatures/examples/newt.json --seed 68 --in-game --film` | Check a [custom population](docs/CREATURE_DESIGN.md) in Earth. Validate named individuals, habitat and simulation progress in a fresh expedition. |
 | `./eval visual --creature browse --in-game --film` | Replay the autonomous tree bite on seed 2715813613. Save the movie, frames 1, 19 and 52 and the magnified comparison `browse.html` in `output/engine/eval/browse-earth`. A run without a native cut fails. |
 | `./eval perf --wildlife` | Compare optimized CPU updates with and without local query caches and walker bounds. Six Earth fixtures, four ticks per sample, 30 warmup and 330 measured samples. Compare motion checkpoints and terrain edits every 12 frames. Time territory streaming on a 1,200-frame return flight and a full round of 32 offscreen groups separately. Excludes rendering, dynamic waves and full gameplay. |
 | `./eval visual --turntable --seed 68` | Inspect all four standing animals from every side in one [28-second MP4](creatures/README.md#comparing-shapes). |
@@ -45,17 +46,21 @@ Choose any combination of `earth`, `optics`, `flora`, `water`, `destruction`, `a
 Shared dependencies or launcher edits trigger broader checks. The quick
 renderer filters exercise CPU fixtures and parse the current shader source.
 GPU correctness and game feel still need separate evaluation.
-Use `./eval quick launcher --shaders` for the development game. Verify the
-unconfigured local Earth renderer with
+Use `./eval quick launcher` for the same embedded shader sources as the
+desktop packages. Add `--shaders` to load them from the checkout during
+development. Verify the unconfigured embedded Earth renderer with
 `./eval visual --water-scene waterfall --seed 44 --sampling default`.
 This live check leaves both overrides unset and checks the game report for
-Adaptive sampling and integrated meadow lighting. Ordinary evaluation
-commands still request native rendering explicitly unless overridden.
+Adaptive sampling and integrated meadow lighting. In-game creature
+captures also check both defaults, embedded shader use and the number
+of frames that actually used interleaved sampling. Survey and timed
+flight commands still request native rendering explicitly unless overridden.
 
 See [Water in Earth](WATER_68.md), [projectiles and construction](COLLISIONS_68.md)
 and the [destruction review](DESTRUCTION_68.md) for physics boundaries and controls.
 The water scene check keeps the regular game loop active. Add
-`--meadow --sampling adaptive` for the experimental renderer.
+`--meadow --sampling adaptive` to select the same display explicitly with
+worktree shaders.
 Check the PNG in the printed directory alongside `report.json`. In particular,
 check the free jet, the moving pool and the waterline inside the hull.
 A physical ripple can move the contact surface by less than one voxel before

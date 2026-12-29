@@ -43,8 +43,8 @@ pub struct ContactBridge {
 
 impl ContactBridge {
     /// Test the current oriented voxel shapes. Independent point-mass
-    /// paws receive their own reactions. Other geometry reacts through
-    /// the reduced base, whose inertia already includes these parts.
+    /// paws and crawling spine nodes receive their own reactions. Other
+    /// geometry reacts through the base, which includes its inertia.
     /// This is a discrete contact solve. Do not also insert the same
     /// walker as a second physical actor in the external scene.
     pub fn resolve(&mut self, animal: &mut Animal, scene: &mut Scene) -> Reactions {
@@ -78,6 +78,9 @@ impl ContactBridge {
                             ..Site::FIXED
                         },
                     )
+                } else if animal.rig().is_crawler() {
+                    let (node, site) = animal.crawler_site(contact.point);
+                    (self.poses[node].at, site)
                 } else {
                     let arm = contact.point - animal.body().at;
                     (

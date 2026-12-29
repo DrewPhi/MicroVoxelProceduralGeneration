@@ -1,14 +1,15 @@
 # Procedural creatures in MicroVoxel 6.8
 
 `frontier-creatures` is a Rust library for procedural walking, swimming,
-flight and articulated contact. Ten example rigs use 6.25 cm cells. A seed
+flight and articulated contact. Twelve example rigs use 6.25 cm cells. A seed
 affects pigmentation, markings or anatomy depending on the rig. The
 animals are stylized for legibility. The spider and beetle are deliberately giant.
 The driver supplies a velocity, orientation goal and gaze. There are no
 joint animation clips, keyed poses, prescribed body trajectories or
 species branches in the solver.
 
-Try [building a creature from JSON](BLUEPRINTS.md) or
+Try [designing a creature with a prompt and live preview](../docs/CREATURE_DESIGN.md),
+[building a creature from JSON](BLUEPRINTS.md) or
 [steering around new construction](#routing-through-an-edited-world).
 
 ## Drive a rig
@@ -73,7 +74,8 @@ marker projects on screen. This selection test can see through terrain.
 Interactive **expeditions** save on a clean exit and resume when you launch
 the same seed. Use **F5** to checkpoint sooner or **F9** to restore.
 The expedition slot in `output/earth-play` is separate from the shared
-manual slot. Pass `--fresh` before `--seed` to skip automatic load and save.
+manual slot. Pass `--fresh` before `--species` or `--seed` to skip automatic
+load and save. This gives F5 and F9 their own manual expedition slot.
 Fixed demonstrations and captures stay repeatable.
 
 A grazing deer can remove natural flowers and leaves, including reachable
@@ -101,12 +103,45 @@ are beyond 270 m horizontally and outside the view. The game indexes
 actual member positions for return visits. Broken joints, caught prey,
 movement, steering and the rotation through groups survive saving.
 Offscreen groups share 240 native group ticks per second, taking turns
-of 60 ticks each. With N offscreen groups the average rate per group is
-1/N of normal. They use the same movement, local hunting and feeding
-solvers. Cross-group interactions require both groups to be live.
-There is no catch-up burst when a group returns. At 2,048 known groups
-or 48 MiB of background records the game can stop admitting new groups
-to preserve earlier encounters. Unvisited territories have no simulation.
+of 60 ticks each. With N groups the average physics budget is 1/N per
+group. Each group also tracks the elapsed world time since its last turn.
+Appetite, alarms and family timers include time spent waiting for physics.
+When a group wakes between turns it consumes the remaining elapsed time
+once. The family clock carries that time to its next live update.
+
+Healthy groups can advance together along their prior horizontal velocity
+over a checked path. The estimate covers up to four seconds, stays near
+home and preserves relative poses. Each planted paw needs support along
+its path. A possible obstacle, change of medium or exhausted query budget
+stops the estimate. For example, an edit anywhere in the world disables
+the fast open-sea proof and can limit travel by a distant school.
+An approaching group can enter the wake queue even if the player stands
+still. The usual visibility and capacity checks still apply.
+
+A missed turn never invents a kill, meal or terrain edit. Native solvers
+handle contact and local hunting. Cross-group interactions require both
+groups to be live. At 2,048 known groups or 48 MiB of background records
+the game can stop admitting new groups to preserve earlier encounters.
+Unvisited territories have no simulation.
+
+### Distant observation
+
+Hold **Q** to narrow the field of view continuously up to 6×. This changes
+the projection used to render the scene. It leaves the radius for finding
+new groups unchanged. For an upright subject at the centre of the image,
+projected height in pixels is approximately
+`height_px × subject_m × magnification / (2 × depth_m × tan(vertical_fov / 2))`.
+At 1080p and 60° vertical FOV a 1 m subject at 1 km would occupy 0.94 px
+at 1× and 5.61 px at 6×. Occlusion, contrast and motion affect visibility.
+
+`territory::sightline` finds seeded proposals in a narrow horizontal strip
+for a future distant observer. The strip can extend up to 8,192 m. The
+1 km test checks candidate selection only. The game cannot yet reliably
+reveal an unseen herd a kilometre away. A scope would need to gather
+known animals at their current positions, skip their original spawn keys,
+validate new placements, and render the resulting bodies against the same
+terrain, plants and edits. Zoom and approach must retain each animal's
+identity, condition and pose.
 
 ### Using the controllers
 
@@ -172,12 +207,12 @@ motion and terrain edits at all 30 checkpoints per scene.
 
 | Scene | Animals | Median with shortcuts disabled | Median with shortcuts enabled | p95 enabled |
 | --- | ---: | ---: | ---: | ---: |
-| Grazing deer | 6 | 1.934 | 0.401 | 0.958 |
-| Fox and meerkats | 5 | 0.539 | 0.194 | 0.467 |
-| Flying conures | 8 | 1.109 | 0.922 | 1.487 |
-| Schooling koi | 7 | 0.944 | 0.602 | 0.637 |
-| Meadow with conures | 14 | 3.366 | 1.627 | 2.613 |
-| Resident expedition groups | 19 | 3.410 | 1.746 | 2.438 |
+| Grazing deer | 6 | 1.937 | 0.399 | 0.964 |
+| Fox and meerkats | 5 | 0.539 | 0.192 | 0.463 |
+| Flying conures | 8 | 1.113 | 0.928 | 1.513 |
+| Schooling koi | 7 | 0.967 | 0.606 | 0.642 |
+| Meadow with conures | 14 | 3.374 | 1.639 | 2.523 |
+| Resident expedition groups | 19 | 3.414 | 1.753 | 2.516 |
 
 These timings include actor physics and CPU pose publication. They
 exclude drawing, GPU uploads, the walking player, dynamic waves,
@@ -185,16 +220,31 @@ terrain rebuilds and new territory placement. They cannot predict FPS.
 The expedition timing uses the meadow coordinates, independent of the
 seed-68 expedition video.
 
-One full rotation of 32 offscreen groups (157 animals) took 480 frames,
-four ticks of a single group per frame. The separate cost including cold
-handoffs was 0.438 ms median, 0.892 ms p95 and 5.346 ms maximum. Each
-group simulated 0.25 s. This short profile recorded zero bites. A dedicated
-game test covers successful offscreen feeding. The 77 KiB group checkpoint
-reloaded in 2.33 ms from memory.
+One full rotation of 32 offscreen groups (157 animals) took 480 frames.
+Each frame simulated four native ticks of one group. Each group received
+0.25 s of native physics over eight seconds of world time. The following
+separate CPU timings include cold handoffs.
 
-A separate 60 m/s round trip spent 56.1 ms total in territory scheduling
-over 1,200 frames, with 19 admissions. Scheduling took 0.026 ms p95,
-1.796 ms p99 and 3.586 ms maximum.
+| Offscreen work | Median ms | p95 ms | p99 ms | Maximum ms |
+| --- | ---: | ---: | ---: | ---: |
+| Before elapsed-time travel and family behaviour | 0.438 | 0.892 | — | 5.346 |
+| First travel implementation | 0.463 | 1.141 | 15.314 | 29.483 |
+| Bounded travel and family behaviour | 0.459 | 0.935 | 2.254 | 3.896 |
+
+The initial travel limit counted individual probes while allowing repeated
+occupancy page generation. A group now reuses up to 48 clear tiles,
+budgets 48 pages and has 192 scalar probes for support and clearance.
+Separate empty-world and open-sea tests can resolve larger volumes.
+These limits apply to the travel estimate. They do not bound native
+physics time or guarantee a maximum frame time. The final run accepted
+18 group movements totalling 171.45 m. This sums each group's displacement
+once. The short run recorded zero bites. Dedicated game tests cover
+feeding and nest construction while offscreen. The 77 KiB checkpoint
+reloaded in 2.39 ms from memory and serialized identically.
+
+A separate 60 m/s round trip spent 57.6 ms total in territory scheduling
+over 1,200 frames, with 19 admissions. Scheduling took 0.037 ms p95,
+1.922 ms p99 and 3.872 ms maximum.
 `./eval quick creature-game` also checks both 60 and 360 m/s routes for
 changes in the set of projected part pivots immediately before and after
 each scheduling call. These checks freeze poses and omit occlusion,

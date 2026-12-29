@@ -29,7 +29,7 @@ mod construction;
 mod rotor_trial;
 #[path = "creature_trial.rs"]
 mod creature_trial;
-pub(crate) use creature_trial::{conure_enabled, expedition_enabled, expedition_view, has_walkers, koi_enabled, report_species, validate_creatures, WildlifeLens};
+pub(crate) use creature_trial::{conure_enabled, expedition_enabled, expedition_view, wildlife_slot, has_walkers, koi_enabled, report_species, validate_creatures, WildlifeLens};
 #[path = "mining_foot.rs"]
 mod foot;
 #[path = "quarry_saw.rs"]

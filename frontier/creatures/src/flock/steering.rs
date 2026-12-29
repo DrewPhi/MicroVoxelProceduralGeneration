@@ -85,6 +85,12 @@ impl Motion for Steering {
 }
 
 impl Steering {
+    pub(super) fn elapse_unobserved(&mut self, ticks: u64) {
+        self.tick = self.tick.saturating_add(ticks).min(u64::MAX / 4);
+        for m in &mut self.minds {
+            m.alarm = (m.alarm - ticks as f64 * TICK / 1.7).max(0.);
+        }
+    }
     pub(super) fn new(seed: u64, count: usize, at: V, heading: f64, habitat: Habitat) -> Self {
         let orientation = Q::from_rotation_y(heading);
         let forward = orientation * V::X;

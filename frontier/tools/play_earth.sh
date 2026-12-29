@@ -158,6 +158,16 @@ case "${1:-}" in
             shift
             export FRONTIER_EXPEDITION_SAVE=0
         fi
+        if [[ ${1:-} == --species ]]; then
+            if ! grep -aq FRONTIER_WILDLIFE_FILE "${FRONTIER_HIGHLANDS_BIN:-target/release/frontier}"; then
+                echo 'Build the custom species launcher with ./eval quick launcher' >&2
+                exit 1
+            fi
+            file=${2:?expected a wildlife JSON file}
+            [[ $file = /* ]] || file=$caller/$file
+            export FRONTIER_WILDLIFE_FILE="$file"
+            shift 2
+        fi
         exec tools/play_highlands.sh random "$@" --player-edit off ;;
     herd|hunt|nature|flock|school|browse)
         habitat=$1
@@ -210,7 +220,7 @@ case "${1:-}" in
     -h|--help) echo "Usage: tools/play_earth.sh [ship|rowboat|jetski|bomb|cave|cavern|ravine|arch|glade|palms|cliffs|horn|arete|headwall|saddle|flowers|beetle|kingfisher|trout|creature [walk|fly|swim] FILE|burrow|companions|pack|wildlife|herd|hunt|nature|flock|school|browse|expedition|koi|understory|treetops|waterfall|spillway|fjord|divide|estuary|plains|canyon|forest|taiga|desert|rainforest|savanna|tundra|marsh|autumn|spires|bloom|heather|scarlet|poppy|lupine|gorge|basin|canopy|needles|channels|summit|alpine|confluence|riverbend|lagoon|basalt|trough|rainshadow|isles|glen|barrens|icefield|vents|stacks|karst|mesa|sound|reef|caldera|erg|shingle|mineral|heath|cirque|delta|salt|grove|highpass|crater|inland|narrows|rolling|prairie|foothills|meadow|steppe|plateau|highland|--seed NUMBER] [game flags]"
         echo "Use bomb [strength] to multiply blast volume (positive integer, default 1). Press G to throw and G again to detonate."
         echo "Use cave, cavern, ravine or arch followed by optional --seed NUMBER to scout a procedural site."
-        echo "Use expedition [--fresh] [--seed NUMBER] to find wildlife or nature to watch a herd and a flock in a meadow."
+        echo "Use expedition [--fresh] [--species FILE] [--seed NUMBER] to find wildlife or nature to watch a herd and a flock in a meadow."
         echo "Use browse to watch a deer feeding from a low tree branch."
         echo "Interactive expeditions save on exit. Use the same seed to resume or --fresh to skip the automatic slot."
         echo "Hold Q to zoom. F toggles walking. F2 selects an animal, arrow keys steer it and F1 releases it."

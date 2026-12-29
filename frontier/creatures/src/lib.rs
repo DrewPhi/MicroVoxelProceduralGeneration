@@ -117,6 +117,9 @@ pub enum ChainMotion {
     Gaze,
     /// Counter-swing against the same-side leg of a two-legged rig.
     ArmSwing,
+    /// Articulated backbone, extending caudally along local -X. With no
+    /// legs this is the actuator and ground support of a crawling body.
+    Spine,
 }
 
 /// A compliant secondary chain. Each delta points from the previous
@@ -142,6 +145,44 @@ pub struct Rig {
     pub swing_seconds: f64,
 }
 impl Rig {
+    /// Closest vertebra along the forward axis in the straight bind pose.
+    /// Returns (index among all chain links, rest centre). A tie with
+    /// the trunk stays on the trunk. Both solvers use the same mount.
+    pub(crate) fn spine_mount(&self, socket: V) -> Option<(usize, V)> {
+        let mut index = 0;
+        for c in &self.chains {
+            if c.motion == ChainMotion::Spine {
+                let mut centre = c.socket;
+                let mut best = socket.x.abs();
+                let mut mount = None;
+                for (i, (_, d)) in c.links.iter().enumerate() {
+                    centre += *d;
+                    let distance = (socket.x - centre.x).abs();
+                    if distance < best {
+                        mount = Some((index + i, centre));
+                        best = distance;
+                    }
+                }
+                return mount;
+            }
+            index += c.links.len();
+        }
+        None
+    }
+
+    /// Parent of the leg in Rig::parts order. It may follow the leg
+    /// in that order when the hip is mounted on the spine.
+    pub fn leg_parent(&self, limb: &Limb) -> usize {
+        self.spine_mount(limb.socket)
+            .map_or(0, |(link, _)| 1 + self.limbs.len() * 3 + link)
+    }
+
+    pub fn is_crawler(&self) -> bool {
+        self.limbs.is_empty()
+            && self.chains.len() == 1
+            && self.chains[0].motion == ChainMotion::Spine
+    }
+
     /// Stable order for publishing a body-local voxel instance per part.
     pub fn parts(&self) -> impl Iterator<Item = &Part> {
         std::iter::once(&self.trunk)
@@ -186,7 +227,22 @@ impl Rig {
                 return Err("invalid limb or unreachable rest pose");
             }
         }
+        let mut spine = false;
         for c in &self.chains {
+            if c.motion == ChainMotion::Spine {
+                if spine
+                    || c.links.len() > 24
+                    || c.links.iter().any(|(_, d)| {
+                        d.y != 0. || d.z != 0. || !(0.75..=4.).contains(&(-d.x / self.pitch))
+                    })
+                    || !(1.0..=100.).contains(&c.stiffness)
+                    || (self.limbs.is_empty()
+                        && (!self.is_crawler() || c.socket != V::ZERO || c.links.len() < 5))
+                {
+                    return Err("expected one caudal spine (crawling requires 5 to 24 links from the origin)");
+                }
+                spine = true;
+            }
             if c.motion == ChainMotion::ArmSwing && (self.limbs.len() != 2 || c.socket.z == 0.) {
                 return Err("arm swing requires a lateral socket and two legs");
             }

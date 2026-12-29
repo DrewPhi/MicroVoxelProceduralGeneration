@@ -55,6 +55,15 @@ pub(super) fn configured(controller: Controller) -> Result<Option<&'static str>,
         .map_err(Clone::clone)
 }
 pub(crate) fn validate_creatures(seed: u64) -> crate::Result<()> {
+    if let Some(custom) = species::configured()? {
+        custom.model.build(individual_seed(seed, 1), voxel_size())?;
+        eprintln!(
+            "Wildlife expedition with {} · group of {}",
+            custom.model.name(),
+            custom.spec.group
+        );
+        return Ok(());
+    }
     for (controller, enabled) in [
         (Controller::Walk, walkers().contains(&Species::Custom)),
         (Controller::Fly, conure_enabled()),

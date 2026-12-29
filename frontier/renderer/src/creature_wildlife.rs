@@ -29,8 +29,8 @@ pub(super) struct Wildlife {
     pub school: Option<School>,
     pub birth: u64,
     // Collect across a fixed game step, then commit once through Mining.
-    bites: u64,
-    catches: u64,
+    pub(super) bites: u64,
+    pub(super) catches: u64,
     fleeing: u64,
     pursuing: u64,
 }
@@ -47,6 +47,28 @@ pub(super) fn assign(pack: &mut Population, id: u64, species: Species, home: DVe
             pack.set_herd(id, 1).expect("spider brood");
         }
     }
+}
+pub(super) fn assign_actor(pack: &mut Population, id: u64, a: &Actor, home: DVec3) {
+    if a.species != Species::Custom {
+        assign(pack, id, a.species, home);
+    } else if let Some(role) = a.role {
+        pack.set_ecology(id, role, home)
+            .expect("registered wild animal");
+    }
+}
+pub(super) fn profile_role(
+    species: Species,
+    profile: Option<frontier_creatures::blueprint::Wildlife>,
+) -> Option<Role> {
+    use frontier_creatures::blueprint::Diet;
+    if species == Species::Custom {
+        return Some(match profile?.diet {
+            Diet::Plants => Role::Grazer,
+            Diet::Prey => Role::Hunter,
+            Diet::Forage => Role::Prey,
+        });
+    }
+    role(species)
 }
 pub(super) fn role(species: Species) -> Option<Role> {
     match species {
@@ -183,7 +205,12 @@ impl Wildlife {
             g.write_motion(out);
         }
     }
-    pub(super) fn read(seed: u64, ticks: u64, src: &mut &[u8]) -> crate::Result<Self> {
+    pub(super) fn read(
+        seed: u64,
+        ticks: u64,
+        src: &mut &[u8],
+        custom: Option<&species::Definition>,
+    ) -> crate::Result<Self> {
         let birds: usize = take(src)?;
         let fish: usize = take(src)?;
         let birth: u64 = take(src)?;
@@ -200,12 +227,26 @@ impl Wildlife {
             ..Default::default()
         };
         if birds > 0 {
-            let mut g = Flock::new(seed ^ SKY, birds, DVec3::ZERO, 0.);
+            let mut g = if let Some(d) = custom {
+                if birds != d.spec.group {
+                    return Err("invalid custom flock size".into());
+                }
+                d.flight(seed ^ SKY, DVec3::ZERO, 0.)?
+            } else {
+                Flock::new(seed ^ SKY, birds, DVec3::ZERO, 0.)
+            };
             g.read_motion(src)?;
             wild.flock = Some(g);
         }
         if fish > 0 {
-            let mut g = School::new(seed ^ LAKE, fish, DVec3::ZERO, 0.);
+            let mut g = if let Some(d) = custom {
+                if fish != d.spec.group {
+                    return Err("invalid custom school size".into());
+                }
+                d.school(seed ^ LAKE, DVec3::ZERO, 0., 1.)?
+            } else {
+                School::new(seed ^ LAKE, fish, DVec3::ZERO, 0.)
+            };
             g.read_motion(src)?;
             wild.school = Some(g);
         }
@@ -390,6 +431,7 @@ impl Mining {
     }
     pub(crate) fn wildlife_report(&self) -> Option<serde_json::Value> {
         let mut behaviors = Vec::new();
+        let mut families = vec![];
         let (mut birds, mut fish, mut bites, mut catches, mut fleeing, mut pursuing) =
             (0usize, 0usize, 0u64, 0u64, 0u64, 0u64);
         if !self.companion.scenes().any(|s| s.wild.enabled) && self.companion.expedition.is_none() {
@@ -397,6 +439,8 @@ impl Mining {
         }
         for (i, s) in self.companion.scenes().enumerate() {
             let w = &s.wild;
+            let (births, cuts, nest) = s.life.stats();
+            families.push(serde_json::json!({"actors":s.actors.len(),"births":births,"dig_cuts":cuts,"nest_cells":nest,"custom":s.profile.is_some()}));
             let (b, f) = w.counts();
             birds += b;
             fish += f;
@@ -424,6 +468,7 @@ impl Mining {
             .map_or((0, 0), |e| e.background_counts());
         Some(serde_json::json!({
             "offscreen_group_ticks":offscreen_ticks,"offscreen_grazed_cells":offscreen_cells,
+            "families":families,
             "birds":birds,"fish":fish,"grazed_cells":bites,"captures":catches,
             "flee_actor_ticks":fleeing,"pursuit_actor_ticks":pursuing,"walkers":behaviors,
             "territories":groups,"sleeping":self.companion.expedition.as_ref().map_or(0,|e|e.sleeping.len())

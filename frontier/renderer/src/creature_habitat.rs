@@ -17,12 +17,18 @@ fn cell(at: DVec3) -> Option<Cell> {
 // centre-only check can start a tilted foot through the face of a ledge.
 // Test a native address only once per rig, including neighbouring segments.
 #[derive(Default)]
-struct Clearance {
+pub(super) struct Clearance {
     occupied: HashSet<Cell>,
     cells: Vec<Cell>,
 }
 impl Clearance {
-    fn admit(&mut self, world: &World, rig: &Rig, poses: &[Segment], wet: bool) -> Option<()> {
+    pub(super) fn admit(
+        &mut self,
+        world: &World,
+        rig: &Rig,
+        poses: &[Segment],
+        wet: bool,
+    ) -> Option<()> {
         self.cells.clear();
         let radius = rig.pitch * 0.5;
         let extent = DVec3::splat(radius);
@@ -83,9 +89,9 @@ fn ground(world: &World, p: DVec3) -> Option<(DVec3, Material)> {
     Some((foot, m))
 }
 
-fn roster(world: &World, a: Anchor) -> Option<(Species, Species)> {
-    use Species::*;
+fn habitat_at(world: &World, a: Anchor) -> Option<(Material, bool)> {
     let (foot, soil) = ground(world, a.at)?;
+    let soil = life::surface(world, foot, soil);
     // Highlands stone also underlies grasslands. Sample real understorey
     // before assigning the territory. Player constructions supply no food.
     let browse = soil == Material::Grass
@@ -100,6 +106,11 @@ fn roster(world: &World, a: Anchor) -> Option<(Species, Species)> {
                     )
                 })
             });
+    Some((soil, browse))
+}
+fn roster(world: &World, a: Anchor) -> Option<(Species, Species)> {
+    use Species::*;
+    let (soil, browse) = habitat_at(world, a)?;
     let roll = (a.seed >> 32) % 10;
     Some(match (browse, soil, roll) {
         (true, _, 0..=7) => (Deer, Deer),
@@ -112,7 +123,7 @@ fn roster(world: &World, a: Anchor) -> Option<(Species, Species)> {
     })
 }
 
-fn stance(world: &World, rig: &Rig, p: DVec3, orientation: DQuat) -> Option<Animal> {
+pub(super) fn stance(world: &World, rig: &Rig, p: DVec3, orientation: DQuat) -> Option<Animal> {
     let (foot, _) = ground(world, p)?;
     let s = rig.pitch;
     let (mut lo, mut hi) = (foot.y, foot.y);
@@ -138,13 +149,26 @@ fn stance(world: &World, rig: &Rig, p: DVec3, orientation: DQuat) -> Option<Anim
     .ok()
 }
 
-fn herd(world: &World, a: Anchor) -> Option<Vec<(Species, Animal)>> {
-    let (first, others) = roster(world, a)?;
+fn herd(
+    world: &World,
+    a: Anchor,
+    custom: Option<&species::Definition>,
+) -> Option<Vec<(Species, Animal)>> {
+    let (first, others) = if custom.is_some() {
+        (Species::Custom, Species::Custom)
+    } else {
+        roster(world, a)?
+    };
     let mut room = Clearance::default();
     let mut animals = Vec::with_capacity(a.count);
     for i in 0..a.count {
         let species = if i == 0 { first } else { others };
-        let (rig, _) = blueprint::build(species, individual_seed(a.seed, i as u64 + 1)).ok()?;
+        let key = individual_seed(a.seed, i as u64 + 1);
+        let rig = if let Some(d) = custom {
+            d.model.build(key, voxel_size()).ok()?
+        } else {
+            blueprint::build(species, key).ok()?.0
+        };
         let (x, z) = if first != others {
             [(-2., 0.), (1.4, -0.45), (2., 0.85), (2.6, -1.5), (3.4, 0.3)][i]
         } else {
@@ -154,6 +178,9 @@ fn herd(world: &World, a: Anchor) -> Option<Vec<(Species, Animal)>> {
                 (1.9, -1.),
                 (0.6, 1.8),
                 (-1.6, 1.65),
+                (2.7, 1.45),
+                (-3.3, 0.85),
+                (0.2, -2.75),
             ][i]
         };
         let scale = if matches!(species, Species::Spider | Species::Meerkat) && first == others {
@@ -177,7 +204,7 @@ fn herd(world: &World, a: Anchor) -> Option<Vec<(Species, Animal)>> {
     Some(animals)
 }
 
-fn flight(world: &World, a: Anchor) -> Option<Flock> {
+fn flight(world: &World, a: Anchor, custom: Option<&species::Definition>) -> Option<Flock> {
     let seed = a.seed ^ wildlife::SKY;
     let mut crest = f64::NEG_INFINITY;
     for i in 0..a.count {
@@ -185,7 +212,12 @@ fn flight(world: &World, a: Anchor) -> Option<Flock> {
         crest = crest.max(world.column(c.x, c.z).height_m());
     }
     [4.5, 10., 18.].into_iter().find_map(|rise| {
-        let flock = Flock::new(seed, a.count, a.at.with_y(crest + rise), a.heading);
+        let at = a.at.with_y(crest + rise);
+        let flock = if let Some(d) = custom {
+            d.flight(seed, at, a.heading).ok()?
+        } else {
+            Flock::new(seed, a.count, at, a.heading)
+        };
         let mut room = Clearance::default();
         for bird in &flock.birds {
             room.admit(world, bird.rig(), &bird.poses(), false)?;
@@ -194,7 +226,7 @@ fn flight(world: &World, a: Anchor) -> Option<Flock> {
     })
 }
 
-fn school(world: &World, a: Anchor) -> Option<School> {
+fn school(world: &World, a: Anchor, custom: Option<&species::Definition>) -> Option<School> {
     let c = cell(a.at)?;
     let surface = world
         .highlands_watershed
@@ -207,33 +239,69 @@ fn school(world: &World, a: Anchor) -> Option<School> {
         if !world.contains_water(cell(at)?) {
             return None;
         }
-        let group = School::new(a.seed ^ wildlife::LAKE, a.count, at, a.heading);
-        let mut room = Clearance::default();
-        for fish in &group.fish {
-            room.admit(world, fish.rig(), &fish.poses(), true)?;
-        }
-        Some(group)
+        let seed = a.seed ^ wildlife::LAKE;
+        // A custom swimmer can be longer than the stock separation.
+        // Only start a school when every posed cell fits at the same time.
+        let spacings: &[f64] = if custom.is_some() {
+            &[1., 1.4, 1.9, 2.5]
+        } else {
+            &[1.]
+        };
+        spacings.iter().find_map(|&spacing| {
+            let group = if let Some(d) = custom {
+                d.school(seed, at, a.heading, spacing).ok()?
+            } else {
+                School::new(seed, a.count, at, a.heading)
+            };
+            let mut room = Clearance::default();
+            for fish in &group.fish {
+                room.admit(world, fish.rig(), &fish.poses(), true)?;
+            }
+            Some(group)
+        })
     })
 }
 
+#[cfg(test)]
 pub(super) fn populate(world: &World, a: Anchor) -> Option<Box<Scene>> {
+    populate_with(world, a, None)
+}
+
+// Reserve one in three territories for the native roster. An imported
+// hunter can encounter prey, and unfit soils keep their original species.
+fn eligible(world: &World, a: Anchor, d: &species::Definition) -> bool {
+    a.key.habitat == d.habitat()
+        && a.seed % 3 != 0
+        && (a.key.habitat != Habitat::Herd
+            || habitat_at(world, a).is_some_and(|(soil, green)| d.accepts(soil, green)))
+}
+pub(super) fn populate_with(
+    world: &World,
+    mut a: Anchor,
+    custom: Option<&species::Definition>,
+) -> Option<Box<Scene>> {
     if a != a.key.anchor(world.seed()) {
         return None;
     }
     let mut s = Box::new(Scene::seeded(a.seed));
+    let custom = custom.filter(|d| eligible(world, a, d));
+    s.profile = custom.map(|d| d.spec);
+    if let Some(d) = custom {
+        a.count = d.spec.group;
+    }
     s.wild.enabled = true;
     match a.key.habitat {
         Habitat::Herd => {
-            for (slot, (species, animal)) in herd(world, a)?.into_iter().enumerate() {
+            for (slot, (species, animal)) in herd(world, a, custom)?.into_iter().enumerate() {
                 let id = slot as u64 + 1;
                 let home = animal.body().at;
                 s.register(Owner::Walker(id), species, animal.rig(), home, a.seed);
                 s.pack.insert(id, animal).ok()?;
-                wildlife::assign(&mut s.pack, id, species, home);
+                wildlife::assign_actor(&mut s.pack, id, &s.actors[slot], home);
             }
         }
         Habitat::Flock => {
-            let flock = flight(world, a)?;
+            let flock = flight(world, a, custom)?;
             for (i, b) in flock.birds.iter().enumerate() {
                 s.register(
                     Owner::Flock(i),
@@ -246,11 +314,16 @@ pub(super) fn populate(world: &World, a: Anchor) -> Option<Box<Scene>> {
             s.wild.flock = Some(flock);
         }
         Habitat::School => {
-            let group = school(world, a)?;
+            let group = school(world, a, custom)?;
             for (i, f) in group.fish.iter().enumerate() {
                 s.register(Owner::School(i), Species::Koi, f.rig(), f.body().at, a.seed);
             }
             s.wild.school = Some(group);
+        }
+    }
+    if let Some(d) = custom {
+        for actor in &mut s.actors {
+            actor.definition = Some(d.text.clone());
         }
     }
     s.publish();
@@ -259,6 +332,7 @@ pub(super) fn populate(world: &World, a: Anchor) -> Option<Box<Scene>> {
 
 struct Subject {
     body: DVec3,
+    crown: DVec3,
     centre: DVec3,
     half: DVec3,
 }
@@ -275,6 +349,13 @@ impl Subject {
         }
         Self {
             body: poses[0].at,
+            crown: rig
+                .trunk
+                .cells
+                .iter()
+                .map(|v| poses[0].point(v.center))
+                .max_by(|a, b| a.y.total_cmp(&b.y))
+                .unwrap_or(poses[0].at),
             centre: (lo + hi) * 0.5,
             half: (hi - lo) * 0.5 + DVec3::splat(0.87 * rig.pitch),
         }
@@ -348,16 +429,138 @@ fn view(
     None
 }
 
+// Understory may hide the entire group at eye level. Only use the
+// fallback if we can see an actual posed trunk cell from clear air.
+fn close_view(world: &World, targets: &[Subject], heading: f64) -> Option<(DVec3, DVec3)> {
+    for t in targets {
+        let aim = t.crown;
+        for i in 0..6 {
+            let lateral =
+                DQuat::from_rotation_y(heading + i as f64 * std::f64::consts::FRAC_PI_3) * DVec3::X;
+            let dir = (lateral - DVec3::Y * 1.4).normalize();
+            let distance = range(std::slice::from_ref(t), aim, dir).max(3.4);
+            let eye = aim - dir * distance;
+            if world.material(cell(eye)?) == Material::Air
+                && frontier_world::raycast(world, eye.to_array(), dir.to_array(), distance)
+                    .is_none()
+                && !crate::walking::aabb_blocked(eye.to_array(), |c| world.blocking_material(c))
+            {
+                return Some((eye, aim));
+            }
+        }
+    }
+    None
+}
+
+fn custom_view(world: &World, focus: DVec3, d: &species::Definition) -> Option<(DVec3, DVec3)> {
+    let mut close = None;
+    // A whole valley can be taller than a small animal. Try the nearest
+    // basin first, then look farther for a natural gap. This only selects
+    // the initial camera, never the residency radius or the home territory.
+    let land = d.habitat() == Habitat::Herd;
+    let radius = if land { 1800. } else { 720. };
+    for (i, mut a) in nearby(world.seed(), focus, radius)
+        .into_iter()
+        .filter(|a| eligible(world, *a, d))
+        .take(if land { 160 } else { 32 })
+        .enumerate()
+    {
+        if (i >= 32 || a.distance(focus) > 720.) && close.is_some() {
+            return close;
+        }
+        // Match first activation, without making model grids, GPU
+        // proxies, or social records for every rejected candidate.
+        a.count = d.spec.group;
+        let targets: Vec<_> = match d.habitat() {
+            Habitat::Herd => {
+                let Some(group) = herd(world, a, Some(d)) else {
+                    continue;
+                };
+                group
+                    .iter()
+                    .map(|(_, m)| Subject::new(m.rig(), &m.poses()))
+                    .collect()
+            }
+            Habitat::Flock => {
+                let Some(group) = flight(world, a, Some(d)) else {
+                    continue;
+                };
+                group
+                    .birds
+                    .iter()
+                    .map(|m| Subject::new(m.rig(), &m.poses()))
+                    .collect()
+            }
+            Habitat::School => {
+                let Some(group) = school(world, a, Some(d)) else {
+                    continue;
+                };
+                group
+                    .fish
+                    .iter()
+                    .map(|m| Subject::new(m.rig(), &m.poses()))
+                    .collect()
+            }
+        };
+        if d.habitat() == Habitat::School {
+            let aim = targets.iter().map(|t| t.centre).sum::<DVec3>() / targets.len() as f64;
+            for i in 0..8 {
+                let dir =
+                    DQuat::from_rotation_y(a.heading + i as f64 * std::f64::consts::FRAC_PI_4)
+                        * DVec3::X;
+                let eye = aim - dir * range(&targets, aim, dir);
+                if world.contains_water(cell(eye)?)
+                    && !crate::walking::aabb_blocked(eye.to_array(), |c| world.blocking_material(c))
+                    && targets
+                        .iter()
+                        .filter(|t| {
+                            let delta = t.body - eye;
+                            frontier_world::raycast_cells(
+                                eye.to_array(),
+                                delta.to_array(),
+                                delta.length(),
+                                |c| {
+                                    let m = world.blocking_material(c);
+                                    m.is_blocking().then_some(m)
+                                },
+                            )
+                            .is_none()
+                        })
+                        .count()
+                        >= targets.len().div_ceil(2)
+                {
+                    return Some((eye, aim));
+                }
+            }
+        } else if let Some(camera) = view(world, &targets, a.heading, d.habitat() == Habitat::Flock)
+        {
+            return Some(camera);
+        } else if close.is_none() && d.habitat() == Habitat::Herd {
+            close = close_view(world, &targets, a.heading);
+        }
+    }
+    close
+}
+
 /// Choose a clear opening shot of a nearby natural group. Validate the
 /// same native bodies as first activation without building any GPU models.
 pub(crate) fn expedition_view(world: &World, focus: DVec3) -> Option<(DVec3, DVec3)> {
+    if let Ok(Some(d)) = species::configured() {
+        if let Some(v) = custom_view(world, focus, &d) {
+            return Some(v);
+        }
+        eprintln!(
+            "No clear opening view for {} nearby. Other territories remain available.",
+            d.model.name()
+        );
+    }
     let candidates = nearby(world.seed(), focus, 240.);
     for &a in candidates
         .iter()
         .filter(|a| a.key.habitat == Habitat::Herd)
         .take(5)
     {
-        let Some(group) = herd(world, a) else {
+        let Some(group) = herd(world, a, None) else {
             continue;
         };
         let targets: Vec<_> = group
@@ -373,7 +576,7 @@ pub(crate) fn expedition_view(world: &World, focus: DVec3) -> Option<(DVec3, DVe
         .filter(|a| a.key.habitat == Habitat::Flock)
         .take(2)
     {
-        let Some(group) = flight(world, a) else {
+        let Some(group) = flight(world, a, None) else {
             continue;
         };
         let targets: Vec<_> = group
@@ -392,6 +595,24 @@ pub(crate) fn expedition_view(world: &World, focus: DVec3) -> Option<(DVec3, DVe
 mod tests {
     use super::*;
     use frontier_creatures::territory::Key;
+
+    #[test]
+    fn close_view_picks_a_visible_trunk_cell_and_respects_leaf_cover() {
+        let mut world = World::empty(68);
+        let centre = DVec3::splat(0.03125);
+        let top = centre + DVec3::Y * 0.125;
+        let subject = Subject {
+            body: centre,
+            centre,
+            crown: top,
+            half: DVec3::splat(0.16),
+        };
+        let subjects = [subject];
+        world.set(cell(centre).unwrap(), Material::Leaf);
+        assert_eq!(close_view(&world, &subjects, 0.).unwrap().1, top);
+        world.set(cell(top).unwrap(), Material::Leaf);
+        assert!(close_view(&world, &subjects, 0.).is_none());
+    }
 
     #[test]
     fn dry_territories_need_supported_feet_and_unobstructed_bodies() {

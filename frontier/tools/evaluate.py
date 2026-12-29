@@ -223,11 +223,12 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def desktop_menu(folder, package):
+def desktop_menu(folder, package, design=None):
     """Capture only the new launcher's X11 window, identified by PID and title."""
     import re
     from PIL import Image
-    with subprocess.Popen([package] if package else [BIN, "--launcher"], pass_fds=(9,)) as menu:
+    env = dict(os.environ, FRONTIER_DESIGN_PROMPT=design) if design else None
+    with subprocess.Popen([package] if package else [BIN, "--launcher"], pass_fds=(9,), env=env) as menu:
         try:
             for _ in range(150):
                 time.sleep(0.2)
@@ -238,7 +239,7 @@ def desktop_menu(folder, package):
                     pid = subprocess.run(["xprop", "-id", xid, "_NET_WM_PID"], capture_output=True, text=True)
                     if not pid.stdout.strip().endswith("= " + str(menu.pid)):
                         continue
-                    dest = folder / "menu.png"
+                    dest = folder / ("designer.png" if design else "menu.png")
                     subprocess.run(["import", "-window", xid, str(dest)], check=True)
                     with Image.open(dest) as im:
                         if len(im.convert("RGB").getcolors(128) or []) == 0:
@@ -455,14 +456,30 @@ small {{display:block;color:#ccbbfa;margin-top:1em}}
     (folder / "browse.html").replace(folder.parent / "browse.html")
 
 
+def custom_population(report, controller, expected):
+    """Use active territory records for identity. Stock animals can share a model name."""
+    groups = [g for g in report["wildlife"]["families"] if g["custom"]]
+    count = sum(g["actors"] for g in groups)
+    key = {"walk": "custom", "fly": "conure", "swim": "koi"}[controller]
+    models = report.get(key + "_models", [])
+    if not count:
+        raise ValueError(f"No active {expected} group. Choose a seed with suitable habitat.")
+    if (models.count(expected) < count or len(models) != len(report.get(key + "_positions", []))
+            or (key == "custom" and len(models) != count)):
+        raise ValueError(f"Expected {count} active {expected} animals, got {models}")
+    print(f"Custom wildlife {expected} · active actors {count} · groups {len(groups)}", flush=True)
+
+
 def creature_scene(species, film=False, model=None, expedition_seed=None):
     """Exercise live companions in the normal Earth image and lighting pipeline."""
     suffix = "-" + str(expedition_seed) if expedition_seed is not None else ""
-    folder = OUT / (species + "-earth" + suffix)
+    population = model is not None and species == "expedition"
+    folder = OUT / (("species" if population else species) + "-earth" + suffix)
     folder.mkdir(exist_ok=True)
     if model is not None:
         controller, expected, source = model
-        species = {"walk": "beetle", "fly": "kingfisher", "swim": "trout"}[controller]
+        if not population:
+            species = {"walk": "beetle", "fly": "kingfisher", "swim": "trout"}[controller]
     # A six-second glimpse only reaches the first layer of the dune.
     # Record 72 s of simulation at 3x, within the clock's 100 ms tick limit.
     timelapse = film and species == "burrow"
@@ -493,15 +510,20 @@ def creature_scene(species, film=False, model=None, expedition_seed=None):
         }[species]
         preset = [camera]
         if species == "expedition":
-            preset.extend(["--seed", str(seed)])
+            preset.append("--fresh")
         if model is not None:
             # Never reread the original after selecting a habitat from its contents.
             snapshot = Path(tmp) / "model.json"
             snapshot.write_bytes(source)
-            preset = ["creature", controller, str(snapshot.resolve())]
-            camera = "custom"
+            if population:
+                preset.extend(["--species", str(snapshot.resolve())])
+            else:
+                preset = ["creature", controller, str(snapshot.resolve())]
+                camera = "custom"
         elif species in ("beetle", "kingfisher", "trout"):
             expected = json.loads((Path("creatures/examples") / (species + ".json")).read_text())["name"]
+        if species == "expedition":
+            preset.extend(["--seed", str(seed)])
         path, image = Path(tmp) / "report.json", Path(tmp) / (camera + ".png")
         env = dict(os.environ, FRONTIER_FIXED_REPLAY="1", FRONTIER_HIGHLANDS_SAVE="off")
         for key in ("conure", "fox", "koi"):
@@ -521,7 +543,16 @@ def creature_scene(species, film=False, model=None, expedition_seed=None):
         subprocess.run(command, env=env, check=True, pass_fds=(9,))
         report = json.loads(path.read_text())
         capture = image.with_suffix(".capture.json")
-        if json.loads(capture.read_text()).get("camera_submerged") is not (species in ("koi", "trout", "school")):
+        # Wildlife uses the embedded launcher and its ordinary Earth defaults.
+        # Require real reconstruction work after the initial full frame.
+        check_sampling(report, "adaptive")
+        check_display(report, None, True)
+        if report["native_volume"].get("worktree_shader") is not False:
+            raise ValueError("Wildlife capture requires embedded shaders")
+        if population:
+            custom_population(report, controller, expected)
+        underwater = controller == "swim" if population else species in ("koi", "trout", "school")
+        if json.loads(capture.read_text()).get("camera_submerged") is not underwater:
             raise ValueError(f"Unexpected camera immersion in {camera}")
         if (not image.is_file() or not report.get("fixed_replay") or report["seed"] != seed
                 or report.get("benchmark_requested_frames") != frames):
@@ -531,7 +562,7 @@ def creature_scene(species, film=False, model=None, expedition_seed=None):
             if not 1 <= len(territories) <= 6:
                 raise ValueError(f"Expected a populated wildlife expedition, got {territories}")
             print("Earth territories", territories, flush=True)
-            actors = [k for k in ("fox", "deer", "meerkat", "spider", "conure", "koi")
+            actors = [k for k in ("fox", "deer", "meerkat", "spider", "conure", "koi", "custom")
                       if report.get(k + "_positions")]
             if not actors:
                 raise ValueError("No animals were reported")
@@ -558,7 +589,7 @@ def creature_scene(species, film=False, model=None, expedition_seed=None):
             if species in ("flock", "school", "herd", "nature"):
                 lo, hi = (3, 12)
             if species == "expedition":
-                lo, hi = (1, 36)
+                lo, hi = (1, sum(g["actors"] for g in ecology["families"]))
             if species == "hunt" and key == "meerkat":
                 lo, hi = (2, 6)
             if not lo <= len(at) <= hi or any(len(p) != 3 or not all(map(math.isfinite, p)) for p in at):
@@ -621,6 +652,8 @@ def water_scene(args):
     if not image.is_file() or report["seed"] != seed or "voxel_ripples" not in report:
         raise ValueError("Expected a live Earth water capture at the requested seed")
     volume = report.get("native_volume", {})
+    if default and volume.get("worktree_shader") is not args.shaders:
+        raise ValueError("Unexpected shader source for the default Earth display")
     motion = volume.get("water_surface", {})
     if (not report.get("fixed_replay") or report.get("benchmark_requested_frames") != (args.ticks or 60)
             or volume.get("display_sampling") != ("adaptive" if default else args.sampling)
@@ -948,7 +981,9 @@ def main():
     q.add_argument("areas", nargs="*", metavar="AREA", help=", ".join(AREAS))
     q.add_argument("--shaders", action="store_true", help="build the local development launcher with worktree shaders")
     v = modes.add_parser("visual", help="small Earth survey and contact sheet")
-    v.add_argument("--model", type=Path, help="inspect a local creature JSON definition in the motion lab or with --in-game")
+    definition = v.add_mutually_exclusive_group()
+    definition.add_argument("--model", type=Path, help="inspect a local creature JSON definition in the motion lab or with --in-game")
+    definition.add_argument("--species", type=Path, help="capture a wildlife JSON population with --creature expedition --in-game")
     v.add_argument("--creature", choices=["meerkat", "beetle", "kingfisher", "trout", "fox", "deer", "spider", "humanoid",
                                           "koi", "conure", "burrow", "climber", "crossing", "collision", "pack", "injury", "shore", "wildlife", "ecosystem",
                                           "herd", "hunt", "flock", "school", "nature", "browse", "expedition"],
@@ -968,6 +1003,7 @@ def main():
     v.add_argument("--ticks", type=int, help="fixed simulation frames for --water-scene (default 60)")
     v.add_argument("--desktop-package", type=Path, help="test a downloaded Linux executable without rebuilding")
     v.add_argument("--desktop", action="store_true", help="verify the packaged menu and Earth spawn modes")
+    v.add_argument("--design", help="with --desktop, inspect a local design in the live launcher preview only")
     v.add_argument("--fresh", action="store_true")
     v.add_argument("--metrics-only", action="store_true",
                    help="compare a verified replay and discard its temporary images")
@@ -1024,13 +1060,18 @@ def main():
     if args.mode == "quick" and args.shaders and "launcher" not in args.areas:
         parser.error("Use ./eval quick launcher --shaders for the development launcher")
     if args.mode == "visual":
-        if args.model is not None:
-            if args.creature or args.turntable or args.herd or args.recovery:
+        if args.design is not None and (not args.desktop or args.desktop_package or not args.design.strip()):
+            parser.error("Use --desktop --design 'newt' to capture the local designer")
+        if args.species is not None and (args.creature != "expedition" or not args.in_game):
+            parser.error("Use --species FILE with --creature expedition --in-game [--film]")
+        definition = args.species or args.model
+        if definition is not None:
+            if args.model is not None and (args.creature or args.turntable or args.herd or args.recovery):
                 parser.error("Use --model FILE with lab controls or --in-game [--film]")
-            if not args.model.is_file():
+            if not definition.is_file():
                 parser.error("Expected a local creature file")
             try:
-                with args.model.open("rb") as f:
+                with definition.open("rb") as f:
                     data = f.read(16385)
                 if len(data) > 16384 or b"\0" in data:
                     parser.error("Use a UTF-8 creature file up to 16 KiB")
@@ -1043,13 +1084,16 @@ def main():
                     controller = info.get("controller", "walk")
                     if controller not in ("walk", "fly", "swim"):
                         parser.error("Expected a walk, fly or swim controller")
+                    if args.species is not None and not isinstance(info.get("wildlife"), dict):
+                        parser.error("Expected a creature definition with a wildlife section")
                     args.model = (controller, info["name"], data)
                 else:
                     # Keep the same definition for the HTML and live subprocess.
                     os.environ["CREATURE_MODEL_JSON"] = source
             except (OSError, ValueError, RecursionError) as e:
                 parser.error(str(e))
-            args.creature = "custom"
+            if args.species is None:
+                args.creature = "custom"
         if args.creature in ("wildlife", "herd", "hunt", "flock", "school", "nature", "browse", "expedition") and not args.in_game:
             parser.error("Use --in-game for this Earth creature preset")
         if args.in_game and (args.herd or args.recovery or args.stills or args.play or args.turntable):
@@ -1068,7 +1112,7 @@ def main():
                 parser.error("These physics studies accept --seed and either --film or --stills.")
             if args.creature in ("conure", "koi", "kingfisher", "trout") and (args.recovery or args.herd):
                 parser.error("This creature supports --seed and one of --play, --film or --stills.")
-            if any(s.split("=")[0] not in ("--seed", "--creature", "--model", "--film", "--stills", "--herd", "--recovery", "--play", "--in-game")
+            if any(s.split("=")[0] not in ("--seed", "--creature", "--model", "--species", "--film", "--stills", "--herd", "--recovery", "--play", "--in-game")
                    for s in sys.argv[2:] if s.startswith("-")):
                 parser.error("Use --creature, --seed and one of --film, --stills, --herd, --recovery or --play")
         if (args.creature or args.turntable) and args.seed is not None and not 0 <= args.seed < 2**32:
@@ -1076,7 +1120,6 @@ def main():
         if args.sampling == "default":
             if not args.water_scene or args.meadow or args.wide_history:
                 parser.error("Use --sampling default with an unmodified live --water-scene")
-            args.shaders = True
         if args.cached_pair and (len(sys.argv) != 5 or sys.argv[2] != "--cached-pair"):
             parser.error("--cached-pair takes exactly two saved gallery paths and no capture flags")
         if args.water_scene:
@@ -1179,7 +1222,7 @@ def main():
     if args.mode == "visual" and args.in_game:
         build()
         if args.creature == "expedition":
-            creature_scene(args.creature, args.film, expedition_seed=args.seed)
+            creature_scene(args.creature, args.film, model=args.model, expedition_seed=args.seed)
         elif args.model is None:
             creature_scene(args.creature, args.film)
         else:
@@ -1243,8 +1286,9 @@ def main():
     if args.mode == "visual" and (args.desktop or package):
         folder = Path(tempfile.mkdtemp(prefix="desktop-", dir=OUT)).resolve()
         print("Desktop captures", folder)
-        desktop_menu(folder, package)
-        run(package or BIN, "--launcher-capture", folder)
+        desktop_menu(folder, package, args.design)
+        if args.design is None:
+            run(package or BIN, "--launcher-capture", folder)
         return
     if args.mode == "visual":
         visual(args)

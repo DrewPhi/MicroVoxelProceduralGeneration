@@ -469,8 +469,8 @@ impl Scene {
             self.joints.push(None);
         }
         let mut i = 1;
-        for _ in &rig.limbs {
-            self.attach(h, 0, i, poses[i].at);
+        for limb in &rig.limbs {
+            self.attach(h, rig.leg_parent(limb), i, poses[i].at);
             self.attach(h, i, i + 1, poses[i + 1].at);
             self.attach(h, i + 1, i + 2, poses[i + 2].at);
             i += 3;

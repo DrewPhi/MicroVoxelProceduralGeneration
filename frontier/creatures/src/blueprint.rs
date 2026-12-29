@@ -10,8 +10,13 @@ use std::collections::BTreeMap;
 
 pub const MAX_BYTES: usize = 16 * 1024;
 pub const BEETLE: &str = include_str!("../examples/beetle.json");
+pub const ADDER: &str = include_str!("../examples/adder.json");
+pub const NEWT: &str = include_str!("../examples/newt.json");
 pub const KINGFISHER: &str = include_str!("../examples/kingfisher.json");
 pub const TROUT: &str = include_str!("../examples/trout.json");
+
+mod wildlife;
+pub use wildlife::{Den, Diet, Habitat, Wildlife};
 
 /// Selects a physical controller, independently of the model's name or colour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -27,6 +32,8 @@ pub enum Controller {
 #[serde(deny_unknown_fields)]
 pub struct Blueprint {
     version: u8,
+    #[serde(default)]
+    wildlife: Option<Wildlife>,
     #[serde(default)]
     controller: Controller,
     name: String,
@@ -84,6 +91,7 @@ enum Motion {
     Look,
     Follow,
     Swing,
+    Spine,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -218,6 +226,9 @@ impl Blueprint {
             return Err("creature file exceeds 16 KiB".into());
         }
         let b: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if let Some(w) = b.wildlife {
+            w.validate(b.controller)?;
+        }
         if b.version != 1
             || b.name.trim().is_empty()
             || b.name.len() > 48
@@ -230,8 +241,23 @@ impl Blueprint {
         } else {
             25.
         };
+        let spines = b
+            .chains
+            .iter()
+            .filter(|c| matches!(c.motion, Motion::Spine))
+            .count();
+        let crawler = b.legs.is_empty() && spines == 1 && b.chains.len() == 1;
+        if crawler && b.wildlife.is_some_and(|w| w.den != Den::None) {
+            return Err(
+                "A shelter needs limbs to brace and carry or dig. Use no den for a crawler.".into(),
+            );
+        }
+        if spines > 1 || (spines != 0 && b.controller != Controller::Walk) {
+            return Err("only walkers support one articulated spine".into());
+        }
+        let min_clearance = if crawler { 0.5 } else { 1. };
         if !(min_density..=3000.).contains(&b.density)
-            || !(1.0..=32.).contains(&b.clearance)
+            || !(min_clearance..=32.).contains(&b.clearance)
             || !(0.25..=20.).contains(&b.stride)
             || !(0.25..=12.).contains(&b.lift)
             || !(0.04..=2.).contains(&b.swing_seconds)
@@ -245,8 +271,12 @@ impl Blueprint {
             .sum::<usize>();
         let lengths = || b.chains.iter().map(|c| c.links.len());
         match b.controller {
-            Controller::Walk if !(2..=12).contains(&legs) || lengths().sum::<usize>() > 24 => {
-                return Err("use 2 to 12 legs and at most 24 secondary segments".into());
+            Controller::Walk
+                if (!crawler && !(2..=12).contains(&legs))
+                    || (crawler && b.chains[0].links.len() < 5)
+                    || lengths().sum::<usize>() > 24 =>
+            {
+                return Err("use 2 to 12 legs, or a 5+ segment spine without legs, and at most 24 total links".into());
             }
             Controller::Fly if legs != 2 || lengths().ne([1, 1, 2, 2]) => {
                 return Err("flight needs two legs, a head, a tail and two two-link wings".into());
@@ -304,6 +334,9 @@ impl Blueprint {
     pub fn controller(&self) -> Controller {
         self.controller
     }
+    pub fn wildlife(&self) -> Option<Wildlife> {
+        self.wildlife
+    }
     pub(super) fn generate(&self, seed: u32, pitch: f64) -> Result<Rig, String> {
         if !(0.002..=0.5).contains(&pitch) {
             return Err("invalid model cell size".into());
@@ -355,6 +388,7 @@ impl Blueprint {
                     Motion::Look => ChainMotion::Gaze,
                     Motion::Follow => ChainMotion::Follow,
                     Motion::Swing => ChainMotion::ArmSwing,
+                    Motion::Spine => ChainMotion::Spine,
                 },
             });
         }

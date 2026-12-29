@@ -8,6 +8,7 @@ use frontier_creatures::{
     swim::{self, Swimmer},
 };
 const LEGACY: &[u8; 8] = b"FVMOBS01";
+const DEFINED: &[u8; 8] = b"FVMOBS04";
 const WILD: &[u8; 8] = b"FVMOBS03";
 const MAGIC: &[u8; 8] = b"FVMOBS02";
 const MAX_BYTES: usize = 1024 * 1024;
@@ -21,6 +22,7 @@ const CUSTOM_FISH: u64 = FISH - 2;
 pub(super) fn record_length(bytes: &[u8]) -> crate::Result<usize> {
     let mut after = bytes
         .strip_prefix(WILD)
+        .or_else(|| bytes.strip_prefix(DEFINED))
         .ok_or("expected ecological group")?;
     let size: usize = take(&mut after)?;
     if size > MAX_BYTES {
@@ -46,14 +48,18 @@ impl Trial {
         Ok(())
     }
     pub(in crate::mining) fn read(world: &World, bytes: &mut &[u8]) -> crate::Result<Self> {
-        if bytes.starts_with(expedition::HEADER) || bytes.starts_with(expedition::LEGACY) {
+        if expedition::recognized(bytes) {
             let area = expedition::Expedition::read(world, bytes)?;
             return Ok(Self {
                 expedition: Some(Box::new(area)),
                 ..Default::default()
             });
         }
-        if !bytes.starts_with(WILD) && !bytes.starts_with(MAGIC) && !bytes.starts_with(LEGACY) {
+        if !bytes.starts_with(DEFINED)
+            && !bytes.starts_with(WILD)
+            && !bytes.starts_with(MAGIC)
+            && !bytes.starts_with(LEGACY)
+        {
             return Ok(Self::default());
         }
         Ok(Self {
@@ -74,9 +80,30 @@ impl Scene {
         world: Option<&World>,
     ) -> crate::Result<()> {
         let s = self;
-        out.extend(if s.wild.enabled { WILD } else { MAGIC });
+        out.extend(if s.profile.is_some() {
+            DEFINED
+        } else if s.wild.enabled {
+            WILD
+        } else {
+            MAGIC
+        });
         let mark = out.len();
         0u64.write_motion(out);
+        if s.profile.is_some() {
+            let text = s
+                .actors
+                .first()
+                .and_then(|a| a.definition.as_deref())
+                .ok_or("missing wildlife source")?;
+            if !s.wild.enabled
+                || s.actors
+                    .iter()
+                    .any(|a| a.definition.as_deref() != Some(text))
+            {
+                return Err("mixed custom wildlife definitions".into());
+            }
+            blueprint::write(text, out);
+        }
         s.clock.tick.write_motion(out);
         s.clock.debt.write_motion(out);
         s.clock.fraction.write_motion(out);
@@ -110,7 +137,9 @@ impl Scene {
                 Owner::Walker(id) => {
                     if let Some(text) = &a.definition {
                         out.push(blueprint::CUSTOM);
-                        blueprint::write(text, out);
+                        if s.profile.is_none() {
+                            blueprint::write(text, out);
+                        }
                     } else {
                         let tag = WALKERS
                             .iter()
@@ -152,6 +181,9 @@ impl Scene {
             task.encode(out);
         }
         s.orders.write(out, world);
+        if s.wild.enabled {
+            s.life.write(out);
+        }
         let len = out.len() - mark - 8;
         if len > MAX_BYTES {
             return Err("creature save too large".into());
@@ -166,9 +198,12 @@ impl Scene {
         bytes: &mut &[u8],
         presentation: Presentation,
     ) -> crate::Result<Box<Self>> {
-        let wild = bytes.starts_with(WILD);
+        let defined = bytes.starts_with(DEFINED);
+        let wild = defined || bytes.starts_with(WILD);
         let extended = wild || bytes.starts_with(MAGIC);
-        let Some(mut src) = bytes.strip_prefix(if wild {
+        let Some(mut src) = bytes.strip_prefix(if defined {
+            DEFINED
+        } else if wild {
             WILD
         } else if extended {
             MAGIC
@@ -182,11 +217,17 @@ impl Scene {
             return Err("oversized creature record".into());
         }
         let (mut body, rest) = src.split_at_checked(n).ok_or("short creature record")?;
+        let definition = if defined {
+            Some(species::Definition::read(&mut body)?)
+        } else {
+            None
+        };
         let mut s = Box::new(Scene::read_motion(
             seed,
             &mut body,
             extended,
             wild,
+            definition.as_ref(),
             presentation,
         )?);
         if extended && take(&mut body)? {
@@ -198,6 +239,9 @@ impl Scene {
         }
         if extended {
             s.orders = orders::Orders::read(&s, world, &mut body)?;
+        }
+        if wild && !body.is_empty() {
+            s.life = life::Family::read(&s, &mut body)?;
         }
         if !body.is_empty() {
             return Err("trailing creature data".into());
@@ -212,9 +256,12 @@ impl Scene {
         src: &mut &[u8],
         extended: bool,
         wild: bool,
+        definition: Option<&species::Definition>,
         presentation: Presentation,
     ) -> crate::Result<Self> {
         let mut s = Self::seeded(seed);
+        s.presentation = presentation;
+        s.profile = definition.map(|d| d.spec);
         s.clock.tick = take(src)?;
         s.clock.debt = take(src)?;
         s.clock.fraction = take(src)?;
@@ -229,7 +276,7 @@ impl Scene {
             s.disturbance = Some((take(src)?, take(src)?));
         }
         if wild {
-            s.wild = wildlife::Wildlife::read(seed, s.ticks(), src)?;
+            s.wild = wildlife::Wildlife::read(seed, s.ticks(), src, definition)?;
         }
         let (birds, fish) = s.wild.counts();
         let count: usize = take(src)?;
@@ -279,7 +326,18 @@ impl Scene {
                 Owner::Walker(id) => {
                     let tag = take::<u8>(src)?;
                     let individual = individual_seed(seed, id);
-                    let (species, rig, definition) = if extended && tag == blueprint::CUSTOM {
+                    let (species, rig, definition) = if let Some(d) = definition {
+                        if tag != blueprint::CUSTOM
+                            || d.model.controller() != blueprint::Controller::Walk
+                        {
+                            return Err("mismatched herd blueprint".into());
+                        }
+                        (
+                            Species::Custom,
+                            d.model.build(individual, voxel_size())?,
+                            Some(d.text.clone()),
+                        )
+                    } else if extended && tag == blueprint::CUSTOM {
                         let (rig, definition) =
                             blueprint::read(blueprint::Controller::Walk, src, individual)?;
                         (Species::Custom, rig, definition)
@@ -356,6 +414,9 @@ impl Scene {
                     s.koi = Some(k);
                 }
             }
+            if owner.grouped() {
+                s.actors[index].definition = definition.map(|d| d.text.clone());
+            }
             s.actors[index].returning = returning;
             s.actors[index].caught = caught;
             let active = match owner {
@@ -375,7 +436,7 @@ impl Scene {
         for a in &s.actors {
             if let Owner::Walker(id) = a.owner {
                 let expected = if wild && !a.damage.active() {
-                    wildlife::role(a.species)
+                    a.role
                 } else {
                     None
                 };

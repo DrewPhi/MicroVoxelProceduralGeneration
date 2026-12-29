@@ -50,6 +50,15 @@ impl Scene {
         let base = Base::new(a);
         let poses = a.poses();
         let h = self.insert(a.rig(), &poses)?;
+        if a.rig().is_crawler() {
+            // The crawler already solves an independent point mass per
+            // part. Carry those momenta directly into the segment COMs.
+            let velocities = std::iter::once(a.velocity()).chain(a.secondary_velocities());
+            for (i, v) in h.indices().zip(velocities) {
+                self.bodies[i].node.velocity = v;
+            }
+            return Ok(h);
+        }
         self.seed_twist(h.first, base.origin, base.velocity, base.spin);
 
         let mut k = 1;

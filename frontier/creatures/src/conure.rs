@@ -175,9 +175,21 @@ crate::checkpoint::fields!(Bird => Bird::validate_motion; at, velocity, sensed, 
     yaw, bank, pitch, tilt, tail, spread, phase, frequency, stroke, tuck, power, collision, strength,
     target_strength);
 impl Bird {
+    /// Move an intact pose after a host-validated sweep.
+    pub fn translate_all(&mut self, delta: V) {
+        self.at += delta;
+        for foot in &mut self.feet {
+            *foot += delta;
+        }
+    }
     fn validate_motion(&mut self) -> crate::checkpoint::Result<()> {
-        if self.velocity.length() > 1e4 || self.stepping.is_some_and(|i| i >= self.feet.len())
-            || self.strength.into_iter().chain(self.target_strength).any(|s| !(0.0..=1.0).contains(&s))
+        if self.velocity.length() > 1e4
+            || self.stepping.is_some_and(|i| i >= self.feet.len())
+            || self
+                .strength
+                .into_iter()
+                .chain(self.target_strength)
+                .any(|s| !(0.0..=1.0).contains(&s))
             || !(0.0..=1.0).contains(&self.spread)
         {
             return Err("invalid flight state");
@@ -592,13 +604,14 @@ impl Bird {
         let circulation = fraction * fraction * (3. - 2. * fraction);
         let dynamic = 0.5 * rho * section_speed2 * area * u * u;
         let desired_lift = 0.75 * demand.dot(lift_dir).max(0.);
-        let cl = circulation * if folded {
-            0.
-        } else if d.mode == Mode::Glide {
-            1.09
-        } else {
-            (desired_lift / dynamic.max(1e-6)).min(1.36)
-        };
+        let cl = circulation
+            * if folded {
+                0.
+            } else if d.mode == Mode::Glide {
+                1.09
+            } else {
+                (desired_lift / dynamic.max(1e-6)).min(1.36)
+            };
         let aspect = (span * span / area.max(1e-10)).max(0.2);
         let cd = 0.042 + cl * cl / (PI * 0.82 * aspect);
         // A wing broadside to a gust still presents area as lift falls.

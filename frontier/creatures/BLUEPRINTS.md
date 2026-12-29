@@ -4,6 +4,8 @@ Start with the [jewel beetle](examples/beetle.json). Its body shape,
 six legs, colours and articulated head come from that file. The same
 solver also walks bipeds and quadrupeds. Try the [kingfisher](examples/kingfisher.json)
 for flight and the [rainbow trout](examples/trout.json) for swimming.
+The [newt](examples/newt.json) carries its back legs on a bending spine.
+The [adder](examples/adder.json) uses the spine alone to move.
 There is no animation timeline.
 
 In the desktop launcher, drop a local `.json` file into the menu.
@@ -18,6 +20,8 @@ Inspect any model in the lab. Use `--film` for a recording or omit
 ./eval visual --model creatures/examples/kingfisher.json --play
 ./eval visual --model creatures/examples/trout.json --film
 ./eval visual --model creatures/examples/beetle.json --seed 69
+./eval visual --model creatures/examples/adder.json --play
+./eval visual --model creatures/examples/newt.json --play
 ./eval visual --model creatures/examples/trout.json --in-game --film
 ```
 
@@ -40,6 +44,8 @@ Change a copy of the file and run the same binary with the edited copy.
 ```sh
 cp creatures/examples/beetle.json /tmp/walker.json
 ./tools/play_earth.sh creature /tmp/walker.json
+./tools/play_earth.sh creature creatures/examples/adder.json
+./tools/play_earth.sh creature creatures/examples/newt.json
 ./tools/play_earth.sh creature fly creatures/examples/kingfisher.json
 ./tools/play_earth.sh creature swim creatures/examples/trout.json
 ```
@@ -81,12 +87,12 @@ its origin `clearance` cells above the floor.
 | `controller` | `walk` (default), `fly` or `swim`. |
 | `name` | A short printable name of up to 48 UTF-8 bytes. |
 | `density` | Default mass density in kg/m³, 25 to 3000. Flyers can use values down to 1. |
-| `clearance` | Rest height of the trunk reference point, 1 to 32 cells. |
+| `clearance` | Rest height of the trunk reference point, 1 to 32 cells. Legless crawlers can use 0.5. |
 | `stride`, `lift` | Horizontal step length and maximum lift, 0.25 to 20 and 0.25 to 12 cells respectively. |
 | `swing_seconds` | Nominal paw transfer time in seconds, 0.04 to 2. |
 | `palette` | A map from paint name to two colours in `#RRGGBB` syntax. Pigment varies between them by individual. |
 | `body` | Ordered solid ellipsoids in trunk coordinates. Later colours replace earlier ones without duplicating mass. |
-| `legs` | Two to twelve for walkers after expanding pairs, two for flyers, empty for swimmers. |
+| `legs` | Two to twelve for walkers after expanding pairs, two for flyers, empty for swimmers and legless crawlers. |
 | `chains` | Up to 24 links total. Optional for walkers. See the required order for wings and fins below. |
 
 For example, this shape can be one entry of `body`.
@@ -110,7 +116,7 @@ gaps. Parts stay rigid even when the painted shape has disconnected islands.
  "lengths":[4,6],"group":0,"paint":["throat","legs","joint"]}
 ```
 
-The socket sits on the trunk. The two foot coordinates are X and Z.
+The socket uses trunk coordinates in the straight rest pose. The two foot coordinates are X and Z.
 At rest a foot centre sits half a cell above the floor. The knee
 bends toward the pole direction. The two bone lengths must be whole
 numbers from 1 to 24. At rest their flexion must be within 0 to 157
@@ -131,11 +137,44 @@ can carry load. All other walkers use one contact per paw.
 
 A chain begins at its trunk `socket`. Each link gives an `offset`
 relative to the previous link or socket and a `shapes` array in the
-new link's own coordinates. `motion` may be `follow`, `look` or
-`swing`. Use `swing` for a biped with a lateral shoulder socket.
+new link's own coordinates. `motion` may be `follow`, `look`, `spine`
+or `swing`. Use `swing` for a biped with a lateral shoulder socket.
 `stiffness` controls the spring response. Choose 0 to 100. See the
 example head for a complete chain. Give a link its own `density` from
 1 to 3000 to change its mass without changing its appearance.
+
+### Flexible backs and legless movement
+
+With `"controller":"walk"`, one chain can use `"motion":"spine"`.
+Each vertebra points toward the tail. Use `"offset":[-1,0,0]` for
+one-cell spacing, or another distance from 0.75 to 4 cells along −X.
+Choose `stiffness` from 1 to 100.
+
+For a legged creature, place the legs in the straight bind pose as
+usual. Each socket attaches to the trunk or the vertebra closest along
+X. Ties favour the trunk, then the earlier vertebra. The newt starts
+its spine at `[-1,0,0]` with one-cell spacing. The hind-leg sockets at
+`[-3,0,±2]` attach to the second vertebra. They move with its rotation
+and position. Foot placement, changes of slope and turning supply the
+bend targets. The same attachments carry over to a passive fall.
+`Rig::leg_parent` gives the parent index in the published pose array.
+
+For a legless crawler, use `"legs":[]` and exactly one chain with
+`"socket":[0,0,0]` and 5 to 24 vertebrae. Paint the head in `body`.
+Use `clearance: 0.5` for a one-cell-thick body centred on Y = 0.
+The horizontal velocity request steers a travelling wave of bend
+angles. A longer `stride` lengthens the wave, more `lift` increases
+lateral bending, and `swing_seconds` limits cadence. Start with the
+adder's values of 3.5, 1.1 and 0.21. Actual speed depends on traction
+along and across the scales. A free-falling animal can flex without
+accelerating its centre of mass horizontally.
+
+The crawler solves one mass per part and samples terrain contacts
+at the painted cells. It approximates self-contact with one sphere
+per part. Keep vertebrae narrow and close to their origins. The
+controller lacks independent roll muscles and cannot reliably scale
+vertical voxel faces. Use the articulated solver for separate rigid
+segments, contact torques and severing.
 
 ### Wings and fins
 
@@ -164,7 +203,7 @@ about balance, available force, clearance, natural proportions or gait.
 
 ## Integrate with Rust
 
-Use the same call for the three examples. Supply a trunk origin in metres,
+Use the same call for all examples. Supply a trunk origin in metres,
 the current terrain, and a velocity request appropriate for the medium.
 
 ```rust

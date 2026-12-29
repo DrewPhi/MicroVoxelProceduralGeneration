@@ -40,12 +40,17 @@ mod cost;
 mod expedition;
 #[path = "creature_habitat.rs"]
 mod habitat;
+#[path = "creature_life.rs"]
+mod life;
 #[path = "creature_neighbors.rs"]
 mod neighbors;
 #[path = "creature_pair.rs"]
 mod pair;
 #[path = "creature_save.rs"]
 mod save;
+#[path = "creature_species.rs"]
+mod species;
+pub(crate) use species::wildlife_slot;
 #[path = "creature_spawn.rs"]
 mod spawn;
 #[path = "creature_water.rs"]
@@ -166,6 +171,7 @@ pub(crate) fn report_species() -> impl Iterator<Item = (&'static str, bool, Spec
 }
 
 struct Actor {
+    role: Option<frontier_creatures::population::ecology::Role>,
     definition: Option<String>,
     species: Species,
     owner: Owner,
@@ -177,6 +183,9 @@ struct Actor {
     caught: bool,
 }
 struct Scene {
+    presentation: Presentation,
+    profile: Option<frontier_creatures::blueprint::Wildlife>,
+    life: life::Family,
     burrow: Option<burrow::Task>,
     orders: orders::Orders,
     flyer: Option<Flyer>,
@@ -345,6 +354,9 @@ impl Scene {
     }
     fn seeded(seed: u64) -> Self {
         Self {
+            presentation: Presentation::Visible,
+            profile: None,
+            life: Default::default(),
             burrow: None,
             orders: Default::default(),
             water: Default::default(),
@@ -518,6 +530,7 @@ impl Scene {
             }
         }
         self.actors.push(Actor {
+            role: wildlife::profile_role(species, self.profile),
             definition: None,
             owner,
             species,
@@ -845,7 +858,7 @@ impl Mining {
             let e = self
                 .companion
                 .expedition
-                .get_or_insert_with(Default::default);
+                .get_or_insert_with(expedition::Expedition::configured);
             if let Some((view, aspect)) = streaming_view {
                 e.stream(world, view, aspect);
             }
@@ -916,7 +929,7 @@ impl Mining {
         total
     }
     /// Count native parts across all loaded groups and report the oldest
-    /// active specimen's simulated age. Sleeping ticks never accumulate.
+    /// native solver age. Queued ecological time is tracked separately.
     pub(crate) fn creature_stats(&self, species: Species) -> (usize, u64) {
         let (mut count, mut age) = (0, 0);
         for s in self.companion.scenes() {

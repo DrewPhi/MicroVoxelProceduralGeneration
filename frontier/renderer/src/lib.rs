@@ -6201,18 +6201,17 @@ pub fn run() -> Result<()> {
     // Initialize the platform input connection on the main thread before
     // restoring play sessions or starting persistent waterfall work. Keep
     // windowless captures above this point independent of X11.
+    // Fresh expeditions have their own F5/F9 slot. Only play_path triggers
+    // automatic load and exit save. Keep captures and benchmarks independent.
+    let autosave_expedition = std::env::var("FRONTIER_EXPEDITION_SAVE").as_deref() == Ok("1");
+    let expedition_slot = if mining_enabled && mining::expedition_enabled() && project.is_none()
+        && frame_limit.is_none() && seconds.is_none() && report_path.is_none()
+        && capture.is_none() && capture_on_exit.is_none() && !benchmark_input_lock
+    {
+        walking::save::expedition_path(&world, autosave_expedition)
+    } else { None };
     let play_path = std::env::var_os("FRONTIER_WORLD_SAVE").map(std::path::PathBuf::from)
-        .or_else(|| {
-            // Interactive expeditions have a dedicated slot per source.
-            // Captures and benchmarks never read or overwrite a player's herd.
-            if mining_enabled && mining::expedition_enabled() && project.is_none()
-                && std::env::var("FRONTIER_EXPEDITION_SAVE").as_deref() == Ok("1")
-                && frame_limit.is_none() && seconds.is_none() && report_path.is_none()
-                && capture.is_none() && capture_on_exit.is_none() && !benchmark_input_lock
-            {
-                walking::save::expedition_path(&world)
-            } else { None }
-        });
+        .or_else(|| expedition_slot.clone().filter(|_| autosave_expedition));
     if play_path.is_some() {
         eprintln!("Play startup pid={} opening platform input", std::process::id());
     }
@@ -6448,7 +6447,8 @@ pub fn run() -> Result<()> {
         if water_path.is_some() || viewer.live_water.is_some() || viewer.play_water.is_none() || (viewer.mining.is_none() && !viewer.fixed_replay) {
             return Err("FRONTIER_WORLD_SAVE needs native play without separate water saves or the discrete driver".into());
         }
-        viewer.mine_slot = Some(walking::save::Slot::new(&viewer.world, viewer.camera, red_pickaxe, play_path.as_deref()));
+        let slot = play_path.as_deref().or(expedition_slot.as_deref());
+        viewer.mine_slot = Some(walking::save::Slot::new(&viewer.world, viewer.camera, red_pickaxe, slot));
         if play_path.is_some() {
             viewer.load_mine(false)?;
             if shared_world::enabled() && viewer.rowing.is_none() {

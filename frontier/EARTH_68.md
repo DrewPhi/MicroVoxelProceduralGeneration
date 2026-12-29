@@ -6,23 +6,25 @@ See the [engine principles](MICROVOXEL_PRINCIPLES.md), the
 From `frontier/`, build the local launcher and start a fresh seed.
 
 ```bash
-./eval quick launcher --shaders
+./eval quick launcher
 ./tools/play_earth.sh fjord
 ./tools/play_earth.sh
 ./tools/play_earth.sh --seed 452910505
 ```
 
-With this development build, local 6 km Earth play defaults to Adaptive
-sampling and integrated meadow lighting. For the native control use
+Local 6 km Earth play defaults to Adaptive sampling and integrated meadow
+lighting in desktop downloads, command-line play and development builds.
+For the native control use
 `FRONTIER_SAMPLING=native ./tools/play_earth.sh --seed 452910505`.
 An explicit sampling mode also needs `FRONTIER_EVAL_MEADOW=1` to enable the
-meadow filter. The embedded launcher (`./eval quick launcher`) and
-packaged builds retain their previous defaults. Both builds share the same
-executable path, so repeat the development build command after an embedded run.
+meadow filter. `./eval quick launcher --shaders` reloads local shader
+files during development. The ordinary build embeds those same sources.
+Both builds share the same executable path.
 
 ## Checkpoints and water
 
-Earth starts fresh and does not autosave. On land, press **F5** to save
+Wildlife expeditions autosave on normal exit unless started with `--fresh`.
+Other Earth presets start fresh. On land, press **F5** to save
 your position, edits, loose pieces and local water in `output/earth-play/`.
 Relaunch the same seed and spring layout, then press **F9** to restore.
 If a bomb is armed or a blast is still cutting, wait for it to finish
@@ -40,7 +42,10 @@ See [watercraft controls and saves](WATER_68.md).
 `./tools/play_earth.sh companions` starts in the dunes near a fox and a
 sun conure. `./tools/play_earth.sh koi` starts just below the ocean
 surface with a swimming koi. The desktop menu has a **Wildlife**
-option with an **Animals** menu for these and six other views. Try
+option with an **Animals** menu and a [creature designer](docs/CREATURE_DESIGN.md).
+Choose **Wildlife → Design**, enter `newt` and press **Go** for a group of
+three grazing animals. Reopen the same seed and exported design to resume.
+Try
 `./tools/play_earth.sh wildlife` for all five walking rigs and a conure
 or `./tools/play_earth.sh pack` for up to 16 foxes and a conure.
 Use `./tools/play_earth.sh burrow` to watch a meerkat excavate one

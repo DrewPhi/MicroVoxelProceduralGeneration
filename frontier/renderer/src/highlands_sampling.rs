@@ -1,4 +1,4 @@
-//! Experimental display reconstruction for local flight. Physics, edits
+//! Display reconstruction for local Earth. Physics, edits
 //! and picking never read this state. A native frame initializes history
 //! after a cut, then the sampler visits each pixel once per cycle.
 use super::{HitKey, View};
@@ -20,16 +20,17 @@ fn companion(stride: u32, [x, y]: [u32; 2]) -> [u32; 2] {
     [(x + 1) % stride, (y + stride - 1) % stride]
 }
 
-// Only unconfigured, local Earth development sessions inherit the pair.
+// Shader storage is independent of the display mode. Ordinary local Earth
+// sessions use the same defaults in the packaged and worktree builds.
 // Explicit sampling modes (including eval's native control) stay independent.
 pub(super) fn requested(ordinary: bool) -> (u32, bool) {
     let mode = std::env::var("FRONTIER_SAMPLING").ok();
     let meadow = std::env::var("FRONTIER_EVAL_MEADOW").ok();
-    display(mode.as_deref(), meadow.as_deref(), ordinary, cfg!(feature = "worktree-shaders"))
+    display(mode.as_deref(), meadow.as_deref(), ordinary)
 }
 
-fn display(mode: Option<&str>, meadow: Option<&str>, ordinary: bool, development: bool) -> (u32, bool) {
-    if development && ordinary && mode.is_none() && meadow.is_none() {
+fn display(mode: Option<&str>, meadow: Option<&str>, ordinary: bool) -> (u32, bool) {
+    if ordinary && mode.is_none() && meadow.is_none() {
         return (ADAPTIVE, true);
     }
     let sampling = match mode {
@@ -43,19 +44,20 @@ fn display(mode: Option<&str>, meadow: Option<&str>, ordinary: bool, development
         Some("flight") => FLIGHT,
         _ => 0,
     };
-    (sampling, development && meadow == Some("1"))
+    (sampling, meadow == Some("1"))
 }
 
 #[test]
 fn highlands_camera_earth_defaults_preserve_explicit_controls() {
-    assert_eq!(display(None, None, true, true), (ADAPTIVE, true));
-    assert_eq!(display(None, None, true, false), (0, false));
-    assert_eq!(display(None, None, false, true), (0, false));
-    assert_eq!(display(Some("native"), None, true, true), (0, false));
-    assert_eq!(display(Some("reference64"), None, true, true), (0, false));
-    assert_eq!(display(Some("adaptive"), None, true, true), (ADAPTIVE, false));
-    assert_eq!(display(Some("adaptive"), Some("1"), true, true), (ADAPTIVE, true));
-    assert_eq!(display(Some("native"), Some("1"), true, true), (0, true));
+    assert_eq!(display(None, None, true), (ADAPTIVE, true));
+    assert_eq!(display(None, None, false), (0, false));
+    assert_eq!(display(None, Some("0"), true), (0, false));
+    assert_eq!(display(Some("native"), None, true), (0, false));
+    assert_eq!(display(Some("reference64"), None, true), (0, false));
+    assert_eq!(display(Some("adaptive"), None, true), (ADAPTIVE, false));
+    assert_eq!(display(Some("adaptive"), Some("1"), true), (ADAPTIVE, true));
+    assert_eq!(display(Some("native"), Some("1"), true), (0, true));
+    assert_eq!(display(Some("adaptive"), Some("1"), false), (ADAPTIVE, true));
 }
 
 /// Fixed subpixel grids are a survey reference only. Each sample traces
@@ -139,6 +141,7 @@ fn within_history(old: HitKey, new: HitKey, limit_m: i64) -> bool {
 #[derive(Default)]
 pub(super) struct Sequence {
     next: u32,
+    pub(super) bypassed: bool,
     pub(super) stationary_quadrant: Option<[u32; 2]>,
     pub(super) stationary_frames: u64,
     previous_light: Option<[f32; 4]>,
@@ -174,7 +177,12 @@ impl Sequence {
         let [width, height, _, _] = view.size;
         self.stride = 1;
         self.offset = [0; 2];
-        if stride == 0 || unavailable || width.min(height) < 8 {
+        self.bypassed = stride != 0 && (unavailable || width.min(height) < 8);
+        if stride == 0 || self.bypassed {
+            // Zero selects direct full-rate shading. Stride one would
+            // write a seed that requires the reconstruction pass.
+            view.native.cell[3] = 0;
+            view.native.phase[3] = 0;
             self.previous_light = None;
             self.stationary_quadrant = None;
             return false;
@@ -246,6 +254,28 @@ impl Sequence {
         }
         true
     }
+}
+
+#[test]
+fn highlands_camera_adaptive_history_recovers_after_resize() {
+    use bytemuck::Zeroable;
+    let mut v = View::zeroed();
+    v.size = [1920, 1080, 0, 0];
+    v.forward = [0., 0., 1., 6000.];
+    v.right[0] = 1.5;
+    v.up[1] = 1.;
+    let mut seq = Sequence::default();
+    let key = HitKey::new(&v, 0);
+    assert!(seq.prepare(ADAPTIVE, None, key, false, &mut v));
+    assert!(seq.prepare(ADAPTIVE, Some(key), key, false, &mut v));
+    assert_eq!(v.native.cell[3], 2);
+    assert!(!seq.prepare(ADAPTIVE, Some(key), key, true, &mut v));
+    assert!(seq.bypassed);
+    assert_eq!((v.native.cell[3], v.native.phase[3]), (0, 0));
+    assert!(seq.prepare(ADAPTIVE, Some(key), key, false, &mut v));
+    assert!(!seq.bypassed);
+    assert_eq!(v.native.cell[3], 1);
+    assert_eq!(seq.seeded, 2);
 }
 
 #[test]

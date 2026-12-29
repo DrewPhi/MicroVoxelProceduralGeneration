@@ -62,6 +62,28 @@ impl Event {
 }
 
 impl Population {
+    /// Advance time-based needs without synthesizing bite or kill events.
+    /// Discard stale sightings and let the next perception sample recheck.
+    pub fn elapse_unobserved(&mut self, elapsed: u64) {
+        if elapsed == 0 {
+            return;
+        }
+        self.scene.tick = self.scene.tick.saturating_add(elapsed).min(u64::MAX / 4);
+        for m in &mut self.members {
+            if let Some(mind) = m.mind.as_mut() {
+                mind.hunger = (mind.hunger + elapsed as f64 * TICK / 21.).min(1.);
+                if elapsed >= SENSE_PERIOD {
+                    mind.foreign = None;
+                    mind.leaf = None;
+                    mind.quarry = None;
+                    if self.scene.tick >= mind.until && self.scene.tick >= m.fleeing_until {
+                        mind.activity = Activity::Roam;
+                    }
+                }
+            }
+        }
+    }
+
     /// Enable ecological steering for an existing actor. Home is a soft
     /// horizontal range centre, in metres. Manual drives retain priority.
     pub fn set_ecology(&mut self, id: u64, role: Role, home: V) -> Result<(), &'static str> {

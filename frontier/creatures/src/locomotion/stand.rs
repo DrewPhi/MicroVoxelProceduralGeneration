@@ -101,6 +101,16 @@ impl Animal {
 
     pub(crate) fn inherit_fall(&mut self, scene: &Scene, h: Handle, budget: f64) {
         self.body = scene.pose(h.part(0));
+        if self.rig.is_crawler() {
+            self.velocity = scene.velocity(h.part(0));
+            self.spin = scene.spin(h.part(0));
+            for (k, link) in self.links.iter_mut().enumerate() {
+                let i = h.part(k + 1);
+                link.pose = scene.pose(i);
+                link.velocity = scene.velocity(i);
+            }
+            return;
+        }
         self.velocity = scene.point_velocity(h.part(0), self.body.at);
         self.spin = scene.spin(h.part(0));
         self.double_support = 0.;

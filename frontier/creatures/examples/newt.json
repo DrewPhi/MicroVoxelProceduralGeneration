@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "name": "Firebelly newt",
+  "controller": "walk",
+  "wildlife": {"habitat": "land", "group": 3, "diet": "plants", "breed": true},
+  "density": 860,
+  "clearance": 2.8,
+  "stride": 2.6,
+  "lift": 1.4,
+  "swing_seconds": 0.15,
+  "palette": {
+    "back": ["#242024", "#414337"],
+    "throat": ["#c53c16", "#fb783b"],
+    "spots": ["#d0541a", "#e3be45"],
+    "legs": ["#251722", "#332d31"],
+    "eye": ["#dfaa52", "#edda77"]
+  },
+  "body": [
+    {"center":[1,0,0],"radii":[2.2,1.5,1.9],"growth":[0.2,0.35,0.5],"paint":"back"},
+    {"center":[1,-1,0],"radii":[1.6,0.5,1.1],"paint":"throat"},
+    {"center":[0,1,1],"radii":[0.5,0.5,0.5],"paint":"spots"},
+    {"center":[1,1,-1],"radii":[0.5,0.5,0.5],"paint":"spots"}
+  ],
+  "legs": [
+    {"pair":true,"socket":[2,0,2],"foot":[4,5],"pole":[0,1,0],"lengths":[3,3],"group":0,"paint":["back","legs","throat"]},
+    {"pair":true,"socket":[-3,0,2],"foot":[-5,5],"pole":[0,1,0],"lengths":[3,3],"group":1,"paint":["back","legs","throat"]}
+  ],
+  "chains": [
+    {
+      "motion":"look","socket":[2,0,0],"stiffness":44,
+      "links":[{"offset":[2,0,0],"shapes":[
+        {"center":[0,0,0],"radii":[1.6,1.15,2.1],"paint":"back"},
+        {"center":[1,1,1],"radii":[0.5,0.5,0.5],"paint":"eye"},
+        {"center":[1,1,-1],"radii":[0.5,0.5,0.5],"paint":"eye"},
+        {"center":[0,-1,0],"radii":[1.1,0.5,1.1],"paint":"throat"}
+      ]}]
+    },
+    {
+      "motion":"spine","socket":[-1,0,0],"stiffness":90,
+      "links":[
+        {"offset":[-1,0,0],"shapes":[
+          {"center":[0,0,0],"radii":[0.5,1.5,1.8],"paint":"back"},
+          {"center":[0,-1,0],"radii":[0.5,0.5,1.2],"paint":"throat"}
+        ]},
+        {"offset":[-1,0,0],"shapes":[
+          {"center":[0,0,0],"radii":[0.5,1.5,1.8],"paint":"back"},
+          {"center":[0,1,-1],"radii":[0.5,0.5,0.5],"paint":"spots"}
+        ]},
+        {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,1.2,1.5],"paint":"back"}]},
+        {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,1.2,1.2],"paint":"spots"}]},
+        {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,1.1,0.5],"paint":"back"}]},
+        {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,1.1,0.5],"paint":"back"}]},
+        {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"spots"}]},
+        {"offset":[-1,0,0],"shapes":[{"center":[0,0,0],"radii":[0.5,0.5,0.5],"paint":"back"}]}
+      ]
+    }
+  ]
+}

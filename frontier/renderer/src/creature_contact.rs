@@ -24,13 +24,7 @@ pub(super) fn submerged(a: &frontier_creatures::swim::Swimmer, point: DVec3) -> 
 }
 
 pub(super) fn grounded(a: &Animal, point: DVec3) -> PhysicalSite {
-    let arm = point - a.body().at;
-    PhysicalSite {
-        arm,
-        velocity: a.velocity() + a.spin().cross(arm),
-        inverse_mass: a.base_mass().recip(),
-        inverse_inertia: a.world_inertia().inverse(),
-    }
+    a.contact_site(point)
 }
 
 #[derive(Clone, Copy)]
