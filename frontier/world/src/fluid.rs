@@ -1,9 +1,14 @@
-//! Conservative, bounded native-cell water. Greenfield integer CA, not a pressure
-//! or incompressible solver. Geometry is occupied whole cells even at mass 1.
+//! Conservative, bounded native-cell water. Default transport is an integer CA.
+//! Geometry is occupied whole cells even at mass 1.
 //! Fixed activation schedules replay identically. Unloaded cells are sealed;
 //! simulation elapsed time intentionally depends on the activation schedule.
 use crate::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod integer;
+mod solver;
+pub use integer::IntegerFlow;
+pub use solver::{BulkFlux, BulkSolver, OpenFace, OpenFaces};
 
 pub const FLUID_CAPACITY: u16 = 256;
 pub const FLUID_SCHEMA_VERSION: u32 = 1;
@@ -88,7 +93,7 @@ impl FluidDiagnostics {
                 + self.displaced_mass as u128
     }
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FluidStep {
     pub changed: Vec<Cell>,
     pub transfers: usize,
@@ -394,151 +399,12 @@ impl FluidWorld {
     /// into its original cell on reopening never crosses a face.
     pub fn step_with_faces(
         &mut self,
-        mut solid: impl FnMut(Cell) -> bool,
+        solid: impl FnMut(Cell) -> bool,
         open: impl Fn(Cell, Cell) -> bool,
     ) -> FluidStep {
-        self.tick = self.tick.saturating_add(1);
-        // External edits and activation already woke their neighbors. Publish
-        // their dirty cells without repeatedly waking unchanged dry interiors.
-        let published_dirty = std::mem::take(&mut self.dirty);
-        let mut changed = BTreeSet::new();
-        // Handle newly solid cells even when callers only wake an edited region.
-        let active: Vec<_> = self.awake.keys().copied().collect();
-        for c in &active {
-            if self.cells[c] > 0 && solid(*c) {
-                self.notify_edit(*c, true);
-                changed.insert(*c);
-            }
-        }
-        // Deterministic bounded displacement. No mass is silently destroyed when
-        // the six-cell neighborhood is full or absent.
-        // Dormant pending mass is authoritative history, not active tick work.
-        // Iterate the smaller ordered index and copy only resident entries.
-        let pending: Vec<_> = if self.displaced.len() <= self.loaded.len() {
-            self.displaced
-                .keys()
-                .filter(|c| self.loaded.contains(c))
-                .copied()
-                .collect()
-        } else {
-            self.loaded
-                .iter()
-                .filter(|c| self.displaced.contains_key(c))
-                .copied()
-                .collect()
-        };
-        for c in pending {
-            let mut remaining = self.displaced[&c];
-            for n in std::iter::once(c).chain(NEIGHBORS.into_iter().filter_map(|d| offset(c, d))) {
-                if remaining == 0 {
-                    break;
-                }
-                if self.loaded.contains(&n) && (c == n || open(c, n)) && !solid(n) {
-                    let m = self.cells.get_mut(&n).unwrap();
-                    let amount = remaining.min((FLUID_CAPACITY - *m) as u64);
-                    if amount > 0 {
-                        *m += amount as u16;
-                        remaining -= amount;
-                        self.resident_mass += amount;
-                        self.displaced_mass -= amount;
-                        changed.insert(n);
-                    }
-                }
-            }
-            if remaining == 0 {
-                self.displaced.remove(&c);
-            } else {
-                self.displaced.insert(c, remaining);
-            }
-        }
-        for &c in &changed {
-            self.wake(c);
-        }
-        // All proposals read tick-N mass. Faces have unique lower-coordinate
-        // ownership; gravity is resolved first, then sorted horizontal faces.
-        // Receiver/source budgets use tick-N capacity, so incoming mass cannot
-        // cross a second face this tick. Integer horizontal remainder stays put.
-        let mut proposals = Vec::new();
-        let mut horizontal = BTreeSet::new();
-        let candidates: Vec<_> = self.awake.keys().copied().collect();
-        for &c in &candidates {
-            if self.cells[&c] == 0 || solid(c) {
-                continue;
-            }
-            if let Some(n) = offset(c, [0, -1, 0]) {
-                if self.loaded.contains(&n) && open(c, n) && !solid(n) {
-                    let a = self.cells[&c].min(FLUID_CAPACITY - self.cells[&n]);
-                    if a > 0 {
-                        proposals.push((c, n, a));
-                    }
-                }
-            }
-            for d in [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]] {
-                if let Some(n) = offset(c, d) {
-                    if self.loaded.contains(&n) && open(c, n) && !solid(n) {
-                        horizontal.insert(if c < n { (c, n) } else { (n, c) });
-                    }
-                }
-            }
-        }
-        for (a, b) in horizontal {
-            let ma = self.cells[&a];
-            let mb = self.cells[&b];
-            let diff = ma.abs_diff(mb);
-            if diff > 1 {
-                let (s, t) = if ma > mb { (a, b) } else { (b, a) };
-                proposals.push((s, t, (diff / 8).max(1)));
-            }
-        }
-        let mut outgoing: BTreeMap<Cell, u16> = BTreeMap::new();
-        let mut incoming: BTreeMap<Cell, u16> = BTreeMap::new();
-        let mut transfers = 0;
-        for (s, t, amount) in proposals {
-            let available = self.cells[&s] - outgoing.get(&s).copied().unwrap_or(0);
-            let reserved = self.cells[&t] + incoming.get(&t).copied().unwrap_or(0);
-            let mut a = amount.min(available).min(FLUID_CAPACITY - reserved);
-            if a != 0 && s.y == t.y {
-                // Several faces can each propose the last unit. Bound each
-                // accepted lateral exchange by half the remaining gap. This
-                // strictly decreases the sum of squared masses in the layer,
-                // preventing perpetual 2,0 / 0,2 swaps. Keep both original
-                // caps so received water cannot cross two faces in one tick.
-                let from = available + incoming.get(&s).copied().unwrap_or(0);
-                let to = reserved - outgoing.get(&t).copied().unwrap_or(0);
-                a = a.min(from.saturating_sub(to) / 2);
-            }
-            if a > 0 {
-                *outgoing.entry(s).or_default() += a;
-                *incoming.entry(t).or_default() += a;
-                changed.insert(s);
-                changed.insert(t);
-                transfers += 1;
-            }
-        }
-        for (c, a) in outgoing {
-            *self.cells.get_mut(&c).unwrap() -= a;
-        }
-        for (c, a) in incoming {
-            *self.cells.get_mut(&c).unwrap() += a;
-        }
-        // A stable region sleeps only after no legal transfer for this many ticks.
-        let settle = self.config.sleep_ticks.max(1);
-        self.awake.retain(|_, idle| {
-            *idle = idle.saturating_add(1);
-            *idle < settle
-        });
-        for &c in &changed {
-            self.wake(c);
-        }
-        changed.extend(published_dirty);
-        changed.append(&mut self.dirty);
-        debug_assert!(self.diagnostics().conserved());
-        FluidStep {
-            changed: changed.into_iter().collect(),
-            transfers,
-            visited_cells: candidates.len(),
-        }
+        self.step_with_solver::<IntegerFlow>(solid, open)
     }
+
     /// Self-contained deterministic checkpoint. The runtime must envelope these
     /// bytes with seed/source identity and terrain edits in one atomic save.
     pub fn persist_bytes(&self) -> Vec<u8> {
@@ -734,6 +600,81 @@ mod tests {
     fn region(min: [i64; 3], max: [i64; 3]) -> FluidRegion {
         FluidRegion::new(c(min[0], min[1], min[2]), c(max[0], max[1], max[2]))
     }
+
+    struct GravityOnly;
+
+    impl BulkSolver for GravityOnly {
+        fn solve<'a>(
+            faces: &mut OpenFaces<'a, impl FnMut(Cell) -> bool, impl Fn(Cell, Cell) -> bool>,
+            flux: &mut BulkFlux<'a>,
+        ) {
+            faces.visit(&[[0, -1, 0]], |face| {
+                flux.transfer(face, u16::MAX);
+                // Repeating a request must never spend incoming mass or refill
+                // outgoing space in the same tick, even with a different solver.
+                assert_eq!(flux.transfer(face, u16::MAX), 0);
+            });
+        }
+    }
+
+    #[test]
+    fn interchangeable_transport_preserves_tick_budgets_and_checkpoint_history() {
+        let mut w = FluidWorld::default();
+        let dormant = region([3, 0, 0], [4, 1, 1]);
+        w.load_region(dormant, |_| 91).unwrap();
+        w.unload_region(dormant);
+        let plugged = c(0, 1, 0);
+        w.load_region(region([0, 0, 0], [3, 3, 1]), |p| {
+            if p == plugged {
+                41
+            } else if p.x == 1 {
+                [40, 240, 100][p.y as usize]
+            } else {
+                0
+            }
+        }).unwrap();
+        let open = |a: Cell, b: Cell| a != plugged && b != plugged;
+        let first = w.step_with_solver::<GravityOnly>(|p| p == plugged, open);
+        assert_eq!((first.visited_cells, first.transfers), (9, 2));
+        assert_eq!([0, 1, 2].map(|y| w.mass(c(1, y, 0)).unwrap()), [256, 40, 84]);
+        assert_eq!(w.mass(c(2, 0, 0)), Some(0));
+        assert_eq!(w.diagnostics().displaced_mass, 41);
+        assert_eq!(w.diagnostics().dormant_mass, 91);
+        assert_full_scan(&w);
+
+        let bytes = w.persist_bytes();
+        let mut restored = FluidWorld::from_bytes(&bytes).unwrap();
+        assert_eq!(restored.persist_bytes(), bytes);
+        // Reopen the plug and switch solvers. A resumed step must publish the
+        // same dirty cells and preserve every idle counter and dry tombstone.
+        for i in 0..12 {
+            let expected = w.step(|_| false);
+            let actual = restored.step_with_solver::<IntegerFlow>(|_| false, |_, _| true);
+            assert_eq!(actual, expected);
+            if i == 0 {
+                assert!(restored.mass(c(2, 0, 0)).unwrap() > 0);
+                assert_eq!(restored.diagnostics().displaced_mass, 0);
+            }
+            assert_full_scan(&restored);
+            assert_eq!(restored.persist_bytes(), w.persist_bytes());
+        }
+    }
+
+    #[test]
+    fn integer_flow_reserves_gravity_before_sorted_lateral_equalization() {
+        let mut w = FluidWorld::default();
+        w.load_region(region([0, 0, 0], [3, 2, 1]), |p| {
+            if p.x == 1 && p.y == 1 { 2 } else { 0 }
+        }).unwrap();
+        let row = |w: &FluidWorld| [0, 1, 2].map(|x| w.mass(c(x, 0, 0)).unwrap());
+        assert_eq!(w.step(|_| false).transfers, 1);
+        assert_eq!(row(&w), [0, 2, 0]);
+        let second = w.step(|_| false);
+        assert_eq!(row(&w), [1, 1, 0]);
+        assert_eq!(second.transfers, 1);
+        assert_eq!(second.changed, [c(0, 0, 0), c(1, 0, 0)]);
+    }
+
     fn assert_full_scan(w: &FluidWorld) {
         let d = w.diagnostics();
         let resident: u64 = w

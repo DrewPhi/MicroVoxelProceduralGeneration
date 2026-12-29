@@ -141,6 +141,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn breach_worker_switches_transport_without_changing_save_or_tick_state() {
+        use frontier_world::fluid::{BulkFlux, BulkSolver, OpenFaces};
+        struct Trickle;
+        impl BulkSolver for Trickle {
+            fn solve<'a>(
+                faces: &mut OpenFaces<'a, impl FnMut(Cell) -> bool, impl Fn(Cell, Cell) -> bool>,
+                flux: &mut BulkFlux<'a>,
+            ) {
+                faces.visit(&[[0, -1, 0]], |face| {
+                    flux.transfer(face, 7);
+                });
+            }
+        }
+
+        let c = Cell { x: 8, y: 8, z: 8 };
+        let below = offset(c, [0, -1, 0]);
+        let eye = DVec3::from_array(c.center_m());
+        let mut world = World::empty(7);
+        let mut tile = LocalFlow::default();
+        tile.fluid.load_region(region_at(c), |p| if p == c { 123 } else { 0 }).unwrap();
+        let mut live = Interactions::default();
+        live.local = Some(Box::new(tile));
+        live.awake = true;
+        live.worker = Some(flow_worker_with::<Trickle>().unwrap());
+        live.flow(&mut world, eye, FLOW_TICK);
+        live.finish_local(&mut world).unwrap();
+        let fluid = &live.local.as_ref().unwrap().fluid;
+        assert_eq!((fluid.tick(), fluid.mass(c), fluid.mass(below)), (1, Some(116), Some(7)));
+        assert!(world.contains_water(c) && world.contains_water(below));
+        assert_eq!(live.flow_transfers, 1);
+
+        let mut save = vec![];
+        live.write_local(&world, &mut save).unwrap();
+        let mut resumed_world = world.clone();
+        let mut resumed = Interactions::default();
+        resumed.read_local(&resumed_world, &mut save.as_slice()).unwrap();
+        // Both now use the normal Earth worker, one resumed from the checkpoint.
+        live.worker = None;
+        live.flow(&mut world, eye, FLOW_TICK);
+        resumed.flow(&mut resumed_world, eye, FLOW_TICK);
+        live.finish_local(&mut world).unwrap();
+        resumed.finish_local(&mut resumed_world).unwrap();
+        let flow = &resumed.local.as_ref().unwrap().fluid;
+        assert_eq!((flow.tick(), flow.mass(c), flow.mass(below)), (2, Some(0), Some(116)));
+        assert_eq!(flow.mass(offset(below, [0, -1, 0])), Some(7));
+        assert!(!resumed_world.contains_water(c));
+        assert!(world.fluid_edits().eq(resumed_world.fluid_edits()));
+        let (mut a, mut b) = (vec![], vec![]);
+        live.write_local(&world, &mut a).unwrap();
+        resumed.write_local(&resumed_world, &mut b).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
     fn tile_clock_survives_busy_worker_and_round_trips_debt() {
         if !crate::physics::enabled() { return; }
         let mut world = World::new(7);

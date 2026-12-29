@@ -668,7 +668,14 @@ fn region_at(c: Cell) -> FluidRegion {
     FluidRegion::new(min, offset(min, [TILE; 3]))
 }
 
+// Compile-time selection for excavations and breaches, independent of surface waves.
+type EarthBreachSolver = frontier_world::fluid::IntegerFlow;
+
 fn flow_worker() -> Option<FlowWorker> {
+    flow_worker_with::<EarthBreachSolver>()
+}
+
+fn flow_worker_with<S: frontier_world::fluid::BulkSolver>() -> Option<FlowWorker> {
     let (request, rx) = mpsc::sync_channel::<Arc<FlowRequest>>(1);
     let (result, complete) = mpsc::sync_channel(1);
     std::thread::Builder::new().name("frontier-local-flow".into()).spawn(move || {
@@ -753,7 +760,7 @@ fn flow_worker() -> Option<FlowWorker> {
                 }
             }
             let mut columns = HashMap::new();
-            let step = fluid.step_with_faces(|c| {
+            let step = fluid.step_with_solver::<S>(|c| {
                 columns
                     .entry((c.x, c.z))
                     .or_insert_with(|| world.column(c.x, c.z))
