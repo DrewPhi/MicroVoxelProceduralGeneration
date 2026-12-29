@@ -367,6 +367,11 @@ pub fn collide(
 
 pub(crate) use frontier_world::mechanics::toughness;
 
+#[path = "destruction_damage.rs"]
+pub(crate) mod damage;
+// One compile-time selection for all blunt impacts against native terrain.
+type EarthTerrainDamage = damage::NativeDamage;
+
 // Earth interactive play owns the same native detached-body solver as
 // the fleet. Leave standalone exports and classic fixture policy intact.
 pub(crate) fn retain_ejecta(world: &World) -> bool {
@@ -404,24 +409,31 @@ pub(crate) fn excavate_into(
     world: &mut World,
     impact: Impact,
     span: f32,
+    removed: impl FnMut(Cell),
+    ejecta: Option<&mut Vec<crate::falling_body::FallingBody>>,
+) -> (usize, f64, f64) {
+    excavate_with::<EarthTerrainDamage>(world, impact, span, removed, ejecta)
+}
+
+fn excavate_with<D: damage::TerrainDamage>(
+    world: &mut World,
+    impact: Impact,
+    span: f32,
     mut removed: impl FnMut(Cell),
     mut ejecta: Option<&mut Vec<crate::falling_body::FallingBody>>,
 ) -> (usize, f64, f64) {
     let mut spent = 0.;
     let edge = frontier_world::voxel_size();
     let material = impact.contact.hit.material;
-    let mut work = impact.energy
-        * match material {
-            Material::Snow | Material::Sand => 0.33,
-            Material::Grass | Material::Soil => 0.21,
-            _ => 0.055,
-        };
+    let fraction = D::coupling(material);
+    if !(0.0..=1.0).contains(&fraction) {
+        return (0, 0., 0.);
+    }
+    let mut work = impact.energy * fraction;
     let budget = work;
     let volume = edge.powi(3) as f32;
-    // The minimum cost is an isolated voxel. A precheck at full support
-    // would silently reject affordable exposed lips and single cells.
-    let minimum = if crate::physics::enabled() { 0.7 } else { 1. };
-    if !work.is_finite() || work < toughness(material) * volume * minimum {
+    let threshold = D::threshold_j(material, volume);
+    if !work.is_finite() || work <= 0. || !threshold.is_finite() || threshold < 0. || work < threshold {
         return (0, 0., 0.);
     }
     let origin = impact.contact.hit.cell;
@@ -447,13 +459,12 @@ pub(crate) fn excavate_into(
         let mut sample = |c| *sampled.entry(c).or_insert_with(|| world.material_without_fluid(c));
         let material = sample(cell);
         if !material.is_blocking() { continue; }
-        // A stone footing carries more load than a thin exposed surface lip.
         let support = neighbors(cell)
             .into_iter()
             .filter(|c| sample(*c).is_blocking())
-            .count() as f32;
-        let cost = toughness(material) * volume * (0.7 + 0.10 * support);
-        if work < cost || spent + f64::from(cost) > f64::from(budget) {
+            .count() as u8;
+        let cost = D::fracture_j(material, volume, support);
+        if !cost.is_finite() || cost <= 0. || work < cost || spent + f64::from(cost) > f64::from(budget) {
             continue;
         }
         sampled.insert(cell, Material::Air);
@@ -1222,6 +1233,75 @@ mod contact_work_tests {
         scene.receive(&mut world, &mut damage);
         assert_eq!(world.material(cell), Material::Wood);
         assert_eq!(scene.removed_cells, 1);
+    }
+
+    #[test]
+    fn highlands_clearance_wreckage_launch_swaps_damage_and_preserves_native_ownership() {
+        struct Brittle;
+        impl damage::TerrainDamage for Brittle {
+            fn coupling(_: Material) -> f32 { 0.125 }
+            fn fracture_j(m: Material, volume: f32, support: u8) -> f32 {
+                toughness(m) * volume * (1. + f32::from(support) * 0.125)
+            }
+        }
+
+        let cells = [0, 1, 2].map(|x| Cell { x, y: 10, z: -1 });
+        let fixture = || {
+            let mut w = World::empty(7);
+            w.set_batch(cells.map(|p| (p, Material::Stone)));
+            w
+        };
+        let volume = frontier_world::voxel_size().powi(3);
+        let bulk = toughness(Material::Stone) * volume as f32;
+        let hit = Impact {
+            contact: Contact { point: DVec3::from_array(cells[0].center_m()), ..contact(cells[0]) },
+            energy: bulk * 1.125 / 0.055,
+            impulse: Vec3::Y,
+        };
+        let native = excavate_with::<damage::NativeDamage>(&mut fixture(), hit, 1., |_| {}, None);
+        assert_eq!(native, (1, f64::from(bulk * 0.8), 0.));
+
+        let mut world = fixture();
+        let (mut cuts, mut bodies) = (vec![], vec![]);
+        let (count, spent, launch) = excavate_with::<Brittle>(
+            &mut world, hit, 1., |c| cuts.push(c), Some(&mut bodies),
+        );
+        // Both released cells had one neighbor when charged, because the
+        // first cell ceased supporting the second immediately upon release.
+        assert_eq!(count, 2);
+        assert_eq!(spent, 2. * f64::from(bulk * 1.125));
+        assert!(launch > 0. && spent + launch <= f64::from(hit.energy * 0.125));
+        assert_eq!(cuts, cells[..2]);
+        assert_eq!(cells.map(|p| world.material(p)), [Material::Air, Material::Air, Material::Stone]);
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].native_cells(), count);
+        for x in 0..2 {
+            assert_eq!(bodies[0].local_material(Cell { x, y: 0, z: 0 }), Some(Material::Stone));
+        }
+        // A stale second strike cannot spend work again or create a duplicate.
+        assert_eq!(
+            excavate_with::<Brittle>(&mut world, hit, 1., |_| panic!(), Some(&mut bodies)),
+            (0, 0., 0.)
+        );
+        assert_eq!(bodies.len(), 1);
+    }
+
+    #[test]
+    fn highlands_clearance_wreckage_launch_rejects_invalid_material_work() {
+        struct Invalid<const EXCESS: bool>;
+        impl<const EXCESS: bool> damage::TerrainDamage for Invalid<EXCESS> {
+            fn coupling(_: Material) -> f32 { if EXCESS { 1.1 } else { 0.5 } }
+            fn fracture_j(_: Material, _: f32, _: u8) -> f32 {
+                if EXCESS { 1. } else { f32::NAN }
+            }
+        }
+        let mut world = World::empty(9);
+        let p = Cell::default();
+        world.set(p, Material::Stone);
+        let hit = Impact { contact: contact(p), energy: 100., impulse: Vec3::Y };
+        assert_eq!(excavate_with::<Invalid<true>>(&mut world, hit, 1., |_| panic!(), None), (0, 0., 0.));
+        assert_eq!(excavate_with::<Invalid<false>>(&mut world, hit, 1., |_| panic!(), None), (0, 0., 0.));
+        assert_eq!(world.material(p), Material::Stone);
     }
 
     #[test]
