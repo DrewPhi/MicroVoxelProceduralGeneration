@@ -79,6 +79,8 @@ def select(paths):
         return {"earth"}
     areas = set()
     for name in paths:
+        if name in {"AGENTS.md", "EVALUATION.md", "DOCUMENTATION.md", "docs/MODULES.md"}:
+            areas.add("tools")
         if name.endswith((".md", ".pdf")):
             continue
         part = name.split("/")[0]
@@ -151,8 +153,10 @@ def run(*command, earth=False):
             sys.stderr.buffer.write(proc.stderr)
             proc.check_returncode()
         warnings = proc.stderr.count(b"warning:")
-        if warnings:
-            print(f"  {warnings} compiler warnings. Run the above command directly for details.")
+        if warnings and os.environ.get("FRONTIER_EVAL_WARNINGS") == "1":
+            sys.stderr.buffer.write(proc.stderr)
+        elif warnings:
+            print(f"  {warnings} compiler warnings. Set FRONTIER_EVAL_WARNINGS=1 and repeat ./eval for details.")
     else:
         subprocess.run(command, check=True, pass_fds=(9,))
     print(f"  {time.monotonic()-start:.2f}s", flush=True)
@@ -785,11 +789,21 @@ def timings(report, frames):
     return values
 
 
-def check_sampling(report, expected):
+def check_sampling(report, expected, *, desktop_reset_frames=None):
     native = report.get("native_volume", {})
     if expected == "default":
         if not native.get("integrated_meadow") or native.get("worktree_shader") is not False:
             raise ValueError("Expected embedded desktop defaults with integrated meadow")
+        if desktop_reset_frames is not None:
+            # At 1,000 m/s and 30 Hz each camera step exceeds the 32 m limit.
+            counts = native.get("reconstruction", {})
+            if (native.get("display_sampling") != "adaptive"
+                    or native.get("encoded_frames") != desktop_reset_frames
+                    or counts.get("full_frame_seeds") != desktop_reset_frames
+                    or counts.get("interleaved_frames") != 0
+                    or counts.get("full_resolution_frames") != 0):
+                raise ValueError("Expected a fresh full-frame seed at every sonic step")
+            return
         expected = "adaptive"
     if native.get("display_sampling", "native") != expected:
         raise ValueError("Requested display sampler did not run")
@@ -919,7 +933,8 @@ def perf(mode, baseline, tolerance, width=1280, shaders=False, sampling="native"
             check_display(report, cutoff, meadow)
             if report.get("native_volume", {}).get("history_limit_m", 32) != (48 if wide_history else 32):
                 raise ValueError("Unexpected temporal history limit")
-            check_sampling(report, sampling if label == "after" else control)
+            check_sampling(report, sampling if label == "after" else control,
+                           desktop_reset_frames=frames if desktop and workload == "sonic" else None)
             if report.get("native_volume", {}).get("worktree_shader", False) != (shaders and label == "after"):
                 sys.exit("A baseline must be a self-contained build with embedded shaders")
             beyond = report.get("native_volume", {}).get("display_horizon", {})

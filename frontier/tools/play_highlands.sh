@@ -147,7 +147,7 @@ if [[ $save != off ]]; then
 fi
 binary=${FRONTIER_HIGHLANDS_BIN:-target/release/frontier}
 if [[ ! -x $binary ]] || ! grep -aq FRONTIER_HIGHLANDS_EXPLORE "$binary"; then
-    echo "Build the experimental game first: cargo build --release --locked -p frontier-tools --bin frontier" >&2
+    echo "Build the game first with ./eval quick launcher" >&2
     exit 1
 fi
 # Eroded selects the normal native game controls. FRONTIER_HIGHLANDS

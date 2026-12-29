@@ -6,7 +6,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 export FRONTIER_EARTH=1 FRONTIER_HIGHLANDS_SAVE=off
 unset FRONTIER_PROJECT FRONTIER_STUDIO FRONTIER_EARTH_SPILLWAY
 if ! grep -aq FRONTIER_EARTH "${FRONTIER_HIGHLANDS_BIN:-target/release/frontier}"; then
-    echo 'Build the 6.8 release launcher first.' >&2
+    echo 'Build the 6.8 release launcher first with ./eval quick launcher.' >&2
     exit 1
 fi
 case "${1:-}" in
