@@ -223,9 +223,9 @@ fn live_bounds(p: Point, words: &[u32]) -> (Point, Point) {
     (lo, hi)
 }
 
-// meadowSupport uses the actual root extent for its filtering weight.
-// Retired pages must contribute neither flags nor bounds. The runway
-// header still describes only the analytic strip.
+// meadowGap prunes whole subtrees by their bounds. Retired pages must
+// contribute neither flags nor bounds. The runway header describes only
+// the analytic strip.
 fn include(node: &mut [u32; WORDS], child: &[u32]) {
     let mask = child[3] & 0xf0;
     if mask == 0 { return; }
@@ -257,6 +257,7 @@ pub(super) struct FlightBounds {
 pub(super) struct DryGuard {
     opaque: bool,
     meadow: Option<[Point; 2]>,
+    support_epoch: u64,
 }
 
 // The initial save tree stays in place. New pages form a forest of balanced
@@ -275,6 +276,9 @@ pub(super) struct Edits {
     // A transient overlay on top of the journal. Changes here do not
     // advance the world cursor.
     displaced: HashMap<Cell, bool>,
+    // A wake can change the nearest live edit leaf without moving the
+    // root bounds. Wet/dry flips at the same addresses keep this key.
+    support_epoch: u64,
     lighting: Vec<u32>,
     relight: bool,
 }
@@ -316,6 +320,7 @@ impl Edits {
             dirty: Vec::new(),
             empty: 0,
             displaced: HashMap::new(),
+            support_epoch: 0,
             lighting: Vec::new(),
             relight: false,
         };
@@ -438,18 +443,24 @@ impl Edits {
 
     pub(super) fn dry_guard(&self, opaque: bool, meadow: bool) -> DryGuard {
         let root = &self.words[ROOT..ROOT + WORDS];
-        let meadow = (meadow && self.strip.is_none() && root[3] != 0).then(|| [
+        let meadow = (meadow && root[3] != 0).then(|| [
             std::array::from_fn(|k| root[k] as i32),
             std::array::from_fn(|k| root[k + 4] as i32),
         ]);
-        DryGuard { opaque, meadow }
+        DryGuard {
+            opaque,
+            meadow,
+            support_epoch: if meadow.is_some() { self.support_epoch } else { 0 },
+        }
     }
 
     fn rebuild(&mut self, world: &World) {
         // Fluid migration can compact the forest while the solid snapshot
         // is unchanged. Leave the independent lighting intact in that case.
         let lighting = std::mem::take(&mut self.lighting);
+        let epoch = self.support_epoch;
         *self = Self::new(world);
+        self.support_epoch = epoch.wrapping_add(1);
         self.replace_lighting(lighting);
     }
 
@@ -558,6 +569,7 @@ impl Edits {
     ) -> bool {
         let mut added = Pages::new();
         let mut refit_added = false;
+        let mut support_changed = false;
         let mut touched = HashMap::new();
         for (c, displaced) in changes {
             let Some(p) = point(c) else { continue };
@@ -567,6 +579,7 @@ impl Edits {
             let key = p.map(|v| v >> 3);
             let Some(&leaf) = self.leaves.get(&key) else {
                 if code != 0 || added.contains_key(&key) {
+                    support_changed = true;
                     refit_added |= code == 0;
                     put(&mut added, p, |_| code);
                 }
@@ -578,6 +591,7 @@ impl Edits {
                 }
                 // Refill of a compressed base leaf. Retire the old bounds and
                 // append the materialized page, keeping all skip links stable.
+                support_changed |= code == 0;
                 self.leaves.remove(&key);
                 self.words[leaf + 3] = LEAF;
                 self.words[leaf + 4] = ((self.words[leaf] as i32) - 1) as u32;
@@ -602,6 +616,7 @@ impl Edits {
             if old == code {
                 continue;
             }
+            support_changed |= old == 0 || code == 0;
             *value = (*value & !(255 << shift)) | (u32::from(code) << shift);
             let shrink = touched.entry(leaf).or_insert(false);
             if code == 0 && !*shrink {
@@ -616,6 +631,9 @@ impl Edits {
         }
         if touched.is_empty() && added.is_empty() {
             return false;
+        }
+        if support_changed {
+            self.support_epoch = self.support_epoch.wrapping_add(1);
         }
         let mut inner = std::collections::BTreeSet::new();
         for (i, shrink) in touched {
@@ -845,6 +863,118 @@ impl Edits {
 pub fn pack(world: &World) -> Vec<u32> {
     Edits::new(world).words
 }
+
+// Mirror meadowGap in report units, counting visited nodes. Exercise
+// the actual packed skip links, including omitted payloads and tombstones.
+#[cfg(test)]
+fn meadow_gap(tree: &Edits, at: Cell, stop: i32, limit: i32) -> (i32, usize) {
+    let p = point(at).unwrap();
+    let words = &tree.words;
+    let gap = |i: usize, k: usize| (words[i + k] as i32 - p[k]).max(p[k] - words[i + 4 + k] as i32);
+    let mut best = limit;
+    if words[ROOT + 3] & 0xf0 == 0 {
+        return (limit, 0);
+    }
+    if words[ROOT + 3] & RUNWAY != 0 {
+        best = best.min(gap(ROOT, 0).max(gap(ROOT, 2)));
+        if best <= stop { return (stop, 0); }
+    } else if (0..3).any(|k| gap(ROOT, k) >= limit) {
+        return (limit, 0);
+    }
+    let mut visited = 0;
+    let mut i = ROOT / WORDS + 1;
+    let end = words[ROOT + 7] as usize;
+    assert_eq!(end * WORDS, words.len());
+    while i < end {
+        visited += 1;
+        let j = i * WORDS;
+        let next = words[j + 7] as usize;
+        assert!(next > i && next <= end);
+        let lower = (0..3).map(|k| gap(j, k)).max().unwrap();
+        if lower >= best || words[j + 3] & 0xf0 == 0 {
+            i = next;
+        } else if words[j + 3] & LEAF != 0 {
+            if lower <= stop { return (stop, visited); }
+            best = lower;
+            i = next;
+        } else if (0..3).all(|k| {
+            p[k] - words[j + k] as i32 <= stop && words[j + 4 + k] as i32 - p[k] <= stop
+        }) {
+            return (stop, visited);
+        } else {
+            i += 1;
+        }
+    }
+    (best, visited)
+}
+
+#[test]
+fn highlands_edits_preserve_filtering_between_distant_bites() {
+    let at = |x| Cell { x, y: 123, z: -21 };
+    let mut world = World::highlands(17);
+    let mut tree = Edits::new(&world);
+    // Independent leaves, each a single live voxel. Include signed
+    // boundaries and suffix merges, then compare with a fresh tree.
+    let bites = [-1024, 1024, 1700, -1777, 2311, -2800];
+    for x in bites {
+        world.replay_terrain_edits([(at(x), Material::Air)]);
+        assert!(tree.update(&world));
+    }
+    for journal in [&tree, &Edits::new(&world)] {
+        assert_eq!(meadow_gap(journal, at(0), 256, 512).0, 512);
+        for pad in [0, 13, 128] {
+            for x in (-3500_i64..=3100).step_by(7) {
+                let p = Cell { y: 123 + x % 337, ..at(x) };
+                let nearest = bites.iter()
+                    .map(|&b| (x - b).abs().max((p.y - 123).abs()))
+                    .min().unwrap() as i32;
+                let (stop, limit) = (256 + pad, 512 + pad);
+                assert_eq!(meadow_gap(journal, p, stop, limit).0, nearest.clamp(stop, limit));
+                assert_eq!(meadow_gap(journal, p, limit - 1, limit).0 == limit, nearest >= limit);
+            }
+        }
+    }
+    let mut dense = World::highlands(17);
+    dense.replay_terrain_edits((0..2048).map(|n| {
+        let x = (1024 + 8 * (n / 2)) * if n % 2 == 0 { 1 } else { -1 };
+        (at(x), Material::Air)
+    }));
+    // A single branch and two disjoint child bounds suffice for 2048 pages.
+    assert_eq!(meadow_gap(&Edits::new(&dense), at(0), 256, 512), (512, 3));
+}
+
+#[test]
+fn highlands_edits_preserve_local_water_guard_even_inside_unchanged_root() {
+    let strip = frontier_world::DirtRunway::new([0, 0], 4, true);
+    let end = strip.native_bounds().1[0] - 1;
+    let at = |x: i64| Cell { x: end + 3000 + x, y: 4000, z: 0 };
+    for mut world in [World::highlands(8), crate::highlands::airfield(8, strip)] {
+        world.replay_terrain_edits([(at(-1500), Material::Air), (at(1500), Material::Stone)]);
+        let mut tree = Edits::new(&world);
+        if tree.strip.is_some() {
+            // Far above the paved grade is still an analytic cut.
+            assert_eq!(meadow_gap(&tree, at(-3000), 256, 512).0, 256);
+            assert_eq!(meadow_gap(&tree, at(-2600), 256, 512).0, 400);
+        }
+        let old = tree.dry_guard(true, true);
+        let native = tree.dry_guard(true, false);
+        assert_eq!(meadow_gap(&tree, at(0), 256, 512).0, 512);
+        tree.update_water(&world, &HashMap::from([(at(0), true)]), false);
+        let wet = tree.dry_guard(true, true);
+        assert_eq!(old.meadow, wet.meadow);
+        assert_ne!(old, wet);
+        assert_eq!(meadow_gap(&tree, at(0), 256, 512).0, 256);
+        tree.update_water(&world, &HashMap::from([(at(0), false)]), false);
+        assert_eq!(wet, tree.dry_guard(true, true));
+        tree.update_water(&world, &HashMap::from([(at(400), false)]), false);
+        assert_ne!(wet, tree.dry_guard(true, true));
+        assert_eq!(meadow_gap(&tree, at(0), 256, 512).0, 400);
+        tree.update_water(&world, &HashMap::new(), false);
+        assert_eq!(meadow_gap(&tree, at(0), 256, 512).0, 512);
+        assert_eq!(native, tree.dry_guard(true, false));
+    }
+}
+
 #[test]
 fn highlands_edits_preserve_ownership_and_full_cut_proofs() {
     let mut world = World::highlands(19);
@@ -919,8 +1049,8 @@ fn highlands_edits_preserve_meadow_bounds_after_rollback() {
         (Cell { x: 1031, y: 127, z: -17 }, Material::Air),
     ]);
 
-    // The signed gap drives meadowSupport. At the midpoint it crosses
-    // both ends of the 256..512 ramp when the left edits are withdrawn.
+    // The root gap is a lower bound for meadowGap. Rollback can move it
+    // past both ends of the 256..512 ramp, enabling the fast rejection.
     let gap = |tree: &Edits| {
         let [lo, hi] = tree.dry_guard(true, true).meadow.unwrap();
         let p = point(at(0)).unwrap();
@@ -957,10 +1087,13 @@ fn highlands_edits_preserve_extrema_on_compressed_rollback() {
     full.replay_terrain_edits((0..512).map(|i| (at(i), Material::Air)));
     let mut tree = Edits::new(&full);
     assert_eq!(tree.words.len(), 4 * WORDS);
+    let probe = Cell { x: -400, ..at(0) };
+    assert_eq!(meadow_gap(&tree, probe, 256, 512).0, 392);
     for world in [&one, &full, &one] {
         assert!(tree.update(world));
         let fresh = Edits::new(world);
         assert_eq!(&tree.words[ROOT..ROOT + 7], &fresh.words[ROOT..ROOT + 7]);
+        assert_eq!(meadow_gap(&tree, probe, 256, 512).0, meadow_gap(&fresh, probe, 256, 512).0);
         assert!(tree.cuts_deep_water(point(at(317)).unwrap(), 1.));
     }
     // Every byte lane can be the last live cell, including the high bit.

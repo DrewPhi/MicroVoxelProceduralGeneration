@@ -20,6 +20,7 @@ use std::{io::Read, path::Path};
 const MAGIC: &[u8; 8] = b"FVPLAY01";
 const BAG: &[u8; 8] = b"FVBAG001";
 const SURVEY: &[u8; 8] = b"FVREACH1";
+const HABITAT: &[u8; 8] = b"FVHABT01";
 const MAX_BYTES: u64 = 2 << 30;
 
 type Resting = (u64, (DVec3, Quat), Arc<crate::pickaxe_demo::Grids>);
@@ -355,7 +356,15 @@ fn encode_player(world: &World, m: &Mining, water: &mut Interactions, player: Op
     } else if fleet.is_some() {
         return Err("A shared checkpoint requires an active player".into());
     }
+    let creatures = out.len();
     m.companion.write(&mut out, Some(world))?;
+    // A native crown cut or pending bite has a different meaning over a
+    // bare terrain source. Keep the original file identity and slot key
+    // so previous checkpoints and worlds without actors are unaffected.
+    if out.len() != creatures && world.is_highlands() {
+        out.extend(HABITAT);
+        out.push(world.has_highlands_flora() as u8);
+    }
     if water.rubble.enabled {
         if !water.rubble.selected.is_empty() {
             out.extend(SURVEY);
@@ -581,7 +590,16 @@ fn load_player(
         if let Some(person) = &mut player {
             person.read_fleet(&mut reader.0, &world)?;
         }
+        let creatures = reader.0.len();
         m.companion = creature_trial::Trial::read(&world, &mut reader.0)?;
+        if reader.0.len() != creatures && world.is_highlands() {
+            if let Some(rest) = reader.0.strip_prefix(HABITAT) {
+                reader.0 = rest;
+                if reader.boolean()? != world.has_highlands_flora() {
+                    return Err("Checkpoint requires matching Highlands vegetation".into());
+                }
+            }
+        }
         if let Some(rest) = reader.0.strip_prefix(SURVEY) {
             reader.0 = rest;
             let count = reader.count(24)?;

@@ -11,6 +11,7 @@ pub mod checkpoint;
 pub mod climb;
 pub mod conure;
 pub mod dig;
+pub mod flock;
 pub mod humanoid;
 mod locomotion;
 pub mod meerkat;
@@ -18,6 +19,7 @@ pub mod population;
 pub mod route;
 mod runtime;
 pub mod swim;
+pub mod territory;
 pub use runtime::{Creature, Flow};
 mod wildlife;
 pub use anatomy::{individual_seed, Morphology};
@@ -208,6 +210,11 @@ impl Rig {
 pub trait Terrain {
     fn grid(&self) -> VoxelGrid;
     fn material(&self, cell: Cell) -> Material;
+    /// Include nonblocking vegetation for the infrequent feeding probes.
+    /// Override this if the collision provider caches only solid cells.
+    fn forage(&self, cell: Cell) -> Material {
+        self.material(cell)
+    }
     /// Conservative broad phase for a closed, metre-space box. Return
     /// false only if no blocking voxel touches it, including its boundary.
     /// When in doubt defer to the individual current material queries.

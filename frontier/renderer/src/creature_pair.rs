@@ -223,7 +223,7 @@ pub(super) fn exchange_fish(
         let swimmer = &koi.swimmer;
         let at = swimmer.body().at;
         let (rig, parts) = match other.owner {
-            Owner::Koi => continue,
+            Owner::Koi | Owner::School(_) | Owner::Flock(_) => continue,
             Owner::Flyer => {
                 let a = &flyer.as_ref().unwrap().bird;
                 if at.distance_squared(a.body().at) > reach * reach {
@@ -252,7 +252,7 @@ pub(super) fn exchange_fish(
         let mut a = contact::submerged(swimmer, point);
         a.velocity -= n * bias;
         let b = match other.owner {
-            Owner::Koi => unreachable!(),
+            Owner::Koi | Owner::School(_) | Owner::Flock(_) => unreachable!(),
             Owner::Flyer => contact::airborne(&flyer.as_ref().unwrap().bird, point),
             Owner::Walker(id) => contact::grounded(pack.animal_mut(id).unwrap(), point),
         };
@@ -262,7 +262,7 @@ pub(super) fn exchange_fish(
         }
         koi.push(point, impulse);
         match other.owner {
-            Owner::Koi => unreachable!(),
+            Owner::Koi | Owner::School(_) | Owner::Flock(_) => unreachable!(),
             Owner::Flyer => {
                 let f = flyer.as_mut().unwrap();
                 f.bird.push(-impulse);
@@ -275,14 +275,117 @@ pub(super) fn exchange_fish(
     reply
 }
 
+// The population solver already resolves walker pairs. Use the same
+// native contact patch and equal/opposite impulse for pairs involving
+// a flock or school, with no per-cell work until reach bounds overlap.
+enum Member<'a> {
+    Bird(&'a Bird),
+    Fish(&'a frontier_creatures::swim::Swimmer),
+    Walker(&'a Animal),
+}
+impl Member<'_> {
+    fn at(&self) -> DVec3 {
+        match self {
+            Self::Bird(b) => b.body().at,
+            Self::Fish(f) => f.body().at,
+            Self::Walker(a) => a.body().at,
+        }
+    }
+    fn site(&self, p: DVec3) -> frontier_physics::contact::Site {
+        match self {
+            Self::Bird(b) => contact::airborne(b, p),
+            Self::Fish(f) => contact::submerged(f, p),
+            Self::Walker(a) => contact::grounded(a, p),
+        }
+    }
+    fn grid<'a>(
+        &'a self,
+        bounds: &'a Bounds,
+        poses: &'a mut Vec<Segment>,
+    ) -> (&'a Rig, &'a Bounds, &'a [Segment]) {
+        let rig = match self {
+            Self::Bird(b) => {
+                b.poses_into(poses);
+                b.rig()
+            }
+            Self::Fish(f) => {
+                f.poses_into(poses);
+                f.rig()
+            }
+            Self::Walker(a) => {
+                a.poses_into(poses);
+                a.rig()
+            }
+        };
+        (rig, bounds, poses)
+    }
+}
+
+pub(super) fn exchange_groups(
+    actors: &[Actor],
+    wild: &mut wildlife::Wildlife,
+    pack: &mut Population,
+) {
+    let (mut pa, mut pb) = (Vec::new(), Vec::new());
+    for (i, a) in actors.iter().enumerate() {
+        if !a.owner.grouped() || a.damage.active() {
+            continue;
+        }
+        for (j, b) in actors.iter().enumerate() {
+            if b.damage.active() || (b.owner.grouped() && j <= i) {
+                continue;
+            }
+            let member = |owner| match owner {
+                Owner::Flock(k) => Member::Bird(wild.bird(k)),
+                Owner::School(k) => Member::Fish(wild.fish(k)),
+                Owner::Walker(id) => {
+                    Member::Walker(pack.animals().find(|(k, _)| *k == id).unwrap().1)
+                }
+                _ => unreachable!("singletons and social groups are separate spawn modes"),
+            };
+            let (first, other) = (member(a.owner), member(b.owner));
+            if first.at().distance_squared(other.at()) > (a.bounds.reach + b.bounds.reach).powi(2) {
+                continue;
+            }
+            let Some((point, n, bias)) = overlap(
+                first.grid(&a.bounds, &mut pa),
+                other.grid(&b.bounds, &mut pb),
+            ) else {
+                continue;
+            };
+            let mut site = first.site(point);
+            site.velocity -= n * bias;
+            let j = Exchange::stop(site, other.site(point), n, 0.5).impulse;
+            if j == DVec3::ZERO {
+                continue;
+            }
+            wild.push(a.owner, point, j);
+            if let Owner::Walker(id) = b.owner {
+                pack.animal_mut(id).unwrap().push(point, -j);
+            } else {
+                wild.push(b.owner, point, -j);
+            }
+        }
+    }
+}
+
 fn shape<'a>(
     actor: &'a Actor,
     flyer: &'a Option<Flyer>,
     koi: &'a Option<fish::Koi>,
+    wild: &'a wildlife::Wildlife,
 ) -> (&'a Rig, &'a Bounds, Vec<Segment>) {
     let poses = actor.damage.poses();
     let (rig, poses) = match actor.owner {
         Owner::Walker(_) => (actor.damage.walker().unwrap().rig(), poses.unwrap()),
+        Owner::Flock(i) => {
+            let b = wild.bird(i);
+            (b.rig(), poses.unwrap_or_else(|| b.poses()))
+        }
+        Owner::School(i) => {
+            let f = wild.fish(i);
+            (f.rig(), poses.unwrap_or_else(|| f.poses()))
+        }
         Owner::Flyer => {
             let b = &flyer.as_ref().unwrap().bird;
             (b.rig(), poses.unwrap_or_else(|| b.poses()))
@@ -295,6 +398,55 @@ fn shape<'a>(
     (rig, &actor.bounds, poses)
 }
 
+fn scene_shape<'a>(scene: &'a Scene, actor: &'a Actor) -> (&'a Rig, &'a Bounds, Vec<Segment>) {
+    if let Owner::Walker(id) = actor.owner {
+        if !actor.damage.active() {
+            let m = scene.animal(id);
+            return (m.rig(), &actor.bounds, m.poses());
+        }
+    }
+    shape(actor, &scene.flyer, &scene.koi, &scene.wild)
+}
+
+/// Called once per overlapping actor pair after both scenes took their
+/// physics tick. Slot and walker IDs are local to their own scene.
+pub(super) fn exchange_neighbors(a: &mut Scene, i: usize, b: &mut Scene, j: usize) {
+    let (first, second) = (&a.actors[i], &b.actors[j]);
+    let (oa, ob) = (first.owner, second.owner);
+    let fallen = first.damage.active() || second.damage.active();
+    if let (Owner::Walker(x), Owner::Walker(y)) = (oa, ob) {
+        if !fallen {
+            a.pack.exchange(&mut b.pack, x, y);
+            return;
+        }
+    }
+    let (ra, ba, pa) = scene_shape(a, first);
+    let (rb, bb, pb) = scene_shape(b, second);
+    // Keep the contact geometry fixed through the solve. Only the articulated
+    // case needs a buffer. A live pair shares a single centre of pressure.
+    let mut links = Vec::new();
+    let base = if fallen {
+        patches((ra, ba, &pa), (rb, bb, &pb), |ia, ib, p| {
+            let n = (pa[ia].at - pb[ib].at).try_normalize().unwrap_or(DVec3::Y);
+            links.push((ia, ib, p.contact(pa[0].at, n)));
+        });
+        None
+    } else {
+        overlap((ra, ba, &pa), (rb, bb, &pb)).map(|c| (0, 0, c))
+    };
+    for (ia, ib, (point, n, bias)) in base.into_iter().chain(links) {
+        let sa = a.part_site(oa, ia, point);
+        let sb = b.part_site(ob, ib, point);
+        let mut site = sa.physical;
+        site.velocity -= n * bias;
+        let impulse = Exchange::stop(site, sb.physical, n, 0.5).impulse;
+        if impulse != DVec3::ZERO {
+            a.pair_push(sa, impulse);
+            b.pair_push(sb, -impulse);
+        }
+    }
+}
+
 /// Active walkers already exchange impulses with every loose link via
 /// ContactBridge. For every other pair with at least one articulated body,
 /// keep the contact patch per *link*. A distant fragment must never kick
@@ -303,17 +455,20 @@ pub(super) fn exchange_fallen(
     actors: &mut [Actor],
     flyer: &mut Option<Flyer>,
     koi: &mut Option<fish::Koi>,
+    wild: &mut wildlife::Wildlife,
 ) -> bool {
     if actors.len() < 2 || !actors.iter().any(|a| a.damage.active()) {
         return false;
     }
-    let mut spans = [None; MAX_WALKERS + 2];
+    let mut spans = [None; wildlife::MAX_ACTORS];
     for (slot, a) in spans.iter_mut().zip(actors.iter()) {
         let (lo, hi) = if let Some(span) = a.damage.span() {
             span
         } else {
             let p = match a.owner {
                 Owner::Walker(_) => continue,
+                Owner::Flock(i) => wild.bird(i).body().at,
+                Owner::School(i) => wild.fish(i).body().at,
                 Owner::Flyer => flyer.as_ref().unwrap().bird.body().at,
                 Owner::Koi => koi.as_ref().unwrap().swimmer.body().at,
             };
@@ -341,8 +496,8 @@ pub(super) fn exchange_fallen(
             } else {
                 continue;
             };
-            let (ra, ba, pa) = shape(a, flyer, koi);
-            let (rb, bb, pb) = shape(b, flyer, koi);
+            let (ra, ba, pa) = shape(a, flyer, koi, wild);
+            let (rb, bb, pb) = shape(b, flyer, koi, wild);
             patches((ra, ba, &pa), (rb, bb, &pb), |ia, ib, p| {
                 let n = (pa[ia].at - pb[ib].at).try_normalize().unwrap_or(DVec3::Y);
                 contacts.push((ia, ib, p.contact(pa[0].at, n)));
@@ -352,6 +507,8 @@ pub(super) fn exchange_fallen(
                 let target = b.damage.site(ib, point).unwrap_or_else(|| match b.owner {
                     Owner::Flyer => contact::airborne(&flyer.as_ref().unwrap().bird, point),
                     Owner::Koi => contact::submerged(&koi.as_ref().unwrap().swimmer, point),
+                    Owner::Flock(i) => contact::airborne(wild.bird(i), point),
+                    Owner::School(i) => contact::submerged(wild.fish(i), point),
                     Owner::Walker(_) => unreachable!(),
                 });
                 site.velocity -= n * bias;
@@ -371,6 +528,7 @@ pub(super) fn exchange_fallen(
                         f.alert = 0.45;
                     }
                     Owner::Koi => koi.as_mut().unwrap().push(point, -j),
+                    Owner::Flock(_) | Owner::School(_) => wild.push(b.owner, point, -j),
                     Owner::Walker(_) => unreachable!(),
                 }
             }

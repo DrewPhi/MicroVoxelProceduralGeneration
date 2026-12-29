@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -16,6 +16,35 @@ const mode=process.argv[4],turntable=mode==='turntable';
 const live=mode==='play';
 const nativeGL=process.env.CREATURE_NATIVE_GL==='1';
 const species=turntable?'models-'+process.argv[3]:process.argv[3]+(mode==='recovery'?'-recovery':'');
+
+// Only include captures from ./eval. Interpolate numeric seeds and counts,
+// never imported model names, captions, or arbitrary filenames.
+async function expeditionStills(root){
+    const folders=(await readdir(root)).filter(d=>/^expedition-earth-\d{1,10}$/.test(d));
+    const items=[];
+    for(const dir of folders.sort((a,b)=>a.localeCompare(b,'en',{numeric:true}))){
+        const number=Number(dir.slice('expedition-earth-'.length));
+        const file=join(root,dir,'report.json');
+        if(!existsSync(file)||!existsSync(join(root,dir,'expedition.png')))continue;
+        const report=JSON.parse(await readFile(file,'utf8'));
+        if(report.seed!==number||!report.wildlife?.territories?.length)continue;
+        const labels=[];
+        for(const [key,plural] of Object.entries({deer:'deer',fox:'foxes',meerkat:'meerkats',spider:'spiders',conure:'conures',koi:'koi'})){
+            const points=report[key+'_positions'];
+            if(Array.isArray(points)&&points.length)labels.push(points.length+' '+(points.length===1?key:plural));
+        }
+        const image=dir+'/expedition.png';
+        const movie=existsSync(join(root,dir,'expedition.mp4'));
+        const media=movie
+            ?'<video preload="metadata" muted playsinline loop controls poster="'+image+'" src="'+dir+'/expedition.mp4" aria-label="Expedition seed '+number+'"></video>'
+            :'<a href="'+image+'"><img alt="Expedition seed '+number+'" src="'+image+'"></a>';
+        items.push('<figure>'+media+'<a href="'+image+'">Seed '+number+' ↗</a><small>'+labels.join(' · ')+'</small></figure>');
+        if(items.length===12)break;
+    }
+    if(!items.length)return '';
+    return '<aside id="encounters"><h2>Expedition sightings</h2><p>Counts include all active animals nearby. Open a still to see it at full size. To visit a location, use its seed in the launch command.</p>'
+        +'<code>./tools/play_earth.sh expedition --seed 68</code><div id="habitats">'+items.join('')+'</div></aside>';
+}
 const profile=await mkdtemp(join(tmpdir(),'frontier-creature-'));
 const tempFilm=join(output,species+'.partial.mp4');
 const chrome=spawn(process.env.CHROME || 'google-chrome',[
@@ -378,6 +407,58 @@ try{
             await compare(['humanoid'],'player','',[1,5,9,12,17,21,24,26.5,4.4],duration);
             await compare([...cast,'humanoid'],'recovery','-recovery',[.3,4.8,5.2,9.8,15.7,11.4],16);
         }else if(cast.includes(species))await compare(cast,'creatures','',[1.2,4.5,12,17,20.8,23.1,26.5,7.9],duration);
+    }
+    if(mode==='stills'&&species==='ecosystem'){
+        const earth=['nature','hunt','flock','school','herd','expedition'];
+        if(existsSync(join(output,'ecosystem.mp4')) && earth.every(k=>existsSync(join(root,k+'-earth',k+'.mp4')))){
+            // Count projected centres with the actual camera. This catches
+            // a flock flying behind the lens. Terrain can still occlude it.
+            for(const key of earth){
+                const directory=join(root,key+'-earth');
+                const read=async name=>JSON.parse(await readFile(join(directory,name+'.json'),'utf8'));
+                const [camera,report]=await Promise.all([read(key+'.capture'),read('report')]);
+                const m=camera.eye_relative_view_projection_columns;
+                const framed=p=>{
+                    const [x,y,z]=p.map((v,i)=>v-camera.eye[i]);
+                    const row=i=>m[i]*x+m[i+4]*y+m[i+8]*z+m[i+12];
+                    const w=row(3);
+                    return w>0 && Math.abs(row(0))<w && Math.abs(row(1))<w && row(2)>=0 && row(2)<=w;
+                };
+                const points=['conure','deer','koi','fox','meerkat','spider'].flatMap(k=>report[k+'_positions']||[]);
+                const n=points.filter(framed).length;
+                console.log('Creature study',key,'has',n,'of',points.length,'actor centres in the final frustum');
+                if(!n && key!=='expedition')throw Error('All animals left the final frame of '+key);
+            }
+            // Save a normal local file as well, so opening it doesn't depend
+            // on preserving a query string in the OS file manager.
+            const page=join(root,'wildlife-'+seed+'.html');
+            const sightings=await expeditionStills(root);
+            const html=(await readFile('creatures/physics.html','utf8'))
+                .replace('<!-- local expedition stills -->',()=>sightings)
+                .replace('<html lang="en">','<html lang="en" data-wildlife="'+Number(seed)+'">')
+                .replaceAll('../output/engine/eval/','./').replaceAll('watch.html','../../../creatures/watch.html');
+            await writeFile(page,html);
+            const gallery=pathToFileURL(page).href;
+            await send('Emulation.setDeviceMetricsOverride',{width:1376,height:930,deviceScaleFactor:1,mobile:false},sessionId);
+            await send('Page.navigate',{url:gallery},sessionId);
+            await waitFor('location.href.split("#")[0]==='+JSON.stringify(gallery)+' && document.querySelectorAll("nav button").length===7');
+            for(const key of [...earth,'ecosystem']){
+                await evaluate('buttons[entries.findIndex(e=>e[0]==='+JSON.stringify(key)+')].click()');
+                await waitFor("film.currentSrc.endsWith('/"+key+".mp4') && film.readyState>=2 && film.videoWidth===960 && film.videoHeight===540");
+                await evaluate('film.pause();film.currentTime=1.4');
+                await waitFor('!film.seeking && film.readyState>=2 && Math.abs(film.currentTime-1.4)<0.04');
+            }
+            await waitFor('Array.from(document.querySelectorAll("nav img,#habitats img")).every(i=>i.complete && i.naturalWidth>0)');
+            await waitFor('Array.from(document.querySelectorAll("#habitats video")).every(v=>v.readyState>=1 && Math.abs(v.duration-6)<.04 && v.videoWidth===960)');
+            await evaluate('document.querySelectorAll("#habitats video").forEach(v=>{v.currentTime=.6})');
+            await waitFor('Array.from(document.querySelectorAll("#habitats video")).every(v=>!v.seeking && v.readyState>=2 && Math.abs(v.currentTime-.6)<.04)');
+            console.log('Verified',await evaluate('document.querySelectorAll("#habitats figure").length'),'expedition sightings with',await evaluate('document.querySelectorAll("#habitats video").length'),'seeded films');
+            const still=await send('Page.captureScreenshot',{format:'jpeg',quality:94},sessionId);
+            await writeFile(join(root,'wildlife-'+seed+'.jpg'),Buffer.from(still.data,'base64'));
+            await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true},sessionId);
+            if(!await evaluate('document.documentElement.scrollWidth<=innerWidth'))throw Error('Mobile wildlife player overflow');
+            console.log('Verified wildlife reel, six native Earth films, seeking and mobile layout.');
+        }
     }
     if(mode==='stills'&&species==='conure'){
         const all=['conure','climber','koi','shore','crossing','burrow','pack','injury','collision','beetle','kingfisher','trout'];

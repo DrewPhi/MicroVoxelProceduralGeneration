@@ -65,7 +65,9 @@ const common=`
 uniform mat3 basis,lightBasis;
 uniform vec3 focus;
 uniform vec2 span;
-const float lightSize=${shadowWidth.toFixed(1)};
+uniform float lightSize,depthRange;
+uniform bool flatFloor;
+const bool ensemble=${study.kind==='ecosystem'};
 vec3 rotateBy(vec3 v,vec4 q){return v+2.*cross(q.xyz,cross(q.xyz,v)+q.w*v);}
 `;
 // A conservative screen rectangle per occupied cell. Slab intersection
@@ -80,6 +82,11 @@ flat out vec3 pos;
 out vec3 offset;
 void main(){
   vec2 signUV=vec2((gl_VertexID&1)*2-1,(gl_VertexID&2)-1);
+  if(ensemble&&flatFloor){
+    gl_Position=vec4(signUV,0.,1.);
+    offset=.5*(basis[0]*span.x*signUV.x+basis[1]*span.y*signUV.y);
+    return;
+  }
   vec2 uv=signUV*.871;
   pos=center;rot=quaternion;rgb=color;
   offset=basis[0]*uv.x+basis[1]*uv.y;
@@ -97,11 +104,12 @@ uniform vec3 paw[${Math.max(1,study.legs)}];
 uniform float water;
 uniform float attenuation;
 uniform float aerial;
+uniform float meadow;
 float visibility(vec3 p,float cosine){
   vec3 s=(p-focus)*lightBasis;
   vec2 uv=s.xy/lightSize+.5;
   if(any(greaterThan(abs(uv-.5),vec2(.49))))return 1.;
-  float d=.5-(s.z+.084/max(.20,cosine))/256.;
+  float d=.5-(s.z+.084/max(.20,cosine))/depthRange;
   float lit=0.;
   for(int i=-1;i<=1;i++)for(int j=-1;j<=1;j++){
     float depth=texture(shadow,uv+vec2(i,j)/1024.).x;
@@ -109,39 +117,60 @@ float visibility(vec3 p,float cosine){
   }
   return lit/9.;
 }
+float terrainNoise(vec2 at){
+  uvec2 v=uvec2(ivec2(floor(at)));
+  uint h=v.x*235673289u^v.y*68032183u^${study.seed>>>0}u;
+  h=(h^(h>>16))*0x7feb352du;h=(h^(h>>15))*0x846ca68bu;
+  return float(h^(h>>16))/4294967296.;
+}
 void main(){
-  vec4 invQ=vec4(-rot.xyz,rot.w);
-  vec3 dir=rotateBy(basis[2],invQ);
-  vec3 start=rotateBy(offset,invQ);
-  vec3 invD=1./mix(dir,vec3(.0000001),lessThan(abs(dir),vec3(.0000001)));
-  vec3 d0=-start*invD,d1=.5*abs(invD);
-  vec3 a=d0-d1,b=d0+d1;
-  float t=min(b.x,min(b.y,b.z));
-  if(t<max(a.x,max(a.y,a.z)))discard;
-  vec3 p=pos+offset+basis[2]*t;
+  vec3 p,n,albedo;
+  if(ensemble&&flatFloor){
+    // These four habitats have exactly one solid half-space. Intersect its
+    // native voxel tops directly so the flock can outgrow the studio floor.
+    vec3 q=focus+offset;
+    p=q-basis[2]*(q.y/basis[2].y);
+    n=vec3(0,1,0);
+    float shade=.914+.079*terrainNoise(p.xz)+.074*terrainNoise(p.xz*.25);
+    albedo=(meadow>0.?vec3(146,174,103):vec3(224,180,127))*shade/255.;
+  }else{
+    vec4 invQ=vec4(-rot.xyz,rot.w);
+    vec3 dir=rotateBy(basis[2],invQ);
+    vec3 start=rotateBy(offset,invQ);
+    vec3 invD=1./mix(dir,vec3(.0000001),lessThan(abs(dir),vec3(.0000001)));
+    vec3 d0=-start*invD,d1=.5*abs(invD);
+    vec3 a=d0-d1,b=d0+d1;
+    float t=min(b.x,min(b.y,b.z));
+    if(t<max(a.x,max(a.y,a.z)))discard;
+    p=pos+offset+basis[2]*t;
+    vec3 localNormal=sign(dir)*(t==b.x?vec3(1,0,0):t==b.y?vec3(0,1,0):vec3(0,0,1));
+    n=rotateBy(localNormal,rot);
+    albedo=rgb;
+  }
   float z=dot(p-focus,basis[2]);
-  gl_FragDepth=.5-z/256.;
+  gl_FragDepth=flatFloor?min(.999999,.5-z/depthRange):.5-z/depthRange;
 #ifdef LIGHT
   outColor=vec4(1.);
 #else
-  vec3 localNormal=sign(dir)*(t==b.x?vec3(1,0,0):t==b.y?vec3(0,1,0):vec3(0,0,1));
-  vec3 n=rotateBy(localNormal,rot);
   float cosine=max(0.,dot(n,lightBasis[2]));
   float sun=cosine>0.?cosine*visibility(p,cosine):0.;
   float ao=1.;
-  if(p.y<=1.001){
+  if(!ensemble&&p.y<=1.001){
     vec3 v=(p-hip)*vec3(.26,.28,.48);
     ao-=.36*exp(-dot(v,v));
     for(int i=0;i<${study.legs};i++){vec3 w=p-paw[i];ao-=.37*exp(-.85*dot(w,w));}
   }
   vec3 ambient=mix(vec3(.42,.34,.31),vec3(.59,.68,.82),n.y*.5+.5);
   vec3 light=ao*(ambient+sun*vec3(.91,.73,.49));
-  vec3 col=rgb*sqrt(max(vec3(0.),light));
+  vec3 col=albedo*sqrt(max(vec3(0.),light));
   float haze=smoothstep(5.,30.,-z);
   if(aerial>0.)haze=.14*smoothstep(32.,112.,-z);
   if(aerial>0. && p.y<0.01){
     float dune=sin(p.x*.23+sin(p.z*.14))+cos(p.z*.12-p.x*.04);
-    col*=mix(vec3(.78,.70,.66),vec3(1.0,.99,.96),.5+.25*dune);
+    if(meadow>0.){
+      float grass=sin(.049*p.z+.27*dune)+cos(.067*p.x+.028*p.z);
+      col*=mix(vec3(.55,.68,.67),vec3(.98,.94,.78),smoothstep(-2.,2.,grass+.22*dune));
+    }else col*=mix(vec3(.78,.70,.66),vec3(1.0,.99,.96),.5+.25*dune);
     haze=.24*smoothstep(14.,118.,-z);
   }
   if(water>0. && p.y<water-.0001){
@@ -199,7 +228,7 @@ function noise(x,z){
   h=Math.imul(h^(h>>>16),0x7feb352d);h=Math.imul(h^(h>>>15),0x846ca68b);
   return ((h^(h>>>16))>>>0)/4294967296;
 }
-function world(c,poses,origin,basis,width,frame,parts=study.parts){
+function world(c,poses,origin,basis,width,frame,parts=c?.parts??study.parts){
   length=0;
   const h=width*9/16;
   const [cx,,cz]=origin;
@@ -214,7 +243,7 @@ function world(c,poses,origin,basis,width,frame,parts=study.parts){
   const reach=floorView?max(-far,min(100,Math.ceil((h*.5-along+bank*basis[4]+3)/max(.01,elevation)))):
     min(98,Math.ceil((h*.5-origin[1]+3)/max(.01,-basis[5]))+4);
   const center=(reach-far)*.5,midX=cx-center*basis[2],midZ=cz+center*basis[0];
-  const radius=c?Math.ceil(Math.hypot((far+reach)*.5,width/2+4)):-1;
+  const radius=c&&!c.members?Math.ceil(Math.hypot((far+reach)*.5,width/2+4)):-1;
   for(let x=floor(midX)-radius;x<=midX+radius;x++)for(let z=floor(midZ)-radius;z<=midZ+radius;z++){
     const u=(x+.5-cx)*basis[0]+(z+.5-cz)*basis[2];
     const v=floorView?(z+.5-cz)*basis[0]-(x+.5-cx)*basis[2]:
@@ -263,13 +292,23 @@ function world(c,poses,origin,basis,width,frame,parts=study.parts){
     gl.uniformMatrix3fv(id('basis'),false,sun?light:basis);
     gl.uniformMatrix3fv(id('lightBasis'),false,light);
     gl.uniform3fv(id('focus'),origin);
-    gl.uniform2f(id('span'),sun?shadowWidth:width,sun?shadowWidth:h);
+    const lightSize=c?.lightSize??shadowWidth;
+    gl.uniform2f(id('span'),sun?lightSize:width,sun?lightSize:h);
+    gl.uniform1f(id('depthRange'),max(256,2*lightSize));
     if(!sun){
-      gl.uniform3fv(id('hip'),poses[0].slice(0,3));
+      gl.uniform1f(id('lightSize'),lightSize);
+      gl.uniform1f(id('meadow'),c?.meadow?1:0);
       gl.uniform1f(id('water'),c?.water||0);
       gl.uniform1f(id('attenuation'),c?.attenuation??1);
       gl.uniform1f(id('aerial'),c?.aerial?1:0);
-      if(study.legs)gl.uniform3fv(id('paw[0]'),Array.from({length:study.legs},(_,i)=>poses[3*i+3].slice(0,3)).flat());
+      if(c?.members){
+        gl.uniform1i(id('flatFloor'),1);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,1);
+        gl.uniform1i(id('flatFloor'),0);
+      }else{
+        gl.uniform3fv(id('hip'),poses[0].slice(0,3));
+        if(study.legs)gl.uniform3fv(id('paw[0]'),Array.from({length:study.legs},(_,i)=>poses[3*i+3].slice(0,3)).flat());
+      }
     }
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,length/10);
   }
@@ -285,9 +324,9 @@ function projection(basis,focus,width){
   return ([a,b,d])=>[480+((a-focus[0])*basis[0]+(d-focus[2])*basis[2])*scale,
     270-((a-focus[0])*basis[3]+(b-focus[1])*basis[4]+(d-focus[2])*basis[5])*scale];
 }
-function drawSkeleton(poses,project,loads=[],hands=null,cut=-1){
+function drawSkeleton(poses,project,loads=[],hands=null,cut=-1,edges=null){
   ctx.fillStyle='#21182965';ctx.fillRect(0,0,960,540);
-  for(const [a,b] of poses.length===study.rest.length?study.edges:study.skeleton){
+  for(const [a,b] of edges??(poses.length===study.rest.length?study.edges:study.skeleton)){
     if(b===cut)continue;
     ctx.strokeStyle='#fff5d9';ctx.lineWidth=2;
     ctx.beginPath();ctx.moveTo(...project(poses[a]));ctx.lineTo(...project(poses[b]));ctx.stroke();
@@ -386,11 +425,44 @@ function backdrop(y,scroll){
     }
   }
 }
+function wildlife(c,id,i,speed,cue,project){
+  // The marker is tied to the world position of an input or a consumed cell.
+  // It never supplies a destination to the animal controllers.
+  ctx.save();
+  let disturbed=false;
+  for(const [start,p,kind] of c.markers){
+    const alarm=kind==='alarm',t=(i-start)/(alarm?22:15);
+    if(t<0||t>=1)continue;
+    disturbed||=alarm;
+    ctx.save();ctx.translate(...project(p));
+    ctx.globalAlpha=1-t*t;
+    ctx.strokeStyle=alarm?'#ff916d':'#ffe369';
+    ctx.lineWidth=alarm?3:2;
+    ctx.beginPath();ctx.arc(0,0,(alarm?15:4)*(1+t),0,Math.PI*2);ctx.stroke();
+    ctx.fillStyle=ctx.strokeStyle;
+    ctx.beginPath();ctx.arc(0,0,alarm?5:2.5,0,Math.PI*2);ctx.fill();
+    ctx.restore();
+  }
+  ctx.fillStyle='#191622f5';ctx.fillRect(0,0,960,55);ctx.fillRect(0,495,960,45);
+  ctx.fillStyle='#ffda64';ctx.font='bold 14px sans-serif';
+  ctx.fillText('MICROVOXEL',23,33);
+  ctx.fillStyle='#beb2d2';ctx.fillText('WILDLIFE   /   0'+(id+1),150,33);
+  ctx.fillStyle='#fff8f2';ctx.font='bold 23px sans-serif';ctx.fillText(c.title,291,36);
+  ctx.font='17px sans-serif';ctx.textAlign='right';ctx.fillText(c.members,937,34);
+  ctx.font='bold 15px monospace';ctx.fillText('Mean speed   '+speed.toFixed(2)+' m/s',937,521);
+  ctx.font='15px sans-serif';ctx.fillStyle='#ddd4ed';ctx.fillText(c.measures[i],703,521);
+  ctx.textAlign='left';ctx.font='bold 16px sans-serif';ctx.fillStyle='#ffda64';ctx.fillText(cue,23,521);
+  if(disturbed){
+    ctx.fillStyle='#ff916d';ctx.fillText('●   Disturbance',139,521);
+  }
+  ctx.fillStyle='#ffda64';ctx.fillRect(0,536,960*(i+1)/c.frames.length,4);
+  ctx.restore();
+}
 function draw(id,i,rig=skeleton){
   const c=cases[id];
   const [poses,loads,v,cue]=c.frames[i];
   const basis=axes(c.angle+orbit,max(.035,min(1.52,c.tilt+incline)));
-  const width=c.span*zoom;
+  const width=(c.widths?.[i]??c.span)*zoom;
   const [x,y,z]=poses[0];
   const [dx,dy]=study.focus;
   let focus=[x+dx,dy+(y-study.height)*.46,z];
@@ -406,7 +478,8 @@ function draw(id,i,rig=skeleton){
     ctx.fillStyle=g;ctx.fillRect(0,0,960,540);
   }else backdrop(270+scale*(focus[1]*basis[4]+(c.aerial?117:31)*basis[5]/basis[4]),x);
   ctx.drawImage(surface,0,0,960,540);
-  if(rig)drawSkeleton(poses,projection(basis,focus,width),loads,c.hands,c.cut&&i>=c.cut[0]?c.cut[1]:-1);
+  if(rig)drawSkeleton(poses,projection(basis,focus,width),loads,c.hands,c.cut&&i>=c.cut[0]?c.cut[1]:-1,c.skeleton);
+  if(c.members)return wildlife(c,id,i,v,cue,projection(basis,focus,width));
   ctx.fillStyle='#201b2aed';ctx.beginPath();ctx.roundRect(23,22,258,71,9);ctx.fill();
   ctx.fillStyle='#ffda64';ctx.font='bold 12px sans-serif';ctx.fillText('MICROVOXEL     /     '+study.name.toUpperCase()+'     '+(c.live?'LIVE':String(id+1).padStart(2,'0')),39,45);
   ctx.font='bold 25px sans-serif';ctx.fillStyle='#fffaf3';ctx.fillText(c.title,38,77,229);
@@ -459,7 +532,7 @@ function choose(i){
   selected=i;tick=orbit=incline=0;zoom=1;seek.max=cases[i].frames.length-1;
   render();
 }
-$('#info').textContent='Seed '+study.seed+'   ·   '+(study.herd?'20 individuals':study.parts.reduce((s,p)=>s+p.cells.length,0)+' voxels')+'   ·   '+(study.pitch*100)+' cm';
+$('#info').textContent='Seed '+study.seed+'   ·   '+(study.kind==='ecosystem'?'Wildlife studies':study.herd?'20 individuals':study.parts.reduce((s,p)=>s+p.cells.length,0)+' voxels')+'   ·   '+(study.pitch*100)+' cm';
 $('#toggle').onclick=()=>{resumeMotion();playing=!playing;render()};
 $('#rig').onclick=()=>{skeleton=!skeleton;$('#rig').setAttribute('aria-pressed',skeleton);render()};
 $('#reset').onclick=()=>{orbit=incline=0;zoom=1;render()};

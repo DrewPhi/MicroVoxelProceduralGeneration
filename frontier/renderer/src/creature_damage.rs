@@ -52,6 +52,20 @@ impl Damage {
     pub(super) fn span(&self) -> Option<(DVec3, DVec3)> {
         self.fallen.as_ref().map(|f| f.span())
     }
+    pub(super) fn max_link_speed(&self) -> Option<f64> {
+        let f = self.fallen.as_ref()?;
+        Some(
+            (0..f.bind.len())
+                .map(|k| {
+                    let part = f.h.part(k);
+                    f.bodies
+                        .point_velocity(part, f.bodies.pose(part).at)
+                        .length_squared()
+                })
+                .fold(0., f64::max)
+                .sqrt(),
+        )
+    }
     pub(super) fn poses(&self) -> Option<Vec<Segment>> {
         let f = self.fallen.as_ref()?;
         Some(f.bodies.poses(f.h))
@@ -116,15 +130,15 @@ impl Fallen {
                 let a = scene.animal(id);
                 (bodies.insert_animal(a)?, a.poses())
             }
-            Owner::Flyer => {
-                let b = &scene.flyer.as_ref().unwrap().bird;
+            Owner::Flyer | Owner::Flock(_) => {
+                let b = scene.bird_for(owner);
                 let bind = b.poses();
                 let h = bodies.insert(b.rig(), &bind)?;
                 bodies.boost(h, b.velocity());
                 (h, bind)
             }
-            Owner::Koi => {
-                let k = &scene.koi.as_ref().unwrap().swimmer;
+            Owner::Koi | Owner::School(_) => {
+                let k = scene.swimmer(owner);
                 let bind = k.poses();
                 let h = bodies.insert(k.rig(), &bind)?;
                 for (local, &p) in bind.iter().enumerate() {
@@ -196,7 +210,34 @@ fn attach(scene: &mut Scene, index: usize, mut f: Fallen) {
     if let Owner::Walker(id) = scene.actors[index].owner {
         f.walker = scene.pack.remove(id);
     }
+    scene.wild.disable(scene.actors[index].owner);
     scene.actors[index].damage.fallen = Some(Box::new(f));
+}
+
+/// A successful pounce leaves an intact, unpowered articulated body.
+/// Do not respawn, remove geometry, or manufacture a fracture impulse.
+pub(super) fn caught(actors: &mut [Actor], pack: &mut Population, id: u64) -> bool {
+    let owner = Owner::Walker(id);
+    let Some(actor) = actors.iter_mut().find(|a| {
+        a.owner == owner
+            && !a.damage.active()
+            && wildlife::role(a.species)
+                == Some(frontier_creatures::population::ecology::Role::Prey)
+    }) else {
+        return false;
+    };
+    let Some(animal) = pack.animal_mut(id) else {
+        return false;
+    };
+    let mut bodies = Bodies::default();
+    let Ok(h) = bodies.insert_animal(animal) else {
+        return false;
+    };
+    let mut f = Fallen::new(bodies, h, animal.poses());
+    f.walker = pack.remove(id);
+    actor.caught = true;
+    actor.damage.fallen = Some(Box::new(f));
+    true
 }
 
 /// An intact walker can tumble, gather its feet under load, then rejoin
@@ -218,8 +259,12 @@ pub(super) const STUMBLE: f64 = 2.;
 fn weaken(scene: &mut Scene, index: usize, mask: u16) {
     scene.actors[index].damage.weak = mask;
     match scene.actors[index].owner {
-        Owner::Flyer => {
-            let b = &mut scene.flyer.as_mut().unwrap().bird;
+        owner @ (Owner::Flyer | Owner::Flock(_)) => {
+            let b = if let Owner::Flock(i) = owner {
+                &mut scene.wild.flock.as_mut().unwrap().birds[i]
+            } else {
+                &mut scene.flyer.as_mut().unwrap().bird
+            };
             for (i, side) in [Side::Right, Side::Left].into_iter().enumerate() {
                 if mask & (1 << i) != 0 {
                     b.set_strength(side, 0.08);
@@ -234,7 +279,7 @@ fn weaken(scene: &mut Scene, index: usize, mask: u16) {
                 }
             }
         }
-        Owner::Koi => {}
+        Owner::Koi | Owner::School(_) => {}
     }
 }
 
@@ -259,8 +304,8 @@ pub(super) fn impact(
         }
         let weak = scene.actors[index].damage.weak;
         let limb = match owner {
-            Owner::Flyer => {
-                let bird = &scene.flyer.as_ref().unwrap().bird;
+            Owner::Flyer | Owner::Flock(_) => {
+                let bird = scene.bird_for(owner);
                 // The last four links are the two two-piece wings.
                 let first = scene.actors[index].parts.len() - 4;
                 if part >= first {
@@ -281,10 +326,10 @@ pub(super) fn impact(
                         .unwrap()
                 }
             }
-            Owner::Koi => 0,
+            Owner::Koi | Owner::School(_) => 0,
         };
         if shock < BREAK && weak & (1 << limb) == 0 {
-            if owner != Owner::Koi {
+            if !matches!(owner, Owner::Koi | Owner::School(_)) {
                 weaken(scene, index, weak | (1 << limb));
             }
             return 0.;
@@ -306,6 +351,7 @@ pub(super) fn impact(
 
 pub(super) fn step(
     actors: &mut [Actor],
+    ecological: bool,
     pack: &mut Population,
     ground: &impl Terrain,
     aquatic: &mut water::Aquatic,
@@ -371,6 +417,9 @@ pub(super) fn step(
                 // returned walker on the next tick, at the inherited pose.
                 pack.insert(id, f.walker.take().unwrap())
                     .expect("suspended walker");
+                if ecological {
+                    wildlife::assign(pack, id, actor.species, actor.home);
+                }
                 if actor.returning {
                     pack.set_goal(id, Some(actor.home)).unwrap();
                 }
@@ -415,16 +464,20 @@ pub(super) fn restore(scene: &mut Scene, index: usize, input: &mut &[u8]) -> Res
     }
     let n = usize::from(take::<u8>(&mut tail)?);
     let rig = match actor.owner {
-        Owner::Flyer => scene.flyer.as_ref().ok_or("missing flyer")?.bird.rig(),
+        Owner::Flyer | Owner::Flock(_) => scene.bird_for(actor.owner).rig(),
         Owner::Walker(id) => scene.animal(id).rig(),
-        Owner::Koi => scene.koi.as_ref().ok_or("missing swimmer")?.swimmer.rig(),
+        Owner::Koi | Owner::School(_) => scene.swimmer(actor.owner).rig(),
     };
     let count = match actor.owner {
-        Owner::Flyer => 2,
+        Owner::Flyer | Owner::Flock(_) => 2,
         Owner::Walker(_) => rig.limbs.len(),
-        Owner::Koi => 0,
+        Owner::Koi | Owner::School(_) => 0,
     };
     if actor.damage.active()
+        || (actor.caught
+            && (n == 0
+                || wildlife::role(actor.species)
+                    != Some(frontier_creatures::population::ecology::Role::Prey)))
         || count > 16
         || (u32::from(weak) >> count) != 0
         || (n != 0 && n != actor.parts.len())
@@ -453,7 +506,7 @@ pub(super) fn restore(scene: &mut Scene, index: usize, input: &mut &[u8]) -> Res
     let handle = bodies.insert(rig, &bind)?;
     bodies.read_fall(handle, &mut src)?;
     let intact = (1..n).all(|k| bodies.attached(handle.part(k)));
-    if recover.is_some() != (matches!(actor.owner, Owner::Walker(_)) && intact) {
+    if recover.is_some() != (matches!(actor.owner, Owner::Walker(_)) && intact && !actor.caught) {
         return Err("invalid recovery state for the stored joints".into());
     }
     let mut f = Fallen::new(bodies, handle, bind);
@@ -814,7 +867,8 @@ mod tests {
             assert!(!pair::exchange_fallen(
                 &mut s.actors,
                 &mut s.flyer,
-                &mut s.koi
+                &mut s.koi,
+                &mut s.wild
             ));
             let bottom = s
                 .animal(1)
@@ -841,7 +895,8 @@ mod tests {
             assert!(pair::exchange_fallen(
                 &mut s.actors,
                 &mut s.flyer,
-                &mut s.koi
+                &mut s.koi,
+                &mut s.wild
             ));
             let f = s.actors[0].damage.fallen.as_ref().unwrap();
             assert!(f.bodies.velocity(paw).y > -1.);

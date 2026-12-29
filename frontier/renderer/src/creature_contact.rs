@@ -36,9 +36,10 @@ pub(super) fn grounded(a: &Animal, point: DVec3) -> PhysicalSite {
 #[derive(Clone, Copy)]
 pub(in crate::mining) struct Site {
     owner: Owner,
+    model: Option<u64>,
     part: usize,
     point: DVec3,
-    physical: PhysicalSite,
+    pub(super) physical: PhysicalSite,
     pub(in crate::mining) velocity: Vec3,
 }
 impl Site {
@@ -55,19 +56,20 @@ impl Scene {
     pub(super) fn site(&self, owner: Owner, point: DVec3) -> Site {
         self.part_site(owner, 0, point)
     }
-    fn part_site(&self, owner: Owner, part: usize, point: DVec3) -> Site {
+    pub(super) fn part_site(&self, owner: Owner, part: usize, point: DVec3) -> Site {
         let site = self
             .actors
             .iter()
             .find(|a| a.owner == owner)
             .and_then(|a| a.damage.site(part, point))
             .unwrap_or_else(|| match owner {
-                Owner::Flyer => airborne(&self.flyer.as_ref().unwrap().bird, point),
+                Owner::Flyer | Owner::Flock(_) => airborne(self.bird_for(owner), point),
                 Owner::Walker(id) => grounded(self.animal(id), point),
-                Owner::Koi => submerged(&self.koi.as_ref().unwrap().swimmer, point),
+                Owner::Koi | Owner::School(_) => submerged(self.swimmer(owner), point),
             });
         Site {
             owner,
+            model: None,
             part,
             point,
             physical: site,
@@ -75,25 +77,40 @@ impl Scene {
         }
     }
 
-    pub(super) fn push(&mut self, site: Site, j: DVec3) {
+    // A routine body contact must not replace the scene's current player
+    // disturbance. Return true when a live motor base received the impulse.
+    pub(super) fn pair_push(&mut self, site: Site, j: DVec3) -> bool {
         if let Some(a) = self.actors.iter_mut().find(|a| a.owner == site.owner) {
             if a.damage.push(site.part, site.point, j) {
-                return;
+                return false;
             }
         }
         match site.owner {
+            Owner::Flock(_) | Owner::School(_) => self.wild.push(site.owner, site.point, j),
             Owner::Flyer => {
                 let flyer = self.flyer.as_mut().unwrap();
                 flyer.bird.push(j);
                 flyer.alert = 0.6;
             }
             Owner::Koi => self.koi.as_mut().unwrap().push(site.point, j),
-            Owner::Walker(id) => {
-                self.pack.animal_mut(id).unwrap().push(site.point, j);
-                self.disturbance =
-                    Some((site.point - j.normalize_or_zero() * 0.7, self.ticks() + 120));
-            }
+            Owner::Walker(id) => self.pack.animal_mut(id).unwrap().push(site.point, j),
         }
+        true
+    }
+
+    pub(super) fn push(&mut self, site: Site, j: DVec3) {
+        if !self.pair_push(site, j) {
+            return;
+        }
+        let duration = match site.owner {
+            Owner::Flock(_) | Owner::School(_) => 180,
+            Owner::Walker(_) => 120,
+            _ => return,
+        };
+        self.disturbance = Some((
+            site.point - j.normalize_or_zero() * 0.7,
+            self.ticks() + duration,
+        ));
     }
 
     pub(super) fn contact_walker(&mut self, walker: &mut WalkingCamera) -> Option<(Cell, Cell)> {
@@ -101,12 +118,12 @@ impl Scene {
         for i in 0..self.actors.len() {
             let owner = self.actors[i].owner;
             let (rig, root) = match owner {
-                Owner::Flyer => {
-                    let b = &self.flyer.as_ref().unwrap().bird;
+                Owner::Flyer | Owner::Flock(_) => {
+                    let b = self.bird_for(owner);
                     (b.rig(), b.body().at)
                 }
-                Owner::Koi => {
-                    let a = &self.koi.as_ref().unwrap().swimmer;
+                Owner::Koi | Owner::School(_) => {
+                    let a = self.swimmer(owner);
                     (a.rig(), a.body().at)
                 }
                 Owner::Walker(id) => {
@@ -166,9 +183,9 @@ impl Mining {
     // Merge the moving models into each live query. Leave the expensive
     // terrain/settled-body cache and its revision key untouched.
     pub(in crate::mining) fn current_aim(&self, world: &World, camera: Camera) -> Option<Aim> {
-        let Some(scene) = self.companion.scene.as_ref() else {
+        if !self.has_creatures() {
             return self.aim;
-        };
+        }
         let (eye, dir) = crate::highlands::pick_ray(world, camera);
         let range = if self.pick.is_some() {
             PICK_REACH
@@ -176,7 +193,7 @@ impl Mining {
             HAND_REACH
         };
         let mut aim = self.aim;
-        for m in &scene.models {
+        for m in self.creature_models() {
             let limit = aim.map_or(range, |a| a.hit.distance);
             if let Some(hit) = m.ray(eye, dir, limit) {
                 if hit.distance < limit || aim.is_none() {
@@ -198,12 +215,9 @@ impl Mining {
         origin: DVec3,
         hit: &mut Option<Contact>,
     ) {
-        let Some(scene) = self.companion.scene.as_ref() else {
-            return;
-        };
         let motion = stroke.motion;
         let grip = origin + motion.start.position.as_dvec3();
-        for m in &scene.models {
+        for m in self.creature_models() {
             if !m.within(grip, 1.6) {
                 continue;
             }
@@ -226,16 +240,25 @@ impl Mining {
 
     pub(in crate::mining) fn creature_site(&self, id: Option<u64>, point: DVec3) -> Option<Site> {
         let id = id?;
-        let scene = self.companion.scene.as_ref()?;
+        let scene = self
+            .companion
+            .scenes()
+            .find(|s| s.models.iter().any(|m| m.id == id))?;
         let index = scene.models.iter().position(|m| m.id == id)?;
         let actor = scene.actors.iter().find(|a| a.parts.contains(&index))?;
-        Some(scene.part_site(actor.owner, index - actor.parts.start, point))
+        let mut site = scene.part_site(actor.owner, index - actor.parts.start, point);
+        site.model = Some(id);
+        Some(site)
     }
 
     pub(in crate::mining) fn transfer_to_creature(&mut self, site: Site, j: Vec3, grip_loss: f32) {
-        let Some(scene) = &mut self.companion.scene else {
+        let Some(scene) = self.companion.scenes_mut().find(|s| {
+            site.model
+                .is_none_or(|id| s.models.iter().any(|m| m.id == id))
+        }) else {
             return;
         };
+        scene.startle(site.point, 5.5);
         let impulse = j.as_dvec3();
         let kinetic = 0.5 * impulse.dot(site.dv(impulse));
         let work = impulse.dot(site.physical.velocity) + kinetic;
@@ -260,7 +283,6 @@ impl Mining {
         };
         let model = self
             .creature_models()
-            .iter()
             .find(|m| Some(m.id) == aim.body)
             .unwrap();
         let normal = model.model_pose().1 * IVec3::from_array(aim.hit.normal).as_vec3();
@@ -279,57 +301,57 @@ impl Mining {
     // One pressure sample per physical body before excavation. A broken
     // wing behind cover must not be thrown with an exposed torso.
     pub(in crate::mining) fn blast_creature(&mut self, world: &World, point: DVec3, radius: f64) {
-        let Some(scene) = &mut self.companion.scene else {
-            return;
-        };
-        for i in 0..scene.actors.len() {
-            let owner = scene.actors[i].owner;
-            let count = if scene.actors[i].damage.active() {
-                scene.actors[i].parts.len()
-            } else {
-                1
-            };
-            for part in 0..count {
-                let at = if let Some(site) = scene.actors[i].damage.site(part, DVec3::ZERO) {
-                    -site.arm
+        for scene in self.companion.scenes_mut() {
+            scene.startle(point, (radius * 12.).max(12.));
+            for i in 0..scene.actors.len() {
+                let owner = scene.actors[i].owner;
+                let count = if scene.actors[i].damage.active() {
+                    scene.actors[i].parts.len()
                 } else {
-                    match owner {
-                        Owner::Flyer => scene.flyer.as_ref().unwrap().bird.body().at,
-                        Owner::Walker(id) => scene.animal(id).body().at,
-                        Owner::Koi => scene.koi.as_ref().unwrap().swimmer.center(),
-                    }
+                    1
                 };
-                let delta = at - point;
-                let distance = delta.length();
-                let reach = radius * 2.5;
-                if distance >= reach {
-                    continue;
+                for part in 0..count {
+                    let at = if let Some(site) = scene.actors[i].damage.site(part, DVec3::ZERO) {
+                        -site.arm
+                    } else {
+                        match owner {
+                            Owner::Flyer | Owner::Flock(_) => scene.bird_for(owner).body().at,
+                            Owner::Walker(id) => scene.animal(id).body().at,
+                            Owner::Koi | Owner::School(_) => scene.swimmer(owner).center(),
+                        }
+                    };
+                    let delta = at - point;
+                    let distance = delta.length();
+                    let reach = radius * 2.5;
+                    if distance >= reach {
+                        continue;
+                    }
+                    let direction = delta.try_normalize().unwrap_or(DVec3::Y);
+                    let cover = distance - 2. * voxel_size();
+                    if cover > 0.
+                        && frontier_world::raycast_solid(
+                            world,
+                            at.to_array(),
+                            (-direction).to_array(),
+                            cover,
+                        )
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    let site = scene.part_site(owner, part, at);
+                    let speed = 9. * (1. - distance / reach).powi(2);
+                    scene.push(site, direction * (speed / site.physical.inverse_mass));
+                    let shock = 0.5 * speed * speed;
+                    damage::impact(
+                        scene,
+                        owner,
+                        part,
+                        point,
+                        shock,
+                        0.05 * shock / site.physical.inverse_mass,
+                    );
                 }
-                let direction = delta.try_normalize().unwrap_or(DVec3::Y);
-                let cover = distance - 2. * voxel_size();
-                if cover > 0.
-                    && frontier_world::raycast_solid(
-                        world,
-                        at.to_array(),
-                        (-direction).to_array(),
-                        cover,
-                    )
-                    .is_some()
-                {
-                    continue;
-                }
-                let site = scene.part_site(owner, part, at);
-                let speed = 9. * (1. - distance / reach).powi(2);
-                scene.push(site, direction * (speed / site.physical.inverse_mass));
-                let shock = 0.5 * speed * speed;
-                damage::impact(
-                    scene,
-                    owner,
-                    part,
-                    point,
-                    shock,
-                    0.05 * shock / site.physical.inverse_mass,
-                );
             }
         }
     }

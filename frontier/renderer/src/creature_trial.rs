@@ -28,6 +28,20 @@ mod fish;
 #[path = "creature_orders.rs"]
 mod orders;
 pub(super) use orders::Marker;
+#[path = "creature_bounds.rs"]
+mod bounds;
+#[cfg(test)]
+#[path = "creature_browse_tests.rs"]
+mod browse_tests;
+#[cfg(test)]
+#[path = "creature_cost.rs"]
+mod cost;
+#[path = "creature_expedition.rs"]
+mod expedition;
+#[path = "creature_habitat.rs"]
+mod habitat;
+#[path = "creature_neighbors.rs"]
+mod neighbors;
 #[path = "creature_pair.rs"]
 mod pair;
 #[path = "creature_save.rs"]
@@ -36,10 +50,29 @@ mod save;
 mod spawn;
 #[path = "creature_water.rs"]
 mod water;
+#[path = "creature_wildlife.rs"]
+mod wildlife;
+pub(crate) use expedition::expedition_enabled;
+pub(crate) use habitat::expedition_view;
+pub(crate) use wildlife::WildlifeLens;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Presentation {
+    Visible,
+    PhysicsOnly,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Observer {
+    walking: bool,
+    danger: Option<DVec3>,
+    player: Option<(Cell, Cell)>,
+}
 
 #[derive(Default)]
 pub(super) struct Trial {
     scene: Option<Box<Scene>>,
+    expedition: Option<Box<expedition::Expedition>>,
     retry: f32,
 }
 
@@ -66,6 +99,8 @@ pub(crate) enum Species {
 enum Owner {
     Flyer,
     Walker(u64),
+    Flock(usize),
+    School(usize),
     Koi,
 }
 // The first five entries are also the on-disk walker tags in FVMOBS01.
@@ -139,6 +174,7 @@ struct Actor {
     home: DVec3,
     returning: bool,
     damage: damage::Damage,
+    caught: bool,
 }
 struct Scene {
     burrow: Option<burrow::Task>,
@@ -146,20 +182,25 @@ struct Scene {
     flyer: Option<Flyer>,
     koi: Option<fish::Koi>,
     pack: Population,
+    wild: wildlife::Wildlife,
     water: water::Aquatic,
     actors: Vec<Actor>,
     models: Vec<FallingBody>,
     offsets: Vec<DVec3>,
     scratch: Vec<frontier_creatures::Pose>,
     cache: spawn::GroundCache,
+    bounds: bounds::Cache,
     clock: frontier_physics::Clock,
     disturbance: Option<(DVec3, u64)>,
 }
 
 // Cache only blocking cells. Water, optics and vegetation shading must
 // continue using the full world. Cached pages track revision and lineage.
-struct Ground<F>(RefCell<F>);
-impl<F: FnMut(Cell) -> Option<Material>> Terrain for Ground<F> {
+struct Ground<'a, F>(RefCell<F>, &'a World);
+impl<F: FnMut(Cell) -> Option<Material>> Terrain for Ground<'_, F> {
+    fn forage(&self, c: Cell) -> Material {
+        wildlife::forage(self.1, c)
+    }
     fn grid(&self) -> VoxelGrid {
         voxel_grid()
     }
@@ -300,18 +341,23 @@ impl Flyer {
 
 impl Scene {
     fn empty(world: &World) -> Self {
+        Self::seeded(world.seed())
+    }
+    fn seeded(seed: u64) -> Self {
         Self {
             burrow: None,
             orders: Default::default(),
             water: Default::default(),
             flyer: None,
             koi: None,
-            pack: Population::new(world.seed()),
+            pack: Population::new(seed),
+            wild: Default::default(),
             actors: Vec::new(),
             models: Vec::new(),
             offsets: Vec::new(),
             scratch: Vec::new(),
             cache: spawn::GroundCache::default(),
+            bounds: Default::default(),
             clock: Default::default(),
             disturbance: None,
         }
@@ -320,6 +366,7 @@ impl Scene {
     fn spawn(world: &World, camera: Camera, fly: bool, count: usize, swim: bool) -> Option<Self> {
         Self::spawn_roster(world, camera, fly, &vec![Species::Fox; count], swim)
     }
+    #[cfg(test)]
     fn spawn_roster(
         world: &World,
         camera: Camera,
@@ -327,12 +374,25 @@ impl Scene {
         roster: &[Species],
         swim: bool,
     ) -> Option<Self> {
+        Self::spawn_with(world, camera, fly, roster, swim, false)
+    }
+    fn spawn_with(
+        world: &World,
+        camera: Camera,
+        fly: bool,
+        roster: &[Species],
+        swim: bool,
+        ecology: bool,
+    ) -> Option<Self> {
         let count = roster.len().min(MAX_WALKERS);
         let mut scene = Self::empty(world);
+        scene.wild.enabled = ecology;
         if fly || count > 0 {
             let mut cache = spawn::GroundCache::default();
-            let ground = Ground(RefCell::new(cache.begin(world, count)));
-            if fly {
+            let ground = Ground(RefCell::new(cache.begin(world, count)), world);
+            if fly && ecology {
+                scene.spawn_flock(world, camera, &ground);
+            } else if fly {
                 if let Some(f) = Flyer::spawn(world, camera, &ground) {
                     scene.register(
                         Owner::Flyer,
@@ -363,7 +423,11 @@ impl Scene {
                         world.seed(),
                     );
                     scene.actors.last_mut().unwrap().definition = definition;
+                    let home = animal.body().at;
                     scene.pack.insert(id, animal).expect("unique actor id");
+                    if ecology {
+                        wildlife::assign(&mut scene.pack, id, species, home);
+                    }
                 }
             }
             drop(ground);
@@ -380,6 +444,10 @@ impl Scene {
     }
 
     fn spawn_fish(&mut self, world: &World, camera: Camera) {
+        if self.wild.enabled {
+            self.spawn_school(world, camera);
+            return;
+        }
         if let Some(koi) = fish::Koi::spawn(world, camera, self.ticks(), &self.actors) {
             self.register(
                 Owner::Koi,
@@ -398,48 +466,67 @@ impl Scene {
     }
 
     fn register(&mut self, owner: Owner, species: Species, rig: &Rig, home: DVec3, seed: u64) {
-        // Every part has its own lattice origin. Preserve half-cell
-        // offsets and joint locations before quantizing the integer deltas.
-        let first = self.models.len();
-        for p in rig.parts() {
-            let offset = p.cells[0].center;
-            let voxels = p
-                .cells
-                .iter()
-                .map(|b| {
-                    let [x, y, z] = ((b.center - offset) / rig.pitch)
-                        .round()
-                        .as_i64vec3()
-                        .to_array();
-                    PlantVoxel {
-                        cell: Cell { x, y, z },
-                        material: Material::Wood,
-                        color: linear(b.rgb),
-                    }
-                })
-                .collect();
-            let model = FallingBody::new(
-                DetachedVoxelBody {
-                    pivot: Cell { x: 0, y: 0, z: 0 },
-                    module: None,
-                    voxels,
-                },
-                Vec3::ZERO,
-                seed,
-            );
-            self.models.push(model);
-            self.offsets.push(offset);
-        }
+        self.bind(owner, species, rig, home, seed, Presentation::Visible);
+    }
 
+    fn bind(
+        &mut self,
+        owner: Owner,
+        species: Species,
+        rig: &Rig,
+        home: DVec3,
+        seed: u64,
+        presentation: Presentation,
+    ) {
+        // Background physics needs the part indices and contact bounds,
+        // but none of the per-voxel rendering data. Never publish this
+        // scene directly. Promotion rebuilds the presentation from scratch.
+        let first = self.actors.last().map_or(0, |a| a.parts.end);
+        let parts = first..first + rig.parts().count();
+        if presentation == Presentation::Visible {
+            debug_assert_eq!(first, self.models.len());
+            // Every part has its own lattice origin. Preserve half-cell
+            // offsets and joint locations before quantizing the integer deltas.
+            for p in rig.parts() {
+                let offset = p.cells[0].center;
+                let voxels = p
+                    .cells
+                    .iter()
+                    .map(|b| {
+                        let [x, y, z] = ((b.center - offset) / rig.pitch)
+                            .round()
+                            .as_i64vec3()
+                            .to_array();
+                        PlantVoxel {
+                            cell: Cell { x, y, z },
+                            material: Material::Wood,
+                            color: linear(b.rgb),
+                        }
+                    })
+                    .collect();
+                let model = FallingBody::new(
+                    DetachedVoxelBody {
+                        pivot: Cell { x: 0, y: 0, z: 0 },
+                        module: None,
+                        voxels,
+                    },
+                    Vec3::ZERO,
+                    seed,
+                );
+                self.models.push(model);
+                self.offsets.push(offset);
+            }
+        }
         self.actors.push(Actor {
             definition: None,
             owner,
             species,
-            parts: first..self.models.len(),
+            parts,
             bounds: pair::Bounds::new(rig),
             home,
             returning: false,
             damage: Default::default(),
+            caught: false,
         });
     }
 
@@ -470,13 +557,13 @@ impl Scene {
                 continue;
             }
             let (center, v, w) = match actor.owner {
-                Owner::Flyer => {
-                    let b = &self.flyer.as_ref().unwrap().bird;
+                Owner::Flyer | Owner::Flock(_) => {
+                    let b = self.bird_for(actor.owner);
                     b.poses_into(&mut poses);
                     (b.body().at, b.velocity(), DVec3::ZERO)
                 }
-                Owner::Koi => {
-                    let a = &self.koi.as_ref().unwrap().swimmer;
+                Owner::Koi | Owner::School(_) => {
+                    let a = self.swimmer(actor.owner);
                     a.poses_into(&mut poses);
                     (a.center(), a.velocity(), a.spin())
                 }
@@ -505,8 +592,8 @@ impl Scene {
         }
         let rig = match actor.owner {
             Owner::Walker(id) => self.animal(id).rig(),
-            Owner::Flyer => self.flyer.as_ref().unwrap().bird.rig(),
-            Owner::Koi => self.koi.as_ref().unwrap().swimmer.rig(),
+            Owner::Flyer | Owner::Flock(_) => self.bird_for(actor.owner).rig(),
+            Owner::Koi | Owner::School(_) => self.swimmer(actor.owner).rig(),
         };
         rig.trunk.name.clone()
     }
@@ -536,6 +623,17 @@ impl Scene {
         if steps == 0 {
             return;
         }
+        let observer = self.begin_frame(world, walker);
+        self.solve_range(world, camera, air, surface, start..start + steps, observer);
+        self.publish();
+    }
+    // Contact and water bookkeeping belong to the frame, even when
+    // neighboring populations have to solve one tick at a time.
+    fn begin_frame(
+        &mut self,
+        world: &World,
+        walker: Option<&mut crate::walking::WalkingCamera>,
+    ) -> Observer {
         let walking = walker.is_some();
         let danger = walker
             .as_ref()
@@ -543,6 +641,25 @@ impl Scene {
             .map(|eye| DVec3::from_array(eye) - DVec3::Y * 0.5);
         let player = walker.and_then(|w| self.contact_walker(w));
         self.water.begin(world);
+        Observer {
+            walking,
+            danger,
+            player,
+        }
+    }
+    fn solve_range(
+        &mut self,
+        world: &World,
+        camera: Camera,
+        air: Air<'_>,
+        surface: Option<&crate::voxel_waves::Surface>,
+        ticks: std::ops::Range<u64>,
+        Observer {
+            walking,
+            danger,
+            player,
+        }: Observer,
+    ) {
         let disabled = |owner| {
             self.actors
                 .iter()
@@ -552,7 +669,7 @@ impl Scene {
         if let Some(k) = self.koi.as_mut().filter(|_| !skip_fish) {
             // A solitary swimmer never needs a solid-only world snapshot.
             if self.actors.len() == 1 {
-                for tick in start..start + steps {
+                for tick in ticks {
                     k.step(
                         world,
                         player,
@@ -562,30 +679,36 @@ impl Scene {
                         self.orders.drive(Owner::Koi, 0.9),
                     );
                 }
-                self.publish();
                 return;
             }
         }
         {
-            let ground = Ground(RefCell::new(self.cache.begin(world, self.pack.len())));
+            let ground = Ground(
+                RefCell::new(self.cache.begin(world, self.actors.len())),
+                world,
+            );
+            let ground = self.bounds.begin(world, &ground);
             // Keep the transient walking hull out of cached terrain. The
             // sight ray to a walker must only test intervening obstacles.
-            let flight_ground = Ground(RefCell::new(|c: Cell| {
-                if player.is_some_and(|(lo, hi)| {
-                    c.x >= lo.x
-                        && c.x < hi.x
-                        && c.y >= lo.y
-                        && c.y < hi.y
-                        && c.z >= lo.z
-                        && c.z < hi.z
-                }) {
-                    Some(Material::Wood)
-                } else {
-                    let m = ground.material(c);
-                    m.is_blocking().then_some(m)
-                }
-            }));
-            for tick in start..start + steps {
+            let flight_ground = Ground(
+                RefCell::new(|c: Cell| {
+                    if player.is_some_and(|(lo, hi)| {
+                        c.x >= lo.x
+                            && c.x < hi.x
+                            && c.y >= lo.y
+                            && c.y < hi.y
+                            && c.z >= lo.z
+                            && c.z < hi.z
+                    }) {
+                        Some(Material::Wood)
+                    } else {
+                        let m = ground.material(c);
+                        m.is_blocking().then_some(m)
+                    }
+                }),
+                world,
+            );
+            for tick in ticks {
                 if let Some(f) = self.flyer.as_mut().filter(|_| !skip_bird) {
                     f.step(
                         &flight_ground,
@@ -606,8 +729,25 @@ impl Scene {
                         self.orders.drive(Owner::Koi, 0.9),
                     );
                 }
+                let threat = self
+                    .disturbance
+                    .filter(|(_, until)| tick < *until)
+                    .map(|(p, _)| p)
+                    .or(danger);
+                if self.wild.enabled {
+                    self.wild.step(
+                        &flight_ground,
+                        air,
+                        world,
+                        surface,
+                        &mut self.water,
+                        player,
+                        threat,
+                        &mut self.orders,
+                    );
+                }
                 if !self.pack.is_empty() {
-                    if tick % 240 == 0 {
+                    if !self.wild.enabled && tick % 240 == 0 {
                         spawn::roam(&mut self.pack, &mut self.actors);
                     }
                     if self.orders.active() {
@@ -616,11 +756,6 @@ impl Scene {
                         let terrain = self.water.terrain(world, None);
                         self.orders.step(&mut self.pack, world, &terrain);
                     }
-                    let threat = self
-                        .disturbance
-                        .filter(|(_, until)| tick < *until)
-                        .map(|(p, _)| p)
-                        .or(danger);
                     self.water
                         .step_pack(&mut self.pack, world, &ground, threat, surface);
                     if let Some(f) = self.flyer.as_mut().filter(|_| !skip_bird) {
@@ -640,18 +775,33 @@ impl Scene {
                         self.disturbance = Some((k.swimmer.body().at, tick + 120));
                     }
                 }
-                pair::exchange_fallen(&mut self.actors, &mut self.flyer, &mut self.koi);
+                if self.wild.enabled {
+                    pair::exchange_groups(&self.actors, &mut self.wild, &mut self.pack);
+                    self.wild.note_activity(&self.pack);
+                }
+                pair::exchange_fallen(
+                    &mut self.actors,
+                    &mut self.flyer,
+                    &mut self.koi,
+                    &mut self.wild,
+                );
                 damage::step(
                     &mut self.actors,
+                    self.wild.enabled,
                     &mut self.pack,
                     &ground,
                     &mut self.water,
                     world,
                     surface,
                 );
+                // Transfer after both solvers have run. The new body starts
+                // integrating next tick even if several ticks share a frame.
+                if self.wild.enabled {
+                    self.wild
+                        .take_captures(&mut self.pack, &mut self.actors, &mut self.orders);
+                }
             }
         }
-        self.publish();
     }
 }
 
@@ -680,16 +830,33 @@ impl Mining {
         &mut self,
         world: &mut World,
         camera: Camera,
+        streaming_view: Option<(Camera, f32)>,
         dt: f32,
         air: Air<'_>,
         mut walker: Option<&mut crate::walking::WalkingCamera>,
         surface: Option<&crate::voxel_waves::Surface>,
     ) {
-        let (fly, roster, swim) = (conure_enabled(), walkers(), koi_enabled());
-        if (self.companion.scene.is_none() && !fly && roster.is_empty() && !swim)
-            || !world.is_highlands()
-            || dt <= 0.
+        if !world.is_highlands() || dt <= 0. {
+            return;
+        }
+        if self.companion.expedition.is_some()
+            || (self.companion.scene.is_none() && expedition_enabled())
         {
+            let e = self
+                .companion
+                .expedition
+                .get_or_insert_with(Default::default);
+            if let Some((view, aspect)) = streaming_view {
+                e.stream(world, view, aspect);
+            }
+            let edits = e.advance(world, camera, dt, air, walker, surface);
+            if !edits.is_empty() {
+                self.terrain_changed(world, edits, Vec3::ZERO);
+            }
+            return;
+        }
+        let (fly, roster, swim) = (conure_enabled(), walkers(), koi_enabled());
+        if self.companion.scene.is_none() && !fly && roster.is_empty() && !swim {
             return;
         }
         if self.step_burrow(world, camera, dt, walker.as_deref_mut()) {
@@ -702,90 +869,103 @@ impl Mining {
             }
             self.companion.retry = 1.;
             self.companion.scene =
-                Scene::spawn_roster(world, camera, fly, roster, swim).map(Box::new);
+                Scene::spawn_with(world, camera, fly, roster, swim, wildlife::enabled())
+                    .map(Box::new);
         }
         if let Some(scene) = &mut self.companion.scene {
-            if swim && scene.koi.is_none() {
+            if swim && scene.koi.is_none() && scene.wild.school.is_none() {
                 self.companion.retry -= dt;
                 if self.companion.retry <= 0. {
                     self.companion.retry = 1.;
                     scene.spawn_fish(world, camera);
-                    if scene.koi.is_some() {
+                    if scene.koi.is_some() || scene.wild.school.is_some() {
                         scene.publish();
                     }
                 }
             }
             scene.advance_wet(world, camera, dt, air, walker, surface);
+            if scene.wild.enabled {
+                let cells = scene.consume(world);
+                if !cells.is_empty() {
+                    self.terrain_changed(world, cells, Vec3::ZERO);
+                }
+            }
         }
     }
-    pub(crate) fn creature_models(&self) -> &[FallingBody] {
-        self.companion
-            .scene
-            .as_ref()
-            .map_or(&[], |s| s.models.as_slice())
+    pub(crate) fn creature_models(&self) -> impl Iterator<Item = &FallingBody> {
+        self.creature_model_groups().flatten()
     }
-    /// Weakened actuators, separated joints and active paddlers.
+    pub(crate) fn creature_model_groups(&self) -> impl Iterator<Item = &[FallingBody]> {
+        self.companion.scenes().map(|s| s.models.as_slice())
+    }
+    pub(crate) fn has_creatures(&self) -> bool {
+        self.companion.scenes().any(|s| !s.models.is_empty())
+    }
     pub(crate) fn creature_condition(&self, species: Species) -> (usize, usize, usize) {
-        let Some(s) = self.companion.scene.as_ref() else {
-            return (0, 0, 0);
-        };
         let mut total = (0, 0, 0);
-        for a in s.actors.iter().filter(|a| a.species == species) {
-            let (weak, cut) = a.damage.counts();
-            total.0 += weak;
-            total.1 += cut;
-            if let Owner::Walker(id) = a.owner {
-                total.2 += usize::from(s.pack.swimming(id));
+        for s in self.companion.scenes() {
+            for a in s.actors.iter().filter(|a| a.species == species) {
+                let (weak, cut) = a.damage.counts();
+                total.0 += weak;
+                total.1 += cut;
+                if let Owner::Walker(id) = a.owner {
+                    total.2 += usize::from(s.pack.swimming(id));
+                }
             }
         }
         total
     }
+    /// Count native parts across all loaded groups and report the oldest
+    /// active specimen's simulated age. Sleeping ticks never accumulate.
     pub(crate) fn creature_stats(&self, species: Species) -> (usize, u64) {
-        let Some(s) = self.companion.scene.as_ref() else {
-            return (0, 0);
-        };
-        let n = s
-            .actors
-            .iter()
-            .filter(|a| a.species == species)
-            .map(|a| a.parts.len())
-            .sum();
-        let birth = if species == Species::Koi {
-            s.koi.as_ref().map_or(0, |k| k.birth)
-        } else {
-            0
-        };
-        (n, if n > 0 { s.ticks() - birth } else { 0 })
+        let (mut count, mut age) = (0, 0);
+        for s in self.companion.scenes() {
+            let n: usize = s
+                .actors
+                .iter()
+                .filter(|a| a.species == species)
+                .map(|a| a.parts.len())
+                .sum();
+            if n > 0 {
+                count += n;
+                let birth = if species == Species::Koi {
+                    s.koi.as_ref().map_or(s.wild.birth, |k| k.birth)
+                } else {
+                    0
+                };
+                age = age.max(s.ticks() - birth);
+            }
+        }
+        (count, age)
     }
-    /// Report actual model names separately from the historical slot keys.
     pub(crate) fn creature_names(&self, species: Species) -> Vec<String> {
-        let Some(s) = self.companion.scene.as_ref() else {
-            return vec![];
-        };
-        s.actors
-            .iter()
-            .filter(|a| a.species == species)
-            .map(|a| s.display_name(a))
+        self.companion
+            .scenes()
+            .flat_map(|s| {
+                s.actors
+                    .iter()
+                    .filter(|a| a.species == species)
+                    .map(move |a| s.display_name(a))
+            })
             .collect()
     }
-    /// World-space spine positions, in persistent actor order. Only
-    /// collected when a caller requests a report.
     pub(crate) fn creature_positions(&self, species: Species) -> Vec<[f64; 3]> {
-        let Some(s) = self.companion.scene.as_ref() else {
-            return Vec::new();
-        };
-        s.actors
-            .iter()
-            .filter(|a| a.species == species)
-            .map(|a| {
-                a.damage
-                    .position()
-                    .unwrap_or_else(|| match a.owner {
-                        Owner::Walker(id) => s.animal(id).body().at,
-                        Owner::Flyer => s.flyer.as_ref().unwrap().bird.body().at,
-                        Owner::Koi => s.koi.as_ref().unwrap().swimmer.body().at,
+        self.companion
+            .scenes()
+            .flat_map(|s| {
+                s.actors
+                    .iter()
+                    .filter(|a| a.species == species)
+                    .map(move |a| {
+                        a.damage
+                            .position()
+                            .unwrap_or_else(|| match a.owner {
+                                Owner::Walker(id) => s.animal(id).body().at,
+                                Owner::Flyer | Owner::Flock(_) => s.bird_for(a.owner).body().at,
+                                Owner::Koi | Owner::School(_) => s.swimmer(a.owner).body().at,
+                            })
+                            .to_array()
                     })
-                    .to_array()
             })
             .collect()
     }

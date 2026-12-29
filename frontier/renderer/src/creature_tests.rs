@@ -24,7 +24,7 @@ fn cache_sees_construction_then_removal() {
     };
     for m in [Material::Air, Material::Stone, Material::Air] {
         world.set(p, m);
-        let ground = Ground(RefCell::new(cache.begin(&world)));
+        let ground = Ground(RefCell::new(cache.begin(&world)), &world);
         assert_eq!(ground.material(p), m);
     }
 }
@@ -440,7 +440,7 @@ fn swimming_and_flying_continue_with_their_own_motor_phase() {
     }));
     let mut a = Trial {
         scene: Scene::spawn(&world, camera, true, 0, true).map(Box::new),
-        retry: 0.,
+        ..Default::default()
     };
     assert_eq!(a.scene.as_ref().unwrap().actors.len(), 2);
     for _ in 0..17 {
@@ -470,7 +470,7 @@ fn legacy_worlds_skip_creatures_and_invalid_records_fail_closed() {
     assert!(snapshot(&Trial::default()).is_empty());
     let a = Trial {
         scene: Scene::spawn(&world, Camera::fixture(), true, 0, false).map(Box::new),
-        retry: 0.,
+        ..Default::default()
     };
     let mut bytes = snapshot(&a);
     for end in 8..bytes.len() {
@@ -520,7 +520,7 @@ fn different_ground_rigs_share_contacts_and_keep_their_identity_after_loading() 
     damage::impact(&mut s, owner, 24, at, 1., 1.);
     let mut a = Trial {
         scene: Some(Box::new(s)),
-        retry: 0.,
+        ..Default::default()
     };
     let bytes = snapshot(&a);
     let mut b = Trial::read(&w, &mut bytes.as_slice()).unwrap();
@@ -551,7 +551,7 @@ fn legacy_creature_section_without_orders_still_restores() {
     let (world, camera) = fox_fixture();
     let a = Trial {
         scene: Scene::spawn(&world, camera, true, 1, false).map(Box::new),
-        retry: 0.,
+        ..Default::default()
     };
     let mut bytes = snapshot(&a);
     assert_eq!(bytes.split_off(bytes.len() - 3), [0, 0, 0]);
@@ -729,7 +729,7 @@ fn blueprint_is_embedded_and_restored_without_file_access() {
     scene.advance(&w, c, 1. / 30., calm(), None);
     let mut a = Trial {
         scene: Some(Box::new(scene)),
-        retry: 0.,
+        ..Default::default()
     };
     let mut bytes = snapshot(&a);
     let mut b = Trial::read(&w, &mut bytes.as_slice()).unwrap();
@@ -780,7 +780,7 @@ fn tenth_leg_weakness_does_not_alias_another_actuator_or_break_reload() {
     s.advance(&w, c, 0.017, calm(), None);
     let a = Trial {
         scene: Some(Box::new(s)),
-        retry: 0.,
+        ..Default::default()
     };
     let b = Trial::read(&w, &mut snapshot(&a).as_slice()).unwrap();
     same_motion(&a, &b);
@@ -903,7 +903,7 @@ fn custom_flight_and_swimming_models_round_trip_without_external_files() {
     s.publish();
     let mut a = Trial {
         scene: Some(Box::new(s)),
-        retry: 0.,
+        ..Default::default()
     };
     let bytes = snapshot(&a);
     let mut input = bytes.as_slice();
@@ -927,4 +927,161 @@ fn custom_flight_and_swimming_models_round_trip_without_external_files() {
         .unwrap();
     broken[i] = b']';
     assert!(Trial::read(&w, &mut broken.as_slice()).is_err());
+}
+
+#[test]
+fn wild_flock_and_school_restore_every_motor_after_damage_and_camera_departure() {
+    use winit::keyboard::KeyCode;
+    for lake in [false, true] {
+        let mut world = World::empty(44);
+        let mut camera = Camera::fixture();
+        camera.set_explicit_pose(Some([0., 2., 0.]), Some([0., 1.9, 3.2]));
+        if lake {
+            world.set_fluid_occupancy((-52..=52).flat_map(|x| {
+                (6..=47).flat_map(move |y| (4..=104).map(move |z| (Cell { x, y, z }, true)))
+            }));
+        }
+        let scene = Scene::spawn_with(&world, camera, !lake, &[], lake, true).unwrap();
+        let n = scene.actors.len();
+        assert!(n >= 6);
+        let mut mine = Mining::default();
+        mine.companion.scene = Some(Box::new(scene));
+        for i in 0..n {
+            assert!(mine.creature_order(&world, camera, KeyCode::F2));
+            assert!(mine.creature_motor_key(KeyCode::ArrowRight, true));
+            let s = mine.companion.scene.as_mut().unwrap();
+            let who = if lake {
+                Owner::School(i)
+            } else {
+                Owner::Flock(i)
+            };
+            assert!(s.orders.drive(who, 1.).is_some());
+            assert!(mine.creature_motor_key(KeyCode::ArrowRight, false));
+        }
+        assert!(mine.creature_order(&world, camera, KeyCode::F1));
+        let s = mine.companion.scene.as_mut().unwrap();
+        for _ in 0..6 {
+            s.advance(&world, camera, 1. / 30., calm(), None);
+        }
+        let who = s.actors[2].owner;
+        let at = s.models[s.actors[2].parts.start].model_pose().0;
+        let before = s.models.len();
+        damage::impact(s, who, 1, at, 10., 0.001);
+        assert!(s.actors[2].damage.active());
+        assert!(s
+            .actors
+            .iter()
+            .enumerate()
+            .all(|(i, a)| i == 2 || !a.damage.active()));
+        s.advance(&world, camera, 1. / 30., calm(), None);
+        let mut a = mine.companion;
+        let buf = snapshot(&a);
+        assert!(buf.starts_with(b"FVMOBS03"));
+        let mut b = Trial::read(&world, &mut buf.as_slice()).unwrap();
+        same_motion(&a, &b);
+        let mut far = camera;
+        far.position += DVec3::X * 1000.;
+        for _ in 0..8 {
+            a.scene
+                .as_mut()
+                .unwrap()
+                .advance(&world, camera, 1. / 30., calm(), None);
+            b.scene
+                .as_mut()
+                .unwrap()
+                .advance(&world, far, 1. / 30., calm(), None);
+            same_motion(&a, &b);
+        }
+        assert_eq!(b.scene.as_ref().unwrap().models.len(), before);
+    }
+}
+
+#[test]
+fn wild_hunt_and_native_grazing_are_real_world_interactions() {
+    if !frontier_world::volume_fbm::earth::enabled() {
+        return;
+    }
+    for hunt in [true, false] {
+        let mut camera = Camera::fixture();
+        let (mut world, roster) = if hunt {
+            camera.set_explicit_pose(
+                Some([-10531.1308, 122.8, -10001.26379]),
+                Some([-10525.1308, 121.2, -9995.26379]),
+            );
+            (
+                crate::highlands::world(1270969192),
+                vec![
+                    Species::Fox,
+                    Species::Meerkat,
+                    Species::Meerkat,
+                    Species::Meerkat,
+                    Species::Meerkat,
+                ],
+            )
+        } else {
+            camera.set_explicit_pose(
+                Some([11151.8271, 6.3125, 19224.0745]),
+                Some([11155.5142, 5.0125, 19228.5517]),
+            );
+            (crate::highlands::world(3744885251), vec![Species::Deer; 6])
+        };
+        let mut s = Scene::spawn_with(&world, camera, false, &roster, false, true)
+            .expect("wildlife in surveyed habitat");
+        assert!(
+            s.actors.len() >= 3,
+            "found only {} actors hunt={hunt}",
+            s.actors.len()
+        );
+        let n = s.actors.len();
+        let mut grazed = Vec::new();
+        let mut twice =
+            hunt.then(|| Scene::spawn_with(&world, camera, false, &roster, false, true).unwrap());
+        for _ in 0..180 {
+            s.advance(&world, camera, 1. / 30., calm(), None);
+            grazed.extend(s.consume(&mut world));
+            if let Some(t) = &mut twice {
+                for _ in 0..2 {
+                    t.advance(&world, camera, 1. / 60., calm(), None);
+                    assert!(t.consume(&mut world).is_empty());
+                }
+            }
+        }
+        if let Some(t) = twice {
+            let (mut slow, mut fast) = (vec![], vec![]);
+            s.write_record(&mut slow, Some(&world)).unwrap();
+            t.write_record(&mut fast, Some(&world)).unwrap();
+            assert!(slow == fast, "frame batching changed the hunt");
+            assert!(s.actors.iter().any(|a| a.caught && a.damage.active()));
+        }
+        let mut a = Trial {
+            scene: Some(Box::new(s)),
+            ..Default::default()
+        };
+        let mut m = Mining::default();
+        m.companion = a;
+        let report = m.wildlife_report().unwrap();
+        if hunt {
+            assert!(
+                report["pursuit_actor_ticks"].as_u64().unwrap() > 0
+                    && report["flee_actor_ticks"].as_u64().unwrap() > 0
+                    && report["captures"].as_u64().unwrap() > 0,
+                "{report}"
+            );
+            assert!(grazed.is_empty());
+        } else {
+            assert!(!grazed.is_empty(), "{report}");
+            assert!(grazed.iter().all(|&c| world.material(c) == Material::Air));
+            world.set(grazed[0], Material::Leaf);
+            assert_eq!(wildlife::forage(&world, grazed[0]), Material::Air);
+        }
+        a = m.companion;
+        let mut b = Trial::read(&world, &mut snapshot(&a).as_slice()).unwrap();
+        same_motion(&a, &b);
+        for t in [&mut a, &mut b] {
+            let s = t.scene.as_mut().unwrap();
+            assert_eq!(s.actors.len(), n);
+            s.advance(&world, camera, 1. / 30., calm(), None);
+        }
+        same_motion(&a, &b);
+    }
 }

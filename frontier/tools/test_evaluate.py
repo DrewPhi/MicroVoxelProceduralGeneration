@@ -107,6 +107,8 @@ printf '%s\\n' "$@"
             recorder = Path(tmp) / "frontier"
             recorder.write_text("""#!/bin/bash
 echo "$FRONTIER_EARTH/$FRONTIER_HIGHLANDS_EXPLORE/$FRONTIER_CONURE/$FRONTIER_FOX/$FRONTIER_KOI$FRONTIER_WALKERS"
+echo "$FRONTIER_ECOLOGY/$FRONTIER_EXPEDITION"
+if [[ $FRONTIER_EXPEDITION ]]; then echo "expedition-save=$FRONTIER_EXPEDITION_SAVE"; fi
 printf '%s\\n' "$@"
 """)
             recorder.chmod(0o700)
@@ -115,15 +117,37 @@ printf '%s\\n' "$@"
             for preset, seed, flags in [("companions", "1270969192", "1/random/1/1/"),
                                         ("pack", "1270969192", "1/random/1/16/"),
                                         ("wildlife", "1270969192", "1/random/1/1/meerkat,fox,humanoid,deer,spider"),
+                                        ("browse", "2715813613", "1/random/0/0/0deer"),
+                                        ("herd", "3744885251", "1/random/0/0/0deer,deer,deer,deer,deer,deer"),
+                                        ("hunt", "1270969192", "1/random/0/0/0fox,meerkat,meerkat,meerkat,meerkat"),
+                                        ("flock", "3744885251", "1/random/1/0/0"),
+                                        ("school", "44", "1/random/0/0/1"),
+                                        ("nature", "3744885251", "1/random/1/0/0deer,deer,deer,deer,deer,deer"),
                                         ("koi", "44", "1/random///1"), ("flowers", "3744885251", "1/random///")]:
                 result = subprocess.run(["./tools/play_earth.sh", preset, "--frames", "32"],
                                         env=clean, text=True, capture_output=True, check=True)
-                line, *args = result.stdout.splitlines()
+                line, mode, *args = result.stdout.splitlines()
+                self.assertEqual(mode, "1/" if preset in ("nature", "browse", "herd", "flock", "school", "hunt") else "/")
                 self.assertEqual(line, flags)
                 self.assertEqual(args[args.index("--seed") + 1], seed)
                 self.assertEqual(args[args.index("--frames") + 1], "32")
                 self.assertEqual(args.count("--eye"), 1)
                 self.assertEqual(args.count("--target"), 1)
+            for seed in ("0", "4294967295"):
+                result = subprocess.run(["./tools/play_earth.sh", "expedition", "--seed", seed],
+                                        env=clean, text=True, capture_output=True, check=True)
+                _, mode, *args = result.stdout.splitlines()
+                self.assertEqual(mode, "/1")
+                self.assertIn("expedition-save=1", args)
+                self.assertNotIn("--eye", args)
+                self.assertEqual(args[args.index("--seed") + 1], seed)
+                self.assertIn("expedition --seed " + seed, result.stderr)
+                fresh = subprocess.run(["./tools/play_earth.sh", "expedition", "--fresh", "--seed", seed],
+                                       env=clean, text=True, capture_output=True, check=True)
+                self.assertIn("expedition-save=0", fresh.stdout.splitlines())
+                self.assertNotIn("--fresh", fresh.stdout)
+                self.assertIn("expedition --fresh --seed " + seed, fresh.stderr)
+                self.assertEqual(fresh.stdout.splitlines().count("--seed"), 1)
 
     def test_expensive_physics_profile_is_opt_in(self):
         self.assertNotIn("physics-load", select({"Cargo.lock"}))
@@ -550,7 +574,9 @@ printf '%s\\n' "$@"
                       ["--creature", "humanoid", "--play", "--film"],
                       ["--creature", "conure", "--herd"], ["--creature", "koi", "--recovery"],
                       ["--creature", "deer", "--in-game"], ["--in-game"],
-                      ["--creature", "wildlife", "--film"],
+                      ["--creature", "wildlife", "--film"], ["--creature", "herd", "--film"],
+                      ["--creature", "ecosystem", "--in-game"], ["--creature", "ecosystem", "--play"],
+                      ["--creature", "ecosystem", "--herd"], ["--creature", "ecosystem", "--recovery"],
                       ["--creature", "koi", "--in-game", "--seed", "2"],
                       ["--creature", "conure", "--in-game", "--seed", "42"],
                       ["--creature", "pack", "--play"], ["--creature", "climber", "--recovery"],
@@ -580,10 +606,27 @@ printf '%s\\n' "$@"
             with self.assertRaises(SystemExit):
                 main()
 
+    def test_wildlife_perf_is_one_optimized_earth_comparison(self):
+        from evaluate import main
+        with patch("sys.argv", ["eval", "perf", "--wildlife"]), patch.dict(os.environ), \
+             patch("evaluate.acquire"), patch("evaluate.run") as run:
+            main()
+            run.assert_called_once()
+            self.assertTrue(run.call_args.kwargs["earth"])
+            for arg in ("--release", "--ignored", "--show-output", "frontier-renderer",
+                        "creature_trial::cost::earth_wildlife_cost"):
+                self.assertIn(arg, run.call_args.args)
+        for args in (["--creatures"], ["--workload", "flight"]):
+            with patch("sys.argv", ["eval", "perf", "--wildlife", *args]), \
+                 patch("sys.stderr"), patch("evaluate.acquire", side_effect=AssertionError):
+                with self.assertRaises(SystemExit):
+                    main()
+
     def test_live_companions_use_a_fixed_game_build(self):
         from evaluate import main
         for name, film in (("conure", False), ("fox", False), ("burrow", True),
-                           ("trout", True), ("kingfisher", True), ("beetle", True)):
+                           ("trout", True), ("kingfisher", True), ("beetle", True),
+                           ("school", True), ("flock", True), ("herd", True), ("hunt", True), ("nature", True)):
             args = ["eval", "visual", "--creature", name, "--in-game"]
             if film:
                 args.append("--film")
@@ -597,6 +640,14 @@ printf '%s\\n' "$@"
                 self.assertNotIn("FRONTIER_CONURE", os.environ)
                 build.assert_called_once_with()
                 scene.assert_called_once_with(name, film)
+
+    def test_earth_expedition_keeps_seed_and_uses_the_play_build(self):
+        from evaluate import main
+        with patch("evaluate.acquire"), patch.dict(os.environ), patch("sys.argv", ["eval", "visual", "--creature", "expedition", "--in-game", "--seed", "181"]), \
+                patch("evaluate.build") as build, patch("evaluate.creature_scene") as scene:
+            main()
+            build.assert_called_once()
+            scene.assert_called_once_with("expedition", False, expedition_seed=181)
 
     def test_creature_model_is_bounded_and_shared_with_live_controller(self):
         from evaluate import main

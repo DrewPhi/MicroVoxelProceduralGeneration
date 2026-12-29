@@ -88,7 +88,7 @@ impl Mining {
         // Expand the search for sleepers, keeping the actual ray at the hit.
         let far = place.map_or(distance, |cell| distance.max(eye.distance(center(cell))));
         let range = (far + 2. * voxel_size()) as f32;
-        if self.creature_models().iter().any(|body|
+        if self.creature_models().any(|body|
             body.ray(eye, direction, distance).is_some()
                 || place.is_some_and(|c| body.overlaps_voxel(c))) {
             return true;
@@ -218,7 +218,7 @@ impl Mining {
             .near(&self.detached, eye, (REACH + voxel_size()) as f32)
             .into_iter()
             .map(|i| &self.detached[i])
-            .chain(self.creature_models().iter().filter(|b| b.within(eye, REACH + voxel_size())))
+            .chain(self.creature_models().filter(|b| b.within(eye, REACH + voxel_size())))
             .collect();
         let mut loose = Vec::new();
         self.debris.near_walk(
@@ -295,7 +295,7 @@ impl Mining {
         if count != deck.edit.changes().len() {
             return Err("Carried materials changed".into());
         }
-        let cells = deck
+        let cells: Vec<_> = deck
             .edit
             .changes()
             .iter()
@@ -307,6 +307,7 @@ impl Mining {
         for index in deck.pieces {
             self.bag.pieces.remove(index);
         }
+        self.startle_near_edit(&cells);
         self.terrain_changed(world, cells, Vec3::ZERO);
         self.build.cells.clear();
         Ok(())

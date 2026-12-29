@@ -10,6 +10,11 @@ if ! grep -aq FRONTIER_EARTH "${FRONTIER_HIGHLANDS_BIN:-target/release/frontier}
     exit 1
 fi
 case "${1:-}" in
+    expedition|browse|nature|herd|hunt|flock|school)
+        if ! grep -aq FRONTIER_EXPEDITION "${FRONTIER_HIGHLANDS_BIN:-target/release/frontier}"; then
+            echo 'Build the wildlife launcher with ./eval quick launcher' >&2
+            exit 1
+        fi ;;
     beetle|kingfisher|trout|creature|burrow)
         if ! grep -aq FRONTIER_DESKTOP_CREATURE "${FRONTIER_HIGHLANDS_BIN:-target/release/frontier}"; then
             echo 'Build the creature-enabled launcher with ./eval quick launcher' >&2
@@ -146,6 +151,37 @@ case "${1:-}" in
         shift
         export FRONTIER_BURROW=1 FRONTIER_WALKERS=meerkat FRONTIER_FOX=0 FRONTIER_CONURE=0 FRONTIER_KOI=0
         set -- --seed 1270969192 --eye -10528.09,122.82,-9998.67 --target -10527.08,121.88,-10000.5 --sun-azimuth 298 --sun-elevation 34 "$@" ;;
+    expedition)
+        shift
+        export FRONTIER_EXPEDITION=1 FRONTIER_EXPEDITION_SAVE=1
+        if [[ ${1:-} == --fresh ]]; then
+            shift
+            export FRONTIER_EXPEDITION_SAVE=0
+        fi
+        exec tools/play_highlands.sh random "$@" --player-edit off ;;
+    herd|hunt|nature|flock|school|browse)
+        habitat=$1
+        shift
+        export FRONTIER_ECOLOGY=1 FRONTIER_FOX=0 FRONTIER_WALKERS= FRONTIER_KOI=0 FRONTIER_CONURE=0
+        case "$habitat" in
+            school)
+                export FRONTIER_KOI=1
+                set -- --seed 44 --eye -12976,-0.56,45056 --target -12976,-0.97,45059.5 --sun-azimuth 205 --sun-elevation 38 "$@" ;;
+            hunt)
+                export FRONTIER_WALKERS=fox,meerkat,meerkat,meerkat,meerkat
+                set -- --seed 1270969192 --eye -10531.1308,122.8,-10001.26379 --target -10525.1308,121.2,-9995.26379 --sun-azimuth 298 --sun-elevation 24 "$@" ;;
+            flock)
+                export FRONTIER_CONURE=1
+                set -- --seed 3744885251 --eye 11150,6.15,19104 --target 11157,7.7,19111 --sun-azimuth 298 --sun-elevation 24 "$@" ;;
+            browse)
+                # The normal controller can reach a low branch on this slope.
+                export FRONTIER_WALKERS=deer
+                set -- --seed 2715813613 --eye -6944.911559279994,106.11875,-36847.89375 --target -6944.911559279994,105.74875,-36851.34375 --fov-y 35 --sun-azimuth 298 --sun-elevation 24 "$@" ;;
+            herd|nature)
+                export FRONTIER_WALKERS=deer,deer,deer,deer,deer,deer
+                if [[ $habitat == nature ]]; then export FRONTIER_CONURE=1; fi
+                set -- --seed 3744885251 --eye 11151.8271,6.3125,19224.0745 --target 11155.5142,5.0125,19228.5517 --sun-azimuth 298 --sun-elevation 24 "$@" ;;
+        esac ;;
     companions|pack|wildlife)
         default_foxes=1
         if [[ $1 == pack ]]; then default_foxes=16; fi
@@ -171,9 +207,13 @@ case "${1:-}" in
         fi
         exec tools/play_highlands.sh waterfall "$@" --player-edit off ;;
     waterfall) shift; exec tools/play_highlands.sh waterfall "$@" --player-edit off ;;
-    -h|--help) echo "Usage: tools/play_earth.sh [ship|rowboat|jetski|bomb|cave|cavern|ravine|arch|glade|palms|cliffs|horn|arete|headwall|saddle|flowers|beetle|kingfisher|trout|creature [walk|fly|swim] FILE|burrow|companions|pack|wildlife|koi|understory|treetops|waterfall|spillway|fjord|divide|estuary|plains|canyon|forest|taiga|desert|rainforest|savanna|tundra|marsh|autumn|spires|bloom|heather|scarlet|poppy|lupine|gorge|basin|canopy|needles|channels|summit|alpine|confluence|riverbend|lagoon|basalt|trough|rainshadow|isles|glen|barrens|icefield|vents|stacks|karst|mesa|sound|reef|caldera|erg|shingle|mineral|heath|cirque|delta|salt|grove|highpass|crater|inland|narrows|rolling|prairie|foothills|meadow|steppe|plateau|highland|--seed NUMBER] [game flags]"
+    -h|--help) echo "Usage: tools/play_earth.sh [ship|rowboat|jetski|bomb|cave|cavern|ravine|arch|glade|palms|cliffs|horn|arete|headwall|saddle|flowers|beetle|kingfisher|trout|creature [walk|fly|swim] FILE|burrow|companions|pack|wildlife|herd|hunt|nature|flock|school|browse|expedition|koi|understory|treetops|waterfall|spillway|fjord|divide|estuary|plains|canyon|forest|taiga|desert|rainforest|savanna|tundra|marsh|autumn|spires|bloom|heather|scarlet|poppy|lupine|gorge|basin|canopy|needles|channels|summit|alpine|confluence|riverbend|lagoon|basalt|trough|rainshadow|isles|glen|barrens|icefield|vents|stacks|karst|mesa|sound|reef|caldera|erg|shingle|mineral|heath|cirque|delta|salt|grove|highpass|crater|inland|narrows|rolling|prairie|foothills|meadow|steppe|plateau|highland|--seed NUMBER] [game flags]"
         echo "Use bomb [strength] to multiply blast volume (positive integer, default 1). Press G to throw and G again to detonate."
         echo "Use cave, cavern, ravine or arch followed by optional --seed NUMBER to scout a procedural site."
+        echo "Use expedition [--fresh] [--seed NUMBER] to find wildlife or nature to watch a herd and a flock in a meadow."
+        echo "Use browse to watch a deer feeding from a low tree branch."
+        echo "Interactive expeditions save on exit. Use the same seed to resume or --fresh to skip the automatic slot."
+        echo "Hold Q to zoom. F toggles walking. F2 selects an animal, arrow keys steer it and F1 releases it."
         exit 0 ;;
     riverbend) shift; set -- --seed 320298054 --eye 38236.475431,637.2,72784.199892 --target 38258.766728,586.385115,72701.007669 --sun-azimuth 298 --sun-elevation 24 "$@" ;;
     lagoon) shift; set -- --seed 3685010356 --eye -8534.524569,637.2,37897.199892 --target -8512.233272,586.385115,37814.007669 --sun-azimuth 298 --sun-elevation 24 "$@" ;;

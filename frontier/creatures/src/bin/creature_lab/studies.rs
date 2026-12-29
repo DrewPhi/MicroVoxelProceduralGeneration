@@ -3,6 +3,8 @@ use frontier_creatures::{articulation::Scene, climb, conure, dig, population, sw
 type Block = [i64; 5];
 #[path = "crossing.rs"]
 mod crossing;
+#[path = "ecosystem.rs"]
+mod ecosystem;
 #[path = "route.rs"]
 mod route;
 
@@ -17,13 +19,22 @@ fn sequence(
     let count = rig.parts().count();
     let n = samples.first().map_or(1, |s| s.poses.len() / count);
     let members = vec![rig; n];
-    group_sequence(&members, title, (angle, tilt, span), track, samples, blocks)
+    group_sequence(
+        &members,
+        title,
+        (angle, tilt, span),
+        Some(track),
+        samples,
+        blocks,
+    )
 }
+// A fixed tracking offset keeps the same lens throughout a motion test.
+// Free-ranging groups can instead be framed from their projected bounds.
 fn group_sequence(
     rigs: &[&Rig],
     title: &str,
     (angle, tilt, span): (f64, f64, f64),
-    track: [f64; 3],
+    offset: Option<[f64; 3]>,
     samples: Vec<Sample>,
     blocks: Vec<Block>,
 ) -> Value {
@@ -33,6 +44,8 @@ fn group_sequence(
     let mut end = V::ZERO;
     let mut peak = 0f64;
     let mut span = span;
+    let track = offset.unwrap_or_default();
+    let mut bounds = Vec::new();
     let right = V::new(angle.cos(), 0., -angle.sin());
     let up = V::new(
         -angle.sin() * tilt.sin(),
@@ -62,13 +75,22 @@ fn group_sequence(
                     + V::from_array(track);
                 centers.push(center.to_array().map(compact));
             }
+            let mut lo = V::splat(f64::INFINITY);
+            let mut hi = -lo;
             for (part, pose) in parts.iter().zip(&s.poses) {
                 for v in &part.cells {
                     let d = pose.point(v.center) / rig.pitch - center;
-                    span = span
-                        .max((d.dot(right).abs() + 0.87) / 0.44)
-                        .max((d.dot(up).abs() + 0.87) / 0.247);
+                    let p = V::new(d.dot(right), d.dot(up), 0.);
+                    lo = lo.min(p);
+                    hi = hi.max(p);
                 }
+            }
+            if offset.is_none() {
+                let middle = center + (lo.x + hi.x) * 0.5 * right + (lo.y + hi.y) * 0.5 * up;
+                bounds.push((middle, (hi - lo) * 0.5 + V::splat(0.87)));
+            } else {
+                let half = hi.max(-lo) + V::splat(0.87);
+                span = span.max(half.x / 0.44).max(half.y / 0.247);
             }
             assert!(
                 s.speed.is_finite()
@@ -85,10 +107,15 @@ fn group_sequence(
         })
         .collect::<Vec<_>>();
     println!("{title}   height {low:.3} to {high:.3} m, end {end:.3} m, speed up to {peak:.2} m/s");
-    json!({"title":title,"frames":frames,"angle":angle,"tilt":tilt,"span":span,"track":track,"blocks":blocks,"centers":centers,"dt":8.*TICK,"x0":0,"ground":[]})
+    let mut clip = json!({"title":title,"frames":frames,"angle":angle,"tilt":tilt,"span":span,"track":track,"blocks":blocks,"centers":centers,"dt":8.*TICK,"x0":0,"ground":[]});
+    if offset.is_none() {
+        ecosystem::frame_group(&mut clip, rigs, &bounds, span, right, up);
+    }
+    clip
 }
 pub(super) fn capture(name: &str, seed: u32, rig: &Rig) -> Option<Vec<Value>> {
     match name {
+        "ecosystem" => Some(ecosystem::capture(seed)),
         "beetle" => Some(vec![route::capture(rig, false), route::capture(rig, true)]),
         "crossing" => Some(vec![crossing::capture(rig)]),
         "shore" => {
@@ -118,7 +145,7 @@ pub(super) fn capture(name: &str, seed: u32, rig: &Rig) -> Option<Vec<Value>> {
                     &group.iter().collect::<Vec<_>>(),
                     title,
                     [(0.5, 0.6, 106.), (0.35, 1.0, 135.), (0.32, 1.1, 108.)][i],
-                    [if i == 2 { 0. } else { -2. }, 0., 0.],
+                    Some([if i == 2 { 0. } else { -2. }, 0., 0.]),
                     population::demo(seed, i),
                     if i == 2 {
                         population::wall_blocks()

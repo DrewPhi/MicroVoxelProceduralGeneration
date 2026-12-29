@@ -214,7 +214,7 @@ impl Scene {
             if let Some((c, _)) = t
                 .tunnel
                 .step_with_motion(world, animal, |w, a, drive, target| {
-                    let ground = Ground(RefCell::new(cache.begin(w, 1)));
+                    let ground = Ground(RefCell::new(cache.begin(w, 1)), w);
                     if let Some((limb, point)) = target {
                         a.step_reaching(&ground, drive, limb, point)
                     } else {

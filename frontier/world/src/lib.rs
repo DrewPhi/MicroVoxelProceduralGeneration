@@ -439,6 +439,12 @@ impl World {
         self
     }
 
+    /// Native Highlands foliage is supplied separately from the legacy
+    /// vegetation toggle. A bare field with the same seed has no crowns.
+    pub fn has_highlands_flora(&self) -> bool {
+        self.highlands_flora.is_some()
+    }
+
     /// Fully volumetric terrain, with the field's sea plane at game y = 0.
     /// For playable worlds with native vegetation use `frontier_habitat::world`
     /// or `frontier_habitat::airfield`.

@@ -5,7 +5,8 @@ use frontier_creatures::{
     balance::FloatingDeck,
     climb::Hang,
     conure::{self, Bird, Flight, Mode},
-    population, swim,
+    flock::{Flock, School},
+    population, swim, Flow,
 };
 use frontier_world::VoxelGrid;
 use std::{hint::black_box, time::Instant};
@@ -52,6 +53,194 @@ fn measure(label: &str, mut frame: impl FnMut(usize) -> V) -> V {
     );
     checksum
 }
+
+// Open air and a two-metre-deep pond. Include sensing, steering, motor
+// physics and terrain contacts. Earth's actor contacts, wave feedback and
+// terrain generation are outside these lab timings.
+fn flight_and_swimming() {
+    let alarm = |i: usize, at| (28..48).contains(&i).then_some(at);
+    for n in [8, 32] {
+        let mut group = Flock::new(SEED.into(), n, V::Y * 4., 0.);
+        let mut alerts = 0;
+        measure(&format!("{n} conures, flock flight"), |i| {
+            for _ in 0..TICKS {
+                group.step(&Plane(false), alarm(i, V::new(4., 4., 0.)), Flow::default());
+            }
+            alerts = alerts.max(group.fleeing());
+            group.birds.iter().map(|b| b.body().at).sum()
+        });
+        assert!(
+            alerts > 0
+                && group
+                    .birds
+                    .iter()
+                    .all(|b| !b.grounded() && b.body().at.y > 1.)
+        );
+    }
+    let mut school = School::new(SEED.into(), 7, V::Y, 0.);
+    let mut alerts = 0;
+    measure("7 koi, schooling", |i| {
+        for _ in 0..TICKS {
+            school.step(&Plane(true), alarm(i, V::new(1., 1., 0.)), Flow::default());
+        }
+        alerts = alerts.max(school.fleeing());
+        school.fish.iter().map(|f| f.center()).sum()
+    });
+    assert!(alerts > 0 && school.fish.iter().all(|f| f.wet() > 0.9));
+
+    // Isolate the controller on one fixed configuration. The p95 includes
+    // a full perception sweep, while most frames only update the motors.
+    let mut group = Flock::new(SEED.into(), 32, V::Y * 4., 0.);
+    measure("32 conures, steering only", |i| {
+        for _ in 0..TICKS {
+            black_box(group.steer(&Plane(false), alarm(i, V::new(4., 4., 0.))));
+        }
+        group.drive(0).velocity
+    });
+}
+
+// Probe counts are separate from timing. The plane is deliberately cheap,
+// so only count source lookups here. Earth has its own lower-level caches.
+fn material_demand() {
+    use frontier_creatures::{checkpoint::Motion, flock::LocalTerrain};
+    struct Counter(Plane, std::cell::Cell<usize>);
+    impl Terrain for Counter {
+        fn grid(&self) -> VoxelGrid {
+            self.0.grid()
+        }
+        fn material(&self, c: Cell) -> Material {
+            self.1.set(self.1.get() + 1);
+            self.0.material(c)
+        }
+    }
+    const STEPS: usize = 48;
+    let run = |cached: bool| {
+        let sky = Counter(Plane(false), Default::default());
+        let tank = Counter(Plane(true), Default::default());
+        let mut flock = Flock::new(SEED.into(), 8, V::Y * 4., 0.);
+        let mut school = School::new(SEED.into(), 7, V::Y, 0.);
+        let mut totals = [0; 4];
+        for _ in 0..STEPS {
+            flock.steer(&sky, None);
+            school.steer(&tank, None);
+            totals[0] += sky.1.replace(0);
+            totals[1] += tank.1.replace(0);
+            for i in 0..flock.birds.len() {
+                let drive = flock.drive(i);
+                let command = Flight {
+                    velocity: drive.velocity,
+                    heading: drive.heading,
+                    mode: Mode::Flap,
+                    wind: V::ZERO,
+                };
+                let bird = &mut flock.birds[i];
+                if cached {
+                    let local = LocalTerrain::new(&sky, bird.body().at);
+                    bird.step(&local, command);
+                } else {
+                    bird.step(&sky, command);
+                }
+            }
+            for i in 0..school.fish.len() {
+                let d = school.drive(i);
+                let fish = &mut school.fish[i];
+                if cached {
+                    let local = LocalTerrain::new(&tank, fish.center());
+                    fish.step(&local, d);
+                } else {
+                    fish.step(&tank, d);
+                }
+            }
+            totals[2] += sky.1.replace(0);
+            totals[3] += tank.1.replace(0);
+        }
+        let mut state = Vec::new();
+        flock.write_motion(&mut state);
+        school.write_motion(&mut state);
+        (state, totals)
+    };
+    let (direct, before) = run(false);
+    let (via_cache, after) = run(true);
+    assert_eq!(direct, via_cache, "local probes changed creature motion");
+    for (i, (label, count)) in [("conure", 8), ("koi", 7)].into_iter().enumerate() {
+        let rate = |n: usize| n as f64 / (STEPS * count) as f64;
+        println!(
+            "Mean source material queries per {label} per tick, {:.1} sensing, {:.1} physics, {:.1} physics with local cache.",
+            rate(before[i]), rate(before[i + 2]), rate(after[i + 2])
+        );
+    }
+}
+
+fn pasture() {
+    use frontier_creatures::population::ecology::{Event, Role};
+    // A shallow layer of native forage on turf. Apply real bites before
+    // the next tick and remove successful quarry from the population.
+    #[derive(Default)]
+    struct Field(std::collections::BTreeSet<Cell>);
+    impl Terrain for Field {
+        fn grid(&self) -> VoxelGrid {
+            VoxelGrid::DEFAULT
+        }
+        fn material(&self, c: Cell) -> Material {
+            match c.y {
+                ..=-1 => Material::Grass,
+                0 if !self.0.contains(&c) => Material::Leaf,
+                _ => Material::Air,
+            }
+        }
+        fn may_block(&self, lo: V, _: V) -> bool {
+            lo.y <= 0.
+        }
+    }
+    let mut field = Field::default();
+    let mut pack = population::Population::new(SEED.into());
+    let mut add = |id, role, x, z| {
+        let seed = frontier_creatures::individual_seed(SEED.into(), id);
+        let rig = match role {
+            Role::Grazer => deer(seed),
+            Role::Hunter => fox(seed),
+            Role::Prey => meerkat::rig(seed),
+        };
+        let at = V::new(x, rig.clearance, z);
+        pack.insert(id, Animal::new(rig, at).unwrap()).unwrap();
+        pack.set_ecology(id, role, at).unwrap();
+    };
+    add(0, Role::Grazer, -3., 0.);
+    add(1, Role::Grazer, -2., 1.4);
+    add(2, Role::Grazer, -2., -1.4);
+    add(3, Role::Hunter, 2., 0.);
+    add(4, Role::Prey, 5.2, 0.3);
+    add(5, Role::Prey, 5.5, -0.5);
+    let mut advance = |i| {
+        for _ in 0..TICKS {
+            let threat = (63..75).contains(&i).then_some(V::new(-4., 0.45, 0.));
+            pack.step(&field, threat);
+            while let Some(event) = pack.pop_event() {
+                match event {
+                    Event::Bite { cell, .. } => {
+                        field.0.insert(cell);
+                    }
+                    Event::Capture { prey, .. } => {
+                        pack.remove(prey);
+                    }
+                }
+            }
+        }
+        pack.animals().map(|(_, a)| a.body().at).sum()
+    };
+    // Wait for the first staggered forage scans so the active window
+    // includes lowered heads, actual bites, then the disturbance.
+    for _ in 0..60 {
+        advance(0);
+    }
+    measure("Pasture, 3 deer 1 fox 2 prey", advance);
+    println!(
+        "Pasture events including warmup, {} unique bites and {} captures.",
+        field.0.len(),
+        6 - pack.animals().len()
+    );
+}
+
 pub(super) fn run() {
     println!("Seed {SEED}, {N} CPU samples of {TICKS} x {TICK:.6} s per frame. No drawing or terrain streaming.");
     println!("{:<31}     p50      p95    worst", "Scenario");
@@ -61,7 +250,7 @@ pub(super) fn run() {
     {
         use frontier_creatures::{
             blueprint::{Blueprint, BEETLE, KINGFISHER, TROUT},
-            individual_seed, Flow,
+            individual_seed,
         };
         let mut group = Vec::new();
         for (text, y, speed, water) in [
@@ -160,6 +349,9 @@ pub(super) fn run() {
         }
         fish.body().at
     });
+    flight_and_swimming();
+    material_demand();
+    pasture();
     let mut h = Hang::new(SEED);
     measure("Humanoid, 15 rigid bodies", |i| {
         for _ in 0..TICKS {

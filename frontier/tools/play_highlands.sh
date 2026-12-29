@@ -63,6 +63,12 @@ case "$mode" in
         if [[ ${FRONTIER_EARTH:-0} == 1 ]]; then
             if [[ ${FRONTIER_EARTH_SPILLWAY:-0} == 1 ]]; then
                 echo "Earth spring. Reopen with ./tools/play_earth.sh spillway --seed $seed" >&2
+            elif [[ ${FRONTIER_EXPEDITION:-0} == 1 ]]; then
+                if [[ ${FRONTIER_EXPEDITION_SAVE:-0} == 1 ]]; then
+                    echo "Earth wildlife. Resume after saving with ./tools/play_earth.sh expedition --seed $seed" >&2
+                else
+                    echo "Earth wildlife. Fresh visit with ./tools/play_earth.sh expedition --fresh --seed $seed" >&2
+                fi
             elif [[ $mode == waterfall ]]; then
                 echo "Earth waterfall. Reopen with ./tools/play_earth.sh waterfall --seed $seed" >&2
             elif [[ ${FRONTIER_EARTH_BOMBS:-0} == 1 ]]; then

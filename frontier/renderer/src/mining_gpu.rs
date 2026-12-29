@@ -7,7 +7,7 @@ use crate::{
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Vec3};
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 use wgpu::util::DeviceExt;
 
 #[path = "falling_shadow.rs"]
@@ -24,6 +24,42 @@ struct BodyBuffers {
     poses: Vec<[[f32; 4]; 3]>,
     shadow: Option<wgpu::BindGroup>,
     count: u32,
+}
+
+// Ordinary play (zero or one animal scene) retains the original packing,
+// including a partially filled debris batch. With several territories,
+// start fresh at each boundary so streaming cannot repack its neighbours.
+fn model_groups<'a, T>(
+    general: impl Iterator<Item = &'a T>,
+    groups: impl Iterator<Item = &'a [T]>,
+) -> (Vec<&'a T>, usize, Vec<usize>) {
+    let mut groups = groups.filter(|s| !s.is_empty());
+    let first = groups.next().unwrap_or_default();
+    let mut bodies: Vec<_> = general.chain(first).collect();
+    let start = bodies.len() - first.len();
+    let mut breaks = Vec::new();
+    for group in groups {
+        if breaks.is_empty() && start != 0 {
+            breaks.push(start);
+        }
+        breaks.push(bodies.len());
+        bodies.extend(group);
+    }
+    (bodies, start, breaks)
+}
+
+// On the first shifted slot, save the remaining independent animal batches
+// once. Never index the (potentially large) debris prefix. The first body ID
+// is only a lookup key. The caller checks every ID before reusing a buffer.
+fn displaced_groups<T>(
+    old: &mut Vec<T>,
+    start: usize,
+    slot: usize,
+    key: impl Fn(&T) -> u64,
+) -> HashMap<u64, T> {
+    let reusable = old.drain(start.max(slot)..).map(|b| (key(&b), b)).collect();
+    old.truncate(slot);
+    reusable
 }
 
 #[repr(C)]
@@ -47,6 +83,8 @@ pub struct Display {
     bind: wgpu::BindGroup,
     grids: Grids,
     bodies: Vec<BodyBuffers>,
+    // First batch containing only animals, and whether territories were split.
+    creature_batches: Option<(usize, bool)>,
     held_pose: wgpu::Buffer,
     eye: [[f32; 4]; 2],
     receiver: wgpu::BindGroup,
@@ -148,6 +186,7 @@ impl Display {
             bind,
             grids: Grids::default(),
             bodies: Vec::new(),
+            creature_batches: None,
             held_pose,
             eye: [[0.; 4]; 2],
             samples,
@@ -185,13 +224,23 @@ impl Display {
         self.eye = split_position(camera.position);
         // Keep stable vessel slots as the number of loose bodies changes.
         let extra = vessel.map_or(&[][..], |v| v.detached.as_slice());
-        let bodies: Vec<_> = extra
-            .iter()
-            .chain(&mining.detached)
-            .chain(mining.rotor_models())
-            .chain(mining.creature_models())
-            .collect();
+        let (bodies, creature_start, breaks) = model_groups(
+            extra
+                .iter()
+                .chain(&mining.detached)
+                .chain(mining.rotor_models()),
+            mining.creature_model_groups(),
+        );
         let count = bodies.len();
+        let separate = !breaks.is_empty();
+        let mut old_start = self
+            .creature_batches
+            .take()
+            .filter(|&(_, was_separate)| separate || was_separate)
+            .map(|(slot, _)| slot);
+        let mut displaced = None;
+        let mut breaks = breaks.into_iter();
+        let mut boundary = breaks.next().unwrap_or(count);
         if self.shadows.is_none() && count != 0 {
             self.shadows = receiver
                 .filter(|r| r.texture.width() > 1)
@@ -203,9 +252,16 @@ impl Display {
         let mut index = 0;
         let mut first = 0;
         while first < count {
+            let animal_batch = first >= creature_start;
+            if animal_batch {
+                self.creature_batches.get_or_insert((index, separate));
+            }
+            if first == boundary {
+                boundary = breaks.next().unwrap_or(count);
+            }
             let mut end = first;
             let mut words = 0;
-            while end < count && end - first < 128 {
+            while end < boundary && end - first < 128 {
                 let body = bodies[end];
                 let size = body.upload.as_deref().unwrap_or(&body.grids).cells.len();
                 if end != first && words + size > 65536 {
@@ -216,11 +272,30 @@ impl Display {
             }
             let group = &bodies[first..end];
             first = end;
-            if !self
-                .bodies
-                .get(index)
-                .is_some_and(|gpu| gpu.ids.iter().copied().eq(group.iter().map(|b| b.id)))
+            let matches = |gpu: &BodyBuffers| {
+                gpu.shadow.is_some() == self.shadows.is_some()
+                    && gpu.ids.iter().copied().eq(group.iter().map(|b| b.id))
+            };
+            let resident = self.bodies.get(index).is_some_and(matches);
+            if !resident
+                && index < self.bodies.len()
+                && old_start.is_some_and(|start| animal_batch || index >= start)
             {
+                // A former caster may vanish even if every remaining pose
+                // is unchanged. Invalidate once for this roster change.
+                self.pose_revision = self.pose_revision.wrapping_add(1);
+                let start = old_start.take().unwrap();
+                displaced = Some(displaced_groups(&mut self.bodies, start, index, |b| {
+                    b.ids[0]
+                }));
+            }
+            if let Some(retained) = displaced
+                .as_mut()
+                .and_then(|pool| pool.remove(&group[0].id))
+                .filter(matches)
+            {
+                self.bodies.push(retained);
+            } else if !resident {
                 let mut upload = Grids::default();
                 let mut offsets = std::collections::HashMap::new();
                 for (slot, body) in group.iter().enumerate() {
@@ -346,6 +421,7 @@ impl Display {
             self.pose_revision = self.pose_revision.wrapping_add(1);
         }
         self.bodies.clear();
+        self.creature_batches = None;
         self.grids.grid.clear();
         self.grids.cells.clear();
     }
@@ -489,4 +565,47 @@ fn split_position(point: DVec3) -> [[f32; 4]; 2] {
         high.extend(0.).to_array(),
         (point - high.as_dvec3()).as_vec3().extend(0.).to_array(),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separate_territories_without_splitting_an_ordinary_draw() {
+        let debris = [1, 2];
+        let birds = [7, 8, 9];
+        let herd = [11, 12];
+        let groups = [&birds[..], &[][..], &herd[..]];
+        let (all, start, splits) = model_groups(debris.iter(), groups.into_iter());
+        assert_eq!(
+            all.into_iter().copied().collect::<Vec<_>>(),
+            [1, 2, 7, 8, 9, 11, 12]
+        );
+        assert_eq!(start, 2);
+        assert_eq!(splits, [2, 5]);
+        let (_, _, splits) = model_groups(debris.iter(), groups[..2].iter().copied());
+        assert!(splits.is_empty());
+        let (_, _, splits) = model_groups(std::iter::empty(), groups.into_iter());
+        assert_eq!(splits, [3]);
+    }
+
+    #[test]
+    fn changing_debris_and_roster_keeps_each_surviving_batch_once() {
+        // IDs 1 and 2 are debris. 7 and 8 are two batches of the same
+        // territory. 11 is an unrelated group.
+        for (slot, expected) in [
+            (1, &[7, 8, 11][..]),
+            (2, &[7, 8, 11][..]),
+            (3, &[8, 11][..]),
+        ] {
+            let mut old = vec![1, 2, 7, 8, 11];
+            let mut retained = displaced_groups(&mut old, 2, slot, |&id| id);
+            assert_eq!(old, &[1, 2, 7][..slot]);
+            for id in expected {
+                assert_eq!(retained.remove(id), Some(*id));
+            }
+            assert!(retained.is_empty());
+        }
+    }
 }

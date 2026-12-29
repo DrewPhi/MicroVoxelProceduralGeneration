@@ -182,7 +182,8 @@ def quick(areas, *, shaders=False):
             run(*cargo, "-p", "frontier-" + area, "--lib")
     if "creature-game" in areas:
         run(*cargo, "--config", "profile.release.package.frontier-renderer.opt-level=0",
-            "-p", "frontier-renderer", "--lib", "--", "creature_trial::", "desktop_launcher_options", earth=True)
+            "-p", "frontier-renderer", "--lib", "--", "creature_trial::", "mining_gpu::tests::",
+            "desktop_launcher_options", earth=True)
     for crate, groups in [("world", WORLD), ("habitat", HABITAT), ("renderer", RENDERER)]:
         filters = sorted({f for a in areas for f in groups.get(a, [])})
         if filters:
@@ -404,9 +405,60 @@ The displayed error is mean absolute RGB difference from the analytic CPU integr
             sys.exit("GPU exceeded one display code of error against analytic CPU")
 
 
-def creature_scene(species, film=False, model=None):
+def browse_review(folder, meta, end, movie):
+    """Project the leaf in the two native readbacks, independently of the movie codec."""
+    import base64
+    from PIL import Image
+    # This is the autonomous bite in deer_finds_a_tree_leaf_on_unmodified_earth.
+    leaf = (-111107, 1694, -589623)
+    point = [(c + .5) / 16 - eye for c, eye in zip(leaf, meta["eye"])] + [1.]
+    matrix = meta["eye_relative_view_projection_columns"]
+    x, y, _, w = [sum(a * b for a, b in zip(point, matrix[i::4])) for i in range(4)]
+    with Image.open(folder / "000001.png") as before, Image.open(end) as after:
+        p = (int(.5 * before.width * (1 + x / w)), int(.5 * before.height * (1 - y / w)))
+        first, last = before.getpixel(p)[:3], after.getpixel(p)[:3]
+        print("Tree leaf", leaf, "pixel", p, "early and late RGB", first, last, flush=True)
+        width, height = before.size
+    # Display the same original files in both panes, with an optional
+    # screen-space guide around the projected point. No recoloring.
+    def source(path):
+        return base64.b64encode(path.read_bytes()).decode("ascii")
+
+    page = f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MicroVoxel · A single bite</title>
+<style>
+body {{margin:3vw auto;padding:0 4vw;max-width:960px;background:#201f26;color:#faf9fc;font:16px/1.5 system-ui}}
+h1 {{margin:0;font-size:clamp(26px,4vw,44px)}} header,figcaption {{color:#ffda58;font-weight:bold}}
+p {{margin:.4em 0 1em}}video {{width:100%;display:block}}label {{display:block;padding:1em 0;cursor:pointer}}
+section {{display:grid;grid-template-columns:1fr 1fr;gap:2vw}}figure {{margin:0;min-width:0}}
+.zoom {{aspect-ratio:1.65;overflow:hidden;position:relative;background:#17151e}}
+.zoom img {{position:absolute;left:50%;top:50%;width:{width/96*100}%;image-rendering:pixelated;
+transform:translate({-100*(p[0]+.5)/width}%,{-100*(p[1]+.5)/height}%)}}
+.zoom:after {{content:"";position:absolute;left:50%;top:50%;width:21%;aspect-ratio:1;
+transform:translate(-50%,-50%);outline:2px solid #ffda58}}
+body:has(input:not(:checked)) .zoom:after {{display:none}}
+small {{display:block;color:#ccbbfa;margin-top:1em}}
+</style>
+<header>MICROVOXEL &nbsp; / &nbsp; EARTH &nbsp; / &nbsp; 2715813613</header>
+<h1>A single bite</h1>
+<p>Watch the deer's nose in the first second. The deer reaches a low branch and eats a single 6.25 cm leaf voxel.</p>
+<video controls muted loop playsinline preload="metadata" src="data:video/mp4;base64,{source(movie)}"></video>
+<label><input type="checkbox" checked> Mark the same spot in both frames</label>
+<section><figure><figcaption>Before the bite</figcaption>
+<div class="zoom"><img alt="Tree at the start of the recording" src="data:image/png;base64,{source(folder/'000001.png')}"></div></figure>
+<figure><figcaption>After the deer lowers its head</figcaption>
+<div class="zoom"><img alt="Tree at the end of the recording" src="data:image/png;base64,{source(end)}"></div></figure></section>
+<small>Native frames at the same camera position · Cell {leaf} · Pixel {p} · RGB {first} → {last}</small>
+<p>The square marks the projected leaf center. Other leaves can still be visible behind it.</p></html>"""
+    (folder / "browse.html").write_text(page)
+    (folder / "browse.html").replace(folder.parent / "browse.html")
+
+
+def creature_scene(species, film=False, model=None, expedition_seed=None):
     """Exercise live companions in the normal Earth image and lighting pipeline."""
-    folder = OUT / (species + "-earth")
+    suffix = "-" + str(expedition_seed) if expedition_seed is not None else ""
+    folder = OUT / (species + "-earth" + suffix)
     folder.mkdir(exist_ok=True)
     if model is not None:
         controller, expected, source = model
@@ -431,8 +483,17 @@ def creature_scene(species, film=False, model=None):
             "burrow": ("burrow", 1270969192, ("meerkat",)),
             "wildlife": ("wildlife", 1270969192, ("conure", "fox", "meerkat", "deer", "spider", "humanoid")),
             "koi": ("koi", 44, ("koi",)),
+            "flock": ("flock", 3744885251, ("conure",)),
+            "school": ("school", 44, ("koi",)),
+            "herd": ("herd", 3744885251, ("deer",)),
+            "hunt": ("hunt", 1270969192, ("fox", "meerkat")),
+            "browse": ("browse", 2715813613, ("deer",)),
+            "nature": ("nature", 3744885251, ("deer", "conure")),
+            "expedition": ("expedition", expedition_seed if expedition_seed is not None else 68, ()),
         }[species]
         preset = [camera]
+        if species == "expedition":
+            preset.extend(["--seed", str(seed)])
         if model is not None:
             # Never reread the original after selecting a habitat from its contents.
             snapshot = Path(tmp) / "model.json"
@@ -460,11 +521,28 @@ def creature_scene(species, film=False, model=None):
         subprocess.run(command, env=env, check=True, pass_fds=(9,))
         report = json.loads(path.read_text())
         capture = image.with_suffix(".capture.json")
-        if json.loads(capture.read_text()).get("camera_submerged") is not (species in ("koi", "trout")):
+        if json.loads(capture.read_text()).get("camera_submerged") is not (species in ("koi", "trout", "school")):
             raise ValueError(f"Unexpected camera immersion in {camera}")
         if (not image.is_file() or not report.get("fixed_replay") or report["seed"] != seed
                 or report.get("benchmark_requested_frames") != frames):
             raise ValueError(f"Expected the fixed {camera} camera and a {frames}-frame Earth replay")
+        if species == "expedition":
+            territories = report["wildlife"]["territories"]
+            if not 1 <= len(territories) <= 6:
+                raise ValueError(f"Expected a populated wildlife expedition, got {territories}")
+            print("Earth territories", territories, flush=True)
+            actors = [k for k in ("fox", "deer", "meerkat", "spider", "conure", "koi")
+                      if report.get(k + "_positions")]
+            if not actors:
+                raise ValueError("No animals were reported")
+        if species in ("flock", "school", "herd", "hunt", "nature", "browse", "expedition"):
+            ecology = report["wildlife"]
+            print("Wildlife", ecology)
+            if (species == "browse" or film and species in ("herd", "nature")) and not ecology["grazed_cells"]:
+                raise ValueError("No native plant cells were grazed")
+            if film and species == "hunt" and not (ecology["pursuit_actor_ticks"]
+                                                  and ecology["flee_actor_ticks"] and ecology["captures"]):
+                raise ValueError("Expected pursuit, evasion and a physical catch")
         if species == "burrow":
             removed = report.get("burrow", {}).get("removed", 0)
             if removed <= 0:
@@ -477,6 +555,12 @@ def creature_scene(species, film=False, model=None):
                 if models != [expected]:
                     raise ValueError(f"Expected {expected}, got {models}")
             lo, hi = (4, 16) if key == "fox" and species == "pack" else (1, 1)
+            if species in ("flock", "school", "herd", "nature"):
+                lo, hi = (3, 12)
+            if species == "expedition":
+                lo, hi = (1, 36)
+            if species == "hunt" and key == "meerkat":
+                lo, hi = (2, 6)
             if not lo <= len(at) <= hi or any(len(p) != 3 or not all(map(math.isfinite, p)) for p in at):
                 raise ValueError(f"The {key} did not return a valid world position")
             if len(set(map(tuple, at))) != len(at):
@@ -501,6 +585,10 @@ def creature_scene(species, film=False, model=None):
                 raise ValueError(f"Unexpected Earth recording {metadata}")
             print("Verified Earth video", movie.name, frames, "frames at 30 fps")
             movie.replace(folder / movie.name)
+            if species == "browse":
+                browse_review(Path(tmp), json.loads(capture.read_text()), image, folder / movie.name)
+                for frame in (1, 19, 52):
+                    (Path(tmp) / f"{frame:06d}.png").replace(folder / f"browse-{frame}.png")
         for p in (image, path, capture):
             p.replace(folder / p.name)
     print("Earth companions", folder / image.name, flush=True)
@@ -862,7 +950,8 @@ def main():
     v = modes.add_parser("visual", help="small Earth survey and contact sheet")
     v.add_argument("--model", type=Path, help="inspect a local creature JSON definition in the motion lab or with --in-game")
     v.add_argument("--creature", choices=["meerkat", "beetle", "kingfisher", "trout", "fox", "deer", "spider", "humanoid",
-                                          "koi", "conure", "burrow", "climber", "crossing", "collision", "pack", "injury", "shore", "wildlife"],
+                                          "koi", "conure", "burrow", "climber", "crossing", "collision", "pack", "injury", "shore", "wildlife", "ecosystem",
+                                          "herd", "hunt", "flock", "school", "nature", "browse", "expedition"],
                    help="interactive procedural creature study")
     capture = v.add_mutually_exclusive_group()
     capture.add_argument("--film", action="store_true", help="also record the creature study as MP4")
@@ -916,6 +1005,7 @@ def main():
             p.add_argument("--meadow", action="store_true", help=meadow_help)
             p.add_argument("--unified", action="store_true", help="time the analytic Earth visibility study")
             p.add_argument("--creatures", action="store_true", help="time fixed 240 Hz creature simulations")
+            p.add_argument("--wildlife", action="store_true", help="compare native Earth creature CPU cost with identical motion")
             p.add_argument("--cutoffs", nargs="+", type=int, choices=(64, 128, 256, 512, 1024, 2048, 4096, 6000),
                            help="diagnostic traversal range sweep in metres, 6000 is the full control")
             p.add_argument("--workload", choices=("flight", "motion", "terrain", "meadow", "stream", "sonic", "sonic40"),
@@ -960,19 +1050,21 @@ def main():
             except (OSError, ValueError, RecursionError) as e:
                 parser.error(str(e))
             args.creature = "custom"
-        if args.creature == "wildlife" and not args.in_game:
+        if args.creature in ("wildlife", "herd", "hunt", "flock", "school", "nature", "browse", "expedition") and not args.in_game:
             parser.error("Use --in-game for this Earth creature preset")
         if args.in_game and (args.herd or args.recovery or args.stills or args.play or args.turntable):
             parser.error("Use --in-game alone or with --film")
-        if args.in_game and (args.creature not in ("conure", "fox", "koi", "pack", "wildlife", "burrow", "beetle", "kingfisher", "trout", "custom") or args.seed is not None):
-            parser.error("Use --model FILE or a supported creature preset with --in-game and the fixed Earth seed")
+        if args.in_game and (args.creature not in ("conure", "fox", "koi", "pack", "wildlife", "burrow", "beetle", "kingfisher", "trout", "custom",
+                                                    "herd", "hunt", "flock", "school", "nature", "browse", "expedition") or
+                             (args.seed is not None and args.creature != "expedition")):
+            parser.error("Use --model FILE or a supported creature preset with --in-game. Only expedition accepts --seed.")
         if (args.film or args.stills or args.herd or args.recovery or args.play) and not args.creature:
             parser.error("Creature captures need --creature NAME")
         if args.turntable and any(s.split("=")[0] not in ("--seed", "--turntable")
                                   for s in sys.argv[2:] if s.startswith("-")):
             parser.error("--turntable records the four animal rigs and accepts only --seed")
         if args.creature:
-            if args.creature in ("burrow", "climber", "crossing", "collision", "pack", "injury", "shore") and (args.recovery or args.play or args.herd):
+            if args.creature in ("burrow", "climber", "crossing", "collision", "pack", "injury", "shore", "ecosystem") and (args.recovery or args.play or args.herd):
                 parser.error("These physics studies accept --seed and either --film or --stills.")
             if args.creature in ("conure", "koi", "kingfisher", "trout") and (args.recovery or args.herd):
                 parser.error("This creature supports --seed and one of --play, --film or --stills.")
@@ -1028,6 +1120,8 @@ def main():
                 parser.error("The selected sampling mode needs the local Earth renderer")
         if args.horizon and args.hits:
             parser.error("Use a separate local native pass for a hit audit")
+    if getattr(args, "wildlife", False) and sys.argv[2:] != ["--wildlife"]:
+        parser.error("Use ./eval perf --wildlife on its own")
     if getattr(args, "creatures", False) and sys.argv[2:] != ["--creatures"]:
         parser.error("Use ./eval perf --creatures on its own")
     baseline = getattr(args, "baseline", None)
@@ -1072,6 +1166,10 @@ def main():
     if args.mode == "quick":
         quick(set(args.areas) or select(changed()), shaders=args.shaders)
         return
+    if getattr(args, "wildlife", False):
+        run("cargo", "test", "--locked", "--release", "-q", "-p", "frontier-renderer", "--lib",
+            "--", "--ignored", "--show-output", "--test-threads=1", "creature_trial::cost::earth_wildlife_cost", earth=True)
+        return
     if getattr(args, "creatures", False):
         run("cargo", "build", "--release", "--locked", "-q", "-p", "frontier-creatures",
             "--bin", "creature_lab")
@@ -1080,7 +1178,9 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     if args.mode == "visual" and args.in_game:
         build()
-        if args.model is None:
+        if args.creature == "expedition":
+            creature_scene(args.creature, args.film, expedition_seed=args.seed)
+        elif args.model is None:
             creature_scene(args.creature, args.film)
         else:
             creature_scene("custom", args.film, args.model)

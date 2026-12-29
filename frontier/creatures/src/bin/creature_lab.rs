@@ -318,9 +318,17 @@ fn specimen(name: &str, seed: u32) -> Study {
             pace: 1.48,
             elevation: 0.,
         },
-        "deer" => Study {
-            name: "Deer",
-            rig: deer(seed),
+        "deer" | "ecosystem" => Study {
+            name: if name == "ecosystem" {
+                "Wildlife"
+            } else {
+                "Deer"
+            },
+            rig: deer(if name == "ecosystem" {
+                frontier_creatures::individual_seed(seed as u64, 0)
+            } else {
+                seed
+            }),
             scale: 2.38,
             focus: [1., 12.4],
             pace: 1.60,
@@ -345,9 +353,23 @@ fn specimen(name: &str, seed: u32) -> Study {
         _ => panic!("unknown creature"),
     }
 }
-fn rest_parts(rig: &Rig) -> Value {
-    let parts: Vec<_> = rig
-        .parts()
+fn rig_edges(rig: &Rig) -> Vec<[usize; 2]> {
+    let mut edges = vec![];
+    for i in 0..rig.limbs.len() {
+        let j = 1 + 3 * i;
+        edges.extend([[0, j], [j, j + 1], [j + 1, j + 2]]);
+    }
+    let mut k = 1 + 3 * rig.limbs.len();
+    for c in &rig.chains {
+        for j in 0..c.links.len() {
+            edges.push([if j == 0 { 0 } else { k - 1 }, k]);
+            k += 1;
+        }
+    }
+    edges
+}
+fn model_parts(rig: &Rig) -> Vec<Value> {
+    rig.parts()
         .map(|p| {
             let blocks: Vec<_> = p
                 .cells
@@ -359,7 +381,10 @@ fn rest_parts(rig: &Rig) -> Value {
                 .collect();
             json!({"name":p.name,"cells":blocks})
         })
-        .collect();
+        .collect()
+}
+fn rest_parts(rig: &Rig) -> Value {
+    let parts = model_parts(rig);
     let animal = Animal::new(rig.clone(), V::Y * rig.clearance).unwrap();
     let rest: Vec<_> = animal
         .poses()
@@ -449,21 +474,6 @@ fn main() {
         let offset = rig.parts().count();
         skeleton.extend(edges.iter().map(|[a, b]| [a + offset, b + offset]));
     }
-    fn rig_edges(rig: &Rig) -> Vec<[usize; 2]> {
-        let mut edges = vec![];
-        for i in 0..rig.limbs.len() {
-            let j = 1 + 3 * i;
-            edges.extend([[0, j], [j, j + 1], [j + 1, j + 2]]);
-        }
-        let mut k = 1 + 3 * rig.limbs.len();
-        for c in &rig.chains {
-            for j in 0..c.links.len() {
-                edges.push([if j == 0 { 0 } else { k - 1 }, k]);
-                k += 1;
-            }
-        }
-        edges
-    }
     use Case::*;
     let mut data = json!({"edges":edges,"skeleton":skeleton,"seed":seed,"cases":[],"pitch":rig.pitch,"name":blueprint.as_ref().map_or(study.name, Blueprint::name),
         "focus":study.focus,"height":rig.clearance/rig.pitch,"legs":rig.limbs.len(),
@@ -518,13 +528,7 @@ fn main() {
         if name == "pack" {
             let mut parts = vec![];
             for member in frontier_creatures::population::demo_rigs(seed) {
-                parts.extend(
-                    rest_parts(&member)["parts"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .cloned(),
-                );
+                parts.extend(model_parts(&member));
             }
             data["parts"] = Value::Array(parts);
         }

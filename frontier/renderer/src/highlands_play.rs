@@ -301,6 +301,9 @@ pub(crate) fn prepare(
             let (start, aim) = if cascade {
                 let [_, lip, pool] = world.highlands_spring.ok_or("Missing surveyed sill")?;
                 waterfall_view(world, lip, pool).ok_or("No clear downstream waterfall view")?
+            } else if !close && crate::mining::expedition_enabled() {
+                crate::mining::expedition_view(world,focus)
+                    .unwrap_or_else(|| (overlook(world,focus,false),focus))
             } else if desktop && !close {
                 // Choose a downhill view instead of pointing into the spring
                 // or an uphill snow bank. Only sample 24 columns at launch.

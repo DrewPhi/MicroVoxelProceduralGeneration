@@ -950,7 +950,7 @@ impl Gpu {
             if let Some(display)=&mut self.mining_display { display.clear(); }
             return;
         };
-        if !mining.creature_models().is_empty()
+        if mining.has_creatures()
             && self.highlands.as_mut().is_some_and(|terrain|terrain.enable_moving_shadows(&self.device)) {
             // Rebind even if a held tool already allocated the body display
             // before an animal spawned or was restored from a checkpoint.
@@ -2365,6 +2365,7 @@ struct Viewer {
     frame_trace: playability::FrameTrace,
     shadow_trace: playability::ShadowTrace,
     keys: HashSet<KeyCode>,
+    wildlife_lens: mining::WildlifeLens,
     grabbed: bool,
     cockpit_cursor: bool,
     pointer: Option<winit::dpi::PhysicalPosition<f64>>,
@@ -2473,7 +2474,7 @@ impl Viewer {
         }
         self.aircraft
             .as_ref()
-            .map_or(self.camera, |plane| plane.display_camera(self.camera))
+            .map_or_else(|| self.wildlife_lens.view(self.camera), |plane| plane.display_camera(self.camera))
     }
     fn begin_teleport(&mut self, destination: [f64; 2]) -> Result<()> {
         self.player_edit.cancel();
@@ -3085,9 +3086,10 @@ impl Viewer {
         if let Some(plane) = &mut self.aircraft {
             plane.look(delta);
         } else {
-            self.camera.yaw -= delta.0 as f32 * 0.002;
+            let gain = 0.002 / self.wildlife_lens.magnification();
+            self.camera.yaw -= delta.0 as f32 * gain;
             self.camera.pitch =
-                (self.camera.pitch - delta.1 as f32 * 0.002).clamp(-1.55, 1.55);
+                (self.camera.pitch - delta.1 as f32 * gain).clamp(-1.55, 1.55);
         }
     }
 
@@ -3139,7 +3141,9 @@ impl Viewer {
         if state == ElementState::Pressed {
             let shared = shared_world::enabled();
             if matches!(key, KeyCode::F1 | KeyCode::F2 | KeyCode::F3) && !repeat && self.can_mine()
-                && self.mining.as_mut().is_some_and(|m| m.creature_order(&self.world, self.camera, key)) {
+                && self.mining.as_mut().is_some_and(|m| m.creature_order_at(
+                    &self.world, self.wildlife_lens.view(self.camera), self.width as f32 / self.height.max(1) as f32, key,
+                )) {
                 return;
             }
             let seated = self.rowing.as_ref().is_some_and(|(boat,_)| boat.aboard());
@@ -3771,6 +3775,17 @@ impl Viewer {
         if last {
             self.update_build_preview();
         }
+        let observing = self.keys.contains(&KeyCode::KeyQ) && self.can_mine()
+            && self.aircraft.is_none() && self.voyage.is_none()
+            && self.mining.as_ref().is_some_and(|m| m.has_creatures() || mining::expedition_enabled());
+        self.wildlife_lens.update(observing, dt);
+        // Protect the full unzoomed field so releasing Q can't reveal
+        // groups that appeared or vanished just outside the narrower view.
+        let streaming_view = last.then(|| {
+            let mut view = self.display_camera();
+            view.fov_y = view.fov_y.max(self.camera.fov_y);
+            (view, self.width as f32 / self.height.max(1) as f32)
+        });
         if let Some(mining) = &mut self.mining {
             if !mining_active { mining.release_creature_keys(); }
             if self.pick_replay {
@@ -3810,7 +3825,8 @@ impl Viewer {
             if self.pending_teleport.is_none() {
                 let walker = self.visual_settings.walking && self.aircraft.is_none()
                     && self.rowing.as_ref().is_none_or(|(boat, _)| !boat.aboard());
-                mining.creature_trial(&mut self.world, self.camera, dt, air, walker.then_some(&mut self.walking), surface);
+                mining.creature_trial(&mut self.world, self.camera, streaming_view, dt, air,
+                    walker.then_some(&mut self.walking), surface);
             }
             mining.interactive_contacts = physics::enabled() && !shared_world::enabled()
                 && !self.fixed_replay && self.control_trace.is_none() && !self.pick_replay;
@@ -6185,7 +6201,18 @@ pub fn run() -> Result<()> {
     // Initialize the platform input connection on the main thread before
     // restoring play sessions or starting persistent waterfall work. Keep
     // windowless captures above this point independent of X11.
-    let play_path = std::env::var_os("FRONTIER_WORLD_SAVE").map(std::path::PathBuf::from);
+    let play_path = std::env::var_os("FRONTIER_WORLD_SAVE").map(std::path::PathBuf::from)
+        .or_else(|| {
+            // Interactive expeditions have a dedicated slot per source.
+            // Captures and benchmarks never read or overwrite a player's herd.
+            if mining_enabled && mining::expedition_enabled() && project.is_none()
+                && std::env::var("FRONTIER_EXPEDITION_SAVE").as_deref() == Ok("1")
+                && frame_limit.is_none() && seconds.is_none() && report_path.is_none()
+                && capture.is_none() && capture_on_exit.is_none() && !benchmark_input_lock
+            {
+                walking::save::expedition_path(&world)
+            } else { None }
+        });
     if play_path.is_some() {
         eprintln!("Play startup pid={} opening platform input", std::process::id());
     }
@@ -6199,7 +6226,7 @@ pub fn run() -> Result<()> {
     let mut mining = project.as_mut().and_then(|host| host.restored_mining.take())
         .or_else(|| mining_enabled.then(|| mining::Mining::new(red_pickaxe)));
     if benchmark_input_lock && world.is_highlands()
-        && (mining::conure_enabled() || mining::has_walkers() || mining::koi_enabled())
+        && (mining::conure_enabled() || mining::has_walkers() || mining::koi_enabled() || mining::expedition_enabled())
     {
         // Explicit companion previews also run under replay input lock.
         mining.get_or_insert_with(Default::default);
@@ -6345,6 +6372,7 @@ pub fn run() -> Result<()> {
         terrain_center_lag_max_m: 0.,
         terrain_center_lag_end_m: 0.,
         keys: HashSet::new(),
+        wildlife_lens: Default::default(),
         grabbed: false,
         cockpit_cursor: false,
         pointer: None,
@@ -7014,6 +7042,10 @@ pub fn run() -> Result<()> {
             }
             json.pop();
             json.push_str(&format!(",\"mining\":{}}}", mining.report()));
+            if let Some(report) = mining.wildlife_report() {
+                json.pop();
+                json.push_str(&format!(",\"wildlife\":{report}}}"));
+            }
             if let Some(report) = mining.burrow_report() {
                 json.pop();
                 json.push_str(&format!(",\"burrow\":{report}}}"));

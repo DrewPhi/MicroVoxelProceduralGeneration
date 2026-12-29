@@ -23,7 +23,8 @@ const MINT: Color32 = Color32::from_rgb(182, 243, 167);
 const INK: Color32 = Color32::from_rgb(13, 25, 26);
 const PLANES: [&str; 4] = ["da62", "scout", "skyhawk", "sr71"];
 const SIZES: [(u32, u32); 3] = [(960, 540), (1280, 720), (1920, 1080)];
-const IMPORT: usize = 10;
+const EXPEDITION: usize = 15;
+const IMPORT: usize = 16;
 
 #[derive(Clone)]
 struct Import {
@@ -102,6 +103,10 @@ impl Launch {
             2 | 4 | 6 | 7 => Some((1270969192, "-10531.1308,122.8,-10001.26379", "-10461.1308,101.8,-9931.26379")),
             3 | 9 => Some((44, "-12976,-0.56,45056", "-12976,-0.66,45059.2")),
             8 => Some((3744885251, "11150,6.15,19104", "11219.840115,-9.493448,19173.840115")),
+            10 | 11 => Some((3744885251, "11151.8271,6.3125,19224.0745", "11155.5142,5.0125,19228.5517")),
+            12 => Some((1270969192, "-10531.1308,122.8,-10001.26379", "-10525.1308,121.2,-9995.26379")),
+            13 => Some((3744885251, "11150,6.15,19104", "11157,7.7,19111")),
+            14 => Some((44, "-12976,-0.56,45056", "-12976,-0.97,45059.5")),
             5 => Some((1270969192, "-10528.09,122.82,-9998.67", "-10527.08,121.88,-10000.5")),
             _ => None,
         }
@@ -201,20 +206,32 @@ impl Launch {
             if self.spawn == IMPORT {
                 cmd.env("FRONTIER_DESKTOP_CREATURE", &self.imported.as_ref().unwrap().source);
             }
+            if (10..=14).contains(&self.preset()) {
+                cmd.env("FRONTIER_ECOLOGY", "1");
+            }
             let (azimuth, elevation) = match self.preset() {
                 2 | 7 => {
                     cmd.env("FRONTIER_FOX", if self.spawn == 7 { "16" } else { "1" })
                         .env("FRONTIER_CONURE", "1");
                     ("298", "24")
                 }
-                3 | 9 => {
+                3 | 9 | 14 => {
                     cmd.env("FRONTIER_KOI", "1");
                     if self.spawn == 9 { cmd.env("FRONTIER_TROUT", "1"); }
                     ("205", "38")
                 }
-                8 => {
+                8 | 13 => {
                     cmd.env("FRONTIER_CONURE", "1");
                     if self.spawn == 8 { cmd.env("FRONTIER_KINGFISHER", "1"); }
+                    ("298", "24")
+                }
+                10 | 11 => {
+                    cmd.env("FRONTIER_WALKERS", "deer,deer,deer,deer,deer,deer");
+                    if self.spawn == 10 { cmd.env("FRONTIER_CONURE", "1"); }
+                    ("298", "24")
+                }
+                12 => {
+                    cmd.env("FRONTIER_WALKERS", "fox,meerkat,meerkat,meerkat,meerkat");
                     ("298", "24")
                 }
                 4 => {
@@ -234,6 +251,9 @@ impl Launch {
             };
             cmd.args(["--sun-azimuth", azimuth, "--sun-elevation", elevation]);
         } else {
+            if self.spawn == EXPEDITION {
+                cmd.env("FRONTIER_EXPEDITION", "1").env("FRONTIER_EXPEDITION_SAVE", "1");
+            }
             cmd.env("FRONTIER_HIGHLANDS_EXPLORE", "random")
                 .args(["--walk", "off", "--sun-azimuth", "298", "--sun-elevation", "24"]);
         }
@@ -414,6 +434,8 @@ impl Menu {
                                     "Fox + sun conure", "Koi underwater", "Jewel beetle",
                                     "Meerkat digging", "Mixed group + sun conure", "Fox pack + sun conure",
                                     "Kingfisher over flowers", "Rainbow trout underwater",
+                                    "Meadow herd + flying flock", "Grazing deer", "Fox hunting meerkats",
+                                    "Sun conure flock", "Koi school", "Wildlife expedition · any seed",
                                     f.imported.as_ref().map_or("Drop a .json file…",|m|m.name.as_str())
                                 ];
                                 egui::ComboBox::from_id_salt("animals")
@@ -467,10 +489,11 @@ impl Menu {
                         if f.spawn==1 {ui.label("V   board or leave a parked plane. Tools work outside.");}
                         if f.spawn==5 {
                             ui.label("Watch from the entrance. A push can interrupt the dig.");
-                        } else if f.habitat().is_some() {
-                            ui.label("F2   select     ·     Arrows   steer     ·     F3   send walker     ·     F1   release");
+                        } else if f.habitat().is_some() || f.spawn==EXPEDITION {
+                            ui.label("Hold Q   zoom    ·    F2   select    ·    Arrows   steer    ·    F3   send    ·    F1   release");
                         }
-                        ui.label(if f.habitat().is_some() {"F5   save     ·     F9   restore     ·     One shared save per world"}
+                        ui.label(if f.spawn == EXPEDITION {"Autosaves on exit. Use the same seed to resume.   F5   save    ·    F9   restore"}
+                            else if f.habitat().is_some() {"F5   save     ·     F9   restore     ·     One shared save per world"}
                             else {"Each session starts fresh. Use F5 to save and F9 to restore."});
                         let go=egui::Button::new(RichText::new("Go").strong().size(19.).color(INK)).fill(MINT).corner_radius(7);
                         if ui.add_sized([ui.available_width(),43.],go).clicked() {
@@ -699,7 +722,7 @@ pub(super) fn check() -> Result<()> {
     let art = artwork(&ctx)?;
     let mut menu = Menu::default();
     menu.launch.strength = "250".into();
-    for spawn in 0..=9 {
+    for spawn in 0..IMPORT {
         menu.launch.spawn = spawn;
         let frame = ctx.run(egui::RawInput::default(), |ctx| menu.show(ctx, &art));
         if frame.shapes.is_empty() {
@@ -726,8 +749,10 @@ pub(super) fn check() -> Result<()> {
                         || value("FRONTIER_FOX") != match spawn {
                             2 => Some("1"), 7 => Some("16"), _ => None,
                         }
-                        || flag("FRONTIER_CONURE") != matches!(spawn, 2 | 6 | 7 | 8)
-                        || flag("FRONTIER_KOI") != matches!(spawn, 3 | 9)
+                        || flag("FRONTIER_CONURE") != matches!(spawn, 2 | 6 | 7 | 8 | 10 | 13)
+                        || flag("FRONTIER_EXPEDITION") != (spawn == EXPEDITION)
+                        || flag("FRONTIER_ECOLOGY") != (10..=14).contains(&spawn)
+                        || flag("FRONTIER_KOI") != matches!(spawn, 3 | 9 | 14)
                         || flag("FRONTIER_KINGFISHER") != (spawn == 8)
                         || flag("FRONTIER_TROUT") != (spawn == 9)
                         || flag("FRONTIER_BURROW") != (spawn == 5)
@@ -735,6 +760,8 @@ pub(super) fn check() -> Result<()> {
                             4 => Some("custom"),
                             5 => Some("meerkat"),
                             6 => Some("meerkat,fox,humanoid,deer,spider"),
+                            10 | 11 => Some("deer,deer,deer,deer,deer,deer"),
+                            12 => Some("fox,meerkat,meerkat,meerkat,meerkat"),
                             _ => None,
                         }
                         || parsed.flight_parked != (spawn == 1)

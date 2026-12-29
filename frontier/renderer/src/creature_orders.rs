@@ -16,6 +16,16 @@ fn owner(id: u64) -> Owner {
     match id {
         BIRD => Owner::Flyer,
         FISH => Owner::Koi,
+        id if (wildlife::FLOCK_ID..wildlife::FLOCK_ID + wildlife::MAX_GROUP as u64)
+            .contains(&id) =>
+        {
+            Owner::Flock((id - wildlife::FLOCK_ID) as usize)
+        }
+        id if (wildlife::SCHOOL_ID..wildlife::SCHOOL_ID + wildlife::MAX_GROUP as u64)
+            .contains(&id) =>
+        {
+            Owner::School((id - wildlife::SCHOOL_ID) as usize)
+        }
         id => Owner::Walker(id),
     }
 }
@@ -60,6 +70,16 @@ impl Orders {
     pub(super) fn progress(&self) -> Option<Progress> {
         self.trip.as_ref().map(Journey::status)
     }
+    pub(super) fn selected(&self) -> bool {
+        self.selected.is_some()
+    }
+    /// The animal has left its population. Drop only its own route and
+    /// input state. No release drive can be sent to the articulated body.
+    pub(super) fn on_capture(&mut self, id: u64) {
+        if self.selected.map(owner) == Some(Owner::Walker(id)) {
+            *self = Self::default();
+        }
+    }
     pub(super) fn active(&self) -> bool {
         self.trip.is_some()
             || self.manual.is_some()
@@ -87,12 +107,16 @@ impl Orders {
         let heading = self.manual.as_mut()?;
         let axis =
             |bit| f64::from((self.held >> bit) & 1u8) - f64::from((self.held >> (bit + 1)) & 1u8);
-        let yaw = if who == Owner::Flyer { 2.5 } else { 1.55 };
+        let yaw = if matches!(who, Owner::Flyer | Owner::Flock(_)) {
+            2.5
+        } else {
+            1.55
+        };
         *heading += axis(2) * yaw * TICK;
         let gaze = DVec3::new(heading.cos(), 0., -heading.sin());
         let vertical = match who {
-            Owner::Flyer => 1.85,
-            Owner::Koi => 0.38,
+            Owner::Flyer | Owner::Flock(_) => 1.85,
+            Owner::Koi | Owner::School(_) => 0.38,
             _ => 0.,
         };
         let forward = axis(0);
@@ -190,7 +214,33 @@ impl Orders {
     }
 }
 
+#[test]
+fn capture_releases_only_the_route_of_the_removed_walker() {
+    let mut orders = Orders {
+        selected: Some(2),
+        trip: Some(Journey::crossing(DVec3::X)),
+        ..Default::default()
+    };
+    orders.on_capture(1);
+    assert!(orders.selected() && orders.active());
+    orders.on_capture(2);
+    assert!(!orders.selected() && !orders.active());
+}
+
+fn project(view: glam::Mat4, offset: DVec3) -> Option<[f32; 2]> {
+    let q = view * offset.as_vec3().extend(1.);
+    (q.w > 0.025 && q.x.abs() < q.w && q.y.abs() < q.w).then(|| [q.x / q.w, q.y / q.w])
+}
+
 impl Scene {
+    pub(super) fn marker_at(&self, a: &Actor) -> DVec3 {
+        a.damage.position().unwrap_or_else(|| match a.owner {
+            Owner::Walker(n) => self.animal(n).body().at,
+            Owner::Koi | Owner::School(_) => self.swimmer(a.owner).body().at,
+            Owner::Flyer | Owner::Flock(_) => self.bird_for(a.owner).body().at,
+        })
+    }
+
     fn order_key(&mut self, world: &World, camera: Camera, key: KeyCode) -> bool {
         if self.burrow.is_some() {
             return false;
@@ -208,6 +258,11 @@ impl Scene {
                         .map(|(id, _)| id)
                         .chain(self.flyer.as_ref().map(|_| BIRD))
                         .chain(self.koi.as_ref().map(|_| FISH))
+                        .chain(self.actors.iter().filter_map(|a| match a.owner {
+                            Owner::Flock(i) => Some(wildlife::FLOCK_ID + i as u64),
+                            Owner::School(i) => Some(wildlife::SCHOOL_ID + i as u64),
+                            _ => None,
+                        }))
                         .filter(|&id| {
                             self.actors
                                 .iter()
@@ -272,7 +327,7 @@ impl Scene {
 
 impl Mining {
     pub(crate) fn release_creature_keys(&mut self) {
-        if let Some(s) = &mut self.companion.scene {
+        if let Some(s) = self.companion.selected_mut() {
             s.orders.held = 0;
         }
     }
@@ -280,7 +335,7 @@ impl Mining {
         let Some(bit) = KEYS.iter().position(|&k| k == key) else {
             return false;
         };
-        let Some(s) = &mut self.companion.scene else {
+        let Some(s) = self.companion.selected_mut() else {
             return false;
         };
         let Some(id) = s.orders.selected else {
@@ -305,6 +360,15 @@ impl Mining {
                     let fwd = s.animal(n).body().orientation * DVec3::X;
                     (-fwd.z).atan2(fwd.x)
                 }
+                Owner::Flock(_) | Owner::School(_) => {
+                    let body = if matches!(a.owner, Owner::Flock(_)) {
+                        s.bird_for(a.owner).body()
+                    } else {
+                        s.swimmer(a.owner).body()
+                    };
+                    let fwd = body.orientation * DVec3::X;
+                    (-fwd.z).atan2(fwd.x)
+                }
                 Owner::Koi => s.koi.as_ref().unwrap().heading,
                 Owner::Flyer => s.flyer.as_ref().unwrap().heading,
             };
@@ -316,7 +380,67 @@ impl Mining {
         s.orders.held |= 1 << bit;
         true
     }
+    #[cfg(test)]
     pub(crate) fn creature_order(&mut self, world: &World, camera: Camera, key: KeyCode) -> bool {
+        self.creature_order_at(world, camera, 16. / 9., key)
+    }
+    pub(crate) fn creature_order_at(
+        &mut self,
+        world: &World,
+        camera: Camera,
+        aspect: f32,
+        key: KeyCode,
+    ) -> bool {
+        if let Some(e) = &mut self.companion.expedition {
+            if key == KeyCode::F2 {
+                // Start at the nearest on-screen pin, falling back to
+                // the nearest animal if the view is empty. Subsequent
+                // presses use territory order even as the animals move.
+                let view = camera.matrix(camera.position, aspect);
+                let mut first = 0;
+                let mut best = (true, f64::INFINITY);
+                let mut options = Vec::new();
+                let mut selected = None;
+                for (&k, s) in &e.live {
+                    for a in &s.actors {
+                        let id = match a.owner {
+                            Owner::Walker(n) => n,
+                            Owner::Flock(i) => wildlife::FLOCK_ID + i as u64,
+                            Owner::School(i) => wildlife::SCHOOL_ID + i as u64,
+                            _ => continue,
+                        };
+                        if s.orders.selected == Some(id) {
+                            selected = Some(options.len() + usize::from(!a.damage.active()));
+                        }
+                        if !a.damage.active() {
+                            let delta = s.marker_at(a) - camera.position;
+                            let distance = delta.length_squared();
+                            let offscreen = distance > f64::from(camera.far).powi(2)
+                                || project(view, delta).is_none();
+                            if (offscreen, distance) < best {
+                                first = options.len();
+                                best = (offscreen, distance);
+                            }
+                            options.push((k, id));
+                        }
+                    }
+                }
+                for s in e.live.values_mut() {
+                    s.orders.release(&mut s.pack);
+                }
+                if options.is_empty() {
+                    return false;
+                }
+                let (k, id) = options[selected.unwrap_or(first) % options.len()];
+                e.live.get_mut(&k).unwrap().orders.selected = Some(id);
+                return true;
+            }
+            return e
+                .live
+                .values_mut()
+                .find(|s| s.orders.selected())
+                .is_some_and(|s| s.order_key(world, camera, key));
+        }
         self.companion
             .scene
             .as_mut()
@@ -327,25 +451,15 @@ impl Mining {
         camera: Camera,
         aspect: f32,
     ) -> Option<Marker> {
-        let s = self.companion.scene.as_ref()?;
+        let s = self.companion.selected()?;
         let o = &s.orders;
         let id = o.selected?;
         let a = s.actors.iter().find(|a| a.owner == owner(id))?;
-        let eye = camera.matrix(camera.position, aspect);
-        let project = |p: DVec3| {
-            let q = eye * (p - camera.position).as_vec3().extend(1.);
-            (q.w > 0.025 && q.x.abs() < q.w && q.y.abs() < q.w).then(|| [q.x / q.w, q.y / q.w])
-        };
-        let at = if let Some(p) = a.damage.position() {
-            p
-        } else {
-            match a.owner {
-                Owner::Walker(n) => s.animal(n).body().at,
-                Owner::Koi => s.koi.as_ref()?.swimmer.body().at,
-                Owner::Flyer => s.flyer.as_ref()?.bird.body().at,
-            }
-        };
-        let status = if a.damage.active() {
+        let view = camera.matrix(camera.position, aspect);
+        let pin = |p: DVec3| project(view, p - camera.position);
+        let status = if a.caught {
+            "Caught"
+        } else if a.damage.active() {
             "Down"
         } else if o.manual.is_some() {
             "Direct control"
@@ -353,7 +467,29 @@ impl Mining {
             "Aim at the ground"
         } else {
             match o.trip.as_ref().map(Journey::status) {
-                None => "Roaming",
+                None => {
+                    use frontier_creatures::population::ecology::Activity;
+                    match a.owner {
+                        Owner::Flock(i) => {
+                            if s.wild.flock.as_ref()?.drive(i).velocity.y > 1.5 {
+                                "Climbing"
+                            } else {
+                                "Flocking"
+                            }
+                        }
+                        Owner::School(_) => "Schooling",
+                        Owner::Walker(n) => match s.pack.activity(n) {
+                            Some(Activity::Graze) => "Grazing",
+                            Some(Activity::Herd) => "Herding",
+                            Some(Activity::Flee) => "Fleeing",
+                            Some(Activity::Stalk) => "Stalking",
+                            Some(Activity::Chase) => "Chasing",
+                            Some(Activity::Rest) => "Resting",
+                            _ => "Roaming",
+                        },
+                        _ => "Roaming",
+                    }
+                }
                 Some(Progress::Planning) => "Finding a route",
                 Some(Progress::Walking) => "Walking",
                 Some(Progress::Arrived) => "Arrived",
@@ -366,16 +502,16 @@ impl Mining {
             label: format!(
                 "{}{}   ·   {}",
                 name.chars().take(16).collect::<String>(),
-                if matches!(a.owner, Owner::Walker(_)) {
-                    format!(" {id}")
-                } else {
-                    String::new()
+                match a.owner {
+                    Owner::Walker(_) => format!(" {id}"),
+                    Owner::Flock(i) | Owner::School(i) => format!(" {}", i + 1),
+                    _ => String::new(),
                 },
                 status
             ),
             walker: matches!(a.owner, Owner::Walker(_)),
-            actor: project(at),
-            goal: o.trip.as_ref().and_then(|j| project(j.goal())),
+            actor: pin(s.marker_at(a)),
+            goal: o.trip.as_ref().and_then(|j| pin(j.goal())),
         })
     }
 }
@@ -385,6 +521,40 @@ pub(in crate::mining) struct Marker {
     actor: Option<[f32; 2]>,
     goal: Option<[f32; 2]>,
 }
+
+#[cfg(test)]
+#[test]
+fn first_expedition_pick_prefers_the_view_then_distance() {
+    use frontier_creatures::territory::{Habitat, Key};
+    let world = World::empty(68);
+    let mut m = Mining::default();
+    let mut e = expedition::Expedition::default();
+    let [near, far] = [0, 1].map(|x| Key {
+        x,
+        z: 0,
+        habitat: Habitat::Flock,
+    });
+    for k in [near, far] {
+        e.live.insert(
+            k,
+            habitat::populate(&world, k.anchor(world.seed())).unwrap(),
+        );
+    }
+    let a = e.live[&near].wild.bird(0).body().at;
+    let b = e.live[&far].wild.bird(0).body().at;
+    let eye = a + (b - a).normalize() * 10.;
+    m.companion.expedition = Some(Box::new(e));
+    let mut camera = Camera::fixture();
+    for (target, expected) in [(b, far), (a, near), (eye + DVec3::Y, near)] {
+        camera.set_explicit_pose(Some(eye.to_array()), Some(target.to_array()));
+        assert!(m.creature_order_at(&world, camera, 0.75, KeyCode::F2));
+        assert!(m.companion.expedition.as_ref().unwrap().live[&expected]
+            .orders
+            .selected());
+        assert!(m.creature_order_at(&world, camera, 0.75, KeyCode::F1));
+    }
+}
+
 impl Marker {
     pub(in crate::mining) fn draw(&self, ctx: &egui::Context) {
         use egui::{vec2, Align2, Color32, FontId, Stroke};
@@ -428,8 +598,8 @@ impl Marker {
         ] {
             if let Some([x, y]) = pin {
                 let p = rect.center() + vec2(x * rect.width(), -y * rect.height()) * 0.5;
-                paint.circle_stroke(p, r, Stroke::new(3.4, ink));
-                paint.circle_stroke(p, r, Stroke::new(1.7, color));
+                paint.circle_stroke(p, r, Stroke::new(3.4_f32, ink));
+                paint.circle_stroke(p, r, Stroke::new(1.7_f32, color));
             }
         }
     }

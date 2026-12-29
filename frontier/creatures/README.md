@@ -36,6 +36,170 @@ at once, so a machine below 10 fps will run in slow motion. Closing the
 demo releases the evaluation lock. Use `--stills` on the humanoid for
 a headless check of the keyboard and simulation path.
 
+## Wildlife in Earth
+
+Build once from `frontier/` after pulling changes. Then pick one launch command.
+
+```sh
+./eval quick launcher
+./tools/play_earth.sh nature
+./tools/play_earth.sh browse
+./tools/play_earth.sh expedition
+./tools/play_earth.sh expedition --seed 68
+./tools/play_earth.sh expedition --fresh --seed 68
+```
+
+| Preset | What to look for |
+| --- | --- |
+| `nature` | Six deer graze a meadow as eight sun conures fly past. |
+| `herd` | Watch the deer lower their heads, browse, look around and move on. |
+| `browse` | One deer reaches for a low branch in a natural forest. Watch the first second. |
+| `hunt` | A fox stalks four meerkats. Get between them or build cover to change the outcome. |
+| `flock` | Eight conures steer around one another and turn back toward their home range. |
+| `school` | Seven koi swim in a flooded valley. Try draining water or blocking a route. |
+| `expedition` | Explore a random seed or supply one. Terrain, water and the world seed determine the groups. |
+
+Click into the game and hold **Q** for a smooth 6× view. Zoom changes the
+projection and mouse sensitivity. It leaves the animal poses, world clock
+and reach alone. Use **F** to switch from free observation to a physical
+walker. Approaching on foot can scatter a group. Digging, impacts and
+blasts can alert nearby animals. Watch the response spread to neighbours
+before they regroup. **F2** selects an animal, **F1** releases it.
+In an expedition the first selection prefers the nearest animal whose
+marker projects on screen. This selection test can see through terrain.
+
+### What persists
+
+Interactive **expeditions** save on a clean exit and resume when you launch
+the same seed. Use **F5** to checkpoint sooner or **F9** to restore.
+The expedition slot in `output/earth-play` is separate from the shared
+manual slot. Pass `--fresh` before `--seed` to skip automatic load and save.
+Fixed demonstrations and captures stay repeatable.
+
+A grazing deer can remove natural flowers and leaves, including reachable
+tree foliage. Its head follows a target using the neck solver. A bite at
+an elevated target needs muzzle contact and a clear path. Each accepted
+bite cuts a single native cell from the same terrain used by gameplay,
+visibility and tree shadows. The cut survives streaming and reload.
+A second deer cannot consume the same cell. Player overrides are protected.
+Grazing on grass soil leaves the ground intact.
+
+An expedition places candidates by world seed, 128 m territory, habitat and original
+member slot. Before admitting a new group, the host checks for open
+space, footing or water at the actual poses. During exploration the host
+checks for new groups within 165 m horizontally. Each displayed frame
+can try one new group after startup. On-screen arrivals are deferred.
+Up to four nearby groups normally run at full speed. Two additional
+slots let distant groups stay in play while new groups appear. Selected
+animals and groups still in view can remain active beyond the load radius.
+Nearby live groups exchange physical impulses and can see, evade, pursue
+and catch one another across territories. Sensing and catches check the
+current terrain for obstructions.
+
+An unselected group can move to background simulation after all members
+are beyond 270 m horizontally and outside the view. The game indexes
+actual member positions for return visits. Broken joints, caught prey,
+movement, steering and the rotation through groups survive saving.
+Offscreen groups share 240 native group ticks per second, taking turns
+of 60 ticks each. With N offscreen groups the average rate per group is
+1/N of normal. They use the same movement, local hunting and feeding
+solvers. Cross-group interactions require both groups to be live.
+There is no catch-up burst when a group returns. At 2,048 known groups
+or 48 MiB of background records the game can stop admitting new groups
+to preserve earlier encounters. Unvisited territories have no simulation.
+
+### Using the controllers
+
+Call `Population::set_ecology(id, role, home)` after registering a walker.
+Choose `Role::Grazer`, `Role::Prey` or `Role::Hunter`, and optionally
+`set_herd` to split social groups. The Earth presets use deer, meerkats
+or spiders, and foxes respectively. The host supplies the current
+terrain through `Terrain`, including `forage` for plant queries.
+For a particular plant, use `Population::set_browse_target` and inspect
+`browse_target`. A target requests a reach. It never authorizes a cut by
+itself. Use `notice` for a visible neighbour from another population.
+Drain `pop_capture` at the end of each physics tick and hand the prey to
+the articulation solver. A catch requires the hunter's muzzle to touch
+a rounded trunk cell and a clear path through live terrain. Drain
+`pop_event` to commit bites after checking the food is still present.
+Earth removes actual natural leaves and flowers, preserves player-placed
+cells and leaves supporting turf in place. This pass adds no regrowth.
+
+Use `Flock::from_members` or `School::from_members` to supply a group
+of flying or swimming rigs. `steer` provides the group decisions and
+`command` blends in manual control before stepping individual bodies.
+For a self-contained simulation use `step`. The social controller sets
+targets. Feet, wings, fins and articulated contacts run on the existing
+240 Hz solvers.
+
+For an isolated four-part film run `./eval visual --creature ecosystem --film`.
+For the same behaviours in Earth use
+`./eval visual --creature nature --in-game --film` or replace `nature`
+with any other preset above. The `browse` film also writes a self-contained
+`output/engine/eval/browse-earth/browse.html` with a magnified view of
+the same leaf before and after the bite. The camera-ray regression checks
+the cell at that location before and after the edit.
+
+After recording the six group films and the
+lab reel, open the [wildlife player](physics.html?wildlife) locally. Run
+`./eval visual --creature ecosystem --stills` to check playback, seeking
+and final camera framing. This writes `output/engine/eval/wildlife-68.html`
+beside the recordings. To include up to twelve location photos in that
+player, run `./eval visual --creature expedition --in-game --seed 181`
+with each desired seed before the final stills check. Add `--film` to
+include a playable six-second encounter. The seed number opens the
+latest still. These are useful starting points from the initial survey.
+
+| Seed | Opening encounter |
+| --- | --- |
+| `986504528` | Conures flying above a coastal forest |
+| `4048844075` | A herd grazing on open grassland |
+| `1637181014` | A fox chasing three meerkats at the edge of the grassland |
+| `181` | Deer among conifers |
+
+On the fox seed all three meerkats were still fleeing after six seconds.
+The fixed `hunt` demonstration recorded one catch in the same interval.
+
+### Wildlife CPU measurements
+
+On December 29, 2026, [`./eval perf --wildlife`](../EVALUATION.md) on
+a Ryzen 5 7640U produced these CPU times in milliseconds per four
+physics ticks. Both runs use the same behaviours. The comparison
+disables the conservative walker occupancy test and the bird and fish
+local material caches. Six seconds per scene gave 30 warmup samples
+and 330 measured samples at 60 Hz. The two runs matched on serialized
+motion and terrain edits at all 30 checkpoints per scene.
+
+| Scene | Animals | Median with shortcuts disabled | Median with shortcuts enabled | p95 enabled |
+| --- | ---: | ---: | ---: | ---: |
+| Grazing deer | 6 | 1.934 | 0.401 | 0.958 |
+| Fox and meerkats | 5 | 0.539 | 0.194 | 0.467 |
+| Flying conures | 8 | 1.109 | 0.922 | 1.487 |
+| Schooling koi | 7 | 0.944 | 0.602 | 0.637 |
+| Meadow with conures | 14 | 3.366 | 1.627 | 2.613 |
+| Resident expedition groups | 19 | 3.410 | 1.746 | 2.438 |
+
+These timings include actor physics and CPU pose publication. They
+exclude drawing, GPU uploads, the walking player, dynamic waves,
+terrain rebuilds and new territory placement. They cannot predict FPS.
+The expedition timing uses the meadow coordinates, independent of the
+seed-68 expedition video.
+
+One full rotation of 32 offscreen groups (157 animals) took 480 frames,
+four ticks of a single group per frame. The separate cost including cold
+handoffs was 0.438 ms median, 0.892 ms p95 and 5.346 ms maximum. Each
+group simulated 0.25 s. This short profile recorded zero bites. A dedicated
+game test covers successful offscreen feeding. The 77 KiB group checkpoint
+reloaded in 2.33 ms from memory.
+
+A separate 60 m/s round trip spent 56.1 ms total in territory scheduling
+over 1,200 frames, with 19 admissions. Scheduling took 0.026 ms p95,
+1.796 ms p99 and 3.586 ms maximum.
+`./eval quick creature-game` also checks both 60 and 360 m/s routes for
+changes in the set of projected part pivots immediately before and after
+each scheduling call. These checks freeze poses and omit occlusion,
+shadow visibility and subpixel coverage.
+
 ## Physics studies
 
 From `frontier/`, build once and choose either the dunes or the underwater view.
@@ -86,17 +250,16 @@ the selected animal. A purple ring marks the goal. The rings are UI
 markers and can remain visible through obstructions. The dedicated
 excavation preset owns the meerkat's controls while the task exists.
 
-On foot, **F5** saves the world and its inhabitants. Reopen the same
+In the fixed presets, **F5** saves the world and its inhabitants. Reopen the same
 world and press **F9** to restore the saved group. Wildlife presets at
 the same location share one world slot. Saving replaces the previous
 group there, including any imported creatures. Save after the last
-blast finishes. The game does not autosave on exit. Creature state is
+blast finishes. Only interactive expeditions autosave on exit. Creature state is
 part of the same checksummed play file as terrain and water. Old saves
 without actors still load. The host regenerates immutable models from
 stable IDs and the world seed. It then restores the motor phases,
 individual feet, current steering, physical segment state and broken joints.
-An unloaded region has no background wildlife population or ecology.
-The active group remains simulated until the session ends.
+For the exploration mode, see [what persists](#what-persists).
 
 The motion lab isolates the controllers and contact cases. Open the
 [film player](physics.html) after recording the twelve studies. Each

@@ -8,6 +8,7 @@ use frontier_creatures::{
     swim::{self, Swimmer},
 };
 const LEGACY: &[u8; 8] = b"FVMOBS01";
+const WILD: &[u8; 8] = b"FVMOBS03";
 const MAGIC: &[u8; 8] = b"FVMOBS02";
 const MAX_BYTES: usize = 1024 * 1024;
 const BIRD: u64 = 0;
@@ -17,6 +18,17 @@ const FISH: u64 = u64::MAX;
 const CUSTOM_BIRD: u64 = FISH - 1;
 const CUSTOM_FISH: u64 = FISH - 2;
 
+pub(super) fn record_length(bytes: &[u8]) -> crate::Result<usize> {
+    let mut after = bytes
+        .strip_prefix(WILD)
+        .ok_or("expected ecological group")?;
+    let size: usize = take(&mut after)?;
+    if size > MAX_BYTES {
+        return Err("invalid group size".into());
+    }
+    Ok(16 + size)
+}
+
 impl Trial {
     /// Pass the saved world for checkpoints. Motion traces have no edit
     /// cursor to restore and serialize the current state verbatim.
@@ -25,10 +37,44 @@ impl Trial {
         out: &mut Vec<u8>,
         world: Option<&World>,
     ) -> crate::Result<()> {
-        let Some(s) = self.scene.as_ref() else {
-            return Ok(());
-        };
-        out.extend(MAGIC);
+        if let Some(e) = &self.expedition {
+            return e.write(out, world);
+        }
+        if let Some(s) = &self.scene {
+            s.write_record(out, world)?;
+        }
+        Ok(())
+    }
+    pub(in crate::mining) fn read(world: &World, bytes: &mut &[u8]) -> crate::Result<Self> {
+        if bytes.starts_with(expedition::HEADER) || bytes.starts_with(expedition::LEGACY) {
+            let area = expedition::Expedition::read(world, bytes)?;
+            return Ok(Self {
+                expedition: Some(Box::new(area)),
+                ..Default::default()
+            });
+        }
+        if !bytes.starts_with(WILD) && !bytes.starts_with(MAGIC) && !bytes.starts_with(LEGACY) {
+            return Ok(Self::default());
+        }
+        Ok(Self {
+            scene: Some(Scene::read_record(
+                world,
+                world.seed(),
+                bytes,
+                Presentation::Visible,
+            )?),
+            ..Default::default()
+        })
+    }
+}
+impl Scene {
+    pub(super) fn write_record(
+        &self,
+        out: &mut Vec<u8>,
+        world: Option<&World>,
+    ) -> crate::Result<()> {
+        let s = self;
+        out.extend(if s.wild.enabled { WILD } else { MAGIC });
         let mark = out.len();
         0u64.write_motion(out);
         s.clock.tick.write_motion(out);
@@ -39,9 +85,14 @@ impl Trial {
             p.write_motion(out);
             t.write_motion(out);
         }
+        if s.wild.enabled {
+            s.wild.write(out);
+        }
         s.actors.len().write_motion(out);
         for a in &s.actors {
             let id = match a.owner {
+                Owner::Flock(i) => wildlife::FLOCK_ID + i as u64,
+                Owner::School(i) => wildlife::SCHOOL_ID + i as u64,
                 Owner::Flyer if a.definition.is_some() => CUSTOM_BIRD,
                 Owner::Koi if a.definition.is_some() => CUSTOM_FISH,
                 Owner::Flyer => BIRD,
@@ -51,7 +102,11 @@ impl Trial {
             id.write_motion(out);
             a.home.write_motion(out);
             a.returning.write_motion(out);
+            if s.wild.enabled {
+                a.caught.write_motion(out);
+            }
             match a.owner {
+                Owner::Flock(_) | Owner::School(_) => {}
                 Owner::Walker(id) => {
                     if let Some(text) = &a.definition {
                         out.push(blueprint::CUSTOM);
@@ -105,17 +160,35 @@ impl Trial {
         Ok(())
     }
 
-    pub(in crate::mining) fn read(world: &World, bytes: &mut &[u8]) -> crate::Result<Self> {
-        let extended = bytes.starts_with(MAGIC);
-        let Some(mut src) = bytes.strip_prefix(if extended { MAGIC } else { LEGACY }) else {
-            return Ok(Self::default());
+    pub(super) fn read_record(
+        world: &World,
+        seed: u64,
+        bytes: &mut &[u8],
+        presentation: Presentation,
+    ) -> crate::Result<Box<Self>> {
+        let wild = bytes.starts_with(WILD);
+        let extended = wild || bytes.starts_with(MAGIC);
+        let Some(mut src) = bytes.strip_prefix(if wild {
+            WILD
+        } else if extended {
+            MAGIC
+        } else {
+            LEGACY
+        }) else {
+            return Err("missing creature record".into());
         };
         let n: usize = take(&mut src)?;
         if n > MAX_BYTES {
             return Err("oversized creature record".into());
         }
         let (mut body, rest) = src.split_at_checked(n).ok_or("short creature record")?;
-        let mut s = Box::new(Scene::read_motion(world, &mut body, extended)?);
+        let mut s = Box::new(Scene::read_motion(
+            seed,
+            &mut body,
+            extended,
+            wild,
+            presentation,
+        )?);
         if extended && take(&mut body)? {
             let task = burrow::Task::decode(&mut body)?;
             if !task.accepts(&s) {
@@ -130,15 +203,18 @@ impl Trial {
             return Err("trailing creature data".into());
         }
         *bytes = rest;
-        Ok(Self {
-            scene: Some(s),
-            retry: 0.,
-        })
+        Ok(s)
     }
 }
 impl Scene {
-    fn read_motion(world: &World, src: &mut &[u8], extended: bool) -> crate::Result<Self> {
-        let mut s = Self::empty(world);
+    fn read_motion(
+        seed: u64,
+        src: &mut &[u8],
+        extended: bool,
+        wild: bool,
+        presentation: Presentation,
+    ) -> crate::Result<Self> {
+        let mut s = Self::seeded(seed);
         s.clock.tick = take(src)?;
         s.clock.debt = take(src)?;
         s.clock.fraction = take(src)?;
@@ -152,13 +228,31 @@ impl Scene {
         if take(src)? {
             s.disturbance = Some((take(src)?, take(src)?));
         }
+        if wild {
+            s.wild = wildlife::Wildlife::read(seed, s.ticks(), src)?;
+        }
+        let (birds, fish) = s.wild.counts();
         let count: usize = take(src)?;
-        if !(1..=MAX_WALKERS + 2).contains(&count) {
+        let limit = if wild {
+            MAX_WALKERS + birds + fish
+        } else {
+            MAX_WALKERS + 2
+        };
+        if !(1..=limit).contains(&count) {
             return Err("invalid actor count".into());
         }
         for index in 0..count {
             let wire_id = take::<u64>(src)?;
             let owner = match wire_id {
+                id if (wildlife::FLOCK_ID..wildlife::FLOCK_ID + birds as u64).contains(&id) => {
+                    Owner::Flock((id - wildlife::FLOCK_ID) as usize)
+                }
+                id if (wildlife::SCHOOL_ID..wildlife::SCHOOL_ID + fish as u64).contains(&id) => {
+                    Owner::School((id - wildlife::SCHOOL_ID) as usize)
+                }
+                BIRD | FISH | CUSTOM_BIRD | CUSTOM_FISH if wild => {
+                    return Err("unexpected solitary wildlife".into())
+                }
                 CUSTOM_BIRD if extended => Owner::Flyer,
                 CUSTOM_FISH if extended => Owner::Koi,
                 BIRD => Owner::Flyer,
@@ -171,8 +265,17 @@ impl Scene {
             }
             let home = take(src)?;
             let returning = take(src)?;
-            let seed = world.seed();
+            let caught = wild && take::<bool>(src)?;
+
             match owner {
+                Owner::Flock(i) => {
+                    let rig = s.wild.bird(i).rig().clone();
+                    s.bind(owner, Species::Conure, &rig, home, seed, presentation);
+                }
+                Owner::School(i) => {
+                    let rig = s.wild.fish(i).rig().clone();
+                    s.bind(owner, Species::Koi, &rig, home, seed, presentation);
+                }
                 Owner::Walker(id) => {
                     let tag = take::<u8>(src)?;
                     let individual = individual_seed(seed, id);
@@ -187,7 +290,7 @@ impl Scene {
                     };
                     let mut a = Animal::new(rig, home)?;
                     a.read_motion(src)?;
-                    s.register(owner, species, a.rig(), home, seed);
+                    s.bind(owner, species, a.rig(), home, seed, presentation);
                     s.actors[index].definition = definition;
                     s.pack.insert(id, a)?;
                 }
@@ -206,7 +309,14 @@ impl Scene {
                         alert: take(src)?,
                     };
                     f.bird.read_motion(src)?;
-                    s.register(owner, Species::Conure, f.bird.rig(), home, seed);
+                    s.bind(
+                        owner,
+                        Species::Conure,
+                        f.bird.rig(),
+                        home,
+                        seed,
+                        presentation,
+                    );
                     s.actors[index].definition = definition;
                     s.flyer = Some(f);
                 }
@@ -234,16 +344,49 @@ impl Scene {
                         return Err("invalid fish origin".into());
                     }
                     k.swimmer.read_motion(src)?;
-                    s.register(owner, Species::Koi, k.swimmer.rig(), home, seed);
+                    s.bind(
+                        owner,
+                        Species::Koi,
+                        k.swimmer.rig(),
+                        home,
+                        seed,
+                        presentation,
+                    );
                     s.actors[index].definition = definition;
                     s.koi = Some(k);
                 }
             }
             s.actors[index].returning = returning;
+            s.actors[index].caught = caught;
+            let active = match owner {
+                Owner::Flock(i) => Some(s.wild.flock.as_ref().unwrap().active(i)),
+                Owner::School(i) => Some(s.wild.school.as_ref().unwrap().active(i)),
+                _ => None,
+            };
             damage::restore(&mut s, index, src)?;
+            if active == Some(s.actors[index].damage.active()) {
+                return Err("invalid social controller ownership".into());
+            }
+        }
+        if s.actors.iter().filter(|a| a.owner.grouped()).count() != birds + fish {
+            return Err("incomplete wildlife group".into());
         }
         s.pack.read_motion(src)?;
-        s.publish();
+        for a in &s.actors {
+            if let Owner::Walker(id) = a.owner {
+                let expected = if wild && !a.damage.active() {
+                    wildlife::role(a.species)
+                } else {
+                    None
+                };
+                if s.pack.role(id) != expected {
+                    return Err("invalid ecological role for saved actor".into());
+                }
+            }
+        }
+        if presentation == Presentation::Visible {
+            s.publish();
+        }
         Ok(s)
     }
 }

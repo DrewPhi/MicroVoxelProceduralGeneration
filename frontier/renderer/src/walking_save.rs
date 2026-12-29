@@ -147,6 +147,11 @@ pub(crate) struct Slot {
     deferred_player: Option<Player>,
 }
 
+pub(crate) fn expedition_path(world: &World) -> Option<PathBuf> {
+    let key = mining::session::earth_checkpoint_key(world)?;
+    Some(Path::new("output/earth-play").join(format!("expedition-{}-{key:016x}.bin", world.seed())))
+}
+
 impl Slot {
     pub(crate) fn new(world: &World, spawn: Camera, red: bool, path: Option<&Path>) -> Self {
         let mut legacy_path = None;

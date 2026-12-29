@@ -47,6 +47,14 @@ footer a{white-space:nowrap}
 #chapters time{font:12px monospace;color:var(--lavender);margin-right:6px}
 [hidden],#chapters[hidden]{display:none}
 #missing{color:var(--gold);font-size:14px}
+#encounters{padding:26px 0 8px;border-top:1px solid var(--rule)}
+#encounters h2{margin:0 0 8px;font-size:clamp(24px,2.6vw,36px);letter-spacing:-.04em}
+#encounters code{display:block;color:var(--gold);font-size:14px;overflow-wrap:anywhere;user-select:all}
+#habitats{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(275px,100%),1fr));gap:22px 16px;margin:22px 0}
+#habitats img,#habitats video{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:6px;margin-bottom:10px}
+#habitats figure{min-width:0;margin:0}
+#habitats a{display:block;font-size:15px}
+#habitats small{display:block;font-size:13px;font-weight:400;color:var(--muted);margin-top:3px}
 @media(max-width:900px){
   article{grid-template-columns:100%}
   nav{grid-template-columns:1fr 1fr}
@@ -102,18 +110,29 @@ footer a{white-space:nowrap}
 </div>
 <nav aria-label="Movement studies"><b>MOTION STUDIES</b></nav>
 </article>
+<!-- local expedition stills -->
 <footer><span id="spec"></span><a href="watch.html" id="walk">Walking and recovery ↗</a></footer>
 </main>
 <script>
 const $=id=>document.getElementById(id);
 const release=null;
-const seed=release?.seed||new URLSearchParams(location.search).get('seed')||'68';
+const localSeed=document.documentElement.dataset.wildlife;
+const wildlifeMode=!release&&(localSeed!==undefined||new URLSearchParams(location.search).has('wildlife'));
+const seed=release?.seed||localSeed||new URLSearchParams(location.search).get('seed')||'68';
 for(const id of ['earth','dunes','wildlife','foxes','ocean']){
  const preview=new Image();
  preview.onload=()=>{$(id).hidden=false};
  preview.src=$(id).href;
 }
-const entries=[
+const entries=wildlifeMode?[
+ ['ecosystem','Wildlife','A day in four habitats',3,'Follow a herd grazing, a fox stalking a meerkat, a flock of sun conures and a school of koi. The red ring marks a disturbance. The counts come from the running simulation.'],
+ ['nature','The meadow','Deer and conures',3744885251,'Watch the conures turn over the meadow while the herd below browses the flowers.'],
+ ['hunt','The chase','Fox and meerkats',1270969192,'The fox leads a moving target. A catch requires physical contact and a clear path to the prey.'],
+ ['flock','On the wing','Eight sun conures',3744885251,'Watch the gaps open and close as the birds bank. Each bird has its own steering decisions, wing forces and momentum.'],
+ ['school','Under the surface','Seven koi',44,'The koi steer away from dry cells and one another. Their fins and tails push against the water.'],
+ ['herd','At pasture','Six grazing deer',3744885251,'The deer look around between mouthfuls. A bite removes a reachable leaf or flower from the world.'],
+ ['expedition','Into the wild','A seeded encounter',68,'The game surveys the terrain around the starting point and looks for a view of the animals living there. Replay this location with ./tools/play_earth.sh expedition --seed 68.']
+]:[
  ['beetle','Jewel beetle','Six legs and a detour',1,'A single JSON file defines the beetle’s shell, pigments and legs. In the second trial a wall goes up after it starts walking. Watch it find a new route to the purple ring. The yellow dots show which feet carry weight.'],
  ['kingfisher','Kingfisher','Flight with a different wing',1,'Compare the short tail and broad blue wings with the sun conure. Each wing has two joints and its own feather density. Both birds use the same flight controller.'],
  ['trout','Rainbow trout','A tail and two fins',1,'This trout gets its shape and markings from a JSON model. Watch the tail push against the water as the fish turns into a current.'],
@@ -128,9 +147,17 @@ const entries=[
  ['collision','Impact','Two articulated bodies',1,'Two moving rigs meet at 6 m/s relative speed. The first part plays at quarter speed so you can see the contact and how the joints yield.']
 ];
 const dir=key=>'../output/engine/eval/'+key+'-'+seed+'/';
+const earthOnly=key=>wildlifeMode&&key!=='ecosystem';
+const earthDir=key=>(release?'':'../output/engine/eval/')+key+'-earth/';
+if(wildlifeMode){
+ document.title='Wildlife · MicroVoxel';
+ document.querySelector('nav b').textContent='WILDLIFE';
+ document.querySelector('header small').textContent='/   Wildlife';
+ document.querySelector('header div[aria-label]').hidden=true;
+}
 const buttons=entries.map(([key,title,detail,frame],i)=>{
  const button=document.createElement('button');
- const thumb=new Image();thumb.src=dir(key)+'case-'+frame+'.jpg';thumb.alt='';
+ const thumb=new Image();thumb.src=earthOnly(key)?earthDir(key)+key+'.png':dir(key)+'case-'+frame+'.jpg';thumb.alt='';
  const name=document.createElement('span');name.textContent=title;
  const info=document.createElement('small');info.textContent=detail;name.append(info);
  button.append(thumb,name);
@@ -146,8 +173,8 @@ function choose(which,chapter=0,inGame=false){
  selected=(which+entries.length)%entries.length;
  const [key,title,detail,frame,caption]=entries[selected];
  const earth=key+'-earth';
- const live=inGame&&!!release?.versions[earth];
- const folder=live?earth+'/':dir(key);
+ const live=earthOnly(key)||(inGame&&!!release?.versions[earth]);
+ const folder=live?earthDir(key):dir(key);
  const movie=folder+key+'.mp4'+(release?'?v='+release.versions[live?earth:key]:'');
  const cuts=live?[]:(release?.chapters[key]||[]);
  const bar=$('chapters'),film=$('film');
@@ -174,10 +201,10 @@ function choose(which,chapter=0,inGame=false){
  $('film').src=movie;
  $('film').setAttribute('aria-label',title+' · '+detail);
  $('missing').hidden=true;
- $('missing').textContent=release?'Playback failed. Try the MP4 download below.':'Build this film with ./eval visual --creature '+key+' --seed '+seed+' --film';
+ $('missing').textContent=release?'Playback failed. Try the MP4 download below.':'Build this film with ./eval visual --creature '+key+(live?' --in-game':' --seed '+seed)+' --film';
  $('index').textContent=String(selected+1).padStart(2,'0')+' / '+String(entries.length).padStart(2,'0')+'    ·    '+title.toUpperCase();
  $('title').textContent=live?title+' in Earth':detail;
- const game={
+ const game=earthOnly(key)?[frame,caption]:{
    beetle:[1270969192,'The same six-legged rig walking on the dunes in the game. The sun casts a moving shadow from the individual voxel parts.'],
    burrow:[1270969192,'At 3× playback, watch the meerkat cut into a real dune. Each successful stroke removes cells from the terrain the animal stands on. The digging rate is accelerated for this study.'],
    trout:[44,'A rainbow trout swimming through a flooded volume in Earth. The camera starts below the water surface.'],

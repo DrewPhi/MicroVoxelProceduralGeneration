@@ -136,7 +136,7 @@ pub(super) fn on_ground(
         .find_map(|(ahead, side)| {
             let probe = camera.position + forward * ahead + right * side;
             if occupied.iter().any(|a| {
-                a.owner != Owner::Flyer
+                !matches!(a.owner,Owner::Flyer|Owner::Flock(_))
                     && (a.home - probe).with_y(0.).length_squared()
                         < (a.bounds.reach + reach).powi(2)
             }) {

@@ -2055,12 +2055,46 @@ var<private> crownEnd:vec3i;
 var<private> meadowFront:vec2u;
 var<private> meadowActive:bool;
 const HAS_SHOOT=0x80000000u;
-fn meadowSupport(p:vec3i,pad:i32)->f32 {
+// Saturated L-infinity distance to the nearest live edit page's tight
+// bounds. An inner node gives a lower bound only: two distant grazers
+// must not disable shoot filtering across the whole valley between them.
+const MEADOW_KEEP=256;
+const MEADOW_EXTENT=512;
+fn meadowGap(p:vec3i,stop:i32,limit:i32)->i32 {
     let root=reports[EDIT_ROOT];
-    if (root.hit&RUNWAY)!=0u {return 0.;}
-    if (root.hit&(CUT|PLACED|WET|DRY))==0u {return 1.;}
+    if (root.hit&(CUT|PLACED|WET|DRY))==0u {return limit;}
     let gap=max(root.cell-p,p-root.ray);
-    return smoothstep(256.,512.,f32(max(gap.x,max(gap.y,gap.z))-pad));
+    var best=limit;
+    if (root.hit&RUNWAY)!=0u {
+        // The grade fills below and cuts above its XZ strip. Its header
+        // never encloses the independent forest which follows it.
+        best=min(best,max(gap.x,gap.z));
+        if best<=stop {return stop;}
+    } else if max(gap.x,max(gap.y,gap.z))>=limit {return limit;}
+    var i=EDIT_ROOT+1u;
+    while i<root.steps {
+        let n=reports[i];
+        let d=max(n.cell-p,p-n.ray);
+        let lower=max(d.x,max(d.y,d.z));
+        // steps skips the whole subtree or the leaf's optional payload.
+        // Ignore tombstones left behind by rollback or a receding wake.
+        if lower>=best || (n.hit&(CUT|PLACED|WET|DRY))==0u {i=n.steps;continue;}
+        if (n.hit&LEAF)!=0u {
+            if lower<=stop {return stop;}
+            best=lower;
+            i=n.steps;
+            continue;
+        }
+        // A nonempty branch entirely inside the hard guard proves zero
+        // weight without descending to a single edited voxel.
+        if lower<=stop && all(max(p-n.cell,n.ray-p)<=vec3i(stop)) {return stop;}
+        i++;
+    }
+    return best;
+}
+fn meadowSupport(p:vec3i,pad:i32)->f32 {
+    let gap=meadowGap(p,MEADOW_KEEP+pad,MEADOW_EXTENT+pad);
+    return smoothstep(f32(MEADOW_KEEP),f32(MEADOW_EXTENT),f32(gap-pad));
 }
 
 // Projected width in native cells. Keep resolved stems through two
@@ -2086,8 +2120,10 @@ fn skipShoots(p:vec3i,sg:vec3i)->bool {
     let test=select(back,center,PREDICT);
     let slack=select(1.,129.,PREDICT);
     let z=dot(vec3f(test-view.cell.xyz),view.forward.xyz)-slack*dot(abs(view.forward.xyz),vec3f(1.));
-    // Retain the full edit guard, including runway and wet/dry edits.
-    return (meadowFront.x!=0u || cellsAcross(z)>=MEADOW_FULL) && meadowSupport(center,128)>=1.;
+    // This proof only needs a yes/no answer. Stop on the first leaf
+    // inside the expanded guard instead of finding the nearest one.
+    let extent=MEADOW_EXTENT+128;
+    return (meadowFront.x!=0u || cellsAcross(z)>=MEADOW_FULL) && meadowGap(center,extent-1,extent)==extent;
 }
 fn meadowWeight(p:vec3i)->f32 {
     let width=cellsAcross(dot(meadowVector(p),view.forward.xyz));

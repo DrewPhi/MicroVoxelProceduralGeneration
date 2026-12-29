@@ -145,8 +145,89 @@ pub struct Animal {
     double_support: f64,
     righting: Option<recovery::Righting>,
     settling: bool,
+    // One-step input supplied by Population, like Drive. Only the
+    // controller's persistent target belongs in the checkpoint.
+    pub(crate) browse: Option<V>,
 }
 impl Animal {
+    /// Frontmost native cell of the first gaze terminal. No name or
+    /// species convention is required beyond the rig's +X forward axis.
+    pub(crate) fn neck(&self) -> Option<(&Chain, usize, V)> {
+        let mut last = 0;
+        for chain in &self.rig.chains {
+            last += chain.links.len();
+            if chain.motion == ChainMotion::Gaze {
+                let tip = chain
+                    .links
+                    .last()?
+                    .0
+                    .cells
+                    .iter()
+                    .map(|b| b.center)
+                    .max_by(|a, b| {
+                        a.x.total_cmp(&b.x)
+                            .then_with(|| b.length_squared().total_cmp(&a.length_squared()))
+                    })?;
+                return Some((chain, last - 1, tip));
+            }
+        }
+        None
+    }
+
+    /// Centre of the forwardmost native snout cell in the current solved
+    /// head pose, in world metres. Rigs without a neck return `None`.
+    pub fn muzzle(&self) -> Option<V> {
+        let (_, end, tip) = self.neck()?;
+        Some(self.links[end].pose.point(tip))
+    }
+
+    /// Solve for the two axes of a browsing posture. The extended neck
+    /// and snout form a triangle in the target's vertical plane. Aim the
+    /// neck above the chord so the mouth can curl down toward the leaf.
+    /// This supplies only spring targets. Contact and the measured snout
+    /// position decide whether a bite is possible.
+    fn browse_axes(&self, leaf: V) -> Option<(V, Q)> {
+        let (chain, _, snout) = self.neck()?;
+        let neck = chain.links.iter().map(|(_, d)| d.length()).sum::<f64>();
+        let r = snout.length();
+        let delta = self.body.orientation.inverse() * (leaf - self.body.at) - chain.socket;
+        let d = delta.length();
+        if d <= 1e-6 || r <= 1e-6 {
+            return None;
+        }
+        let yaw = Q::from_rotation_y((-delta.z).atan2(delta.x).clamp(-0.8, 0.8));
+        let pitch = delta.y.atan2(flat(delta).length());
+        let bend = ((d * d + r * r - neck * neck) / (2. * d * r))
+            .clamp(-1., 1.)
+            .acos();
+        let head = (pitch - bend).clamp(-1.12, 1.13);
+        let nose = yaw * Q::from_rotation_z(head) * Q::from_rotation_arc(snout / r, V::X);
+        let shoulder = delta - nose * snout;
+        let slope = shoulder.y.atan2(flat(shoulder).length()).clamp(-0.85, 1.32);
+        Some((
+            yaw * Q::from_rotation_z(slope) * V::X,
+            self.body.orientation * nose,
+        ))
+    }
+
+    // A deep downward gaze recruits the neck of a quadruped. Normalize
+    // the request in world space so pitching forward does not cancel it.
+    fn reach_down(&self, drive: Drive) -> f64 {
+        if !drive.enabled
+            || drive.gaze.y >= 0.
+            || self.rig.limbs.len() != 4
+            || !self
+                .rig
+                .chains
+                .iter()
+                .any(|c| c.motion == ChainMotion::Gaze && c.links.len() > 1)
+        {
+            return 0.;
+        }
+        let down = -drive.gaze.normalize_or_zero().y;
+        ((down - 0.43) / 0.51).clamp(0., 1.)
+    }
+
     fn validate_motion(&mut self) -> crate::checkpoint::Result<()> {
         if (self.settling && self.feet.len() != 2)
             || self.velocity.length() > 1e4
@@ -252,6 +333,7 @@ impl Animal {
             double_support: 0.,
             righting: None,
             settling: false,
+            browse: None,
         };
         // Freeze the proximal inertia at the nominal configuration about
         // the body origin. The paws contribute separately to the solve.
@@ -546,8 +628,11 @@ impl Animal {
                 shorten += offset.length_squared() / (2. * r);
             }
         }
-        let pitch = (rise / run.max(1e-8)).atan().clamp(-0.42, 0.42);
-        let target = ground + r - (shorten / n).min(0.15 * r);
+        // Bend the forelegs while browsing. This shifts only motor
+        // targets, leaving contacts, balance and force limits in charge.
+        let reach = self.reach_down(drive);
+        let pitch = (rise / run.max(1e-8)).atan().clamp(-0.42, 0.42) - 0.14 * reach;
+        let target = ground + r - (shorten / n).min(0.15 * r) - (0.09 * r) * reach;
         let y = (target - self.body.at.y) * 430. - self.velocity.y * 34.;
         let gain = if self.stance.tripod {
             3.3 * (G / r).sqrt()
@@ -913,13 +998,29 @@ impl Animal {
             }
             obstacles.leg(leg, foot, self.body, yaw, terrain);
         }
+        let reach = self.reach_down(drive);
+        let mut browse = self
+            .browse
+            .take()
+            .filter(|_| drive.enabled && self.righting.is_none())
+            .and_then(|leaf| self.browse_axes(leaf));
         let mut links = self.links.iter_mut();
         let q = self.body.orientation;
         let view = q.inverse() * drive.gaze.normalize_or_zero();
         let gaze = q
             * Q::from_rotation_y((-view.z).atan2(view.x).clamp(-0.85, 0.85))
-            * Q::from_rotation_z(view.y.clamp(-1., 1.).asin().clamp(-0.52, 0.52));
+            * Q::from_rotation_z(
+                view.y
+                    .clamp(-1., 1.)
+                    .asin()
+                    .clamp(-0.52 - 0.62 * reach, 0.52),
+            );
         for c in &self.rig.chains {
+            let feeding = if c.motion == ChainMotion::Gaze {
+                browse.take()
+            } else {
+                None
+            };
             let mut parent = self.body.point(c.socket);
             let mut v = self.velocity + self.spin.cross(parent - self.body.at);
             for (index, (_, rest)) in c.links.iter().enumerate() {
@@ -930,7 +1031,20 @@ impl Animal {
                 // fold back through its parent on impact.
                 let k = if drive.enabled { c.stiffness } else { 0. };
                 let damping = if drive.enabled { 1.75 * k.sqrt() } else { 24. };
-                let offset = if drive.enabled && c.motion == ChainMotion::ArmSwing {
+                let bending = reach > 0. && c.motion == ChainMotion::Gaze;
+                let offset = if let Some((axis, _)) = feeding {
+                    axis * rest.length()
+                } else if bending {
+                    // The proximal link clears the shoulders. The distal
+                    // link bends more steeply toward the food. Rotate the
+                    // spring axis with the request, preserving each length.
+                    let slope = if index + 1 == c.links.len() {
+                        1.12
+                    } else {
+                        0.69
+                    };
+                    Q::from_rotation_z(-reach * (rest.y.atan2(rest.x) + slope)) * *rest
+                } else if drive.enabled && c.motion == ChainMotion::ArmSwing {
                     biped::arm_goal(&self.rig, &self.feet, self.body, c, index, *rest)
                 } else {
                     *rest
@@ -939,7 +1053,11 @@ impl Animal {
                 let a = (target - old) * k + (v - l.velocity) * damping
                     - V::Y * G * if drive.enabled { 0.04 } else { 1. };
                 let predicted = old + (l.velocity + a * TICK) * TICK;
-                let axis = q * rest.normalize();
+                let axis = q * if bending || feeding.is_some() {
+                    offset.normalize()
+                } else {
+                    rest.normalize()
+                };
                 let mut dir = (predicted - parent).try_normalize().unwrap_or(axis);
                 let nominal = if c.motion == ChainMotion::Gaze {
                     0.78_f64
@@ -948,6 +1066,11 @@ impl Animal {
                 };
                 // If a free joint was beyond this cone, let its spring
                 // bring it back in without an instantaneous correction.
+                // An abruptly introduced or removed target must let the
+                // spring recover from outside the new cone without a snap.
+                if feeding.is_some() {
+                    l.inherited = true;
+                }
                 let limit = if l.inherited {
                     let prior = (old - parent).try_normalize().unwrap_or(axis);
                     nominal.max(prior.angle_between(axis))
@@ -965,7 +1088,7 @@ impl Animal {
                 let desired =
                     if c.motion == ChainMotion::Gaze && drive.enabled && index + 1 == c.links.len()
                     {
-                        gaze
+                        feeding.map_or(gaze, |(_, nose)| nose)
                     } else {
                         Q::from_rotation_arc(q * rest.normalize(), dir) * q
                     };
@@ -979,6 +1102,7 @@ impl Animal {
                     l.pose.orientation.slerp(desired, 1. - (-18. * TICK).exp())
                 };
                 if l.inherited
+                    && feeding.is_none()
                     && limit <= nominal
                     && (c.motion != ChainMotion::ArmSwing
                         || l.pose.orientation.angle_between(desired) < 1e-4)

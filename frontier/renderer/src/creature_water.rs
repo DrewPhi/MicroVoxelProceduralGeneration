@@ -64,6 +64,9 @@ pub(super) struct Wet<'a> {
     player: Option<(Cell, Cell)>,
 }
 impl Terrain for Wet<'_> {
+    fn forage(&self, c: Cell) -> Material {
+        wildlife::forage(self.world, c)
+    }
     fn grid(&self) -> VoxelGrid {
         voxel_grid()
     }
@@ -252,11 +255,30 @@ impl Aquatic {
         surface: Option<&Surface>,
         drive: Drive,
     ) {
+        self.swim_member(Owner::Koi, a, world, player, surface, drive)
+    }
+    pub(super) fn swim_member(
+        &mut self,
+        owner: Owner,
+        a: &mut Swimmer,
+        world: &World,
+        player: Option<(Cell, Cell)>,
+        surface: Option<&Surface>,
+        drive: Drive,
+    ) {
         let mut water = Wet::new(&mut self.cells, world, surface);
         water.player = player;
         a.set_current(water.current(a.center()));
-        a.step_with_reactions(&water, drive, |r| {
-            self.wakes.add(Owner::Koi, r.part, r.at, r.dynamic)
+        #[cfg(test)]
+        if cost::REFERENCE.get() {
+            a.step_with_reactions(&water, drive, |r| {
+                self.wakes.add(owner, r.part, r.at, r.dynamic)
+            });
+            return;
+        }
+        let local = frontier_creatures::flock::LocalTerrain::new(&water, a.center());
+        a.step_with_reactions(&local, drive, |r| {
+            self.wakes.add(owner, r.part, r.at, r.dynamic)
         });
     }
 
@@ -307,7 +329,7 @@ impl Aquatic {
 
 impl Mining {
     pub(crate) fn creature_wakes(&mut self, world: &World, surface: &mut Surface) {
-        if let Some(s) = &mut self.companion.scene {
+        for s in self.companion.scenes_mut() {
             s.water.flush(world, surface);
         }
     }

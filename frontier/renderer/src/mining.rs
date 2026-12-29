@@ -29,7 +29,7 @@ mod construction;
 mod rotor_trial;
 #[path = "creature_trial.rs"]
 mod creature_trial;
-pub(crate) use creature_trial::{conure_enabled, has_walkers, koi_enabled, report_species, validate_creatures};
+pub(crate) use creature_trial::{conure_enabled, expedition_enabled, expedition_view, has_walkers, koi_enabled, report_species, validate_creatures, WildlifeLens};
 #[path = "mining_foot.rs"]
 mod foot;
 #[path = "quarry_saw.rs"]
@@ -923,7 +923,7 @@ impl Mining {
     }
 
     pub(crate) fn has_target(&self) -> bool {
-        self.aim.is_some() || !self.creature_models().is_empty()
+        self.aim.is_some() || self.has_creatures()
     }
 
     // Vehicle motion is independent of the terrain and detached-body
@@ -1059,6 +1059,7 @@ impl Mining {
 
     fn remove_terrain(&mut self, world: &mut World, removed: Vec<Cell>, impulse: Vec3) {
         self.mined += removed.len();
+        self.startle_near_edit(&removed);
         world.set_batch(removed.iter().map(|&c| (c, Material::Air)));
         self.terrain_changed(world, removed, impulse);
     }
@@ -1525,6 +1526,7 @@ impl Mining {
                 self.detached.len(), (a-t).as_micros(), count, a.elapsed().as_micros(), cuts.len());
         }
         if !cuts.is_empty() {
+            self.startle_near_edit(&cuts);
             self.terrain_changed(world, cuts, Vec3::ZERO);
         }
         self.debris.advance_with_surface(&mut self.fractures, world, dt, &mut self.fracture_clearance, &mut self.fracture_cells, surface, air);
@@ -1628,7 +1630,7 @@ impl Mining {
             || !self.fractures.is_empty()
             || self.has_detached()
             || !self.rotor_models().is_empty()
-            || !self.creature_models().is_empty()
+            || self.has_creatures()
     }
 
     pub fn append_grids(

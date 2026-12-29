@@ -12,6 +12,7 @@ const NONE: usize = usize::MAX;
 
 mod checkpoint;
 mod collision;
+pub mod ecology;
 mod navigation;
 mod timing;
 pub use timing::profile_serial;
@@ -42,6 +43,7 @@ struct Member {
     cruise: f64,
     fleeing_until: u64,
     escape: V,
+    mind: Option<Box<ecology::Mind>>,
     bounds: Bounds,
     water_radius: f64,
 }
@@ -61,7 +63,8 @@ struct Scene {
     cell_width: f64,
     grid: Grid,
     pairs: Vec<(usize, usize)>,
-    decisions: Vec<(V, Behavior, f64)>,
+    decisions: Vec<ecology::Observation>,
+    events: std::collections::VecDeque<ecology::Event>,
     bounds: Vec<Bounds>,
     manifold: collision::Manifold,
     contacts: usize,
@@ -121,6 +124,7 @@ impl Population {
                 cruise,
                 fleeing_until: 0,
                 escape: V::ZERO,
+                mind: None,
                 bounds,
                 water_radius,
             },
@@ -130,6 +134,15 @@ impl Population {
     pub fn remove(&mut self, id: u64) -> Option<Animal> {
         let i = self.index(id).ok()?;
         let mut member = self.members.remove(i);
+        self.scene.events.retain(|event| !event.involves(id));
+        // Reusing a host slot before the next perception tick must not
+        // transfer pursuit of the old occupant to its replacement.
+        for mind in self.members.iter_mut().filter_map(|m| m.mind.as_mut()) {
+            if mind.quarry == Some(id) {
+                mind.quarry = None;
+                mind.activity = ecology::Activity::Roam;
+            }
+        }
         member.leave_water();
         let animal = member.animal;
         self.scene.cell_width = self
@@ -142,7 +155,25 @@ impl Population {
     /// Override automatic steering with a developer drive, or None to resume it.
     pub fn set_drive(&mut self, id: u64, drive: Option<Drive>) -> Result<(), &'static str> {
         let index = self.index(id).map_err(|_| "unknown creature ID")?;
-        self.members[index].manual = drive;
+        let m = &mut self.members[index];
+        if drive.is_some() {
+            if let Some(mind) = &mut m.mind {
+                mind.foreign = None;
+                if mind.leaf.take().is_some() {
+                    mind.activity = ecology::Activity::Roam;
+                }
+            }
+        }
+        if drive.is_none() && m.manual.is_some() {
+            if let Some(mind) = &mut m.mind {
+                // A disabled manual drive must not permanently disable
+                // autonomous motors or resume an old bite mid-action.
+                m.drive.enabled = true;
+                mind.quarry = None;
+                mind.activity = ecology::Activity::Roam;
+            }
+        }
+        m.manual = drive;
         Ok(())
     }
     /// Ground steering to a horizontal waypoint (x,z metres) on the current floor.
@@ -177,6 +208,30 @@ impl Population {
     /// Pairs with actual trunk contacts in the last tick.
     pub fn contacts(&self) -> usize {
         self.scene.contacts
+    }
+    /// Resolve a single pair from independently simulated territories.
+    /// Call once per pair after both populations have taken their tick.
+    pub fn exchange(&mut self, other: &mut Population, id: u64, other_id: u64) -> bool {
+        let (Ok(i), Ok(j)) = (self.index(id), other.index(other_id)) else {
+            return false;
+        };
+        let a = &mut self.members[i];
+        let b = &mut other.members[j];
+        if !a
+            .bounds
+            .world(a.animal.body())
+            .intersects(b.bounds.world(b.animal.body()))
+        {
+            return false;
+        }
+        let hits = self.scene.manifold.solve(a, b);
+        for hit in hits {
+            if hit.impulse != V::ZERO {
+                a.animal.push(hit.point, hit.impulse);
+                b.animal.push(hit.point, -hit.impulse);
+            }
+        }
+        !hits.is_empty()
     }
     /// Broad phase pairs checked in the last tick.
     pub fn candidates(&self) -> usize {
@@ -417,16 +472,28 @@ fn clear(terrain: &impl Terrain, a: V, b: V, mut blocked: impl FnMut(crate::Cell
 impl Scene {
     fn prepare(&mut self, batch: &mut Batch, terrain: &impl Terrain, threat: Option<V>) {
         if self.tick % SENSE_PERIOD == 0 {
-            self.grid.build(batch, RANGE, &mut self.pairs);
+            let range = if batch.iter().any(|m| m.mind.is_some()) {
+                ecology::SIGHT
+            } else {
+                RANGE
+            };
+            self.grid.build(batch, range, &mut self.pairs);
             self.decisions.clear();
             self.decisions
-                .extend(batch.iter().map(|_| (V::ZERO, Behavior::Forage, 0.)));
+                .extend(batch.iter().map(|_| ecology::Observation::default()));
             for &(i, j) in &self.pairs {
                 let a = batch.get(i);
                 let b = batch.get(j);
                 let p = a.animal.body().at;
                 let q = b.animal.body().at;
                 let d = p.distance(q);
+                if let (Some(ma), Some(mb)) = (&a.mind, &b.mind) {
+                    if d < ma.range(mb) && visible(terrain, p, q) {
+                        self.decisions[i].observe(a, ma, b, mb, d);
+                        self.decisions[j].observe(b, mb, a, ma, d);
+                    }
+                    continue;
+                }
                 if d >= RANGE || !visible(terrain, p, q) {
                     continue;
                 }
@@ -434,13 +501,25 @@ impl Scene {
                 let axis = delta.try_normalize().unwrap_or(V::Z);
                 let spacing = 1.4 * (a.bounds.half.x + b.bounds.half.x);
                 let separation = (1. - d / spacing).max(0.);
+                if a.mind.is_some() || b.mind.is_some() {
+                    // An unassigned walker can obstruct a herd but must
+                    // not become its leader or follow a nearby predator.
+                    let repel = axis * (3.1 * separation);
+                    for (idx, member, v) in [(i, a, repel), (j, b, -repel)] {
+                        if member.mind.is_some() {
+                            self.decisions[idx].avoid += v;
+                        } else {
+                            self.decisions[idx].social += v;
+                        }
+                    }
+                    continue;
+                }
                 let pull = 0.14 * (d - spacing).max(0.);
                 let spring = axis * (3.1 * separation - pull);
                 for (idx, f, other) in [(i, spring, b), (j, -spring, a)] {
-                    let (acc, behavior, n) = &mut self.decisions[idx];
-                    *acc += f + 0.32 * flat(other.animal.velocity()).normalize_or_zero();
-                    *behavior = Behavior::Follow;
-                    *n += 1.;
+                    let obs = &mut self.decisions[idx];
+                    obs.social += f + 0.32 * flat(other.animal.velocity()).normalize_or_zero();
+                    obs.count += 1.;
                 }
             }
             for (i, m) in batch
@@ -452,7 +531,25 @@ impl Scene {
                 if m.manual.is_some() {
                     continue;
                 }
-                let (social, mut behavior, n) = self.decisions[i];
+                let obs = &self.decisions[i];
+                if m.mind.is_some() {
+                    ecology::steer(
+                        m,
+                        terrain,
+                        threat,
+                        obs,
+                        self.seed,
+                        self.tick,
+                        &mut self.events,
+                    );
+                    continue;
+                }
+                let (social, n) = (obs.social, obs.count);
+                let mut behavior = if n > 0. {
+                    Behavior::Follow
+                } else {
+                    Behavior::Forage
+                };
                 let p = m.animal.body().at;
                 let noise =
                     individual_seed(self.seed ^ (self.tick / 192), m.id) as f64 / u32::MAX as f64;
@@ -474,20 +571,36 @@ impl Scene {
                 navigation::steer(m, terrain, direction, behavior, pace);
             }
         }
+        let mut pursuing = false;
         for m in batch.groups.iter_mut().flat_map(|g| g.iter_mut()) {
             if let Some(drive) = m.manual {
                 m.drive = drive;
                 m.behavior = Behavior::Controlled;
                 continue;
             }
-            let target = (-m.destination.z).atan2(m.destination.x);
+            let target = if m.mind.is_some() && m.pace == 0. {
+                // Idle head scans must not pull a resting stance around.
+                m.drive.heading
+            } else {
+                (-m.destination.z).atan2(m.destination.x)
+            };
             let delta = target - m.drive.heading;
             let turn = delta.sin().atan2(delta.cos());
-            let rate = if m.behavior == Behavior::Flee {
+            let mut rate: f64 = if m.behavior == Behavior::Flee
+                || m.mind.as_ref().is_some_and(|mind| mind.chasing())
+            {
                 2.6
             } else {
                 1.65
             };
+            // A tall animal can lose its support polygon when alternating
+            // feet try to follow a fast pivot. Budget the yaw during a
+            // swing by the ratio of lateral support to standing height.
+            if m.mind.is_some() {
+                let rig = m.animal.rig();
+                let balance = 0.58 * m.bounds.half.z / (rig.clearance * rig.swing_seconds);
+                rate = rate.min(balance);
+            }
             m.drive.heading += turn.clamp(-rate * TICK, rate * TICK);
             m.drive.gaze = Q::from_rotation_y(m.drive.heading) * V::X;
             // Brake before a hard turn. A heading change is bounded by
@@ -499,6 +612,14 @@ impl Scene {
                 m.pace * alignment
             };
             m.drive.velocity = m.drive.velocity.lerp(m.drive.gaze * speed, 7. * TICK);
+            if let Some(mind) = &mut m.mind {
+                mind.look(&mut m.drive, turn);
+                m.animal.browse = mind.aim(terrain);
+                pursuing |= mind.chasing();
+            }
+        }
+        if pursuing {
+            ecology::capture(self.tick, batch, terrain, &mut self.events);
         }
     }
     fn contact(&mut self, batch: &mut Batch) {
