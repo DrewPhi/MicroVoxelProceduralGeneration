@@ -1,8 +1,8 @@
 //! Reusable construction assets and reversible authoring edits on the native lattice.
 //! The caller supplies gameplay rules such as inventory, actor clearance and support.
 
-use crate::{terrain_edits::TerrainEdits, Cell, Material, World};
-use std::sync::{atomic::AtomicU64, Arc, Weak};
+use crate::{terrain_edits::TerrainEdits, Cell, EditCursor, Material, World};
+use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"FVBLUE01";
 const RECORD_BYTES: usize = 25;
@@ -63,7 +63,9 @@ pub enum QuarterTurn {
 }
 
 impl QuarterTurn {
-    fn transform(self, local: Cell, origin: Cell) -> Result<Cell, ConstructionError> {
+    /// Rotate a local voxel about the vertical axis through cell zero,
+    /// translate by the chosen world origin, and check native coordinates.
+    pub fn transform(self, local: Cell, origin: Cell) -> Result<Cell, ConstructionError> {
         // Rotate about the center of cell (0, 0, 0) and add the destination
         // in wide integers so even malformed or very large offsets are safe.
         let (x, z) = (i128::from(local.x), i128::from(local.z));
@@ -172,6 +174,68 @@ impl Blueprint {
         self.preview(world, origin, rotation, false)
     }
 
+    /// Fill an inclusive native box of dry air. Walk in Cell order so a
+    /// single preview needs neither an intermediate asset nor a sort.
+    pub fn preview_box(
+        world: &World,
+        min: Cell,
+        max: Cell,
+        material: Material,
+    ) -> Result<EditPreview, ConstructionError> {
+        if !WIRE_MATERIALS.contains(&material) {
+            return Err(ConstructionError::InvalidMaterial(material));
+        }
+        Self::preview_volume(world, min, max, Some(material))
+    }
+
+    /// Excavate an inclusive native box. Include generated solids and
+    /// foliage, skip air and water, and preserve hidden fluid occupancy.
+    pub fn preview_cut(
+        world: &World,
+        min: Cell,
+        max: Cell,
+    ) -> Result<EditPreview, ConstructionError> {
+        Self::preview_volume(world, min, max, None)
+    }
+
+    fn preview_volume(
+        world: &World,
+        min: Cell,
+        max: Cell,
+        fill: Option<Material>,
+    ) -> Result<EditPreview, ConstructionError> {
+        if min.x > max.x || min.y > max.y || min.z > max.z {
+            return Err(ConstructionError::Empty);
+        }
+        for bound in [min, max] {
+            QuarterTurn::Zero.transform(bound, Cell::default())?;
+        }
+        let count = [max.x - min.x, max.y - min.y, max.z - min.z]
+            .into_iter()
+            .try_fold(1usize, |n, span| n.checked_mul(usize::try_from(span + 1).ok()?))
+            .filter(|&n| n <= MAX_BLUEPRINT_CELLS)
+            .ok_or(ConstructionError::TooManyCells)?;
+        let mut changes = Vec::with_capacity(count);
+        let mut sample = world.sample_region(count);
+        for x in min.x..=max.x {
+            for y in min.y..=max.y {
+                for z in min.z..=max.z {
+                    let cell = Cell { x, y, z };
+                    let base = sample(cell);
+                    if let Some(material) = fill {
+                        changes.push(CellChange::placement(world, cell, base, material)?);
+                    } else if !matches!(base, Material::Air | Material::Water) {
+                        changes.push(CellChange::cut(world, cell, base));
+                    }
+                }
+            }
+        }
+        if changes.is_empty() {
+            return Err(ConstructionError::Empty);
+        }
+        Ok(EditPreview::new(world, changes))
+    }
+
     /// Remove matching explicit terrain overrides. Generated terrain of the same
     /// material is protected. Callers can hold the origin and rotation as an instance reference.
     pub fn preview_remove(
@@ -191,33 +255,37 @@ impl Blueprint {
         remove: bool,
     ) -> Result<EditPreview, ConstructionError> {
         let mut changes = Vec::with_capacity(self.voxels.len());
+        // A quarter turn preserves box volume. Avoid building source pages
+        // for sparse stamps spanning distant addresses or for removals.
+        let mut dense = 0;
+        if !remove && self.voxels.len() >= 512 {
+            let mut lo = [i64::MAX; 3];
+            let mut hi = [i64::MIN; 3];
+            for &(p, _) in &self.voxels {
+                for (i, value) in [p.x, p.y, p.z].into_iter().enumerate() {
+                    lo[i] = lo[i].min(value);
+                    hi[i] = hi[i].max(value);
+                }
+            }
+            let volume = (0..3).fold(1u64, |n, i| n.saturating_mul(lo[i].abs_diff(hi[i]) + 1));
+            if volume <= self.voxels.len() as u64 * 8 {
+                dense = self.voxels.len();
+            }
+        }
+        let mut sample = world.sample_region(dense);
         for &(local, material) in &self.voxels {
             let cell = rotation.transform(local, origin)?;
-            let before = world.material(cell);
-            let (terrain, after) = if remove {
+            changes.push(if remove {
                 if world.edits.point(&cell) != Some(&material) {
                     return Err(ConstructionError::MissingPlacedVoxel(cell));
                 }
-                (Material::Air, world.compose_fluid(cell, Material::Air))
+                CellChange::cut(world, cell, material)
             } else {
-                if before != Material::Air || world.material_without_fluid(cell) != Material::Air {
-                    return Err(ConstructionError::Occupied(cell));
-                }
-                (material, material)
-            };
-            changes.push(CellChange {
-                cell,
-                before,
-                after,
-                terrain,
+                CellChange::placement(world, cell, sample(cell), material)?
             });
         }
         changes.sort_unstable_by_key(|change| change.cell);
-        Ok(EditPreview {
-            lineage: Arc::downgrade(&world.counter),
-            revision: world.revision(),
-            changes,
-        })
+        Ok(EditPreview::new(world, changes))
     }
 }
 
@@ -239,20 +307,94 @@ pub struct CellChange {
     terrain: Material,
 }
 
+impl CellChange {
+    fn placement(
+        world: &World,
+        cell: Cell,
+        base: Material,
+        material: Material,
+    ) -> Result<Self, ConstructionError> {
+        if base != Material::Air || world.compose_fluid(cell, base) != Material::Air {
+            return Err(ConstructionError::Occupied(cell));
+        }
+        Ok(Self {
+            cell,
+            before: Material::Air,
+            after: material,
+            terrain: material,
+        })
+    }
+
+    fn cut(world: &World, cell: Cell, before: Material) -> Self {
+        Self {
+            cell,
+            before,
+            after: world.compose_fluid(cell, Material::Air),
+            terrain: Material::Air,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EditPreview {
-    lineage: Weak<AtomicU64>,
+    source: EditCursor,
     revision: u64,
     changes: Vec<CellChange>,
 }
 
 impl EditPreview {
+    fn new(world: &World, changes: Vec<CellChange>) -> Self {
+        Self {
+            source: world.edit_cursor(),
+            revision: world.revision(),
+            changes,
+        }
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
     pub fn changes(&self) -> &[CellChange] {
         &self.changes
+    }
+
+    /// Commit without retaining undo snapshots. Return the changed native
+    /// cells in deterministic order for support and other edit consumers.
+    pub fn commit(self, world: &mut World) -> Result<Vec<Cell>, ConstructionError> {
+        self.verify(world)?;
+        Ok(self.apply_verified(world))
+    }
+
+    fn verify(&self, world: &World) -> Result<(), ConstructionError> {
+        if self.revision != world.revision() || !world.matches_edit_source(&self.source) {
+            return Err(ConstructionError::StalePreview);
+        }
+        // A change to water hidden by a solid advances the edit journal
+        // without changing the visible revision. Only a cut exposing that
+        // cell can have a different result. The usual commit stays O(1)
+        // to validate and never samples terrain or vegetation a second time.
+        if self.source.token != world.change_token
+            && self.changes.iter().any(|v| {
+                v.terrain == Material::Air && world.compose_fluid(v.cell, v.terrain) != v.after
+            })
+        {
+            return Err(ConstructionError::StalePreview);
+        }
+        Ok(())
+    }
+
+    fn apply_verified(self, world: &mut World) -> Vec<Cell> {
+        // The preview already established unique, effective point changes.
+        // No second round of terrain queries or duplicate resolution here.
+        let mut cells = Vec::with_capacity(self.changes.len());
+        let mut updates = Vec::with_capacity(self.changes.len());
+        for change in self.changes {
+            cells.push(change.cell);
+            updates.push((change.cell, change.terrain));
+        }
+        world.apply_terrain_overrides(updates);
+        cells
     }
 }
 
@@ -266,8 +408,7 @@ struct Entry {
 /// invalidate the history, which can be cleared with a fresh History value.
 #[derive(Default)]
 pub struct History {
-    revision: Option<u64>,
-    lineage: Weak<AtomicU64>,
+    source: Option<(u64, EditCursor)>,
     undo: Vec<Entry>,
     redo: Vec<Entry>,
 }
@@ -282,8 +423,8 @@ impl History {
     }
 
     fn verify(&self, world: &World) -> Result<(), ConstructionError> {
-        if self.revision.is_some_and(|revision| {
-            revision != world.revision() || !belongs_to(&self.lineage, world)
+        if self.source.as_ref().is_some_and(|(revision, source)| {
+            *revision != world.revision() || !world.matches_edit_source(source)
         }) {
             return Err(ConstructionError::StaleHistory);
         }
@@ -295,29 +436,17 @@ impl History {
         world: &mut World,
         preview: EditPreview,
     ) -> Result<(), ConstructionError> {
-        if preview.revision != world.revision() || !belongs_to(&preview.lineage, world) {
-            return Err(ConstructionError::StalePreview);
-        }
+        preview.verify(world)?;
         self.verify(world)?;
         let before = Arc::clone(&world.edits);
-        world.replay_terrain_edits(
-            preview
-                .changes
-                .iter()
-                .map(|change| (change.cell, change.terrain)),
-        );
+        let cells = preview.apply_verified(world);
         self.undo.push(Entry {
             before,
             after: Arc::clone(&world.edits),
-            cells: preview
-                .changes
-                .into_iter()
-                .map(|change| change.cell)
-                .collect(),
+            cells,
         });
         self.redo.clear();
-        self.revision = Some(world.revision());
-        self.lineage = preview.lineage;
+        self.source = Some((world.revision(), world.edit_cursor()));
         Ok(())
     }
 
@@ -343,12 +472,8 @@ impl History {
         world.edits = Arc::clone(edits);
         world.record_changes(cells.to_vec());
         world.bump_revision();
-        self.revision = Some(world.revision());
+        self.source = Some((world.revision(), world.edit_cursor()));
     }
-}
-
-fn belongs_to(lineage: &Weak<AtomicU64>, world: &World) -> bool {
-    lineage.ptr_eq(&Arc::downgrade(&world.counter))
 }
 
 #[cfg(test)]
@@ -368,6 +493,97 @@ mod tests {
             (Cell::default(), Material::Stone),
         ])
         .unwrap()
+    }
+
+    #[test]
+    fn box_matches_sparse_asset_and_rejects_wet_or_occupied_cells_atomically() {
+        let mut world = World::empty(19);
+        let min = Cell { x: -2, y: -1, z: -3 };
+        let max = Cell { x: 1, y: 2, z: 0 };
+        let preview = Blueprint::preview_box(&world, min, max, Material::Stone).unwrap();
+        let asset = Blueprint::new(
+            (0..4)
+                .flat_map(|x| (0..4).flat_map(move |y| {
+                    (0..4).map(move |z| (Cell { x, y, z }, Material::Stone))
+                }))
+                .collect(),
+        ).unwrap();
+        let expected = asset.preview_place(&world, min, QuarterTurn::Zero).unwrap();
+        assert_eq!(preview.changes(), expected.changes());
+        let mut live = world.clone();
+        let stale = preview.clone();
+        let placed = preview.clone().commit(&mut live).unwrap();
+        assert!(placed.iter().copied().eq(preview.changes().iter().map(|change| change.cell)));
+        assert_eq!(stale.commit(&mut live), Err(ConstructionError::StalePreview));
+        assert_eq!(preview.clone().commit(&mut World::empty(19)), Err(ConstructionError::StalePreview));
+        let mut history = History::default();
+        history.apply(&mut world, preview).unwrap();
+        assert_eq!(world.terrain_edits().len(), 64);
+        assert!(live.terrain_edits().eq(world.terrain_edits()));
+        history.undo(&mut world).unwrap();
+        assert!(world.terrain_edits().next().is_none());
+        for (base, wet) in [(Material::Wood, false), (Material::Air, true), (Material::Water, false)] {
+            let mut branch = world.clone();
+            branch.set(max, base);
+            branch.set_fluid_occupancy([(max, wet)]);
+            let revision = branch.revision();
+            assert_eq!(
+                Blueprint::preview_box(&branch, min, max, Material::Stone).unwrap_err(),
+                ConstructionError::Occupied(max)
+            );
+            assert_eq!(revision, branch.revision());
+            assert_eq!(branch.material(min), Material::Air);
+        }
+    }
+
+    #[test]
+    fn box_cut_includes_terrain_and_foliage_and_exposes_hidden_water() {
+        let mut world = World::new(19);
+        let p = |x| Cell { x, y: -200, z: 15 };
+        world.set_batch([
+            (p(1), Material::Air),
+            (p(2), Material::Leaf),
+            (p(3), Material::Water),
+            (p(4), Material::Air),
+        ]);
+        world.set_fluid_occupancy([(p(4), true)]);
+        world.set(p(4), Material::Wood);
+        let original = world.clone();
+        let preview = Blueprint::preview_cut(&world, p(0), p(4)).unwrap();
+        assert_eq!(preview.changes().iter()
+            .map(|v| (v.cell, v.before, v.after)).collect::<Vec<_>>(), [
+            (p(0), Material::Stone, Material::Air),
+            (p(2), Material::Leaf, Material::Air),
+            (p(4), Material::Wood, Material::Water),
+        ]);
+        let mut history = History::default();
+        history.apply(&mut world, preview).unwrap();
+        assert_eq!(world.material(p(4)), Material::Water);
+        assert_eq!(Blueprint::preview_cut(&world, p(0), p(4)).unwrap_err(), ConstructionError::Empty);
+        history.undo(&mut world).unwrap();
+        assert!(original.terrain_edits().eq(world.terrain_edits()));
+        history.redo(&mut world).unwrap();
+        assert_eq!(world.material(p(0)), Material::Air);
+        assert_eq!(world.material(p(4)), Material::Water);
+    }
+
+    #[test]
+    fn box_checks_limits_before_allocation() {
+        let world = World::empty(19);
+        let min = Cell::default();
+        let rejected = |max, m| Blueprint::preview_box(&world, min, max, m).unwrap_err();
+        assert_eq!(rejected(min, Material::Air), ConstructionError::InvalidMaterial(Material::Air));
+        assert_eq!(rejected(Cell { z: -1, ..min }, Material::Stone), ConstructionError::Empty);
+        assert_eq!(
+            rejected(Cell { y: i64::MAX, ..min }, Material::Stone),
+            ConstructionError::CoordinateOutOfRange
+        );
+        for max in [
+            Cell { x: MAX_BLUEPRINT_CELLS as i64, ..min },
+            Cell { x: MAX_WORLD_CELL, y: MAX_WORLD_CELL, z: MAX_WORLD_CELL },
+        ] {
+            assert_eq!(rejected(max, Material::Wood), ConstructionError::TooManyCells);
+        }
     }
 
     #[test]
@@ -437,6 +653,53 @@ mod tests {
             Err(ConstructionError::StaleHistory)
         );
         assert_eq!(world.material(target), Material::Stone);
+    }
+
+    #[test]
+    fn hidden_fluid_change_invalidates_only_a_cut_that_would_expose_it() {
+        let mut world = World::empty(19);
+        world.set_fluid_occupancy([(ORIGIN, true), (STEP, true)]);
+        world.set_batch([(ORIGIN, Material::Wood), (STEP, Material::Stone)]);
+        let preview = Blueprint::preview_cut(&world, ORIGIN, ORIGIN).unwrap();
+        assert_eq!(preview.changes()[0].after, Material::Water);
+        world.set_fluid_occupancy([(STEP, false)]);
+        let mut other = world.clone();
+        preview.clone().commit(&mut other).unwrap();
+        assert_eq!(other.material(ORIGIN), Material::Water);
+        world.set_fluid_occupancy([(ORIGIN, false)]);
+        assert_eq!(world.revision(), preview.revision());
+        assert_eq!(preview.commit(&mut world), Err(ConstructionError::StalePreview));
+        assert_eq!(world.material(ORIGIN), Material::Wood);
+        let dry = Blueprint::preview_cut(&world, ORIGIN, ORIGIN).unwrap();
+        dry.commit(&mut world).unwrap();
+        assert_eq!(world.material(ORIGIN), Material::Air);
+    }
+
+    #[test]
+    fn a_new_flora_owner_invalidates_placements_and_undo_at_the_same_revision() {
+        #[derive(Debug)]
+        struct Stem(Cell);
+        impl crate::highlands::HighlandsFlora for Stem {
+            fn voxel(&self, cell: Cell) -> Option<crate::vegetation::PlantVoxel> {
+                (cell == self.0).then_some(crate::vegetation::PlantVoxel {
+                    cell,
+                    material: Material::Wood,
+                    color: Material::Wood.color(),
+                })
+            }
+        }
+        let at = Cell { y: 1_000_000, ..ORIGIN };
+        let mut bare = World::highlands(19);
+        let preview = Blueprint::preview_box(&bare, at, at, Material::Stone).unwrap();
+        let mut changed = bare.clone().with_highlands_flora(Arc::new(Stem(at)));
+        assert_eq!(changed.revision(), preview.revision());
+        assert_eq!(preview.clone().commit(&mut changed), Err(ConstructionError::StalePreview));
+        assert_eq!(changed.material(at), Material::Wood);
+        let mut history = History::default();
+        history.apply(&mut bare, preview).unwrap();
+        changed = bare.with_highlands_flora(Arc::new(Stem(at)));
+        assert_eq!(history.undo(&mut changed), Err(ConstructionError::StaleHistory));
+        assert_eq!(changed.material(at), Material::Stone);
     }
 
     #[test]

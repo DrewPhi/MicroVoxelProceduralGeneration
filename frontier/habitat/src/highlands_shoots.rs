@@ -29,6 +29,41 @@ fn shoot_bonus(wet: i32) -> i32 {
 // intended shoot height. Clip to a physical height in native cells.
 const MAX_SHOOT: i32 = 11;
 
+/// Dilate an 8 x 24 slice vertically towards the sky, keeping only the
+/// top page. Each byte is a horizontal row and each bit a native X column.
+/// The range is exactly 1..=MAX_SHOOT below, including on a page boundary.
+pub(super) fn above_rock(top: u64, middle: u64, bottom: u64) -> u64 {
+    const _: () = assert!(MAX_SHOOT >= 8 && MAX_SHOOT <= 16);
+    let upper = (u128::from(top) << 64) | u128::from(middle);
+    let lower = (u128::from(middle) << 64) | u128::from(bottom);
+    let mut mask = 0;
+    for step in 1..=8 {
+        mask |= (upper >> (64 - 8 * step)) as u64;
+    }
+    for step in 9..=MAX_SHOOT {
+        mask |= (lower >> (128 - 8 * step)) as u64;
+    }
+    mask
+}
+
+#[test]
+fn earth_shoot_excavation_reach_is_exact_across_three_pages() {
+    for y in 0..24 {
+        for x in 0..8 {
+            let mut pages = [0u64; 3];
+            pages[y / 8] = 1 << (8 * (y % 8) + x);
+            let mask = above_rock(pages[2], pages[1], pages[0]);
+            let mut expected = 0;
+            for row in 16..24 {
+                if y < row && row <= y + MAX_SHOOT as usize {
+                    expected |= 1_u64 << ((row-16)*8 + x);
+                }
+            }
+            assert_eq!(mask, expected);
+        }
+    }
+}
+
 fn flower_height(limit: i32, rank: i32) -> i32 {
     limit - ((5 - rank).max(0) * (limit - 1) + 5) / 10
 }

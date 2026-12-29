@@ -406,6 +406,12 @@ impl Snapshot {
 /// Sample a coherent smaller-scale gust field. The envelope comes only from
 /// the resolved shear and overturning. Nearby points share the same eddies.
 pub fn gust(now: &Snapshot, position: DVec3, seconds: f64) -> Vec3 {
+    gust_with_air(now, position, seconds).0
+}
+
+/// Return the resolved sample used by this gust for simultaneous density
+/// and velocity queries on a pressure face.
+pub fn gust_with_air(now: &Snapshot, position: DVec3, seconds: f64) -> (Vec3, Air) {
     let air = now.sample(position);
     let p = (position
         - if now.regional.is_some() {
@@ -422,7 +428,7 @@ pub fn gust(now: &Snapshot, position: DVec3, seconds: f64) -> Vec3 {
         (p.x * 0.16 - p.z * 0.073).sin() + 0.35 * (p.x * 0.52 + p.z * 0.19).sin(),
         (p.x * 0.073 + p.y * 0.14).sin() + 0.34 * (p.x * 0.26 - p.y * 0.42).sin(),
     );
-    air.wind + eddy * (air.turbulence * 0.58)
+    (air.wind + eddy * (air.turbulence * 0.58), air)
 }
 
 fn interpolate(cells: &[CellState], p: Vec3) -> CellState {

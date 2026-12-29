@@ -79,6 +79,9 @@ impl Deck {
 
     fn read(world: &World, seed: Cell, axis: BeamAxis, loads: &[BeamLoad]) -> Option<Self> {
         let solid = |p: Cell| world.is_constructed_solid(p);
+        let pinned = |p: Cell| world.anchors.as_ref().is_some_and(|sites| {
+            sites.contains(&(p.x, p.z, p.y))
+        });
         if !solid(seed) {
             return None;
         }
@@ -142,7 +145,7 @@ impl Deck {
                 // transmit a reaction to ground. Stop at unedited substrate.
                 let mut pier = below;
                 let mut mass = 0.;
-                while solid(Cell { y: pier, ..c }) {
+                while solid(Cell { y: pier, ..c }) && !pinned(Cell { y: pier, ..c }) {
                     pier_budget = pier_budget.checked_sub(1)?;
                     mass += density(world.edits[&Cell { y: pier, ..c }]);
                     pier = pier.checked_sub(1)?;
@@ -172,6 +175,7 @@ impl Deck {
                     if !m.is_blocking() {
                         return None;
                     }
+                    bearing |= pinned(p);
                     deck.force[i] += density(m) * gravity;
                 }
                 // Test the perimeter once per column. An attached wall
@@ -438,7 +442,11 @@ impl World {
         changed: &[Cell],
         pieces: &mut Vec<TerrainPiece>,
         plants: &mut Vec<DetachedVoxelBody>,
-    ) {
+    ) -> bool {
+        if !self.edits.has_blockers() {
+            return false;
+        }
+        let mut fractured = false;
         let mut seeds = Vec::new();
         for &c in changed {
             if self.edits.get(&c) != Some(&Material::Air) {
@@ -496,10 +504,12 @@ impl World {
             }
             if let Some(stress) = deck.peak(self).filter(|s| s.utilization > 1.) {
                 let (rocks, foliage) = deck.break_at(self, stress);
+                fractured = true;
                 pieces.extend(rocks);
                 plants.extend(foliage);
             }
         }
+        fractured
     }
 }
 
@@ -518,6 +528,64 @@ mod tests {
             world.set_batch((-32..160).map(|y| (axis.at(x, y, 300), Material::Stone)));
         }
         (world, seed)
+    }
+
+    #[test]
+    fn occupied_anchor_bearings_follow_a_cut_and_rebuild() {
+        let axis = BeamAxis::X;
+        let p = |x, y| axis.at(x, y, -4);
+        let mut w = World::empty(8).with_anchors([p(-10, -2), p(10, 0)]).unwrap();
+        w.set_batch((-10..=10).map(|x| (p(x, 0), Material::Wood))
+            .chain([(-1, Material::Stone), (-2, Material::Ice)].map(|(y, m)| (p(-10, y), m))));
+        let peak = |w: &World| w.inspect_beam(p(0, 0), axis, &[]).unwrap().utilization;
+        let balanced = peak(&w);
+        w.set(p(-10, -2), Material::Air);
+        assert!(peak(&w) > balanced);
+        assert!(w.detach_packed(&[p(-10, -2)]).0.is_empty());
+        w.set(p(-10, -2), Material::Ice);
+        assert_eq!(peak(&w), balanced);
+        w.set(p(-10, -1), Material::Air);
+        assert!(peak(&w) > balanced);
+        assert_eq!(w.material(p(-10, -2)), Material::Ice);
+    }
+
+    #[test]
+    fn disjoint_cuts_can_unload_a_beam_before_publication() {
+        let p = |x, y| Cell { x, y, z: 0 };
+        let cut = p(16, -1);
+        let mut world = World::empty(8)
+            .with_anchors([p(0, 0), p(32, 0), cut])
+            .unwrap();
+        // The middle pier initially carries two stone weights. Cutting it
+        // breaks just the deck between them. Each end remains anchored.
+        let weights: Vec<_> = [12, 20].into_iter()
+            .flat_map(|x| (-96..0).map(move |y| p(x, y)))
+            .collect();
+        world.set_batch((0..=32).map(|x| (p(x, 0), Material::Wood))
+            .chain([(cut, Material::Stone)])
+            .chain(weights.iter().map(|&c| (c, Material::Stone))));
+        let peak = |w: &World| w.inspect_beam(p(16, 0), BeamAxis::X, &[]).unwrap().utilization;
+        assert!(peak(&world) < 1.);
+        world.set(cut, Material::Air);
+        assert!(peak(&world) > 1.);
+        let mut worker = world.clone();
+        let mut cache = SupportCache::default();
+        let (parts, _) = worker.excavate_loaded_cached(&[cut], &mut cache);
+        assert!(cache.fractured_under_load());
+        assert_eq!(parts.iter().map(TerrainPiece::len).sum::<usize>(), 1);
+        let chip = parts[0].pivot();
+        assert_eq!(chip.y, 0);
+        assert!(weights.iter().all(|&c| worker.material(c) == Material::Stone));
+
+        // A disjoint live edit removes the load without touching the chip.
+        // Replaying both cuts on the new branch must preserve that wood.
+        world.set_batch(weights.iter().map(|&c| (c, Material::Air)));
+        assert!(peak(&world) < 1.);
+        let mut changed = weights;
+        changed.push(cut);
+        assert!(world.excavate_loaded_cached(&changed, &mut cache).0.is_empty());
+        assert!(!cache.fractured_under_load());
+        assert_eq!(world.material(chip), Material::Wood);
     }
 
     #[test]

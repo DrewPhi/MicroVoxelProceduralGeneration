@@ -11,18 +11,42 @@ type Edit = (Cell, Material);
 struct BlockerSpan {
     y: [i64; 2],
     z: [i64; 2],
+    // Opposite walls in one ordered leaf can span an empty hall.
+    // One bit per 32 high x 16 deep tile, repeating every 512 cells.
+    // Aliases and stale interior bits after cuts only retain work.
+    tiles: [u32; 16],
+    removed: usize,
 }
 
 impl BlockerSpan {
-    const EMPTY: Self = Self { y: [i64::MAX, i64::MIN], z: [i64::MAX, i64::MIN] };
+    const EMPTY: Self = Self {
+        y: [i64::MAX, i64::MIN],
+        z: [i64::MAX, i64::MIN],
+        tiles: [0; 16],
+        removed: 0,
+    };
 
     fn include(&mut self, c: Cell) {
         self.y = [self.y[0].min(c.y), self.y[1].max(c.y)];
         self.z = [self.z[0].min(c.z), self.z[1].max(c.z)];
+        self.tiles[((c.y >> 5) & 15) as usize] |= 1u32.rotate_left((c.z >> 4) as u32);
     }
 
-    fn intersects(self, lo: Cell, hi: Cell) -> bool {
-        self.y[0] <= hi.y && self.y[1] >= lo.y && self.z[0] <= hi.z && self.z[1] >= lo.z
+    // Posts at both edges of a leaf can preserve all four extrema
+    // after the entire roof between them falls. Retire stale interior
+    // tiles too, amortizing a leaf scan over at least 32 such removals.
+    fn needs_refresh_after(&mut self, c: Cell) -> bool {
+        self.removed += 1;
+        self.removed == LEAF_CAPACITY / 16 || self.y.contains(&c.y) || self.z.contains(&c.z)
+    }
+
+    fn intersects(&self, lo: Cell, hi: Cell, columns: u32) -> bool {
+        if self.y[0] > hi.y || self.y[1] < lo.y || self.z[0] > hi.z || self.z[1] < lo.z {
+            return false;
+        }
+        let first = lo.y >> 5;
+        (first..=(hi.y >> 5).min(first + 15))
+            .any(|y| self.tiles[(y & 15) as usize] & columns != 0)
     }
 }
 
@@ -204,7 +228,10 @@ impl TerrainEdits {
 
     pub(crate) fn may_touch_blocker(&self, lo: Cell, hi: Cell) -> bool {
         if !self.has_blockers() { return false; }
-        self.may_touch(lo, hi, 256, |leaf| leaf.blockers.intersects(lo, hi), Material::is_blocking)
+        let first = lo.z >> 4;
+        let width = ((hi.z >> 4) - first + 1).clamp(1, 32) as u32;
+        let columns = (u32::MAX >> (32 - width)).rotate_left(first as u32);
+        self.may_touch(lo, hi, 256, |leaf| leaf.blockers.intersects(lo, hi, columns), Material::is_blocking)
     }
 
     fn may_touch(
@@ -249,6 +276,28 @@ impl TerrainEdits {
         })
     }
 
+    /// Include at most two edge leaves of slack. Widely separated writes
+    /// should not force a scan of unrelated terrain between them.
+    pub(crate) fn bounded_span(
+        &self,
+        first: Cell,
+        last: Cell,
+        writes: usize,
+    ) -> Option<impl Iterator<Item = &Edit>> {
+        let end = (self.leaf(&last) + 1).min(self.leaves.len());
+        let leaves = self.leaves.get(self.leaf(&first)..end)?;
+        let mut budget = writes.saturating_mul(2).saturating_add(2 * LEAF_CAPACITY);
+        for leaf in leaves {
+            budget = budget.checked_sub(leaf.data.ordered.len())?;
+        }
+        Some(leaves.iter().flat_map(move |leaf| {
+            let entries = &leaf.data.ordered;
+            let lo = entries.partition_point(|e| e.0 < first);
+            let hi = entries.partition_point(|e| e.0 <= last);
+            entries[lo..hi].iter()
+        }))
+    }
+
     pub fn leaves(&self) -> impl ExactSizeIterator<Item = &[Edit]> {
         self.leaves.iter().map(|leaf| leaf.data.ordered.as_slice())
     }
@@ -271,6 +320,62 @@ impl TerrainEdits {
             debug_assert!(cells.windows(2).all(|w| w[0] < w[1]));
             let updates:Vec<_> = cells.iter().map(|&c|(c,Material::Air)).collect();
             self.merge(&updates);
+        }
+    }
+
+    /// A structural flood verified these disjoint cells as point-owned
+    /// solids. No keys change. Keep the slot index and leaf layout, and
+    /// refresh blocker bounds only once per affected leaf.
+    pub(crate) fn clear_placed_solids(&mut self, cells: &mut [Cell], order_plant_cuts: bool) {
+        // Plant pivots follow the first cut. Preserve the ordering used by
+        // clear_disjoint when this release also feeds the plant solver.
+        if order_plant_cuts && cells.len() >= LEAF_CAPACITY {
+            cells.sort_unstable();
+        }
+        let mut cells = &cells[..];
+        let mut shrink = Vec::new();
+        self.blocking -= cells.len();
+        while let Some(first) = cells.first() {
+            let i = self.leaf(first);
+            let lower = i.checked_sub(1).map(|j| self.leaves[j].last);
+            let leaf = &mut self.leaves[i];
+            let data = Arc::make_mut(&mut leaf.data);
+            let mut refresh = false;
+            while let Some((&p, rest)) = cells.split_first() {
+                if p > leaf.last || lower.is_some_and(|prev| p <= prev) {
+                    break;
+                }
+                let index = data.slots[data.slot(p)] as usize;
+                let (_, material) = &mut data.ordered[index - 1];
+                debug_assert!(material.is_blocking());
+                *material = Material::Air;
+                refresh |= data.blockers.needs_refresh_after(p);
+                cells = rest;
+            }
+            if refresh {
+                shrink.push(i);
+            }
+        }
+        shrink.sort_unstable();
+        shrink.dedup();
+        for i in shrink {
+            let data = Arc::make_mut(&mut self.leaves[i].data);
+            data.blockers = BlockerSpan::EMPTY;
+            for &(p, m) in &data.ordered {
+                if m.is_blocking() {
+                    data.blockers.include(p);
+                }
+            }
+        }
+    }
+
+    /// For dense native journals that already certify strict Cell order.
+    pub(crate) fn extend_sorted(&mut self, updates: &[Edit]) {
+        debug_assert!(updates.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        if updates.len() < LEAF_CAPACITY {
+            for &edit in updates { self.insert(edit); }
+        } else {
+            self.merge(updates);
         }
     }
 
@@ -327,11 +432,7 @@ impl TerrainEdits {
             *material = edit.1;
             if edit.1.is_blocking() {
                 values.blockers.include(edit.0);
-            } else if was_blocking
-                && (values.blockers.y.contains(&edit.0.y) || values.blockers.z.contains(&edit.0.z))
-            {
-                // Removing the last nearby block must restore the distant
-                // exclusion. Only a boundary removal can shrink this leaf.
+            } else if was_blocking && values.blockers.needs_refresh_after(edit.0) {
                 values.blockers = BlockerSpan::EMPTY;
                 for &(c, m) in &values.ordered {
                     if m.is_blocking() { values.blockers.include(c); }
@@ -510,6 +611,84 @@ mod tests {
                 assert_eq!(snapshot.get(&key), Some(&material));
                 assert_eq!(snapshot.may_touch_water(key, key), material == Material::Water);
                 assert_eq!(snapshot.may_touch_blocker(key, key), material.is_blocking());
+            }
+        }
+    }
+
+    #[test]
+    fn wide_empty_aisle_skips_distant_posts_and_keeps_every_new_blocker() {
+        let mut edits = TerrainEdits::default();
+        let mut walls = Vec::new();
+        for x in -12..12 {
+            for y in -37..120 {
+                for z in (-128..-120).chain(120..128) {
+                    walls.push((Cell { x, y, z }, Material::Wood));
+                }
+            }
+            for z in -128..128 {
+                walls.push((Cell { x, y: 165, z }, Material::Stone));
+            }
+        }
+        edits.extend_sorted(&walls);
+        let lo = Cell { x: -10, y: -16, z: -41 };
+        let hi = Cell { x: 10, y: 42, z: 41 };
+        // A scalar scan would exhaust its 256-entry budget on the first
+        // leaf. A crossbeam can share that leaf with walls at other heights.
+        assert!(!edits.may_touch_blocker(lo, hi));
+        let saved = edits.clone();
+        for p in [lo, hi, Cell::default(), Cell { x: 9, y: 31, z: -16 }] {
+            edits.insert((p, Material::Stone));
+            assert!(edits.may_touch_blocker(lo, hi));
+            assert!(edits.may_touch_blocker(p, p));
+            edits.insert((p, Material::Air));
+            assert!(!edits.may_touch_blocker(p, p));
+            edits = saved.clone();
+        }
+        assert!(!saved.may_touch_blocker(lo, hi));
+    }
+
+    #[test]
+    fn clearing_the_center_of_a_full_leaf_reopens_the_sweep_between_posts() {
+        let mut cells: Vec<_> = (-32..32).map(|z| Cell { x: 0, y: 0, z }).collect();
+        let walls = (-16..12).flat_map(|y| {
+            (-128..-120).chain(120..128).map(move |z| Cell { x: 0, y, z })
+        });
+        let mut source = TerrainEdits::default();
+        source.extend(walls.chain(cells.iter().copied()).map(|p| (p, Material::Wood)).collect());
+        assert_eq!(source.leaves.len(), 1);
+        assert_eq!(source.count, LEAF_CAPACITY);
+
+        // The 256-entry narrow query cannot certify this gap on its own.
+        // Clearing the middle changes neither Y nor Z bounds.
+        let lo = Cell { x: -1, y: -1, z: -31 };
+        let hi = Cell { x: 1, y: 1, z: 31 };
+        cells.reverse();
+        for batch in [true, false] {
+            let mut live = source.clone();
+            if batch {
+                live.clear_placed_solids(&mut cells, false);
+            } else {
+                for &c in &cells { live.insert((c, Material::Air)); }
+            }
+            assert!(!live.may_touch_blocker(lo, hi));
+            live.insert((Cell::default(), Material::Stone));
+            assert!(live.may_touch_blocker(lo, hi));
+        }
+        assert!(source.may_touch_blocker(lo, hi));
+    }
+
+    #[test]
+    fn blocker_tiles_wrap_conservatively_across_signed_lattice_edges() {
+        for n in [i64::MIN, -513, -512, -32, -1, 0, 15, 16, 511, 512, i64::MAX] {
+            let p = Cell { x: 0, y: n, z: n };
+            let mut edits = TerrainEdits::default();
+            edits.insert((p, Material::Wood));
+            for (left, right) in [(0, 0), (33, 0), (0, 67), (511, 0), (0, 512), (8192, 256)] {
+                let a = n.saturating_sub(left);
+                let b = n.saturating_add(right);
+                assert!(edits.may_touch_blocker(
+                    Cell { y: a, z: a, ..p }, Cell { y: b, z: b, ..p },
+                ));
             }
         }
     }

@@ -16,6 +16,9 @@ pub mod discrete_water;
 pub mod construction;
 pub mod dam;
 pub mod edit;
+mod excavation;
+mod cut_mask;
+pub use cut_mask::CutMask;
 mod edit_index;
 pub use edit_index::EditQueryStats;
 pub mod fluid;
@@ -147,9 +150,21 @@ struct ChangeJournal {
     cells: usize,
     records: BTreeMap<u64, (u64, Vec<Cell>)>,
     dense: Option<(u64, u64, Arc<[Cell]>)>,
+    // A point upsert cannot delete a key. A single sorted range in the
+    // current map therefore covers every write, regardless of batch size.
+    terrain: Option<TerrainWrites>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TerrainWrites {
+    parent: u64,
+    child: u64,
+    first: Cell,
+    last: Cell,
+    count: usize,
 }
 impl ChangeJournal {
-    fn record(&mut self, parent: u64, cells: Vec<Cell>) -> u64 {
+    fn record(&mut self, parent: u64, cells: std::borrow::Cow<'_, [Cell]>) -> u64 {
         self.next = self.next.checked_add(1).expect("change token exhausted");
         let token = self.next;
         if cells.len() <= CHANGE_JOURNAL_CELLS {
@@ -160,9 +175,9 @@ impl ChangeJournal {
                 self.cells -= old.len();
             }
             self.cells += cells.len();
-            self.records.insert(token, (parent, cells));
+            self.records.insert(token, (parent, cells.into_owned()));
         } else if cells.len() <= DENSE_CHANGE_CELLS {
-            self.dense = Some((parent, token, cells.into()));
+            self.dense = Some((parent, token, cells.into_owned().into()));
         }
         token
     }
@@ -739,6 +754,25 @@ impl World {
         (*parent == cursor.token && *child == self.change_token).then(|| Arc::clone(cells))
     }
 
+    /// Sorted point overrides covering one large terrain write, paired with
+    /// any current fluid overrides. May include unchanged points between
+    /// writes. A rollback, skipped revision, fluid change or sparse interval
+    /// requires an ordinary journal lookup or a full refresh.
+    pub fn terrain_write_span(
+        &self,
+        cursor: &EditCursor,
+    ) -> Option<impl Iterator<Item = (Cell, Material, Option<bool>)> + '_> {
+        if !self.matches_edit_source(cursor) {
+            return None;
+        }
+        let writes = self.changes.lock().unwrap().terrain?;
+        if writes.parent != cursor.token || writes.child != self.change_token {
+            return None;
+        }
+        let entries = self.edits.bounded_span(writes.first, writes.last, writes.count)?;
+        Some(entries.map(move |&(c, m)| (c, m, self.fluid.get(&c).copied())))
+    }
+
     pub fn changed_terrain_overrides(&self, other: &Self) -> Vec<Cell> {
         if self.shares_terrain_edits(other) {
             return Vec::new();
@@ -1054,11 +1088,34 @@ impl World {
 
     fn record_changes(&mut self, cells: Vec<Cell>) {
         self.edit_index.lock().unwrap().record(&cells);
-        self.change_token = self
-            .changes
-            .lock()
-            .unwrap()
-            .record(self.change_token, cells);
+        self.change_token = self.changes.lock().unwrap().record(self.change_token, cells.into());
+    }
+
+    fn record_terrain_writes(&mut self, cells: Vec<Cell>) {
+        self.edit_index.lock().unwrap().record(&cells);
+        self.record_indexed_terrain_writes(cells.into());
+    }
+
+    // The spatial index accumulates addresses across the entire lineage.
+    // Replacing an existing point only needs a journal entry. Borrow large
+    // transfers so a journal miss never requires copying every address.
+    fn record_indexed_terrain_writes(&mut self, cells: std::borrow::Cow<'_, [Cell]>) {
+        let count = cells.len();
+        let bounds = (count > CHANGE_JOURNAL_CELLS).then(|| {
+            cells.iter().fold((cells[0], cells[0]), |(lo, hi), &p| (lo.min(p), hi.max(p)))
+        });
+        let mut journal = self.changes.lock().unwrap();
+        let parent = self.change_token;
+        self.change_token = journal.record(parent, cells);
+        if let Some((first, last)) = bounds {
+            journal.terrain = Some(TerrainWrites {
+                parent,
+                child: self.change_token,
+                first,
+                last,
+                count,
+            });
+        }
     }
 
     fn bump_revision(&mut self) {
@@ -1140,13 +1197,17 @@ impl World {
         let hits: Vec<_> = cells.into_iter().filter(|&c| {
             !matches!(self.material_without_fluid(c), Material::Air | Material::Water)
         }).collect();
+        self.commit_excavation(&hits);
+        hits
+    }
+
+    fn commit_excavation(&mut self, hits: &[Cell]) {
         // Fluid cannot mask a solid in this snapshot. Avoid set_batch's
         // second query and column sort. Every write is the same material.
         let mut edits: Vec<_> = hits.iter().map(|&c| (c, Material::Air)).collect();
         edits.sort_unstable_by_key(|e| e.0);
         edits.dedup_by_key(|e| e.0);
         self.apply_terrain_overrides(edits);
-        hits
     }
 
     /// Replay the stored ownership of a checkpoint. A placed block may look
@@ -1161,7 +1222,7 @@ impl World {
         if updates.is_empty() {
             return;
         }
-        self.record_changes(updates.iter().map(|(c, _)| *c).collect());
+        self.record_terrain_writes(updates.iter().map(|(c, _)| *c).collect());
         Arc::make_mut(&mut self.edits).extend(updates);
         self.bump_revision();
     }

@@ -5,7 +5,7 @@ use super::*;
 use crate::mechanics::{density, weakest};
 
 impl World {
-    fn failed_section(
+    pub(super) fn failed_section(
         &self,
         seed: Cell,
         search: &mut SupportSearch,
@@ -18,12 +18,13 @@ impl World {
             .find(|s| s.bottom == floor)
             .copied()?;
         let mut seen = HashSet::from([start]);
-        let mut queue = VecDeque::from([start]);
+        let mut cap = vec![start];
         let mut feet = Vec::new();
-        let mut weight = [0.; 3];
-        let edge = crate::voxel_size();
         let mut count = 0usize;
-        while let Some(s) = queue.pop_front() {
+        let mut head = 0;
+        while head < cap.len() {
+            let s = cap[head];
+            head += 1;
             let bottom = s.bottom.max(floor);
             if s.bottom == floor {
                 examined.insert(Cell {
@@ -32,16 +33,16 @@ impl World {
                     z: s.z,
                 });
             }
-            let material_at = s.materials(self);
+            // A fixed site *in* the cap carries its own reaction. A solve
+            // using only feet on the cut plane would invent a bending load.
+            if (Span { bottom, ..s }).rooted(self) {
+                return None;
+            }
             if s.bottom < floor {
-                feet.push((
-                    Cell {
-                        x: s.x,
-                        y: seed.y,
-                        z: s.z,
-                    },
-                    material_at(seed.y),
-                ));
+                let foot = Cell { x: s.x, y: seed.y, z: s.z };
+                feet.push((foot, self.edits.get(&foot).copied().unwrap_or_else(|| {
+                    self.column(s.x, s.z).material_without_fluid(seed.y)
+                })));
                 if feet.len() > 512 {
                     return None;
                 }
@@ -51,22 +52,19 @@ impl World {
             if count > 4_194_304 || seen.len() > 65_536 {
                 return None;
             }
-            let mass = (bottom..=s.top)
-                .map(|y| density(material_at(y)))
-                .sum::<f64>()
-                * edge.powi(3);
-            weight[0] += mass;
-            weight[1] += mass * (s.x - seed.x) as f64 * edge;
-            weight[2] += mass * (s.z - seed.z) as f64 * edge;
             for (x, z) in sides(s.x, s.z) {
-                for &next in search.column(self, x, z) {
-                    if next.top >= bottom && next.bottom <= s.top && seen.insert(next) {
-                        queue.push_back(next);
+                for next in overlapping(search.column(self, x, z), bottom, s.top) {
+                    if seen.insert(next) {
+                        cap.push(next);
                     }
                 }
             }
         }
         if feet.is_empty() {
+            // No span crossed the clipping plane. This was an exact flood
+            // of the entire component. Reuse it before any more edits, but
+            // let connectivity still check live module bearings.
+            search.unloaded.insert(start, seen);
             return None;
         }
         // A planted support outside the terrain graph can carry the load.
@@ -85,6 +83,21 @@ impl World {
                     return None;
                 }
             }
+        }
+        // Only complete, loaded sections need a mass integral. Preserve BFS
+        // order for moments and sum density in native units before scaling.
+        let edge = crate::voxel_size();
+        let mut weight = [0.; 3];
+        for s in cap {
+            let span = Span { bottom: s.bottom.max(floor), ..s };
+            let mut mass = 0.;
+            span.materials(self, &search.edit_tiles, |low, high, material| {
+                mass += (high - low + 1) as f64 * density(material);
+            });
+            mass *= edge.powi(3);
+            weight[0] += mass;
+            weight[1] += mass * (s.x - seed.x) as f64 * edge;
+            weight[2] += mass * (s.z - seed.z) as f64 * edge;
         }
         feet.sort_unstable_by_key(|f| f.0);
         let mut broken = Vec::new();
@@ -116,7 +129,9 @@ impl World {
         cache: &mut SupportCache,
     ) -> (Vec<TerrainPiece>, Vec<DetachedVoxelBody>) {
         let (mut pieces, mut plants) = self.excavate_bearings(changed, cache);
-        self.resolve_beam_cuts(changed, &mut pieces, &mut plants);
+        if self.resolve_beam_cuts(changed, &mut pieces, &mut plants) {
+            cache.fractured_under_load = true;
+        }
         (pieces, plants)
     }
 
@@ -132,7 +147,7 @@ impl World {
         let mut plants = Vec::new();
         let mut dirty = candidates.clone();
         let mut search = cache.checkout(self);
-        let mut searches = 0;
+        search.prepare_tiles(self, &candidates);
         // Disjoint caps at the same level share no loaded columns. Settle
         // each failing horizon before considering the next one. A lower
         // break may invalidate both the support map and the whole upper cap.
@@ -143,12 +158,6 @@ impl World {
                 if tried.contains(&seed) || self.edits.get(&seed) != Some(&Material::Air) {
                     continue;
                 }
-                if searches == 8 {
-                    // Bound the lifetime of the column cache. A cache
-                    // boundary must never discard queued support checks.
-                    search = SupportSearch::default();
-                    searches = 0;
-                }
                 if !search
                     .column(self, seed.x, seed.z)
                     .iter()
@@ -156,7 +165,13 @@ impl World {
                 {
                     continue;
                 }
-                searches += 1;
+                // Allow the working set of one complete 65,536-column
+                // cap. The smaller cache budget still controls retention.
+                if search.columns.len() > 65_536 || search.edit_tiles.len() > 1024
+                    || search.allocated_runs > 262_144 || search.allocated_spans > 262_144
+                {
+                    search = SupportSearch::default();
+                }
                 if let Some(failures) = self.failed_section(seed, &mut search, &mut tried) {
                     broken.extend(failures);
                 }
@@ -172,6 +187,7 @@ impl World {
                 })
                 .collect::<Vec<_>>();
             self.set_batch(broken.iter().map(|&p| (p, Material::Air)));
+            cache.fractured_under_load = true;
             search.invalidate_columns(&broken);
             dirty.extend(broken);
             let (parts, foliage) =
@@ -180,7 +196,6 @@ impl World {
             rocks.extend(chips);
             plants.extend(foliage);
             dirty.clear();
-            searches = 0;
         }
         if !dirty.is_empty() {
             return self.detach_scanned(&dirty, search, Some(cache));
@@ -233,6 +248,38 @@ mod tests {
         w.set(cut, Material::Stone);
         w.set(cut, Material::Air);
         (w, cut)
+    }
+
+    #[test]
+    fn a_fixed_site_above_the_cut_carries_the_cap_until_excavated() {
+        let p = |x, y, z| Cell { x, y, z };
+        let pin = p(48, 8, 0);
+        let foot = p(0, 0, 0);
+        let post = p(1, 0, 0);
+        let cut = p(24, 0, 0);
+        let mut world = World::empty(7).with_anchors([p(0, -1, 0), p(1, -1, 0), pin]).unwrap();
+        let slab = (0..=48).flat_map(|x| {
+            (1..=8).flat_map(move |y| (-4..=4).map(move |z| (p(x, y, z), Material::Stone)))
+        });
+        world.set_batch(slab.chain([
+            (p(0, -1, 0), Material::Stone),
+            (p(1, -1, 0), Material::Stone),
+            (foot, Material::Wood),
+            (post, Material::Wood),
+            (cut, Material::Stone),
+        ]));
+        world.set(cut, Material::Air);
+        let mut cache = SupportCache::default();
+        assert!(world.excavate_loaded_cached(&[cut], &mut cache).0.is_empty());
+        assert!(!cache.fractured_under_load());
+        assert_eq!(world.material(foot), Material::Wood);
+        world.set_batch([(pin, Material::Air), (post, Material::Air)]);
+        let (parts, _) = world.excavate_loaded_cached(&[pin, post], &mut cache);
+        assert!(cache.fractured_under_load());
+        assert_eq!(parts.iter().map(TerrainPiece::len).sum::<usize>(), 49 * 8 * 9);
+        assert_eq!(world.material(foot), Material::Air);
+        assert!(world.excavate_loaded_cached(&[pin, post], &mut cache).0.is_empty());
+        assert!(!cache.fractured_under_load());
     }
 
     #[test]
@@ -317,7 +364,9 @@ mod tests {
         let foot = Cell { x: c.x - 24, ..c };
         source.set(foot, Material::Air);
         let mut finished = source.clone();
-        let (pieces, _) = finished.detach_packed(&[foot]);
+        let mut cache = SupportCache::default();
+        let (pieces, _) = finished.excavate_loaded_cached(&[foot], &mut cache);
+        assert!(!cache.fractured_under_load());
         assert_eq!(pieces.len(), 1);
         let mut live = source.clone();
         let far = Cell {

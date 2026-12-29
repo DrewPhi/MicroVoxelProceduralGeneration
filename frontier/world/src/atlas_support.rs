@@ -73,7 +73,26 @@ impl World {
     pub(super) fn detach_atlas(&mut self, removed: &[Cell]) -> Vec<DetachedTree> {
         let atlas = self.highlands_flora.as_deref().unwrap();
         let mut hits = BTreeMap::<Cell, (Cell, Vec<Cell>)>::new();
+        // A large cut often has thousands of exposed faces in the same
+        // empty source tile. Only the atlas provider can certify absence.
+        let tile = |p: Cell| Cell { x: p.x & !31, y: p.y & !31, z: p.z & !31 };
+        let mut empty = HashMap::new();
+        let mut clear = |origin: Cell| {
+            if removed.len() < 512 || origin.x.unsigned_abs() > 1 << 26
+                || origin.z.unsigned_abs() > 1 << 26 || empty.len() >= 1024
+            {
+                return false;
+            }
+            *empty.entry(origin).or_insert_with(|| atlas.clear_atlas_tile(origin))
+        };
         for &cut in removed {
+            let origin = tile(cut);
+            let vacant = clear(origin);
+            if vacant && self.edits.cavities.is_empty()
+                && [cut.x, cut.y, cut.z].iter().all(|p| (1..31).contains(&(p & 31)))
+            {
+                continue;
+            }
             if !self.edits.contains_key(&cut) {
                 continue;
             }
@@ -83,6 +102,13 @@ impl World {
             let endpoint = cut;
             let mut direct = None;
             let mut visit = |cut: Cell, q: Cell| {
+                if removed.len() >= 512 {
+                    let key = tile(q);
+                    let vacant = if key == origin { vacant } else { clear(key) };
+                    if vacant {
+                        return;
+                    }
+                }
                 if self.edits.contains_key(&q) {
                     return;
                 }
@@ -195,6 +221,14 @@ mod tests {
         fn atlas_model(&self, p: Cell) -> Option<PlantModel> {
             Some(self.sample(p)?.1.clone())
         }
+        fn clear_atlas_tile(&self, origin: Cell) -> bool {
+            self.0.iter().all(|(root, model)| {
+                model.voxels.iter().all(|v| {
+                    let q = record(*root, 44).world_cell(v.cell);
+                    (q.x & !31, q.y & !31, q.z & !31) != (origin.x, origin.y, origin.z)
+                })
+            })
+        }
     }
 
     fn scene(roots: &[Cell], cells: &[(i64, i64, Material)], anchors: &[Cell]) -> World {
@@ -213,6 +247,25 @@ mod tests {
         )));
         w.replay_terrain_edits(anchors.iter().map(|&c| (c, Stone)));
         w
+    }
+
+    #[test]
+    fn a_large_cut_finds_nonblocking_tissue_across_an_empty_tile_face() {
+        let soil = p(-32, -1);
+        let mut dense = scene(&[p(-32, 0)], &[(0, 0, Leaf), (0, 1, Flower)], &[soil]);
+        let mut points: Vec<_> = (136..160)
+            .flat_map(|x| (8..31).map(move |z| Cell { x, y: -7, z }))
+            .collect();
+        points.push(soil);
+        dense.replay_terrain_edits(points.iter().map(|&p| (p, Air)));
+        let mut scalar = dense.clone();
+        let expected = scalar.detach_cut_trees(&[soil]);
+        let actual = dense.detach_cut_trees(&points);
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].voxels, expected[0].voxels);
+        assert_eq!(actual[0].pivot, expected[0].pivot);
+        assert!(dense.terrain_edits().eq(scalar.terrain_edits()));
+        assert!(dense.detach_cut_trees(&points).is_empty());
     }
 
     #[test]

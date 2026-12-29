@@ -156,7 +156,7 @@ impl Flora {
     }
     // For an 8-cell page, fill the exact blocker bits. A 32-cell query
     // requests no raster and stops at the first possible site overlap.
-    fn blocking_sites(
+    fn raster_sites<const BLOCKING_ONLY: bool>(
         &self, origin: frontier_world::Cell, side: i32, mut raster: Option<&mut [u64; 8]>,
     ) -> Option<()> {
         let y = origin.y.checked_sub(i64::from(highlands::DATUM))?;
@@ -183,7 +183,7 @@ impl Flora {
                             let column = p + IVec3::new(x, 0, z);
                             for y in lo.y..hi.y {
                                 let q = column + IVec3::Y * y;
-                                if site.pigment(q, audit.atlas).is_some_and(|v| Self::material(site, v).is_blocking()) {
+                                if site.pigment(q, audit.atlas).is_some_and(|v| !BLOCKING_ONLY || Self::material(site, v).is_blocking()) {
                                     bits[z as usize] |= 1 << (x + 8 * y);
                                 }
                             }
@@ -278,11 +278,33 @@ impl highlands::HighlandsFlora for Flora {
     }
     fn blocking_page(&self, origin: frontier_world::Cell) -> Option<[u64; 8]> {
         let mut bits = [0; 8];
-        self.blocking_sites(origin, 8, Some(&mut bits))?;
+        self.raster_sites::<true>(origin, 8, Some(&mut bits))?;
         Some(bits)
     }
+    fn excavation_candidates(&self, origin: frontier_world::Cell, rock: [u64; 8]) -> [u64; 8] {
+        let mut possible = [0; 8];
+        if self.raster_sites::<false>(origin, 8, Some(&mut possible)).is_none() {
+            return [u64::MAX; 8];
+        }
+        // Every grass or flower shoot needs positive unedited density
+        // directly below, even when an override has removed its root.
+        // A bit set here still needs a native lookup, including soil edits.
+        if field::earth::enabled() && origin.y >= 0 && origin.y < 32768 + i64::from(highlands::DATUM) {
+            let below = |dy| highlands::rock_page(self.0, frontier_world::Cell {y: origin.y - dy, ..origin});
+            let (Some(mid), Some(low)) = (below(8), below(16)) else { return [u64::MAX; 8] };
+            for z in 0..8 {
+                possible[z] |= highlands_shoots::above_rock(rock[z], mid[z], low[z]);
+            }
+        }
+        possible
+    }
     fn clear_blocking_tile(&self, origin: frontier_world::Cell) -> bool {
-        self.blocking_sites(origin, 32, None).is_some()
+        self.raster_sites::<true>(origin, 32, None).is_some()
+    }
+    fn clear_atlas_tile(&self, origin: frontier_world::Cell) -> bool {
+        // With no raster, any overlapping site rejects the proof before
+        // material filtering. This also includes a purely leafy site.
+        self.raster_sites::<false>(origin, 32, None).is_some()
     }
     fn support_radius(&self) -> Option<[u32; 3]> {
         // Atlas sites lie within 56 horizontal cells of their anchor.
@@ -546,16 +568,39 @@ pub fn edited_crowns(
     mut sample_budget: usize,
     cancelled: impl Fn() -> bool,
 ) -> Option<Vec<EditedCrown>> {
+    use frontier_world::{highlands::HighlandsFlora, Cell};
     let flora = Flora(world.seed());
     let mut sites = std::collections::BTreeMap::new();
-    for c in candidates {
+    // Keep the caller's point order and budgets. Once the same source
+    // tile recurs, a negative atlas proof can rule out every further site
+    // lookup there, including leaves, flowers and stone. Sparse changes
+    // and incomplete surveys continue down the ordinary point path.
+    let mut tiles = std::collections::HashMap::new();
+    let mut empty = |c: Cell| {
+        if c.x.unsigned_abs() > 1 << 24 || c.z.unsigned_abs() > 1 << 24 {
+            return false;
+        }
+        let origin = Cell { x: c.x & !31, y: c.y & !31, z: c.z & !31 };
+        if tiles.len() >= 1024 && !tiles.contains_key(&origin) {
+            return false;
+        }
+        let (visits, vacant) = tiles.entry(origin).or_insert((0u8, false));
+        if *visits < 16 {
+            *visits += 1;
+            if *visits == 16 {
+                *vacant = flora.clear_atlas_tile(origin);
+            }
+        }
+        *vacant
+    };
+    for (i, c) in candidates.into_iter().enumerate() {
         if cancelled() {
             return None;
         }
         if sites.len() >= max_instances {
             break;
         }
-        if !graded(world, c) {
+        if (i < 512 || !empty(c)) && !graded(world, c) {
             if let Some((site, _)) = flora.lookup(c) {
                 sites.insert(site.root.to_array(), site);
             }
@@ -681,8 +726,45 @@ pub fn forest_slices(w: &World) -> Vec<Vec<frontier_world::Cell>> {
     trunks
 }
 
+#[cfg(test)]
+fn check_crown_tiles(world: &World, candidates: &[frontier_world::Cell]) {
+    let flora = Flora(world.seed());
+    let expected: std::collections::BTreeSet<_> = candidates.iter()
+        .filter(|&&c| !graded(world, c))
+        .filter_map(|&c| Some(flora.lookup(c)?.0.root.to_array()))
+        .collect();
+    let actual = edited_crowns(world, candidates.iter().copied(), usize::MAX, usize::MAX, || false)
+        .unwrap();
+    assert!(actual.iter().map(|c| c.root.to_array()).eq(expected));
+}
+
+#[test]
+fn edited_crowns_keep_live_sites_after_dense_empty_tiles_and_cancel_in_order() {
+    use frontier_world::Cell;
+    let w = world(19);
+    let trunks = forest_slices(&w);
+    assert!(trunks.len() >= 2);
+    let empty = |x| Cell { x, y: -160, z: -1 };
+    let mut candidates: Vec<_> = (0..1024).map(|i| empty(i - 512)).collect();
+    // Warm up the same tile with misses before a guaranteed occupied sample.
+    for trunk in trunks {
+        let p = trunk[0];
+        candidates.extend((0..32).map(|z| Cell { z: (p.z & !31) + z, ..p }));
+        candidates.push(p);
+    }
+    check_crown_tiles(&w, &candidates);
+    let calls = std::cell::Cell::new(0);
+    let result = edited_crowns(&w, candidates, 2, usize::MAX, || {
+        calls.set(calls.get() + 1);
+        calls.get() == 544
+    });
+    assert!(result.is_none());
+    assert_eq!(calls.get(), 544);
+}
+
 #[test]
 fn highlands_forest_cut_releases_six_native_crowns_once() {
+    use frontier_world::highlands::HighlandsFlora;
     use frontier_world::{Cell, Material};
     let mut w = world(19);
     let trunks = forest_slices(&w);
@@ -721,9 +803,15 @@ fn highlands_forest_cut_releases_six_native_crowns_once() {
         });
     }
     let mut occupied = std::collections::HashSet::new();
+    let mut tiles = std::collections::HashSet::new();
     for v in pieces.iter().flat_map(|b| &b.voxels) {
         assert!(occupied.insert(v.cell));
         assert_eq!(w.material(v.cell), Material::Air);
+        let Cell { x, y, z } = v.cell;
+        let tile = Cell { x: x & !31, y: y & !31, z: z & !31 };
+        if tiles.insert(tile) {
+            assert!(!Flora(19).clear_atlas_tile(tile));
+        }
     }
     for trunk in trunks {
         assert!(
@@ -735,4 +823,45 @@ fn highlands_forest_cut_releases_six_native_crowns_once() {
         );
     }
     assert!(w.detach_cut_trees(&cuts).is_empty());
+}
+
+#[test]
+#[ignore = "requires Earth fixtures"]
+fn earth_dense_blast_finds_every_shoot_and_keeps_tints_at_edited_seams() {
+    use frontier_world::{Cell, Material};
+    assert!(field::earth::enabled());
+    let mut plants = 0;
+    let mut stone = 0;
+    for (seed, x, z, y) in [
+        (44_u64, -847733, 853629, 9212 + i64::from(highlands::DATUM)),
+        (2715813613, -109264, -591344, highlands::column(2715813613, -109264, -591344).ground_top),
+        (3744885251, 11150*16, 19104*16, highlands::column(3744885251, 11150*16, 19104*16).ground_top),
+    ] {
+        let mut w = world(seed);
+        let mut samples = Vec::new();
+        for dx in -9..=9 {
+            for dz in -8..=8 {
+                for dy in -12..=23 {
+                    samples.push(Cell {x:x+dx, y:y+dy, z:z+dz});
+                }
+            }
+        }
+        w.replay_terrain_edits(samples.iter().copied().step_by(77).enumerate().map(|(i,c)| {
+            (c, [Material::Air, Material::Sand,Material::Water,Material::Wood][i % 4])
+        }));
+        check_crown_tiles(&w, &samples);
+        let mut old = w.clone();
+        let hits = w.excavate_dense(samples.iter().copied(), |c,m,color| {
+            assert_eq!(old.material_without_fluid(c),m);
+            let source = old.column(c.x,c.z).material_without_fluid(c.y);
+            if matches!(source, Material::Air | Material::Water) {
+                assert_eq!(color, Some(old.vegetation_voxel(c).unwrap().color));
+                plants+=1;
+            } else if m==Material::Stone {stone+=1;}
+        });
+        assert_eq!(hits,old.excavate_batch(samples));
+        assert!(old.terrain_edits().eq(w.terrain_edits()));
+        assert!(old.fluid_edits().eq(w.fluid_edits()));
+    }
+    assert!(plants>0 && stone>0);
 }

@@ -27,8 +27,21 @@ pub trait HighlandsFlora: Send + Sync + std::fmt::Debug {
     fn blocking_page(&self, _origin: Cell) -> Option<[u64; 8]> {
         None
     }
+    /// Conservative mask of all plant cells, including nonblocking shoots,
+    /// in an 8³ page before edits. A clear bit must guarantee absence even
+    /// after edits. The default leaves every non-rock cell for point queries.
+    /// Mask layout and ungraded rock input follow `rock_page`.
+    fn excavation_candidates(&self, _origin: Cell, _rock: [u64; 8]) -> [u64; 8] {
+        [u64::MAX; 8]
+    }
     /// True only if an aligned 32³ source tile has no blocking plants.
     fn clear_blocking_tile(&self, _origin: Cell) -> bool {
+        false
+    }
+    /// True proves that no cell in this aligned 32³ tile has an atlas
+    /// owner, including nonblocking leaves, flowers and severed tissue.
+    /// Independently rooted ground cover is outside the atlas.
+    fn clear_atlas_tile(&self, _origin: Cell) -> bool {
         false
     }
     /// If provided, each blocking or water voxel has a solid voxel of

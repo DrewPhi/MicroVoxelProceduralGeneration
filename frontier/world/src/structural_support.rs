@@ -54,37 +54,116 @@ struct Span {
 
 impl Span {
     fn rooted(self, world: &World) -> bool {
-        self.bottom == i64::MIN || world.anchors.as_ref().is_some_and(|anchors| {
-            anchors.range((self.x, self.z, self.bottom)..=(self.x, self.z, self.top))
-                .next().is_some()
+        world.anchors.as_ref().map_or(self.bottom == i64::MIN, |anchors| {
+            anchors
+                .range((self.x, self.z, self.bottom)..=(self.x, self.z, self.top))
+                .next()
+                .is_some()
         })
     }
 
-    // Authored spans often contain only overrides. Resolve a procedural
-    // column lazily, once per span, only for missing materials. This uses
-    // the same precedence as WorldColumn::material_without_fluid.
-    fn materials(self, world: &World) -> impl Fn(i64) -> Material + '_ {
-        let source = std::cell::OnceCell::<crate::WorldColumn<'_>>::new();
-        move |y| {
-            if let Some(column) = source.get() {
-                return column.material_without_fluid(y);
-            }
-            let c = Cell {
-                x: self.x,
-                y,
-                z: self.z,
+    // Keep connectivity independent of material, then reuse the same point
+    // overrides for mass and ownership. A gap can be a generated stratum or
+    // a column whose tile was invalidated. Resolve it against this snapshot.
+    // True certifies that every visited voxel has an existing point edit.
+    fn materials(
+        self,
+        world: &World,
+        edits: &EditTiles,
+        mut visit: impl FnMut(i64, i64, Material),
+    ) -> bool {
+        let runs = edited_column(edits, self.x, self.z);
+        let mut y = self.bottom;
+        let mut source = None;
+        let mut i = runs.partition_point(|r| r.top < self.bottom);
+        loop {
+            let end = if let Some(r) = runs.get(i).filter(|r| r.bottom <= y) {
+                i += 1;
+                let end = r.top.min(self.top);
+                visit(y, end, r.material);
+                end
+            } else {
+                let end = runs.get(i).map_or(self.top, |r| self.top.min(r.bottom - 1));
+                let column = source.get_or_insert_with(|| world.column(self.x, self.z));
+                for h in y..=end {
+                    visit(h, h, column.material_without_fluid(h));
+                }
+                end
             };
-            world.edits.get(&c).copied().unwrap_or_else(|| {
-                source
-                    .get_or_init(|| world.column(self.x, self.z))
-                    .material_without_fluid(y)
-            })
+            if end == self.top {
+                return source.is_none();
+            }
+            y = end + 1;
         }
     }
 }
 
-fn structural(m: Material) -> bool {
-    m.is_blocking()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EditRun {
+    bottom: i64,
+    top: i64,
+    material: Material,
+}
+
+fn append_run(runs: &mut Vec<EditRun>, y: i64, material: Material) {
+    if let Some(last) = runs.last_mut() {
+        debug_assert!(last.top < y);
+        if last.top.checked_add(1) == Some(y) && last.material == material {
+            last.top = y;
+            return;
+        }
+    } else {
+        // A crater usually has a single air interval in each column.
+        runs.reserve_exact(1);
+    }
+    runs.push(EditRun { bottom: y, top: y, material });
+}
+
+type EditTile = HashMap<Column, Vec<EditRun>>;
+type EditTiles = HashMap<Column, EditTile>;
+
+fn edited_column(tiles: &EditTiles, x: i64, z: i64) -> &[EditRun] {
+    tiles
+        .get(&(x.div_euclid(16), z.div_euclid(16)))
+        .and_then(|tile| tile.get(&(x, z)))
+        .map_or(&[], Vec::as_slice)
+}
+
+fn edit_tile(world: &World, (tx, tz): Column) -> EditTile {
+    let (x, z) = (tx * 16, tz * 16);
+    let mut tile = EditTile::new();
+    // Each spatial bucket and the ordered fallback enumerate the Y values
+    // of any fixed X,Z in ascending order. Reject stale sibling edits and
+    // fluid-only entries. A compact cavity contributes its two point ends.
+    let mut record = |p: Cell| {
+        let Some(&material) = world.edits.point(&p) else { return };
+        let runs = tile.entry((p.x, p.z)).or_default();
+        append_run(runs, p.y, material);
+    };
+    let (a, b) = (i128::from(x), i128::from(z));
+    let (index, _) = world.edit_index.lock().unwrap().query(
+        [a, i128::from(i64::MIN), b],
+        [a + 16, i128::from(i64::MAX) + 1, b + 16],
+        |p| {
+            record(p);
+            false // consume in place, without an intermediate point list
+        },
+    );
+    if index.is_none() {
+        let first = Cell { x, y: i64::MIN, z };
+        let last = Cell { x: x + 15, y: i64::MAX, z: z + 15 };
+        for &p in world.edits.keys_between(first, last) {
+            if (z..=z + 15).contains(&p.z) {
+                record(p);
+            }
+        }
+    }
+    tile
+}
+
+fn overlapping(spans: &[Span], bottom: i64, top: i64) -> impl Iterator<Item = Span> + '_ {
+    let first = spans.partition_point(|s| s.top < bottom);
+    spans[first..].iter().copied().take_while(move |s| s.bottom <= top)
 }
 
 fn sides(x: i64, z: i64) -> impl Iterator<Item = Column> {
@@ -107,29 +186,80 @@ pub(super) fn neighbors(c: Cell) -> impl Iterator<Item = Cell> {
     )
 }
 
+/// A support path may enter a column several times at different heights.
+/// Keep the first visit from the root, so an edit invalidates every later
+/// step with one lookup. Other spans in the same column still need a flood.
+#[derive(Default)]
+struct GroundPath {
+    first: HashMap<Column, (usize, Span)>,
+    intact: usize,
+}
+
+impl GroundPath {
+    fn contains(&self, s: Span) -> bool {
+        self.first.get(&(s.x, s.z)).is_some_and(|&(i, p)| i < self.intact && p == s)
+    }
+
+    fn keep(&mut self, root: Span, frontier: &VecDeque<(Span, usize)>, mut i: usize) {
+        if i + 2 <= self.intact {
+            return;
+        }
+        let mut path = vec![root];
+        while let Some(&(p, parent)) = frontier.get(i) {
+            path.push(p);
+            i = parent;
+        }
+        if path.len() > self.intact {
+            self.first.clear();
+            self.intact = path.len();
+            for (i, p) in path.into_iter().enumerate() {
+                self.first.entry((p.x, p.z)).or_insert((i, p));
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SupportSearch {
     columns: HashMap<Column, (Vec<Span>, i64)>,
     // Query the existing edit index once per metre-wide tile.
-    edit_tiles: HashMap<Column, HashMap<Column, Vec<i64>>>,
+    edit_tiles: EditTiles,
     // Conservative since invalidations do not refund the retention budget.
-    allocated_heights: usize,
+    allocated_runs: usize,
     allocated_spans: usize,
+    // A completed section with no feet is already a whole terrain component.
+    // Only valid for the current search, before any intervening mutation.
+    unloaded: HashMap<Span, HashSet<Span>>,
     supported: HashSet<Span>,
     released: HashSet<Span>,
+    // One exact path in root-to-tip order. Never include a plant or a
+    // provisional bearing. Changes invalidate the path from that column on.
+    path: GroundPath,
+    trace_path: bool,
+    #[cfg(test)]
+    flood_visits: usize,
 }
 
-/// Worker-local vertical connectivity. Changing one column can unground a
-/// structure kilometres away, so horizontal paths and grounding decisions
-/// are always recomputed. A cursor avoids pinning a writable edit snapshot.
+/// Worker-local vertical connectivity and one witnessed path to ground.
+/// A cursor avoids pinning a writable edit snapshot. No unsupported result
+/// survives an edit, including an edit far from the last cut.
 #[derive(Default)]
 pub struct SupportCache {
     source: Option<crate::EditCursor>,
     search: SupportSearch,
+    fractured_under_load: bool,
 }
 
 impl SupportCache {
+    /// True if the last cached pass broke a bearing or a beam under load.
+    /// Even disjoint removals can unload the span, so a worker must retry
+    /// such a result if the terrain edits changed during the solve.
+    pub fn fractured_under_load(&self) -> bool {
+        self.fractured_under_load
+    }
+
     fn checkout(&mut self, world: &World) -> SupportSearch {
+        self.fractured_under_load = false;
         let mut search = std::mem::take(&mut self.search);
         let changes = self.source.take().and_then(|cursor| world.edit_candidates(&cursor));
         let Some(changes) = changes else {
@@ -143,29 +273,136 @@ impl SupportCache {
 }
 
 impl SupportSearch {
+    fn within_budget(&self) -> bool {
+        self.columns.len() <= 8192 && self.edit_tiles.len() <= 256
+            && self.allocated_runs <= 65_536 && self.allocated_spans <= 65_536
+    }
+
+    // A surface cut can expose a thin shell around millions of new air
+    // overrides. Read those leaves once in canonical order, without doing
+    // an index lookup for each interior voxel. Only publish complete tiles.
+    // Sparse, far-apart changes keep the individual tile query.
+    fn prepare_tiles(&mut self, world: &World, changed: &[Cell]) {
+        if changed.len() < 32 || !self.edit_tiles.is_empty() || world.edits.is_empty() {
+            return;
+        }
+        let (mut x0, mut x1, mut z0, mut z1) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);
+        for c in changed {
+            x0 = x0.min(c.x);
+            x1 = x1.max(c.x);
+            z0 = z0.min(c.z);
+            z1 = z1.max(c.z);
+        }
+        x0 = x0.saturating_sub(1) & !15;
+        z0 = z0.saturating_sub(1) & !15;
+        x1 = x1.saturating_add(1) | 15;
+        z1 = z1.saturating_add(1) | 15;
+        let depth = z1.abs_diff(z0).saturating_add(1);
+        let area = depth.saturating_mul(x1.abs_diff(x0).saturating_add(1));
+        if area > changed.len().min(256) as u64 * 256 {
+            return;
+        }
+        let (depth, area) = (depth as usize, area as usize);
+        let first = Cell { x: x0, y: i64::MIN, z: i64::MIN };
+        let last = Cell { x: x1, y: i64::MAX, z: i64::MAX };
+        let Some(entries) = world.edits.bounded_span(first, last, area * 32) else {
+            return;
+        };
+        let slot = |x: i64, z: i64| (x - x0) as usize * depth + (z - z0) as usize;
+        let mut runs = vec![Vec::new(); area];
+        let mut allocated = 0;
+        for &(p, m) in entries {
+            if (z0..=z1).contains(&p.z) {
+                let v = &mut runs[slot(p.x, p.z)];
+                let old = v.capacity();
+                append_run(v, p.y, m);
+                allocated += v.capacity() - old;
+                if allocated > 262_144 {
+                    return;
+                }
+            }
+        }
+        for tx in (x0 >> 4)..=(x1 >> 4) {
+            for tz in (z0 >> 4)..=(z1 >> 4) {
+                let mut tile = EditTile::new();
+                for x in (tx << 4)..=(tx << 4) + 15 {
+                    for z in (tz << 4)..=(tz << 4) + 15 {
+                        let v = &mut runs[slot(x, z)];
+                        if !v.is_empty() {
+                            tile.insert((x, z), std::mem::take(v));
+                        }
+                    }
+                }
+                self.edit_tiles.insert((tx, tz), tile);
+            }
+        }
+        self.allocated_runs += allocated;
+    }
+
     fn column(&mut self, world: &World, x: i64, z: i64) -> &[Span] {
         self.columns.entry((x, z)).or_insert_with(|| {
             let tile = (x.div_euclid(16), z.div_euclid(16));
             let changes = self.edit_tiles.entry(tile).or_insert_with(|| {
-                let (a, b) = (i128::from(tile.0) * 16, i128::from(tile.1) * 16);
-                let mut map = HashMap::<Column, Vec<i64>>::new();
-                for cell in world
-                    .indexed_edit_cells(
-                        [a, i128::from(i64::MIN), b],
-                        [a + 16, i128::from(i64::MAX) + 1, b + 16],
-                        false,
-                    )
-                    .0
-                {
-                    map.entry((cell.x, cell.z)).or_default().push(cell.y);
-                }
-                self.allocated_heights += map.values().map(Vec::capacity).sum::<usize>();
+                let map = edit_tile(world, tile);
+                self.allocated_runs += map.values().map(Vec::capacity).sum::<usize>();
                 map
             });
+            let edits = changes.get(&(x, z)).map_or(&[][..], Vec::as_slice);
+            let mut spans = Vec::<Span>::with_capacity(usize::from(world.is_highlands()));
+            let mut extend = |bottom, top| {
+                if let Some(last) = spans.last_mut().filter(|s| s.top.checked_add(1) == Some(bottom)) {
+                    last.top = top;
+                } else {
+                    spans.push(Span { x, z, bottom, top });
+                }
+            };
+            if world.is_empty_source() {
+                for r in edits.iter().filter(|r| r.material.is_blocking()) {
+                    extend(r.bottom, r.top);
+                }
+                self.allocated_spans += spans.capacity();
+                return (spans, 0);
+            }
+            if world.is_highlands()
+                && world.rock_formations().is_empty()
+                && world.topology_base.is_none()
+                && !world.fbm_terrain().and_then(|t| t.dirt_runway())
+                    .is_some_and(|r| r.contains_column(x, z))
+                && !world.edits.overlaps_void(x, z, i64::MIN, i64::MAX)
+            {
+                // Highlands profiles alternate from solid bedrock. Merge
+                // overrides in one pass, including those spanning multiple
+                // roofs. Water and empty source intervals carry no load.
+                let mut edges = Vec::new();
+                crate::highlands::extend_edges(world.seed(), x, z, &mut edges);
+                let ground = *edges.last().unwrap() as i64;
+                let mut low = i128::from(i64::MIN);
+                let mut i = 0;
+                edges.push(i128::from(i64::MAX) + 1);
+                for (n, high) in edges.into_iter().enumerate() {
+                    while let Some(r) = edits.get(i).filter(|r| i128::from(r.bottom) < high) {
+                        if n % 2 == 0 && low < i128::from(r.bottom) {
+                            extend(low as i64, r.bottom - 1);
+                        }
+                        if r.material.is_blocking() {
+                            extend(r.bottom, r.top);
+                        }
+                        low = i128::from(r.top) + 1;
+                        i += 1;
+                    }
+                    if n % 2 == 0 && low < high {
+                        extend(low as i64, (high - 1) as i64);
+                    }
+                    low = low.max(high);
+                }
+                self.allocated_spans += spans.capacity();
+                return (spans, ground);
+            }
             let column = world.column(x, z);
+            let ground = column.ground_height_cells();
             let mut edges = vec![
                 i128::from(i64::MIN),
-                i128::from(column.ground_height_cells()),
+                i128::from(ground),
                 i128::from(column.height_cells()),
                 i128::from(i64::MAX) + 1,
             ];
@@ -185,10 +422,8 @@ impl SupportSearch {
             if let Some((rock, _)) = column.natural_span.get_or_init(|| world.natural_span(x, z)) {
                 edges.extend([i128::from(rock.start), i128::from(rock.end)]);
             }
-            if let Some(changes) = changes.get(&(x, z)) {
-                for &y in changes {
-                    edges.extend([i128::from(y), i128::from(y) + 1]);
-                }
+            for r in edits {
+                edges.extend([i128::from(r.bottom), i128::from(r.top) + 1]);
             }
             // These bounded demo volumes can have arbitrary material changes
             // inside the fixture. Sample each native layer there only.
@@ -197,7 +432,7 @@ impl SupportSearch {
                 .filter(|_| world.volume_owned(Cell { x, y: 0, z }))
             {
                 edges.extend(i128::from(base) - 65..=i128::from(base) + 21);
-            } else if world.terrain.is_none() && !world.is_empty_source()
+            } else if world.terrain.is_none()
                 && (((-72..=-24).contains(&x) && (-192..256).contains(&z))
                     || ((32..112).contains(&x) && (-32..-16).contains(&z)))
             {
@@ -211,23 +446,21 @@ impl SupportSearch {
             }
             edges.sort_unstable();
             edges.dedup();
-            let mut spans = Vec::<Span>::new();
+            let mut i = 0;
             for pair in edges.windows(2) {
                 let bottom = pair[0] as i64;
                 let top = (pair[1] - 1) as i64;
-                if structural(column.material_without_fluid(bottom)) {
-                    if let Some(last) = spans
-                        .last_mut()
-                        .filter(|run| run.top.checked_add(1) == Some(bottom))
-                    {
-                        last.top = top;
-                    } else {
-                        spans.push(Span { x, z, bottom, top });
-                    }
+                while i < edits.len() && edits[i].top < bottom {
+                    i += 1;
+                }
+                let material = edits.get(i).filter(|r| r.bottom <= bottom)
+                    .map_or_else(|| column.material_without_fluid(bottom), |r| r.material);
+                if material.is_blocking() {
+                    extend(bottom, top);
                 }
             }
             self.allocated_spans += spans.capacity();
-            (spans, column.ground_height_cells())
+            (spans, ground)
         }).0.as_slice()
     }
 
@@ -235,10 +468,14 @@ impl SupportSearch {
     /// heights, so a write at any height invalidates the tile as well.
     fn invalidate_columns(&mut self, broken: &[Cell]) {
         debug_assert!(self.supported.is_empty() && self.released.is_empty());
+        self.unloaded.clear();
         for c in broken {
             self.columns.remove(&(c.x, c.z));
             self.edit_tiles
                 .remove(&(c.x.div_euclid(16), c.z.div_euclid(16)));
+            if let Some(&(i, _)) = self.path.first.get(&(c.x, c.z)) {
+                self.path.intact = self.path.intact.min(i);
+            }
         }
     }
 
@@ -261,10 +498,7 @@ impl SupportSearch {
         while let Some(span) = todo.pop_front() {
             if !seed.contains(&span) {
                 for (x, z) in sides(span.x, span.z) {
-                    for next in self.column(world, x, z).iter().copied() {
-                        if next.top < span.bottom || next.bottom > span.top {
-                            continue;
-                        }
+                    for next in overlapping(self.column(world, x, z), span.bottom, span.top) {
                         if next.rooted(world) {
                             return true;
                         }
@@ -274,9 +508,10 @@ impl SupportSearch {
                     }
                 }
             }
+            let Some(y) = span.bottom.checked_sub(1) else { continue };
             let below = Cell {
                 x: span.x,
-                y: span.bottom - 1,
+                y,
                 z: span.z,
             };
             if world.visit_module_footings(below, &mut modules, excluded, |p| {
@@ -306,28 +541,51 @@ impl SupportSearch {
         world: &World,
         seed: Span,
         seen: &mut HashSet<Span>,
-        frontier: &mut VecDeque<Span>,
+        frontier: &mut VecDeque<(Span, usize)>,
     ) -> bool {
         seen.clear();
         frontier.clear();
         seen.insert(seed);
-        frontier.push_back(seed);
-        while let Some(span) = frontier.pop_front() {
-            if span.rooted(world) || self.supported.contains(&span) {
+        frontier.push_back((seed, usize::MAX));
+        let mut trace = self.trace_path;
+        let mut head = 0;
+        while let Some(&(span, _)) = frontier.get(head) {
+            #[cfg(test)]
+            { self.flood_visits += 1; }
+            if span.rooted(world) || self.supported.contains(&span) || self.path.contains(span) {
                 return true;
             }
+            let mut root = None;
             for (x, z) in sides(span.x, span.z) {
-                for &next in self.column(world, x, z) {
-                    if next.top < span.bottom || next.bottom > span.top {
-                        continue;
-                    }
+                for next in overlapping(self.column(world, x, z), span.bottom, span.top) {
                     if next.rooted(world) {
-                        return true;
+                        root = Some(next);
+                        break;
                     }
                     if seen.insert(next) {
-                        frontier.push_back(next);
+                        frontier.push_back((next, head));
                     }
                 }
+                if root.is_some() {
+                    break;
+                }
+            }
+            if let Some(root) = root {
+                if trace {
+                    self.path.keep(root, frontier, head);
+                }
+                return true;
+            }
+            if trace && frontier.len() <= 8192 {
+                head += 1;
+            } else {
+                // Very large floods only need the active perimeter.
+                if trace {
+                    frontier.drain(..head);
+                    trace = false;
+                    head = 0;
+                }
+                frontier.pop_front();
             }
         }
         false
@@ -364,22 +622,64 @@ impl SupportSearch {
         grounded
     }
 
-    fn components(&mut self, world: &World, changed: &[Cell]) -> Vec<Vec<Span>> {
-        // Only faces touching an edited cell can have lost or gained a bond.
+    fn components(
+        &mut self,
+        world: &World,
+        changed: &mut [Cell],
+        soft_seeds: &mut HashSet<Cell>,
+    ) -> Vec<Vec<Span>> {
+        #[cfg(test)]
+        { self.flood_visits = 0; }
+        self.prepare_tiles(world, changed);
+        // A consecutive range has two end faces and four walls. Intersect
+        // each just once, even if a large placement touched the same spans
+        // thousands of times. Gaps between changed cells remain gaps.
+        changed.sort_unstable_by_key(|p| (p.x, p.z, p.y));
         let mut seeds = Vec::new();
-        for &Cell { x, y, z } in changed {
-            seeds.extend(self.column(world, x, z).iter().copied().filter(|r| {
-                r.bottom <= y.saturating_add(1)
-                    && r.top >= y.saturating_sub(1)
-                    && r.bottom != i64::MIN
-            }));
-            for (a, b) in sides(x, z) {
-                seeds.extend(
-                    self.column(world, a, b)
-                        .iter()
-                        .copied()
-                        .filter(|r| r.bottom <= y && y <= r.top && r.bottom != i64::MIN),
-                );
+        let cavities = &world.edits.cavities;
+        let mut has_soft = None;
+        for column in changed.chunk_by(|a, b| (a.x, a.z) == (b.x, b.z)) {
+            let Cell { x, z, .. } = column[0];
+            let mut seed = |spans: &[Span], bottom, top| {
+                seeds.extend(overlapping(spans, bottom, top).filter(|s| !s.rooted(world)));
+            };
+            for run in column.chunk_by(|a, b| b.y <= a.y.saturating_add(1)) {
+                let low = run[0].y;
+                let high = run.last().unwrap().y;
+                seed(self.column(world, x, z), low.saturating_sub(1), high.saturating_add(1));
+                for (a, b) in sides(x, z) {
+                    seed(self.column(world, a, b), low, high);
+                }
+            }
+            // cut_stone_columns reports only two endpoints. A beam (or an
+            // edited leaf) can have lost its last bond halfway up the wall.
+            // Require both ends so an isolated refill stays local. A refill
+            // queued with the original cut changes the endpoint material,
+            // but the interior wall still needs a support search on retry.
+            if cavities.is_empty() || column.len() < 2 {
+                continue;
+            }
+            let first = cavities.partition_point(|r| (r.x, r.z, r.low) < (x, z, column[0].y));
+            let last = column.last().unwrap().y;
+            for r in cavities[first..].iter().take_while(|r| (r.x, r.z) == (x, z) && r.high <= last) {
+                if r.high - r.low < 2 || !r.endpoints().iter().all(|p| {
+                    column.binary_search_by_key(&p.y, |c| c.y).is_ok()
+                }) {
+                    continue;
+                }
+                let (low, high) = (r.low + 1, r.high - 1);
+                for (a, b) in sides(x, z) {
+                    seed(self.column(world, a, b), low, high);
+                    if *has_soft.get_or_insert_with(|| world.edits.iter().any(|(_, m)| {
+                        matches!(m, Material::Leaf | Material::Flower)
+                    })) {
+                        let start = Cell { x: a, y: low, z: b };
+                        let end = Cell { y: high, ..start };
+                        soft_seeds.extend(world.edits.keys_between(start, end).copied().filter(|p| {
+                            p.z == b && matches!(world.edits.point(p), Some(Material::Leaf | Material::Flower))
+                        }));
+                    }
+                }
             }
         }
         seeds.sort_unstable();
@@ -388,10 +688,16 @@ impl SupportSearch {
         let mut seen = HashSet::new();
         let mut frontier = VecDeque::new();
         for seed in seeds {
-            if self.supported.contains(&seed) || self.released.contains(&seed) {
+            if self.supported.contains(&seed) || self.released.contains(&seed) || self.path.contains(seed) {
                 continue;
             }
-            let anchored = self.terrain_flood(world, seed, &mut seen, &mut frontier)
+            let anchored = if let Some(group) = self.unloaded.remove(&seed) {
+                seen = group;
+                false
+            } else {
+                self.terrain_flood(world, seed, &mut seen, &mut frontier)
+            };
+            let anchored = anchored
                 || self.grounded_through_modules(world, &seen, &|_, _| false);
             if anchored {
                 self.supported.extend(seen.iter().copied());
@@ -409,10 +715,15 @@ impl SupportSearch {
 impl World {
     /// Commit a worker's structural changes while preserving live fluid history,
     /// including hidden dry/wet tombstones which need no visible revision.
+    /// For a fracture under load the caller must first verify unchanged
+    /// terrain edits. Only connectivity releases tolerate disjoint cuts.
     pub fn publish_support_result(&mut self, source: &World, mut next: World) -> bool {
         if !self.shares_source_lineage(source)
             || !source.shares_terrain_source_lineage(&next)
             || !std::sync::Arc::ptr_eq(&self.tree_masks, &source.tree_masks)
+            // The journal lists only cavity endpoints. Rebasing a live
+            // quarry cut as point edits would fill its interior back in.
+            || !std::sync::Arc::ptr_eq(&self.edits.cavities, &source.edits.cavities)
             || !std::sync::Arc::ptr_eq(&source.fluid, &next.fluid)
         {
             return false;
@@ -520,6 +831,19 @@ impl World {
         (pieces, plants)
     }
 
+    fn clear_released_cells(&mut self, removed: &mut [Cell], placed: bool, order_plant_cuts: bool) {
+        if !placed {
+            self.edit_index.lock().unwrap().record(removed);
+        }
+        self.record_indexed_terrain_writes((&*removed).into());
+        let edits = std::sync::Arc::make_mut(&mut self.edits);
+        if placed {
+            edits.clear_placed_solids(removed, order_plant_cuts);
+        } else {
+            edits.clear_disjoint(removed);
+        }
+    }
+
     fn resolve_support(
         &mut self,
         changed: &[Cell],
@@ -534,22 +858,25 @@ impl World {
         let mut dirty = changed.to_vec();
         let mut detached = Vec::new();
         let mut soft_seeds = HashSet::new();
+        let plants_present = self.vegetation_enabled() || self.highlands_flora.is_some();
         while !dirty.is_empty() {
             // A subsequent cascade sees different terrain and must rescan.
             let mut search = std::mem::take(&mut initial);
-            let groups = search.components(self, &dirty);
+            search.trace_path = cache.is_some();
+            let groups = if plants_present {
+                // The order of plant cuts determines each detached pivot.
+                search.components(self, &mut dirty.clone(), &mut soft_seeds)
+            } else {
+                search.components(self, &mut dirty, &mut soft_seeds)
+            };
             // Keep only bounded profiles from the initial pass. Stamp the
             // cache before any release or cascade mutates terrain, so even
             // rejected worker results are safe to reuse on sibling branches.
-            let retain = cache.take().filter(|_| {
-                search.columns.len() <= 8192 && search.edit_tiles.len() <= 256
-                    && search.allocated_heights <= 131_072
-                    && search.allocated_spans <= 65_536
-            });
+            let retain = cache.take().filter(|_| search.within_budget());
             let profiles = (search.columns.len() <= 65_536).then_some(search.columns);
-            let tiles = retain.is_some().then_some(search.edit_tiles);
             drop(search.supported);
             drop(search.released);
+            drop(search.unloaded);
             let total: usize = groups.iter().flatten().map(|s| (s.top - s.bottom + 1) as usize).sum();
             // Deep, homogeneous generated rock can be cleared by its two
             // column boundaries. Existing point overrides, fixtures, surface
@@ -569,6 +896,7 @@ impl World {
             }
             let mut cavities = Vec::new();
             let mut removed = Vec::with_capacity(total.min(1_000_000));
+            let mut placed = true;
             // nearby_plants depends only on the horizontal column. Prove a
             // whole span cannot touch a template before visiting individual
             // plant cells. Grass can start one cell above a removed support.
@@ -601,6 +929,7 @@ impl World {
                         piece.count += (span.top - span.bottom + 1) as usize;
                         removed.extend(endpoints);
                         cavities.push(run);
+                        placed = false;
                         continue;
                     }
                     if restrict_plants {
@@ -636,24 +965,22 @@ impl World {
                         };
                         plant_cuts.extend(range.map(|y| Cell{y,..base}));
                     }
-                    let material_at = span.materials(self);
                     let mut last = None;
-                    for y in span.bottom..=span.top {
+                    placed &= span.materials(self, &search.edit_tiles, |bottom, top, material| {
                         let cell = Cell {
                             x: span.x,
-                            y,
+                            y: bottom,
                             z: span.z,
                         };
-                        let material = material_at(y);
                         if last == Some(material) {
-                            piece.runs.last_mut().unwrap().1 = y;
+                            piece.runs.last_mut().unwrap().1 = top;
                         } else {
-                            piece.runs.push((cell, y, material));
+                            piece.runs.push((cell, top, material));
                             last = Some(material);
                         }
-                        piece.count += 1;
-                        removed.push(cell);
-                    }
+                        piece.count += (top - bottom + 1) as usize;
+                        removed.extend((bottom..=top).map(|y| Cell { y, ..cell }));
+                    });
                 }
                 if let Some(out) = packed.as_deref_mut() {
                     out.push(piece);
@@ -665,23 +992,26 @@ impl World {
                     });
                 }
             }
-            if let (Some(cache), Some(columns), Some(edit_tiles)) = (retain, profiles, tiles) {
+            if let (Some(cache), Some(columns)) = (retain, profiles) {
                 cache.source = Some(self.edit_cursor());
                 cache.search = SupportSearch {
                     columns,
-                    edit_tiles,
-                    allocated_heights: search.allocated_heights,
+                    edit_tiles: std::mem::take(&mut search.edit_tiles),
+                    allocated_runs: search.allocated_runs,
                     allocated_spans: search.allocated_spans,
+                    path: search.path,
+                    #[cfg(test)]
+                    flood_visits: search.flood_visits,
                     ..SupportSearch::default()
                 };
             }
+            drop(search.edit_tiles);
             if !removed.is_empty() {
                 // These source cells have just been verified solid and each
                 // finite component is disjoint. Avoid a second material query.
-                self.record_changes(removed.clone());
-                let edits = std::sync::Arc::make_mut(&mut self.edits);
-                edits.clear_disjoint(&mut removed);
+                self.clear_released_cells(&mut removed, placed, plants_present && !restrict_plants);
                 if !cavities.is_empty() {
+                    let edits = std::sync::Arc::make_mut(&mut self.edits);
                     let stored = std::sync::Arc::make_mut(&mut edits.cavities);
                     stored.extend(cavities);
                     stored.sort_unstable();
@@ -702,7 +1032,7 @@ impl World {
             // Bulk rock removal can otherwise issue millions of negative
             // lookups. A linear absence proof is cheap when edits are mostly
             // this very cut. A small change still uses just its neighborhood.
-            if self.edits.iter().len() > dirty.len().saturating_mul(8)
+            if self.edits.iter().len() > dirty.len().saturating_mul(64)
                 || self
                     .edits
                     .iter()
@@ -818,6 +1148,435 @@ mod tests {
             .max()
             .unwrap();
         (world, floor + 8)
+    }
+
+    #[test]
+    fn dense_column_prefill_matches_the_point_index_across_negative_tiles_and_siblings() {
+        let mut world = World::empty(44);
+        let mut changed = Vec::new();
+        let mut writes = Vec::new();
+        for x in -17..=17 {
+            for z in -18..=18 {
+                changed.push(c(x, 0, z));
+                for y in -6..=9 {
+                    if (x + 3 * z + y) % 5 == 1 {
+                        continue;
+                    }
+                    let material = match y {
+                        -6..=-3 => Material::Wood,
+                        -2..=3 => Material::Air,
+                        4 => Material::Leaf,
+                        _ => Material::Stone,
+                    };
+                    writes.push((c(x, y, z), material));
+                }
+            }
+        }
+        world.replay_terrain_edits(writes);
+        let mut sibling = world.clone();
+        sibling.set(c(0, 105, -1), Material::Stone);
+        let mut search = SupportSearch::default();
+        search.prepare_tiles(&world, &changed);
+        assert_eq!(search.edit_tiles.len(), 16);
+        for (&tile, actual) in &search.edit_tiles {
+            assert_eq!(*actual, edit_tile(&world, tile));
+        }
+        let mut far = SupportSearch::default();
+        changed.push(c(i64::MAX, 123, i64::MIN));
+        far.prepare_tiles(&world, &changed);
+        assert!(far.edit_tiles.is_empty());
+    }
+
+    #[test]
+    fn highlands_support_matches_the_source_at_every_profile_and_edit_transition() {
+        let mut world = World::highlands(554);
+        let mut search = SupportSearch::default();
+        let mut writes = Vec::new();
+        let mut columns = Vec::new();
+        for i in -3..=3 {
+            let (x, z) = (1600 * 16 + i, 2048 * 16 - i);
+            let mut edges = Vec::new();
+            crate::highlands::extend_edges(world.seed(), x, z, &mut edges);
+            let top = *edges.last().unwrap() as i64;
+            let mut samples = vec![i64::MIN, i64::MAX];
+            for edge in edges {
+                let y = edge as i64;
+                samples.extend([y - 1, y]);
+            }
+            for y in top - 9..=top + 11 {
+                let m = match y - top {
+                    -9..=-6 => Material::Air,
+                    -4..=1 => Material::Wood,
+                    3..=5 => Material::Water,
+                    8..=11 => Material::Ice,
+                    _ => continue,
+                };
+                writes.push((c(x, y, z), m));
+                samples.extend([y - 1, y, y + 1]);
+            }
+            columns.push((x, z, samples));
+        }
+        world.replay_terrain_edits(writes);
+        for (x, z, samples) in columns {
+            let spans = search.column(&world, x, z);
+            let column = world.column(x, z);
+            for y in samples {
+                assert_eq!(
+                    spans.iter().any(|s| s.bottom <= y && y <= s.top),
+                    column.material_without_fluid(y).is_blocking(),
+                    "{x} {y} {z}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_concurrent_compact_cut_cannot_rebase_as_two_point_edits() {
+        let (mut live, surface) = ground();
+        let chip = c(2, surface + 24, 0);
+        live.set(chip, Material::Wood);
+        let source = live.clone();
+        let mut worker = source.clone();
+        assert_eq!(worker.detach_packed(&[chip]).0.len(), 1);
+        let y = surface - 400;
+        live.cut_stone_columns(&[(c(0, y - 12, 0), y + 12)]).unwrap();
+        assert!(!live.publish_support_result(&source, worker));
+        assert_eq!(live.material(c(0, y, 0)), Material::Air);
+        assert_eq!(live.material(chip), Material::Wood);
+    }
+
+    #[test]
+    fn a_compact_quarry_wall_releases_a_mixed_beam_and_leaf_between_its_endpoints() {
+        let (mut world, surface) = ground();
+        let y = surface - 400;
+        let beam = [
+            (c(1, y, 0), Material::Wood),
+            (c(2, y, 0), Material::Ice),
+            (c(2, y + 1, 0), Material::Stone),
+        ];
+        let leaf = c(-1, y, 0);
+        let model = beam.into_iter().chain([(leaf, Material::Leaf)]);
+        let edge = model.clone().flat_map(|(p, _)| neighbors(p))
+            .filter(|p| (p.x, p.z) != (0, 0) && !model.clone().any(|(q, _)| p == &q));
+        world.set_batch(edge.map(|p| (p, Material::Air)).chain(model.clone()));
+        let mut cache = SupportCache::default();
+        let check = model.map(|(p, _)| p).collect::<Vec<_>>();
+        let (blocks, soft) = world.detach_packed_cached(&check, &mut cache);
+        assert!(blocks.is_empty() && soft.is_empty());
+
+        let mut explicit = world.clone();
+        let all = explicit.excavate_batch((y - 12..=y + 12).map(|h| c(0, h, 0)));
+        let ends = world.cut_stone_columns(&[(c(0, y - 12, 0), y + 12)]).unwrap();
+        let (expected, foliage) = explicit.detach_packed(&all);
+
+        // If another writer refills a cut endpoint while the first solve
+        // is running, the rejected worker retries with both edits together.
+        for &end in &ends {
+            let mut live = world.clone();
+            let mut worker = world.clone();
+            let _ = worker.detach_packed(&ends);
+            live.set(end, Material::Stone);
+            assert!(!live.publish_support_result(&world, worker));
+            let (retry, leaves) = live.detach_packed(&ends);
+            assert_eq!(retry.len(), 1);
+            assert_eq!(retry[0].runs(), expected[0].runs());
+            assert_eq!(leaves.len(), 1);
+            assert_eq!(leaves[0].voxels, foliage[0].voxels);
+            assert_eq!(live.material(end), Material::Stone);
+            let (more, soft) = live.detach_packed(&ends);
+            assert!(more.is_empty() && soft.is_empty());
+        }
+        let (blocks, soft) = world.detach_packed_cached(&ends, &mut cache);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].runs(), expected[0].runs());
+        assert_eq!(blocks[0].cells().map(|v| (v.cell, v.material)).collect::<Vec<_>>(), beam);
+        assert_eq!(soft.len(), 1);
+        assert_eq!(soft[0].voxels, foliage[0].voxels);
+        assert_eq!(soft[0].pivot, leaf);
+        let (again, soft) = world.detach_packed_cached(&ends, &mut cache);
+        assert!(again.is_empty() && soft.is_empty());
+
+        // The cavity's point exception can bear on the remaining side rock.
+        let refill = c(0, y, 0);
+        world.set_batch(beam.into_iter().chain([(refill, Material::Stone)]));
+        assert!(world.detach_packed_cached(&[refill], &mut cache).0.is_empty());
+        world.set(refill, Material::Air);
+        let (rebuilt, _) = world.detach_packed_cached(&[refill], &mut cache);
+        assert_eq!(rebuilt[0].runs(), blocks[0].runs());
+    }
+
+    #[test]
+    fn empty_world_has_no_implicit_floor_even_at_the_lattice_limit() {
+        for indexed in [true, false] {
+            let mut world = World::empty(3);
+            if !indexed {
+                world.edit_index = std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::edit_index::EditIndex::with_budget(0),
+                ));
+            }
+            let bottom = c(i64::MIN, i64::MIN, i64::MAX);
+            let next = Cell { y: bottom.y + 1, ..bottom };
+            let top = Cell { y: i64::MAX, ..bottom };
+            world.set_batch([(bottom, Material::Wood), (top, Material::Ice), (next, Material::Stone)]);
+            let (parts, _) = world.detach_packed(&[bottom, top]);
+            assert_eq!(parts.len(), 2);
+            assert_eq!(parts[0].runs(), &[
+                (bottom, bottom.y, Material::Wood), (next, next.y, Material::Stone),
+            ]);
+            assert_eq!(parts[1].runs(), &[(top, top.y, Material::Ice)]);
+        }
+    }
+
+    #[test]
+    fn long_mixed_bridge_reuses_only_the_intact_path_to_its_distant_anchor() {
+        let p = |x| c(x, 2000, -1);
+        let root = c(-512, -128, -1);
+        let mut world = World::empty(8).with_anchors([root]).unwrap();
+        world.set_batch((-128..2000).map(|y| (Cell { y, ..root }, Material::Stone))
+            .chain((-512..=512).map(|x| {
+                (p(x), if x % 3 == 0 { Material::Wood } else { Material::Ice })
+            })));
+        let mut cache = SupportCache::default();
+        let tip = p(512);
+        world.set(p(513), Material::Stone);
+        world.set(p(513), Material::Air);
+        assert!(world.detach_packed_cached(&[p(513)], &mut cache).0.is_empty());
+        assert!(cache.search.flood_visits >= 1024);
+        assert_eq!(cache.search.path.intact, 1025);
+        let intact = world.clone();
+
+        // A one-cell edit near the tip cannot require another walk to the
+        // post. Only the unchanged prefix of the path may shortcut the flood.
+        let rail = Cell { y: tip.y + 1, ..tip };
+        world.set(rail, Material::Wood);
+        assert!(world.detach_packed_cached(&[rail], &mut cache).0.is_empty());
+        assert!(cache.search.flood_visits <= 3);
+
+        // A cut through the far post invalidates the entire path, including
+        // the part near the tip whose vertical profiles did not change.
+        let notch = Cell { y: 1000, ..root };
+        world.set(notch, Material::Air);
+        let (parts, _) = world.detach_packed_cached(&[notch], &mut cache);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].len(), 999 + 1025 + 1);
+        assert_eq!(world.material(root), Material::Stone);
+        assert_eq!(world.material(rail), Material::Air);
+        let mut branch = intact;
+        assert!(branch.detach_packed_cached(&[tip], &mut cache).0.is_empty());
+        branch.set(p(0), Material::Air);
+        let (half, _) = branch.detach_packed_cached(&[p(0)], &mut cache);
+        assert_eq!(half.len(), 1);
+        assert_eq!(half[0].len(), 512);
+        assert_eq!(branch.material(p(-1)), Material::Ice);
+    }
+
+    #[test]
+    fn cached_mixed_material_cuts_match_a_native_face_flood_after_every_edit() {
+        use std::collections::BTreeMap;
+        // This oracle uses individual occupied cells and six explicit steps.
+        // Compare the component partition as well as the surviving materials.
+        for seed in 0..8 {
+            let anchors = [c(-18, -4, 13), c(-11, -4, 19)];
+            let fresh = || World::empty(seed).with_anchors(anchors).unwrap();
+            let mut world = fresh();
+            let mut cache = SupportCache::default();
+            let mut cells = BTreeMap::new();
+            for x in -18..=-11 {
+                for y in -4..=2 {
+                    for z in 13..=19 {
+                        let m = [Material::Stone, Material::Wood, Material::Ice][
+                            (x + y + z + 32) as usize % 3
+                        ];
+                        cells.insert(c(x, y, z), m);
+                    }
+                }
+            }
+            world.set_batch(cells.iter().map(|(&p, &m)| (p, m)));
+            let mut state = seed + 1;
+            for step in 0..8 {
+                let mut edits = Vec::new();
+                cells.retain(|&p, _| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let remove = state >> 60 == 0 || match step {
+                        1 => p.x == -15,
+                        2 => p.y == 0 && p.x < -15,
+                        3 => p == anchors[0],
+                        6 => p.y == -3,
+                        7 => anchors.contains(&p),
+                        _ => false,
+                    };
+                    if remove {
+                        edits.push((p, Material::Air));
+                    }
+                    !remove
+                });
+                if step == 4 {
+                    // Restore on a different lineage, refill the old anchor,
+                    // and place an unsupported island in the same column.
+                    let mut restored = fresh();
+                    restored.replay_terrain_edits(world.terrain_edits());
+                    world = restored;
+                    for y in [-4, -3, -2, 4, 5] {
+                        let p = Cell { y, ..anchors[0] };
+                        cells.insert(p, Material::Wood);
+                        edits.push((p, Material::Wood));
+                    }
+                }
+                world.set_batch(edits.iter().copied());
+                let mut changed: Vec<_> = edits.iter().rev().map(|&(p, _)| p).collect();
+                changed.extend_from_within(..changed.len().min(8));
+
+                let mut pending = cells.clone();
+                let mut expected = Vec::new();
+                while let Some((p, m)) = pending.pop_first() {
+                    let mut group = vec![(p, m)];
+                    let mut head = 0;
+                    while head < group.len() {
+                        let Cell { x, y, z } = group[head].0;
+                        head += 1;
+                        for q in [
+                            c(x - 1, y, z), c(x + 1, y, z), c(x, y - 1, z),
+                            c(x, y + 1, z), c(x, y, z - 1), c(x, y, z + 1),
+                        ] {
+                            if let Some(m) = pending.remove(&q) {
+                                group.push((q, m));
+                            }
+                        }
+                    }
+                    if !group.iter().any(|(p, _)| anchors.contains(p)) {
+                        group.sort_unstable_by_key(|e| e.0);
+                        for (p, _) in &group {
+                            cells.remove(p);
+                        }
+                        expected.push(group);
+                    }
+                }
+                let (parts, plants) = world.detach_packed_cached(&changed, &mut cache);
+                assert!(plants.is_empty());
+                let mut actual = parts.iter().map(|part| {
+                    let mut group: Vec<_> = part.cells().map(|v| (v.cell, v.material)).collect();
+                    assert_eq!(group.len(), part.len());
+                    group.sort_unstable_by_key(|e| e.0);
+                    group
+                }).collect::<Vec<_>>();
+                actual.sort_unstable_by_key(|group| group[0].0);
+                assert_eq!(actual, expected, "seed {seed} step {step}");
+                assert!(world.terrain_edits().filter(|(_, m)| m.is_blocking())
+                    .eq(cells.iter().map(|(&p, &m)| (p, m))));
+                assert!(world.detach_packed_cached(&changed, &mut cache).0.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired release-mode support timings on 64 mixed-material towers"]
+    fn mixed_material_collapse_pressure() {
+        use std::time::Instant;
+        let mut stems = Vec::new();
+        let mut towers = Vec::new();
+        for i in 0..64 {
+            let (x0, z0) = (12 * (i % 8) - 48, 12 * (i / 8) - 48);
+            stems.push(c(x0 + 3, 0, z0 + 3));
+            for x in x0..x0 + 8 {
+                for z in z0..z0 + 8 {
+                    for y in 1..=64 {
+                        let material = match y {
+                            1..=16 => Material::Stone,
+                            17..=48 => Material::Wood,
+                            _ => Material::Ice,
+                        };
+                        towers.push((c(x, y, z), material));
+                    }
+                }
+            }
+        }
+        let anchors = stems.iter().map(|&p| Cell { y: -1, ..p });
+        let mut source = World::empty(44).with_anchors(anchors.clone()).unwrap();
+        source.set_batch(towers.iter().copied()
+            .chain(anchors.clone().chain(stems.iter().copied()).map(|p| (p, Material::Stone))));
+        assert!(source.detach_packed(&stems).0.is_empty());
+        assert_eq!(source.excavate_batch(stems.iter().copied()), stems);
+        let expected = towers.into_iter().collect::<HashMap<_, _>>();
+        assert_eq!(expected.len(), 262_144);
+
+        // Only the second traversal differs within a pair. Both branches
+        // already have identical column profiles from their section solve.
+        let connected = |reuse: bool| {
+            let mut search = SupportSearch::default();
+            let mut tried = HashSet::new();
+            for &cut in &stems {
+                assert!(source.failed_section(cut, &mut search, &mut tried).is_none());
+            }
+            assert_eq!(search.unloaded.len(), 64);
+            assert_eq!(search.unloaded.values().map(HashSet::len).sum::<usize>(), 4096);
+            if !reuse {
+                search.unloaded.clear();
+            }
+            let mut changed = stems.clone();
+            let start = Instant::now();
+            let groups = search.components(&source, &mut changed, &mut HashSet::new());
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            assert!(search.unloaded.is_empty());
+            assert_eq!(search.flood_visits, if reuse { 0 } else { 4096 });
+            assert_eq!(groups.len(), 64);
+            (groups, ms)
+        };
+
+        let clear = |placed, mut cells: Vec<Cell>| {
+            let mut world = source.clone();
+            let start = Instant::now();
+            world.clear_released_cells(&mut cells, placed, false);
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            (world, ms)
+        };
+        let mut times = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for i in 0..=5 {
+            let mut pair = [connected(i % 2 == 1), connected(i % 2 == 0)];
+            if i % 2 == 1 {
+                pair.swap(0, 1);
+            }
+            let [(control, repeat_ms), (optimized, reuse_ms)] = pair;
+            assert_eq!(control, optimized);
+            let released = optimized.iter().flatten().flat_map(|s| {
+                (s.bottom..=s.top).map(move |y| c(s.x, y, s.z))
+            }).collect::<Vec<_>>();
+            let mut pair = [clear(i % 2 == 1, released.clone()), clear(i % 2 == 0, released)];
+            if i % 2 == 1 {
+                pair.swap(0, 1);
+            }
+            let [(before, merge_ms), (after, placed_ms)] = pair;
+            assert!(before.terrain_edits().eq(after.terrain_edits()));
+            let mut world = source.clone();
+            let start = Instant::now();
+            let (parts, plants) = world.excavate_loaded(&stems);
+            let full_ms = start.elapsed().as_secs_f64() * 1e3;
+            assert!(after.terrain_edits().eq(world.terrain_edits()));
+            assert!(plants.is_empty());
+            assert_eq!(parts.len(), 64);
+            assert_eq!(parts.iter().map(|part| part.runs().len()).sum::<usize>(), 12_288);
+            let mut pending = expected.clone();
+            for part in parts {
+                assert_eq!(part.len(), 4096);
+                for v in part.cells() {
+                    assert_eq!(pending.remove(&v.cell), Some(v.material));
+                    assert_eq!(world.material(v.cell), Material::Air);
+                }
+            }
+            assert!(pending.is_empty());
+            assert!(anchors.clone().all(|p| world.material(p) == Material::Stone));
+            assert!(world.excavate_loaded(&stems).0.is_empty());
+            if i > 0 {
+                for (series, ms) in times.iter_mut().zip([repeat_ms, reuse_ms, merge_ms, placed_ms, full_ms]) {
+                    series.push(ms);
+                }
+            }
+        }
+        let medians = times.map(|mut samples| {
+            samples.sort_unstable_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        });
+        eprintln!("64 towers, 262144 cells, 12288 material runs, 4096 spans. \
+            Five-pair median ms [repeat flood, reuse flood, generic clear, point clear, full loaded release] {medians:.3?}");
     }
 
     #[test]
