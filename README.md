@@ -1,5 +1,17 @@
 # MicroVoxel Procedural Generation
 
+## Creature physics · 6.8
+
+[Watch the creature studies](https://drewphi.github.io/microvoxel-gallery/creatures/physics/)
+or [compare five recoveries side by side](https://drewphi.github.io/microvoxel-gallery/creatures/?recovery).
+In the [desktop preview](https://github.com/DrewPhi/MicroVoxelProceduralGeneration/releases/latest),
+choose **Wildlife**, pick a scene and press **Go**. Click inside the game,
+press **F2** to select an animal and use the arrow keys to steer.
+
+The [Rust framework](frontier/creatures/README.md) drives voxel bodies at
+240 Hz from contacts and motor targets. [Make a creature from JSON](frontier/creatures/BLUEPRINTS.md)
+and drop the file into the launcher to try it in Earth.
+
 ## Aerial survey · 6.8
 
 [Fly the experimental Earth world](frontier/EARTH_68.md) with 24 preset views or a fresh seed.

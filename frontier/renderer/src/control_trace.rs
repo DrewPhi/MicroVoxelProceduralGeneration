@@ -66,6 +66,9 @@ const KEYS: &[KeyCode] = {
         PageDown,
         // Append only. Tape keys are stable indices, not OS scan codes.
         F6,
+        F1,
+        F2,
+        F3,
     ]
 };
 const FIELDS: [&str; 11] = [

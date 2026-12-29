@@ -35,7 +35,12 @@ impl Bounds {
         let q = pose.orientation;
         let r = V::splat(self.radius);
         let d = self.half - r;
-        let half = (q * V::X).abs() * d.x + (q * V::Y).abs() * d.y + (q * V::Z).abs() * d.z + r;
+        let half = if d.x == 0. && d.z == 0. {
+            // One-cell paws and narrow shin or wing segments.
+            (q * V::Y).abs() * d.y + r
+        } else {
+            (q * V::X).abs() * d.x + (q * V::Y).abs() * d.y + (q * V::Z).abs() * d.z + r
+        };
         Self {
             at: pose.point(self.at),
             half,
@@ -50,7 +55,11 @@ impl Bounds {
     }
     #[inline]
     pub fn may_block(self, terrain: &impl Terrain, pose: Pose) -> bool {
-        let b = self.world(pose);
+        self.may_block_at(terrain, pose, self.world(pose))
+    }
+    /// Reuse the world envelope from a self-contact query at this pose.
+    #[inline]
+    pub(super) fn may_block_at(self, terrain: &impl Terrain, pose: Pose, b: Self) -> bool {
         // Bias outward. Transforming a centre and extents separately can
         // round the enclosure a few ulps inside a transformed cell.
         let slop = 64.

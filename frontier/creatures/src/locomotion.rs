@@ -6,6 +6,7 @@ use frontier_physics::{
 use glam::DMat3 as Matrix;
 #[path = "biped.rs"]
 pub(crate) mod biped;
+mod clearance;
 #[path = "injury.rs"]
 mod injury;
 #[path = "part_bounds.rs"]
@@ -27,13 +28,13 @@ fn flat(p: V) -> V {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Drive {
-    /// Desired horizontal velocity in world space, m/s.
+    /// Desired velocity in world space, m/s. Walkers use the horizontal part.
     pub velocity: V,
     /// Radians about world +Y, zero along +X.
     pub heading: f64,
     /// World-space look direction.
     pub gaze: V,
-    /// Disable all leg drives to observe passive dynamics.
+    /// Disable the motor controller to observe passive dynamics.
     pub enabled: bool,
 }
 impl Default for Drive {
@@ -77,14 +78,16 @@ pub struct Foot {
     pub landings: u64,
     swing: Option<Swing>,
     mass: f64,
+    // Immutable geometry follows this leg through detachment/reindexing.
+    bounds: [Bounds; 3],
     force: V,
     ankle_moment: V,
     grip: f64,
     knee_floor: Option<f64>,
     replanting: bool,
     strength: f64,
-    // Free joints can carry twist and knee bend outside the preferred
-    // gait plane. Keep them until the leg has actually re-aligned.
+    // Free joints and collision clearance can carry twist and knee bend
+    // outside the gait plane. Retain them until actual re-alignment.
     inherited: Option<Box<[Pose; 3]>>,
 }
 impl Foot {
@@ -164,6 +167,9 @@ impl Animal {
     pub fn body(&self) -> Pose {
         self.body
     }
+    fn sole_yaw(&self) -> Q {
+        Q::from_rotation_y(self.body.orientation.to_euler(glam::EulerRot::YXZ).0)
+    }
     pub fn velocity(&self) -> V {
         self.velocity
     }
@@ -187,18 +193,22 @@ impl Animal {
         if !at.is_finite() {
             return Err("invalid origin");
         }
+        // Form the nominal pose in the body frame. Evaluating inertia
+        // after translating to a distant world position loses precision
+        // and makes a checkpoint depend on the original spawn point.
         let s = rig.pitch;
         let feet = rig
             .limbs
             .iter()
             .map(|l| Foot {
-                at: at + l.rest,
+                at: l.rest,
                 velocity: V::ZERO,
                 grounded: false,
                 load: 0.,
                 landings: 0,
                 swing: None,
                 mass: l.pieces[2].mass(s),
+                bounds: [0, 1, 2].map(|i| Bounds::new(&l.pieces[i], s)),
                 force: V::ZERO,
                 ankle_moment: V::ZERO,
                 grip: 0.,
@@ -210,7 +220,7 @@ impl Animal {
             .collect();
         let mut links = vec![];
         for c in &rig.chains {
-            let mut p = at + c.socket;
+            let mut p = c.socket;
             for (part, d) in &c.links {
                 p += *d;
                 links.push(Link {
@@ -229,7 +239,7 @@ impl Animal {
             trunk_bounds: Bounds::trunk(&rig),
             rig,
             body: Pose {
-                at,
+                at: V::ZERO,
                 orientation: Q::IDENTITY,
             },
             velocity: V::ZERO,
@@ -254,12 +264,19 @@ impl Animal {
             }
             let m = part.density * s.powi(3);
             for b in &part.cells {
-                inertia += (cell_inertia + parallel_axis(pose.point(b.center) - at)) * m;
+                inertia += (cell_inertia + parallel_axis(pose.point(b.center))) * m;
                 mass += m;
             }
         }
         animal.inertia = inertia;
         animal.mass = mass;
+        animal.body.at = at;
+        for foot in &mut animal.feet {
+            foot.at += at;
+        }
+        for link in &mut animal.links {
+            link.pose.at += at;
+        }
         Ok(animal)
     }
     /// Proximal mass used by the root impulse solve. Paw masses are independent.
@@ -309,11 +326,12 @@ impl Animal {
         p.clear();
         p.reserve(1 + 3 * self.feet.len() + self.links.len());
         p.push(self.body);
+        let yaw = self.sole_yaw();
         for (leg, foot) in self.rig.limbs.iter().zip(&self.feet) {
             if let Some(parts) = foot.inherited.as_deref() {
                 p.extend_from_slice(parts);
             } else {
-                p.extend(foot.leg_poses(leg, self.body));
+                p.extend(foot.leg_poses(leg, self.body, yaw));
             }
         }
         p.extend(self.links.iter().map(|l| l.pose));
@@ -544,10 +562,26 @@ impl Animal {
     }
 
     fn distribute(&mut self, force: V, moment: V, n: f64, r: f64) {
-        let rig = &self.rig;
         // Projected gradient solve for force and moment balance. Normalize
         // both the requested moment and lever arms by the same length r.
-        let arm = |f: &Foot| (f.at - self.body.at) / r;
+        // The active set, levers and force limits do not change during
+        // these iterations. Keep the rows together and in rig order,
+        // including airborne limbs whose applied forces are fixed.
+        #[derive(Clone, Copy, Default)]
+        struct Row {
+            arm: V,
+            force: V,
+            grip: f64,
+            limit: Option<f64>,
+        }
+        let mut local = [Row::default(); 8];
+        let mut extra;
+        let rows = if self.feet.len() <= local.len() {
+            &mut local[..self.feet.len()]
+        } else {
+            extra = vec![Row::default(); self.feet.len()];
+            &mut extra[..]
+        };
         let mut bound = 0.;
         // Reuse the measured distribution of weight once every foot
         // has settled. Starting from equal loads on every tick leaves
@@ -558,34 +592,44 @@ impl Animal {
         } else {
             0.
         };
-        for f in &mut self.feet {
+        let (mut df, mut dm) = (force, moment);
+        for ((row, f), l) in rows.iter_mut().zip(&self.feet).zip(&self.rig.limbs) {
+            row.arm = (f.at - self.body.at) / r;
+            row.force = f.force;
             if f.supporting() {
-                bound += 1. + arm(f).length_squared();
-                f.force = force / n;
+                bound += 1. + row.arm.length_squared();
+                row.force = force / n;
+                row.grip = f.grip;
+                row.limit = Some(l.force_limit * f.strength);
                 if settled {
-                    f.force.y = force.y * (f.load / total);
+                    row.force.y = force.y * (f.load / total);
                 }
             }
+            df -= row.force;
+            dm -= row.arm.cross(row.force);
         }
         // A tripod needs extra roll control as its support segment
         // changes. The multiplier stays below two for this step bound.
         let priority = if self.stance.tripod { 1.5 } else { 1. };
         for _ in 0..if n >= 3. { 56 } else { 24 } {
-            let mut df = force;
-            let mut dm = moment;
-            for f in &self.feet {
-                df -= f.force;
-                dm -= arm(f).cross(f.force)
-            }
-            for (l, f) in rig.limbs.iter().zip(&mut self.feet) {
-                if !f.supporting() {
-                    continue;
+            // Every row reads the same old residual. Accumulate the next
+            // one in the original order as soon as each force is known.
+            let (old_df, old_dm) = (df, dm);
+            (df, dm) = (force, moment);
+            for row in rows.iter_mut() {
+                if let Some(limit) = row.limit {
+                    let a = row.force + (old_df + old_dm.cross(row.arm) * priority) / bound;
+                    let normal = a.y.max(0.);
+                    row.force = (V::Y * normal
+                        + flat(a).clamp_length_max(normal * row.grip * 0.92))
+                    .clamp_length_max(limit);
                 }
-                let a = f.force + (df + dm.cross(arm(f)) * priority) / bound;
-                let normal = a.y.max(0.);
-                f.force = (V::Y * normal + flat(a).clamp_length_max(normal * f.grip * 0.92))
-                    .clamp_length_max(l.force_limit * f.strength);
+                df -= row.force;
+                dm -= row.arm.cross(row.force);
             }
+        }
+        for (row, f) in rows.iter().zip(&mut self.feet) {
+            f.force = row.force;
         }
     }
 
@@ -634,19 +678,26 @@ impl Animal {
         can_reach
     }
 
-    pub fn step(&mut self, terrain: &impl Terrain, mut drive: Drive) {
+    pub fn step(&mut self, terrain: &impl Terrain, drive: Drive) {
+        self.step_with_controller(terrain, drive, None);
+    }
+
+    // Swimming replaces only the motor controller. Both paths use the
+    // same contact refresh, force limits, gravity and rigid-body solve.
+    pub(crate) fn step_with_controller(
+        &mut self,
+        terrain: &impl Terrain,
+        mut drive: Drive,
+        controller: Option<&mut dyn FnMut(&mut Self, Drive)>,
+    ) {
         if let Some(speed) = self.stance.speed_limit {
             drive.velocity = flat(drive.velocity).clamp_length_max(speed);
         }
         let inertia = self.world_inertia();
         let inv = inertia.inverse();
         let soles = self.feet.len() == 2;
-        let yaw = if soles {
-            Q::from_rotation_y(self.body.orientation.to_euler(glam::EulerRot::YXZ).0)
-        } else {
-            Q::IDENTITY
-        };
-        let contact = |leg: &Limb, f: &Foot, p: V, r: f64| {
+        let yaw = if soles { self.sole_yaw() } else { Q::IDENTITY };
+        let contact = |leg: &Limb, f: &Foot, p: V, r: f64, support: bool| {
             if let Some(parts) = &f.inherited {
                 // A boot can still be rolled onto its side just after a
                 // fall. Test the actual carried orientation until level.
@@ -661,7 +712,7 @@ impl Animal {
                     .iter()
                     .any(|b| b.center.y.abs() < 0.02 * r)
             {
-                biped::sole_contact(terrain, leg, p, yaw, r)
+                biped::sole_contact(terrain, leg, p, yaw, r, support)
             } else {
                 overlap(terrain, p, r)
             }
@@ -670,12 +721,14 @@ impl Animal {
             f.ankle_moment = V::ZERO;
             if f.grounded {
                 let r = self.rig.pitch * 0.5;
-                let hit = contact(leg, f, f.at, r * 1.000001);
+                let hit = contact(leg, f, f.at, r * 1.000001, true);
                 f.grip = hit.as_ref().map_or(0., |h| h.grip);
                 f.grounded = hit.is_some_and(|h| h.n.y > 0.65);
             }
         }
-        if !self.recover(terrain, &mut drive, inertia) {
+        if let Some(controller) = controller {
+            controller(self, drive);
+        } else if !self.recover(terrain, &mut drive, inertia) {
             if self.settling && drive.enabled && self.righting.is_none() {
                 self.settle_stance(&mut drive);
             }
@@ -710,7 +763,7 @@ impl Animal {
             // Resolve static friction BEFORE integrating. Otherwise each
             // loaded paw creeps by the unopposed motor acceleration * dt².
             if f.grounded {
-                if let Some(hit) = contact(leg, f, f.at - V::Y * (s * 1e-6), half) {
+                if let Some(hit) = contact(leg, f, f.at - V::Y * (s * 1e-6), half, true) {
                     let paw = Site {
                         velocity: f.velocity,
                         inverse_mass: 1. / f.mass,
@@ -807,7 +860,7 @@ impl Animal {
                 f.velocity -= j / f.mass;
             }
             for _ in 0..3 {
-                let Some(hit) = contact(l, f, f.at, half + s * 1e-7) else {
+                let Some(hit) = contact(l, f, f.at, half + s * 1e-7, false) else {
                     break;
                 };
                 f.at += hit.n * (hit.depth - s * 1e-7).max(0.);
@@ -847,15 +900,19 @@ impl Animal {
                 f.knee_floor = None;
             }
         }
-        for (leg, f) in self.rig.limbs.iter().zip(&mut self.feet) {
-            if f.inherited.is_some() {
-                f.align_leg(leg, self.body);
-            }
-        }
         self.follow(terrain, drive);
     }
 
     fn follow(&mut self, terrain: &impl Terrain, drive: Drive) {
+        let mut obstacles =
+            clearance::Obstacles::new(&self.rig, self.trunk_bounds, self.body, self.links.len());
+        let yaw = self.sole_yaw();
+        for (leg, foot) in self.rig.limbs.iter().zip(&mut self.feet) {
+            if foot.inherited.is_some() {
+                foot.align_leg(leg, self.body, yaw);
+            }
+            obstacles.leg(leg, foot, self.body, yaw, terrain);
+        }
         let mut links = self.links.iter_mut();
         let q = self.body.orientation;
         let view = q.inverse() * drive.gaze.normalize_or_zero();
@@ -865,7 +922,7 @@ impl Animal {
         for c in &self.rig.chains {
             let mut parent = self.body.point(c.socket);
             let mut v = self.velocity + self.spin.cross(parent - self.body.at);
-            for (index, (part, rest)) in c.links.iter().enumerate() {
+            for (index, (_, rest)) in c.links.iter().enumerate() {
                 let l = links.next().unwrap();
                 let old = l.pose.at;
                 // A disabled actuator still has joint friction and a
@@ -904,7 +961,7 @@ impl Animal {
                         .unwrap_or_else(|| axis.any_orthonormal_vector());
                     dir = axis * limit.cos() + tangent * limit.sin();
                 }
-                let mut next = parent + dir * rest.length();
+                let next = parent + dir * rest.length();
                 let desired =
                     if c.motion == ChainMotion::Gaze && drive.enabled && index + 1 == c.links.len()
                     {
@@ -928,35 +985,28 @@ impl Animal {
                 {
                     l.inherited = false;
                 }
-                // Secondary links can yield to the ground. They do not
-                // contribute external impulses back to the torso.
-                // A projection for a late voxel can send an earlier one
-                // back into an adjacent face. Recheck multi-voxel links
-                // only after a hit. Free movement costs one pass.
-                let candidate = Pose { at: next, ..l.pose };
-                if l.bounds.may_block(terrain, candidate) {
-                    for _ in 0..if part.cells.len() > 1 { 3 } else { 1 } {
-                        let mut corrected = false;
-                        for block in &part.cells {
-                            let center = next + l.pose.orientation * block.center;
-                            if let Some(hit) = overlap(terrain, center, self.rig.pitch * 0.5) {
-                                next += hit.n * hit.depth;
-                                corrected |= hit.depth > 1e-7 * self.rig.pitch;
-                            }
-                        }
-                        if !corrected {
-                            break;
-                        }
-                    }
-                }
-                // Collision projection is positional. Do not pass its
-                // displacement on as an extra launch velocity.
-                let free = (parent + dir * rest.length() - old) / TICK;
-                let correction = next - (parent + dir * rest.length());
-                let normal = correction.normalize_or_zero();
-                l.velocity = free - normal * free.dot(normal).min(0.);
-                l.pose.at = next;
-                parent = next;
+                let solution = obstacles.solve(
+                    terrain,
+                    clearance::Joint {
+                        chain: c,
+                        index,
+                        parent,
+                        axis,
+                        limit,
+                    },
+                    l.bounds,
+                    Pose { at: next, ..l.pose },
+                );
+                // Self-contact constrains motion relative to the parent.
+                // Terrain constrains motion relative to the ground.
+                // Neither projection should become a launch velocity.
+                let free = (next - old) / TICK;
+                let n = solution.deflection;
+                let free = free - n * (free - v).dot(n).min(0.);
+                let n = solution.normal;
+                l.velocity = free - n * free.dot(n).min(0.);
+                l.pose = solution.pose;
+                parent = l.pose.at;
                 v = l.velocity;
             }
         }

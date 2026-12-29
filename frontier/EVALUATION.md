@@ -13,7 +13,11 @@ Reserve `./eval regression` and `./eval release` for major milestones.
 | `./eval quick creature-game` | Check the desktop wildlife configurations, mixed Earth actors, native edits, wakes, tool impacts, fall recovery and checkpoints. |
 | `./eval visual --creature conure --in-game` | Capture a sun conure in the Earth flower field after 32 fixed frames. Use `wildlife` for all five walking rigs, `pack` for up to 16 foxes and `fox` for a fox and bird in the dunes and `koi` for the underwater camera. This builds the game, checks camera immersion and disables saves. |
 | `./eval visual --creature conure --play` | Fly the parrot with W/S, A/D, Space to climb, G to glide and L to land. Use `koi` for live swimming. |
-| `./eval visual --creature climber --film` | Record the [physics studies](creatures/README.md#physics-studies). Options include `conure`, `climber`, `koi`, `shore`, `burrow`, `pack`, `injury` and `collision`. |
+| `./eval visual --model creatures/examples/beetle.json --play` | Inspect a [JSON model](creatures/BLUEPRINTS.md) using its own walking, flying or swimming controller. Use `--film` for a recording. |
+| `./eval visual --model creatures/examples/trout.json --in-game --film` | Record the actual imported model in its Earth habitat. Omit `--film` for a still. Each import reuses `custom-earth/`. |
+| `./eval visual --creature burrow --in-game --film` | Record the native dune excavation at 3× playback. Use `beetle`, `kingfisher` or `trout` for six seconds at normal speed. The engine uses fixed simulation time and temporary raw frames. |
+| `./eval visual --creature crossing --film` | Follow the humanoid from dry ground through a channel and up the far bank. Compare with the four-legged `shore` study. |
+| `./eval visual --creature climber --film` | Record a [physics study](creatures/README.md#physics-studies). Options include `beetle`, `kingfisher`, `trout`, `conure`, `climber`, `koi`, `shore`, `burrow`, `pack`, `injury` and `collision`. |
 | `./eval perf --creatures` | Time 80 samples per CPU scenario at four 240 Hz ticks per sample. Includes crowds, airborne flight, swimming and joint loads. |
 | `./eval visual --turntable --seed 68` | Inspect all four standing animals from every side in one [28-second MP4](creatures/README.md#comparing-shapes). |
 | `./eval visual --creature humanoid --play` | Drive a rig on sand, a ridge and ice in a local Chrome window. W/S walk, A/D turn, Space pushes, P pushes harder, K knocks down, M toggles motors, R resets and Escape exits. |

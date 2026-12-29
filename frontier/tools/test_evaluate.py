@@ -582,9 +582,13 @@ printf '%s\\n' "$@"
 
     def test_live_companions_use_a_fixed_game_build(self):
         from evaluate import main
-        for name in ("conure", "fox"):
+        for name, film in (("conure", False), ("fox", False), ("burrow", True),
+                           ("trout", True), ("kingfisher", True), ("beetle", True)):
+            args = ["eval", "visual", "--creature", name, "--in-game"]
+            if film:
+                args.append("--film")
             with tempfile.TemporaryDirectory() as tmp, patch("evaluate.OUT", Path(tmp)), \
-                 patch("sys.argv", ["eval", "visual", "--creature", name, "--in-game"]), \
+                 patch("sys.argv", args), \
                  patch.dict(os.environ, FRONTIER_FOX="3", FRONTIER_CONURE="1"), \
                  patch("evaluate.acquire"), patch("evaluate.build") as build, \
                  patch("evaluate.creature_scene") as scene:
@@ -592,7 +596,49 @@ printf '%s\\n' "$@"
                 self.assertNotIn("FRONTIER_FOX", os.environ)
                 self.assertNotIn("FRONTIER_CONURE", os.environ)
                 build.assert_called_once_with()
-                scene.assert_called_once_with(name)
+                scene.assert_called_once_with(name, film)
+
+    def test_creature_model_is_bounded_and_shared_with_live_controller(self):
+        from evaluate import main
+        with tempfile.TemporaryDirectory() as tmp, patch("evaluate.OUT", Path(tmp)), \
+             patch.dict(os.environ), patch("evaluate.acquire"), patch("builtins.print"), \
+             patch("evaluate.run") as run:
+            model = Path(tmp) / "user model.json"
+            model.write_text('{"name":"Beetle"}')
+            args = ["eval", "visual", "--model", str(model), "--play"]
+            with patch("sys.argv", args):
+                main()
+                self.assertEqual(os.environ["CREATURE_MODEL_JSON"], model.read_text())
+                self.assertEqual(run.call_args_list[-1].args[-2:], ("custom", "play"))
+            for invalid in (b"x"*16385, b"\0", b"\xff"):
+                model.write_bytes(invalid)
+                run.reset_mock()
+                with patch("sys.argv", args), patch("sys.stderr"), self.assertRaises(SystemExit):
+                    main()
+                run.assert_not_called()
+
+    def test_custom_earth_models_choose_habitat_from_the_actual_snapshot(self):
+        from evaluate import main
+        with tempfile.TemporaryDirectory() as tmp, patch("evaluate.OUT", Path(tmp)), \
+             patch.dict(os.environ), patch("evaluate.acquire"), patch("evaluate.build") as build, \
+             patch("evaluate.creature_scene") as scene, patch("sys.stderr"):
+            model = Path(tmp) / "edited animal.json"
+            args = ["eval", "visual", "--model", str(model), "--in-game", "--film"]
+            for controller in ("walk", "swim", "fly"):
+                content = {"name": "My pet"}
+                if controller != "walk":
+                    content["controller"] = controller
+                source = json.dumps(content).encode()
+                model.write_bytes(source)
+                with patch("sys.argv", args):
+                    main()
+                scene.assert_called_with("custom", True, (controller, "My pet", source))
+            build.reset_mock()
+            for bad in (b"[]", b"{}", b'{"name":"Fish","controller":"rocket"}', b"{"):
+                model.write_bytes(bad)
+                with patch("sys.argv", args), self.assertRaises(SystemExit):
+                    main()
+            build.assert_not_called()
 
     def test_creature_motion_and_lineup_use_separate_outputs(self):
         from evaluate import main

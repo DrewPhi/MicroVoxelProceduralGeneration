@@ -55,6 +55,82 @@ fn measure(label: &str, mut frame: impl FnMut(usize) -> V) -> V {
 pub(super) fn run() {
     println!("Seed {SEED}, {N} CPU samples of {TICKS} x {TICK:.6} s per frame. No drawing or terrain streaming.");
     println!("{:<31}     p50      p95    worst", "Scenario");
+    // One caller can update several different body plans without knowing
+    // the concrete motor types. Include pose extraction and water feedback.
+    // Each actor has a separate lane. Population contact costs appear below.
+    {
+        use frontier_creatures::{
+            blueprint::{Blueprint, BEETLE, KINGFISHER, TROUT},
+            individual_seed, Flow,
+        };
+        let mut group = Vec::new();
+        for (text, y, speed, water) in [
+            (BEETLE, 3.6 / 16., 0.4, false),
+            (KINGFISHER, 2., 4.5, false),
+            (TROUT, 1., 0.65, true),
+        ] {
+            let model = Blueprint::parse(text).unwrap();
+            for _ in 0..8 {
+                let id = group.len() as u64 + 1;
+                let key = individual_seed(SEED.into(), id);
+                let actor = model
+                    .spawn(key, 0.0625, V::new(0., y, id as f64 * 3.))
+                    .unwrap();
+                group.push((
+                    actor,
+                    Plane(water),
+                    Drive {
+                        velocity: V::X * speed,
+                        ..Drive::default()
+                    },
+                    Vec::new(),
+                ));
+            }
+        }
+        measure("24 JSON rigs, separate lanes", |_| {
+            let mut sum = V::ZERO;
+            for (actor, ground, drive, poses) in &mut group {
+                for _ in 0..TICKS {
+                    actor.step_with_reactions(ground, *drive, Flow::default(), |r| {
+                        sum += r.impulse()
+                    });
+                }
+                actor.poses_into(poses);
+                sum += black_box(&poses)[0].at;
+            }
+            sum
+        });
+    }
+    // A 10 m wall forces the route to turn. Charge four heap pops per
+    // tick, including the discarded obsolete entries. A warmup follows
+    // the same schedule. Restart only if a search reaches a terminal state.
+    {
+        use frontier_creatures::route::{Search, State};
+        struct Wall;
+        impl Terrain for Wall {
+            fn grid(&self) -> VoxelGrid {
+                VoxelGrid::DEFAULT
+            }
+            fn material(&self, c: Cell) -> Material {
+                if c.y < 0 || c.x == 30 && (-80..80).contains(&c.z) {
+                    Material::Stone
+                } else {
+                    Material::Air
+                }
+            }
+        }
+        let r = fox(SEED);
+        let begin = || Search::crossing(&Wall, &r, V::ZERO, V::X * 5.).unwrap();
+        let mut search = begin();
+        measure("Fox, route planning only", |_| {
+            for _ in 0..TICKS {
+                if search.advance(&Wall, 4) != State::Searching {
+                    search = begin();
+                }
+            }
+            V::splat(search.expanded() as f64)
+        });
+    }
     let mut bird = Bird::new(SEED, V::Y * conure::rig(SEED).clearance);
     measure("Sun conure, ascent", |_| {
         for _ in 0..TICKS {

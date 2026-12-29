@@ -85,6 +85,7 @@ pub struct Excavator {
     radius: f64,
     volume_per_tick: f64,
     progress: Option<(Cell, Material, u64, f64)>,
+    sand_depth: Option<u8>,
 }
 
 impl Excavator {
@@ -103,7 +104,35 @@ impl Excavator {
             radius,
             volume_per_tick: sand_per_second * TICK,
             progress: None,
+            sand_depth: None,
         })
+    }
+
+    /// For a host-designated dune only. The native Earth source labels
+    /// every solid as Stone, including sand. Price the top layer as loose
+    /// sand, measured from the original column, never the moving face.
+    /// Refuse authored cells, runway grades, plants and deeper material.
+    pub fn on_earth_dune(mut self, depth_cells: u8) -> Self {
+        self.sand_depth = Some(depth_cells);
+        self
+    }
+
+    fn resistance_at(&self, world: &World, c: Cell, m: Material) -> Option<f64> {
+        let Some(depth) = self.sand_depth else {
+            return Self::resistance(m);
+        };
+        if depth == 0
+            || m != Material::Stone
+            || world.has_cell_override(c)
+            || !world.is_highlands()
+            || !frontier_world::volume_fbm::earth::enabled()
+            || world.fbm_terrain()?.dirt_runway().is_some()
+            || frontier_world::highlands::material(world.seed(), c) != Material::Stone
+        {
+            return None;
+        }
+        let top = world.column(c.x, c.z).ground_height_cells();
+        (c.y < top && c.y >= top - i64::from(depth)).then_some(1.)
     }
 
     fn resistance(material: Material) -> Option<f64> {
@@ -154,7 +183,7 @@ impl Excavator {
         if hit.cell != target {
             return Dig::Occluded(hit.cell);
         }
-        let Some(strength) = Self::resistance(material) else {
+        let Some(strength) = self.resistance_at(world, target, material) else {
             return Dig::Hard(material);
         };
         let cost = grid.size_m().powi(3) * strength;
@@ -184,7 +213,8 @@ pub enum Direction {
     NegZ,
 }
 impl Direction {
-    fn axes(self) -> (V, V) {
+    /// Unit vectors for forward (+X) and lateral (+Z) travel.
+    pub fn axes(self) -> (V, V) {
         let face = match self {
             Self::PosX => V::X,
             Self::NegX => -V::X,
@@ -193,7 +223,8 @@ impl Direction {
         };
         (face, face.cross(V::Y))
     }
-    fn offset(self, u: i64, h: i64, w: i64) -> Cell {
+    /// Map a local voxel address to a cell relative to the entrance vertex.
+    pub fn offset(self, u: i64, h: i64, w: i64) -> Cell {
         let (x, z) = match self {
             Self::PosX => (u, w),
             Self::NegX => (-u - 1, -w - 1),
@@ -221,6 +252,7 @@ pub struct Tunnel {
     targets: Vec<(Cell, usize)>,
     revision: Option<u64>,
     unsupported: bool,
+    brace: bool,
     limbs: usize,
     cue: &'static str,
     finished: bool,
@@ -271,6 +303,7 @@ impl Tunnel {
             targets: vec![],
             revision: None,
             unsupported: false,
+            brace: false,
             limbs: rig.limbs.len(),
             cue: "Approach",
             finished: false,
@@ -285,6 +318,14 @@ impl Tunnel {
     }
     pub fn opening_cells(&self) -> [i64; 2] {
         [self.half_width * 2, self.height]
+    }
+
+    /// Keep the body centred even during a reach, and brake before
+    /// unloading a planted paw. Useful on long cuts, where repeated
+    /// off-axis reaches can walk a lightly loaded torso sideways.
+    pub fn with_bracing(mut self) -> Self {
+        self.brace = true;
+        self
     }
 
     fn cell(&self, u: i64, h: i64, w: i64) -> Cell {
@@ -339,6 +380,27 @@ impl Tunnel {
     /// Advance the same fixed step as the locomotion controller. If soil
     /// was removed, return the authoritative cell and its old material.
     pub fn step(&mut self, world: &mut World, a: &mut Animal) -> Option<(Cell, Material)> {
+        self.step_with_motion(world, a, |world, a, drive, reach| {
+            if let Some((limb, target)) = reach {
+                a.step_reaching(world, drive, limb, target)
+            } else {
+                a.step(world, drive);
+                true
+            }
+        })
+    }
+
+    /// Same operation for hosts with a read-through ground cache. The
+    /// callback must advance one tick against this snapshot, returning
+    /// whether a requested reach was accepted. Its read-only borrow ends
+    /// before the tool ray and the native edit, so the next tick always
+    /// sees the revision written by this one.
+    pub fn step_with_motion(
+        &mut self,
+        world: &mut World,
+        a: &mut Animal,
+        motion: impl FnOnce(&World, &mut Animal, Drive, Option<(usize, V)>) -> bool,
+    ) -> Option<(Cell, Material)> {
         let s = self.pitch;
         let (fwd, side) = self.direction.axes();
         let heading = (-fwd.z).atan2(fwd.x);
@@ -357,32 +419,49 @@ impl Tunnel {
         };
         if s != world.grid().size_m() || s != a.rig().pitch || self.limbs != a.feet().len() {
             self.cue = "Wrong rig or scale";
-            a.step(world, drive);
+            motion(world, a, drive, None);
             return None;
         }
         self.scan(world, along);
         let gap = self.face as f64 * s - along - self.nose;
+        let lateral = offset.dot(side);
         self.finished = self.face >= self.length && gap <= 0.25 * s && a.velocity().length() < 0.06;
         if self.finished {
             self.cue = "Through";
-            a.step(world, drive);
+            motion(world, a, drive, None);
             return None;
         }
         if self.unsupported && gap < 0.30 * s {
             self.cue = "No floor";
-            a.step(world, drive);
+            motion(world, a, drive, None);
             return None;
         }
         if let Some(&(c, leg)) = self.targets.last().filter(|_| gap < 0.30 * s) {
             let mat = world.material(c);
-            if Excavator::resistance(mat).is_none() {
+            if self.tool.resistance_at(world, c, mat).is_none() {
                 self.cue = "Blocked";
-                a.step(world, drive);
+                motion(world, a, drive, None);
                 return None;
             }
             let point = V::from_array(c.center_m()) - fwd * (0.49 * s);
+            if self.brace {
+                if lateral.abs() > 0.48 * s || gap < -0.55 * s {
+                    self.cue = "Brace";
+                    drive.velocity = (fwd * gap - side * lateral).clamp_length_max(0.8 * s) * 4.;
+                    motion(world, a, drive, None);
+                    return None;
+                }
+                drive.velocity = -side * (lateral * 3.);
+                if a.feet()[leg].grounded
+                    && (a.velocity().length() > 0.1 || a.spin().length() > 0.9)
+                {
+                    self.cue = "Brace";
+                    motion(world, a, drive, None);
+                    return None;
+                }
+            }
             drive.gaze = center.lerp((point - a.body().at).normalize_or_zero(), 0.5);
-            if !a.step_reaching(world, drive, leg, point) {
+            if !motion(world, a, drive, Some((leg, point))) {
                 self.cue = "Brace";
                 return None;
             }
@@ -403,15 +482,14 @@ impl Tunnel {
                 _ => {}
             }
         } else {
-            let lateral = offset.dot(side);
-            let speed = (gap * 8.).clamp(0., self.speed);
+            let speed = (gap * if self.brace { 4. } else { 8. }).clamp(0., self.speed);
             drive.velocity = fwd * speed - side * (lateral * 4.).clamp(-0.2, 0.2);
             self.cue = if self.face == self.length {
                 "Emerge"
             } else {
                 "Advance"
             };
-            a.step(world, drive);
+            motion(world, a, drive, None);
         }
         None
     }

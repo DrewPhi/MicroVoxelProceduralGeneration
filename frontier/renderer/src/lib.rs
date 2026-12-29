@@ -3019,6 +3019,7 @@ impl Viewer {
     fn grab(&mut self, grabbed: bool) {
         if !grabbed {
             if let Some(voyage) = &mut self.voyage { voyage.release(); }
+            if let Some(m) = &mut self.mining { m.release_creature_keys(); }
         }
         self.pointer = None;
         if !grabbed {
@@ -3091,6 +3092,13 @@ impl Viewer {
     }
 
     fn play_key(&mut self, key: KeyCode, state: ElementState, repeat: bool) {
+        if matches!(key, KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft
+            | KeyCode::ArrowRight | KeyCode::PageUp | KeyCode::PageDown)
+            && self.can_mine()
+            && self.mining.as_mut().is_some_and(|m| m.creature_motor_key(key, state == ElementState::Pressed))
+        {
+            return;
+        }
         if self.build_key(key, state, repeat) {
             return;
         }
@@ -3130,6 +3138,10 @@ impl Viewer {
         }
         if state == ElementState::Pressed {
             let shared = shared_world::enabled();
+            if matches!(key, KeyCode::F1 | KeyCode::F2 | KeyCode::F3) && !repeat && self.can_mine()
+                && self.mining.as_mut().is_some_and(|m| m.creature_order(&self.world, self.camera, key)) {
+                return;
+            }
             let seated = self.rowing.as_ref().is_some_and(|(boat,_)| boat.aboard());
             if key == KeyCode::KeyG && !repeat && self.can_mine() && mining::bombs_enabled() {
                 self.mining.as_mut().unwrap().throw_or_detonate(&mut self.world, self.camera);
@@ -3760,6 +3772,7 @@ impl Viewer {
             self.update_build_preview();
         }
         if let Some(mining) = &mut self.mining {
+            if !mining_active { mining.release_creature_keys(); }
             if self.pick_replay {
                 // Window focus changes must not release a fixed input.
                 mining.repeat(true);
@@ -3797,7 +3810,7 @@ impl Viewer {
             if self.pending_teleport.is_none() {
                 let walker = self.visual_settings.walking && self.aircraft.is_none()
                     && self.rowing.as_ref().is_none_or(|(boat, _)| !boat.aboard());
-                mining.creature_trial(&self.world, self.camera, dt, air, walker.then_some(&mut self.walking), surface);
+                mining.creature_trial(&mut self.world, self.camera, dt, air, walker.then_some(&mut self.walking), surface);
             }
             mining.interactive_contacts = physics::enabled() && !shared_world::enabled()
                 && !self.fixed_replay && self.control_trace.is_none() && !self.pick_replay;
@@ -5196,6 +5209,7 @@ pub fn run() -> Result<()> {
         && !jet_trial && !sail_trial;
     let spec = project_host::specification(mining_enabled)?;
     let seed = spec.as_ref().map_or(seed, |project| project.seed);
+    mining::validate_creatures(seed)?;
     // Resolve the manifest before validating the native backend and seed.
     // Authored projects own their camera and generator, including headless.
     let highlands = spec.as_ref().map_or_else(
@@ -6992,12 +7006,18 @@ pub fn run() -> Result<()> {
                 if enabled || count>0 {
                     let (weak,cut,paddling)=mining.creature_condition(species);
                     let positions = mining.creature_positions(species);
+                    let models = serde_json::to_string(&mining.creature_names(species))?;
                     json.pop();
+                    json.push_str(&format!(",\"{name}_models\":{models}"));
                     json.push_str(&format!(",\"{name}_parts\":{count},\"{name}_ticks\":{ticks},\"{name}_positions\":{positions:?},\"{name}_weak_motors\":{weak},\"{name}_broken_joints\":{cut},\"{name}_paddling\":{paddling}}}"));
                 }
             }
             json.pop();
             json.push_str(&format!(",\"mining\":{}}}", mining.report()));
+            if let Some(report) = mining.burrow_report() {
+                json.pop();
+                json.push_str(&format!(",\"burrow\":{report}}}"));
+            }
         }
         if viewer.visual_settings.native_lattice {
             let heads: Vec<_> = viewer.visual_settings.torches.iter().flatten()

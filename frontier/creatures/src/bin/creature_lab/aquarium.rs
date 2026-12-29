@@ -1,17 +1,17 @@
-//! Interactive koi in the same 32-cell-deep water as the recorded studies.
+//! Interactive swimmer in the same 32-cell-deep water as the recorded studies.
 //! Requests share the bird's input tuple, with rise, coast and dive keys.
 use super::{compact, serialize_pose};
 use frontier_creatures::{
-    swim::{self, Pond, Swimmer},
-    Drive, TICK,
+    swim::{Pond, Swimmer},
+    Drive, Rig, TICK,
 };
 use glam::{DQuat as Q, DVec3 as V};
 use std::io::{self, BufRead, Write};
 
 type Input = (u32, f64, f64, f64, bool, bool, bool, bool, bool);
 
-pub(super) fn play(seed: u32) {
-    let spawn = || Swimmer::new(swim::rig(seed), V::Y).unwrap();
+pub(super) fn play(rig: &Rig) {
+    let spawn = || Swimmer::new(rig.clone(), V::Y).unwrap();
     let mut fish = spawn();
     let (mut heading, mut rate, mut speed, mut rise) = (0., 0., 0., 0.);
     let mut motors = true;

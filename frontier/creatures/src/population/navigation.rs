@@ -3,7 +3,7 @@
 //! Every sensing tick consults current voxel support, including ceilings
 //! and stacked floors. An obstacle on one side can be passed on the other.
 use super::{clear, flat, Behavior, Member, Terrain, V};
-use crate::Cell;
+use crate::{Cell, Material};
 
 /// Check the centre and outer rail of each side. Query the next support
 /// near the animal's present *foot* height, not the top of a column.
@@ -38,17 +38,6 @@ fn corridor(m: &Member, terrain: &impl Terrain, direction: V, reach: f64) -> boo
         {
             return false;
         }
-        // A swimmer may continue over a submerged drop-off. Require a
-        // contiguous wet interval near paw height, so a dry pit, thin
-        // spray or separate aquifer cannot masquerade as support.
-        if m.paddle.is_some() {
-            let draft = ((0.5 * rig.clearance / pitch).ceil() as i64).max(2);
-            if (surface - draft..surface)
-                .all(|y| terrain.material(Cell { y, ..c }) == crate::Material::Water)
-            {
-                return false;
-            }
-        }
         let p = V::new(
             (c.x as f64 + 0.5) * pitch,
             floor,
@@ -56,9 +45,36 @@ fn corridor(m: &Member, terrain: &impl Terrain, direction: V, reach: f64) -> boo
         );
         terrain.floor(p, step, 1.3 * step).is_none()
     };
+    let bank = m
+        .paddle
+        .as_ref()
+        .map(|_| crate::swim::Shoreline::with_bounds(rig, terrain.grid(), m.bounds));
     for shift in [V::ZERO, lateral, -lateral] {
         let a = at + chest + shift;
-        if !clear(terrain, a, a + travel, blocked) {
+        let Some(bank) = bank else {
+            if !clear(terrain, a, a + travel, blocked) {
+                return false;
+            }
+            continue;
+        };
+        // A submerged pathway can rise above the current chest as the
+        // animal plants and stands. Follow the connected foot plane from
+        // the first wet cell onward, with one independent level per rail.
+        let mut level = surface;
+        let mut in_water = false;
+        if !clear(terrain, a, a + travel, |c| {
+            in_water = in_water
+                || (surface - 1..=c.y)
+                    .any(|y| terrain.material(Cell { y, ..c }) == Material::Water);
+            if !in_water {
+                return blocked(c);
+            }
+            let Some(next) = bank.advance(terrain, Cell { y: level, ..c }) else {
+                return true;
+            };
+            level = next.cell.y;
+            false
+        }) {
             return false;
         }
     }

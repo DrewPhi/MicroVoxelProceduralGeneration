@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { stageGallery } from './gallery.mjs';
+import { stageGallery, stageWalking } from './gallery.mjs';
 
 const output=resolve(process.argv[2]);
 const mode=process.argv[4],turntable=mode==='turntable';
@@ -176,7 +176,7 @@ try{
         }
         await rename(tempFilm,join(output,species+'.mp4'));
     }
-    if(live||(mode==='stills'&&['humanoid','conure','koi'].includes(species))){
+    if(live||(mode==='stills'&&['humanoid','conure','koi','custom','kingfisher','trout'].includes(species))){
         await evaluate('startLive()');
         simulation=spawn('target/release/creature_lab',[output,String(await evaluate('study.seed')),species,'play'],
             {stdio:['pipe','pipe','inherit']});
@@ -214,7 +214,20 @@ try{
                 await evaluate('drawLive('+JSON.stringify(frame)+')');
                 return frame;
             }
-            if(species==='conure'){
+            if(species==='custom'){
+                const count=await evaluate('study.parts.length');
+                const start=await advance(2);
+                if(start[0].length!==count)throw Error('Model and simulation disagree');
+                if(await evaluate("study.kind==='custom'")){
+                    await press('KeyC');
+                    const cut=await advance(2);
+                    if(!(cut[6]>=1&&cut[6]<count)||cut[0].length!==count)
+                        throw Error('Invalid limb release on custom walker');
+                    await press('KeyR');
+                    if((await advance(1))[6]!==null)throw Error('Custom rig reset failed');
+                }
+                console.log('Live custom rig verified.');
+            }else if(species==='conure'||species==='kingfisher'){
                 const start=await tick(0,await evaluate('readDrive()'));
                 await press('KeyW');await press('Space');await press('KeyA');
                 const up=await advance(12);
@@ -227,7 +240,7 @@ try{
                 await press('KeyR');
                 if((await tick(0,await evaluate('readDrive()')))[0][0][0]!==0)throw Error('Reset failed');
                 console.log('Live takeoff, turn, glide, landing and reset verified.');
-            }else if(species==='koi'){
+            }else if(species==='koi'||species==='trout'){
                 const start=await tick(0,await evaluate('readDrive()'));
                 await press('KeyW');await press('ShiftLeft');
                 const down=await advance(15);
@@ -334,10 +347,12 @@ try{
     }
     // Verify the local comparison pages when their videos exist. Check
     // decoded frames at every chapter and capture one synchronized frame.
+    const walkSite=process.env.CREATURE_GALLERY==='1'&&mode==='stills'&&species==='humanoid'
+        ?await stageWalking(root,seed,[...cast,'humanoid']):null;
     async function compare(names,section,suffix,offsets,duration){
         if(!names.every(name=>existsSync(join(root,name+'-'+seed,name+suffix+'.mp4'))))return;
         await send('Emulation.setDeviceMetricsOverride',{width:1440,height:1040,deviceScaleFactor:1,mobile:false},sessionId);
-        const watch=pathToFileURL(resolve('creatures/watch.html')).href+'?seed='+seed+'&'+section;
+        const watch=pathToFileURL(walkSite||resolve('creatures/watch.html')).href+'?seed='+seed+'&'+section;
         await send('Page.navigate',{url:watch},sessionId);
         await waitFor('location.href==='+JSON.stringify(watch)+' && typeof ready==="function" && ready().length==='+names.length+' && time()>0.05');
         await evaluate('pause()');
@@ -347,6 +362,7 @@ try{
             await waitFor('videos.every(v=>!v.seeking && v.readyState>=2 && Math.abs(v.currentTime-'+t+')<0.04)');
         }
         if(section==='recovery'){
+            if(walkSite)await waitFor('document.querySelector(".lineup img").naturalWidth>0');
             const focus=await evaluate('(()=>{focusOn(tiles[4]);const yes=tiles[0].hidden&&!tiles[4].hidden;focusOn(tiles[4]);return yes&&!tiles[0].hidden})()');
             if(!focus)throw Error('Could not enlarge and restore the fifth rig');
         }
@@ -358,19 +374,22 @@ try{
     if(mode==='stills'){
         const duration=lengths.slice(0,8).reduce((a,b)=>a+b,0)/30;
         if(species==='humanoid'){
+            if(walkSite)await compare(cast,'creatures','',[1.2,4.5,12,17,20.8,23.1,26.5,7.9],duration);
             await compare(['humanoid'],'player','',[1,5,9,12,17,21,24,26.5,4.4],duration);
             await compare([...cast,'humanoid'],'recovery','-recovery',[.3,4.8,5.2,9.8,15.7,11.4],16);
         }else if(cast.includes(species))await compare(cast,'creatures','',[1.2,4.5,12,17,20.8,23.1,26.5,7.9],duration);
     }
     if(mode==='stills'&&species==='conure'){
-        const all=['conure','climber','koi','shore','burrow','pack','injury','collision'];
+        const all=['conure','climber','koi','shore','crossing','burrow','pack','injury','collision','beetle','kingfisher','trout'];
+        if(process.env.CREATURE_GALLERY==='1'&&!all.every(n=>existsSync(join(root,n+'-'+seed,n+'.mp4'))))
+            throw Error('Record all motion studies before staging the gallery.');
         if(all.every(n=>existsSync(join(root,n+'-'+seed,n+'.mp4')))){
             await send('Emulation.setDeviceMetricsOverride',{width:1376,height:930,deviceScaleFactor:1,mobile:false},sessionId);
             // A staged GitHub Pages export uses the same player and fixed-seed media.
             const site=process.env.CREATURE_GALLERY==='1'?await stageGallery(root,seed,all):null;
             const gallery=pathToFileURL(site||resolve('creatures/physics.html')).href+'?seed='+seed;
             await send('Page.navigate',{url:gallery},sessionId);
-            await waitFor('location.href.split("#")[0]==='+JSON.stringify(gallery)+' && document.querySelectorAll("nav button").length===8');
+            await waitFor('location.href.split("#")[0]==='+JSON.stringify(gallery)+' && document.querySelectorAll("nav button").length==='+all.length);
             for(const name of [...all.slice(1),'conure']){
                 await evaluate('buttons[entries.findIndex(e=>e[0]==='+JSON.stringify(name)+')].click()');
                 await waitFor("film.currentSrc && new URL(film.currentSrc).pathname.endsWith('/"+name+".mp4') && film.readyState>=2 && film.videoWidth===960 && film.videoHeight===540");
@@ -384,9 +403,20 @@ try{
             await waitFor('Array.from(document.images).every(i=>i.complete && i.naturalWidth>0)');
             if(site){
                 await waitFor("['earth','dunes','wildlife','foxes','ocean'].every(id=>!document.getElementById(id).hidden)");
-                for(const [key,chapter] of [['climber',6],['burrow',2]]){
+                for(const [key,chapter] of [['climber',6],['burrow',2],['beetle',2],['shore',2],['crossing',3]]){
                     await evaluate(`location.hash="#${key}/${chapter}"`);
                     await waitFor(`film.currentSrc && new URL(film.currentSrc).pathname.endsWith('/${key}.mp4') && film.readyState>=2 && !film.seeking && Math.abs(film.currentTime-release.chapters['${key}'][${chapter-1}].start/30)<1`);
+                }
+                for(const key of ['burrow','beetle','trout','kingfisher']){
+                    await evaluate(`location.hash="#${key}/earth"`);
+                    await waitFor(`film.currentSrc.includes('/${key}-earth/') && film.readyState>=2 && film.videoWidth===960 && film.videoHeight===540 && Math.abs(film.duration-${key==='burrow'?24:6})<.04 && document.getElementById("chapters").hidden`);
+                    if(key!=='burrow'){
+                        const available=await evaluate(`!document.getElementById('model').hidden && document.getElementById('model').href.endsWith('/${key}.json')`);
+                        if(!available||!existsSync(join(root,'creature-gallery-'+seed,key+'.json')))
+                            throw Error('Missing model download for '+key);
+                    }
+                    await evaluate('document.getElementById("game").click()');
+                    await waitFor(`film.currentSrc.includes('/${key}-${seed}/') && film.readyState>=2 && !document.getElementById("chapters").hidden`);
                 }
                 await evaluate('location.hash="#conure"');
                 await waitFor('film.currentSrc && new URL(film.currentSrc).pathname.endsWith("/conure.mp4") && film.readyState>=2');
@@ -397,7 +427,7 @@ try{
             await writeFile(join(root,'physics-'+seed+'.jpg'),Buffer.from(still.data,'base64'));
             await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true},sessionId);
             if(!await evaluate('document.documentElement.scrollWidth<=innerWidth'))throw Error('Mobile motion player overflow');
-            console.log('Physics gallery verified, eight films and mobile layout.');
+            console.log('Physics gallery verified, '+all.length+' motion studies'+(site?', four Earth recordings':'')+' and mobile layout.');
         }
     }
 }catch(error){

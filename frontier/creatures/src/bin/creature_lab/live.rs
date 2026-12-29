@@ -91,11 +91,17 @@ pub(super) fn play(study: &Study) {
         }
         if shove == 5. && cut.is_none() {
             if let Some((scene, h, _)) = fall.as_mut() {
-                let limb = if rig.limbs.len() == 2 {
-                    1 + 3 * rig.limbs.len() + rig.chains[0].links.len()
-                } else {
-                    1
-                };
+                // Prefer the first arm if present. A biped can also have
+                // just a tail or no secondary chains at all.
+                let mut limb = 1;
+                let mut next = 1 + 3 * rig.limbs.len();
+                for chain in &rig.chains {
+                    if chain.motion == frontier_creatures::ChainMotion::ArmSwing {
+                        limb = next;
+                        break;
+                    }
+                    next += chain.links.len();
+                }
                 if scene.sever(h.part(limb)) {
                     cut = Some(limb);
                 }

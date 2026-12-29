@@ -2,8 +2,10 @@
 //! voxel grid and GPU options are set once at engine startup.
 use crate::Result;
 use egui::{vec2, Color32, RichText};
+use frontier_creatures::blueprint::{Blueprint, Controller, MAX_BYTES};
 use std::{
     hash::{BuildHasher, RandomState},
+    io::Read,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::Arc,
@@ -21,6 +23,37 @@ const MINT: Color32 = Color32::from_rgb(182, 243, 167);
 const INK: Color32 = Color32::from_rgb(13, 25, 26);
 const PLANES: [&str; 4] = ["da62", "scout", "skyhawk", "sr71"];
 const SIZES: [(u32, u32); 3] = [(960, 540), (1280, 720), (1920, 1080)];
+const IMPORT: usize = 10;
+
+#[derive(Clone)]
+struct Import {
+    source: String,
+    name: String,
+    habitat: usize,
+}
+impl Import {
+    fn parse(source: String) -> Result<Self> {
+        use frontier_creatures::individual_seed;
+        let b = Blueprint::parse(&source)?;
+        let (habitat, key) = match b.controller() {
+            Controller::Walk => (4, individual_seed(1270969192, 1)),
+            Controller::Fly => (8, 3744885251u32 ^ 0x1de8_97ad),
+            Controller::Swim => (9, individual_seed(44, 0x6b6f69)),
+        };
+        // The launcher never installs the file. Carry the same validated
+        // definition to the game, even if the file changes after the drop.
+        b.build(key, frontier_world::VOXEL_SIZE)?;
+        Ok(Self { name: b.name().into(), source, habitat })
+    }
+    fn open(path: PathBuf) -> Result<Self> {
+        if !path.is_file() || !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")) {
+            return Err("Drop a creature .json file here.".into());
+        }
+        let mut text = String::new();
+        std::fs::File::open(path)?.take(MAX_BYTES as u64 + 1).read_to_string(&mut text)?;
+        Self::parse(text)
+    }
+}
 
 fn roll() -> u32 {
     // The standard library obtains random keys on all three desktop platforms.
@@ -30,6 +63,7 @@ fn roll() -> u32 {
 #[derive(Clone)]
 struct Launch {
     seed: String,
+    imported: Option<Import>,
     tool: usize,
     strength: String,
     spawn: usize,
@@ -42,6 +76,7 @@ impl Default for Launch {
     fn default() -> Self {
         Self {
             seed: String::new(),
+            imported: None,
             tool: 2,
             strength: "1".into(),
             spawn: 0,
@@ -53,16 +88,28 @@ impl Default for Launch {
 }
 
 impl Launch {
+    fn preset(&self) -> usize {
+        if self.spawn == IMPORT {
+            self.imported.as_ref().map_or(IMPORT, |m| m.habitat)
+        } else {
+            self.spawn
+        }
+    }
     // The wildlife studies use surveyed locations. Remember any previous
-    // wilderness or runway seed while browsing the two fixed starting views.
+    // wilderness or runway seed while browsing the fixed starting views.
     fn habitat(&self) -> Option<(u32, &'static str, &'static str)> {
-        match self.spawn {
-            2 => Some((1270969192, "-10531.1308,122.8,-10001.26379", "-10461.1308,101.8,-9931.26379")),
-            3 => Some((44, "-12976,-0.56,45056", "-12976,-0.66,45059.2")),
+        match self.preset() {
+            2 | 4 | 6 | 7 => Some((1270969192, "-10531.1308,122.8,-10001.26379", "-10461.1308,101.8,-9931.26379")),
+            3 | 9 => Some((44, "-12976,-0.56,45056", "-12976,-0.66,45059.2")),
+            8 => Some((3744885251, "11150,6.15,19104", "11219.840115,-9.493448,19173.840115")),
+            5 => Some((1270969192, "-10528.09,122.82,-9998.67", "-10527.08,121.88,-10000.5")),
             _ => None,
         }
     }
     fn validate(&self) -> Result<()> {
+        if self.spawn == IMPORT && self.imported.is_none() {
+            return Err("Drop a creature .json file into this window.".into());
+        }
         if self.habitat().is_none() && !self.seed.trim().is_empty() {
             self.seed
                 .trim()
@@ -151,13 +198,41 @@ impl Launch {
         } else if let Some((_, eye, target)) = self.habitat() {
             cmd.env("FRONTIER_HIGHLANDS_EXPLORE", "random")
                 .args(["--walk", "off", "--eye", eye, "--target", target]);
-            if self.spawn == 2 {
-                cmd.env("FRONTIER_FOX", "1").env("FRONTIER_CONURE", "1")
-                    .args(["--sun-azimuth", "298", "--sun-elevation", "24"]);
-            } else {
-                cmd.env("FRONTIER_KOI", "1")
-                    .args(["--sun-azimuth", "205", "--sun-elevation", "38"]);
+            if self.spawn == IMPORT {
+                cmd.env("FRONTIER_DESKTOP_CREATURE", &self.imported.as_ref().unwrap().source);
             }
+            let (azimuth, elevation) = match self.preset() {
+                2 | 7 => {
+                    cmd.env("FRONTIER_FOX", if self.spawn == 7 { "16" } else { "1" })
+                        .env("FRONTIER_CONURE", "1");
+                    ("298", "24")
+                }
+                3 | 9 => {
+                    cmd.env("FRONTIER_KOI", "1");
+                    if self.spawn == 9 { cmd.env("FRONTIER_TROUT", "1"); }
+                    ("205", "38")
+                }
+                8 => {
+                    cmd.env("FRONTIER_CONURE", "1");
+                    if self.spawn == 8 { cmd.env("FRONTIER_KINGFISHER", "1"); }
+                    ("298", "24")
+                }
+                4 => {
+                    cmd.env("FRONTIER_WALKERS", "custom");
+                    ("298", "24")
+                }
+                5 => {
+                    cmd.env("FRONTIER_BURROW", "1").env("FRONTIER_WALKERS", "meerkat");
+                    ("298", "34")
+                }
+                6 => {
+                    cmd.env("FRONTIER_WALKERS", "meerkat,fox,humanoid,deer,spider")
+                        .env("FRONTIER_CONURE", "1");
+                    ("298", "24")
+                }
+                _ => unreachable!(),
+            };
+            cmd.args(["--sun-azimuth", azimuth, "--sun-elevation", elevation]);
         } else {
             cmd.env("FRONTIER_HIGHLANDS_EXPLORE", "random")
                 .args(["--walk", "off", "--sun-azimuth", "298", "--sun-elevation", "24"]);
@@ -240,6 +315,23 @@ struct Menu {
     log: PathBuf,
 }
 impl Menu {
+    fn drop_model(&mut self, path: PathBuf) {
+        match Import::open(path) {
+            Ok(model) => {
+                self.status = format!("{} is ready. Press Go to play.", model.name);
+                self.launch.imported = Some(model);
+                self.launch.spawn = IMPORT;
+                self.error = false;
+            }
+            Err(e) => {
+                // A bad edit must not silently run the last good definition.
+                self.launch.imported = None;
+                self.error = true;
+                self.status = e.to_string();
+            }
+        }
+    }
+
     fn start(&mut self) -> Result<()> {
         self.launch.validate()?;
         let seed = if let Some((seed, ..)) = self.launch.habitat() {
@@ -313,8 +405,35 @@ impl Menu {
                     ui.spacing_mut().interact_size.y=32.;
                     ui.add_enabled_ui(self.child.is_none(),|ui|{
                         let f=&mut self.launch;
-                        row(ui,"Spawn",|ui|choices(ui,&mut f.spawn,&["Wilderness","Runway","Fox + bird","Koi"]));
+                        let mut start = f.spawn.min(2);
+                        row(ui,"Spawn",|ui|choices(ui,&mut start,&["Wilderness","Runway","Wildlife"]));
+                        if start == 2 {
+                            let mut study = f.spawn.saturating_sub(2);
+                            row(ui,"Animals",|ui|{
+                                let scenes = [
+                                    "Fox + sun conure", "Koi underwater", "Jewel beetle",
+                                    "Meerkat digging", "Mixed group + sun conure", "Fox pack + sun conure",
+                                    "Kingfisher over flowers", "Rainbow trout underwater",
+                                    f.imported.as_ref().map_or("Drop a .json file…",|m|m.name.as_str())
+                                ];
+                                egui::ComboBox::from_id_salt("animals")
+                                    .selected_text(scenes[study])
+                                    .width(ui.available_width())
+                                    .show_ui(ui,|ui|{
+                                        for (index,name) in scenes.iter().enumerate() {
+                                            ui.selectable_value(&mut study, index, *name);
+                                        }
+                                    });
+                            });
+                            f.spawn = study + 2;
+                        } else {
+                            f.spawn = start;
+                        }
                         row(ui,"World seed",|ui|{
+                            if f.spawn==IMPORT && f.imported.is_none() {
+                                ui.label("Drop a creature .json file into this window.");
+                                return;
+                            }
                             if let Some((seed,..))=f.habitat() {
                                 ui.label(format!("{seed}    ·    Fixed wildlife location"));
                                 return;
@@ -346,7 +465,12 @@ impl Menu {
                             else {"Click   capture mouse     ·     WASD   move     ·     F   walk or fly"};
                         ui.label(RichText::new(hints).color(MINT).size(14.));
                         if f.spawn==1 {ui.label("V   board or leave a parked plane. Tools work outside.");}
-                        ui.label(if f.habitat().is_some() {"F5   save world and animals     ·     F9   restore     ·     No autosave"}
+                        if f.spawn==5 {
+                            ui.label("Watch from the entrance. A push can interrupt the dig.");
+                        } else if f.habitat().is_some() {
+                            ui.label("F2   select     ·     Arrows   steer     ·     F3   send walker     ·     F1   release");
+                        }
+                        ui.label(if f.habitat().is_some() {"F5   save     ·     F9   restore     ·     One shared save per world"}
                             else {"Each session starts fresh. Use F5 to save and F9 to restore."});
                         let go=egui::Button::new(RichText::new("Go").strong().size(19.).color(INK)).fill(MINT).corner_radius(7);
                         if ui.add_sized([ui.available_width(),43.],go).clicked() {
@@ -526,6 +650,10 @@ impl ApplicationHandler for App {
         }
         match event {
             WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::DroppedFile(path) if self.menu.child.is_none() => {
+                self.menu.drop_model(path);
+                d.window.request_redraw();
+            }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = d.draw(&mut self.menu) {
                     self.error = Some(e.to_string());
@@ -571,7 +699,7 @@ pub(super) fn check() -> Result<()> {
     let art = artwork(&ctx)?;
     let mut menu = Menu::default();
     menu.launch.strength = "250".into();
-    for spawn in 0..=3 {
+    for spawn in 0..=9 {
         menu.launch.spawn = spawn;
         let frame = ctx.run(egui::RawInput::default(), |ctx| menu.show(ctx, &art));
         if frame.shapes.is_empty() {
@@ -591,11 +719,24 @@ pub(super) fn check() -> Result<()> {
                     let parsed =
                         crate::options::parse_args(frontier_world::voxel_grid_args(args)?)?
                             .ok_or("Launch cancelled")?;
-                    let flag = |key: &str| cmd.get_envs().any(|(k, v)| k == key && v == Some(std::ffi::OsStr::new("1")));
+                    let value = |key: &str| cmd.get_envs().find(|(k, _)| *k == key)
+                        .and_then(|(_, v)| v).and_then(|s| s.to_str());
+                    let flag = |key: &str| value(key) == Some("1");
                     if parsed.seed != f.habitat().map_or(u32::MAX, |(seed, ..)| seed) as u64
-                        || flag("FRONTIER_FOX") != (spawn == 2)
-                        || flag("FRONTIER_CONURE") != (spawn == 2)
-                        || flag("FRONTIER_KOI") != (spawn == 3)
+                        || value("FRONTIER_FOX") != match spawn {
+                            2 => Some("1"), 7 => Some("16"), _ => None,
+                        }
+                        || flag("FRONTIER_CONURE") != matches!(spawn, 2 | 6 | 7 | 8)
+                        || flag("FRONTIER_KOI") != matches!(spawn, 3 | 9)
+                        || flag("FRONTIER_KINGFISHER") != (spawn == 8)
+                        || flag("FRONTIER_TROUT") != (spawn == 9)
+                        || flag("FRONTIER_BURROW") != (spawn == 5)
+                        || value("FRONTIER_WALKERS") != match spawn {
+                            4 => Some("custom"),
+                            5 => Some("meerkat"),
+                            6 => Some("meerkat,fox,humanoid,deer,spider"),
+                            _ => None,
+                        }
                         || parsed.flight_parked != (spawn == 1)
                         || parsed.flight_walkup != (spawn == 1 && seat == 0)
                         || parsed.red_pickaxe != (tool == 1)
@@ -627,6 +768,42 @@ mod tests {
         launch.seed = "0".into();
         launch.strength = "0".into();
         assert!(launch.validate().is_err());
+    }
+    #[test]
+    fn desktop_launcher_options_failed_drop_cannot_run_a_stale_model() {
+        let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../creatures/examples");
+        let mut menu = Menu::default();
+        menu.drop_model(examples.join("beetle.json"));
+        assert!(!menu.error);
+        assert_eq!(menu.launch.preset(), 4);
+        menu.drop_model(examples.join("missing.json"));
+        assert!(menu.error && menu.launch.game(0).is_err());
+        menu.drop_model(examples.join("trout.json"));
+        assert!(!menu.error);
+        assert_eq!(menu.launch.preset(), 9);
+        assert!(menu.launch.game(0).is_ok());
+    }
+    #[test]
+    fn desktop_launcher_options_for_imported_models() {
+        use frontier_creatures::blueprint::{BEETLE, KINGFISHER, TROUT};
+        assert!(Import::parse("{}".to_owned()).is_err());
+        for (text, seed, key) in [
+            (BEETLE, 1270969192, "FRONTIER_WALKERS"),
+            (KINGFISHER, 3744885251, "FRONTIER_CONURE"),
+            (TROUT, 44, "FRONTIER_KOI"),
+        ] {
+            let mut launch = Launch { spawn: IMPORT, ..Default::default() };
+            assert!(launch.validate().is_err());
+            launch.imported = Some(Import::parse(text.to_owned()).unwrap());
+            assert_eq!(launch.habitat().unwrap().0, seed);
+            let cmd = launch.game(0).unwrap();
+            assert!(cmd.get_envs().any(|(k,v)| k == key && v.is_some()));
+            let has_model = |c: &Command| c.get_envs().any(|(k,v)|
+                k == "FRONTIER_DESKTOP_CREATURE" && v == Some(std::ffi::OsStr::new(text)));
+            assert!(has_model(&cmd));
+            launch.spawn = 2;
+            assert!(!has_model(&launch.game(0).unwrap()));
+        }
     }
 }
 

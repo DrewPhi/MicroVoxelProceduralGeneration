@@ -1,0 +1,132 @@
+{
+  "version": 1,
+  "controller": "fly",
+  "name": "River kingfisher",
+  "density": 22,
+  "clearance": 3.85,
+  "stride": 1.9,
+  "lift": 1.1,
+  "swing_seconds": 0.14,
+  "palette": {
+    "mantle": ["#154791", "#085592"],
+    "azure": ["#157ac5", "#078ead"],
+    "stripe": ["#39cbef", "#39e4de"],
+    "crown": ["#113368", "#0d4f6e"],
+    "flight": ["#19294f", "#153558"],
+    "chest": ["#ef7926", "#fb963b"],
+    "flank": ["#b84a1a", "#d3642b"],
+    "throat": ["#fff1cf", "#fff8ed"],
+    "cheek": ["#f5973c", "#ec6521"],
+    "eye": ["#140e17", "#18161f"],
+    "bill": ["#151b30", "#203044"],
+    "ridge": ["#536d85", "#466777"],
+    "foot": ["#e94f27", "#f37321"]
+  },
+  "body": [
+    {"center":[0,0,0],"radii":[3.92,2.14,2.01],"growth":[0.8,0.3,0.5],"paint":"flank"},
+    {"center":[1,-1,0],"radii":[2.6,1.42,2.08],"growth":[0.3,0.3,0.35],"paint":"chest"},
+    {"center":[2,0,0],"radii":[1.72,1.74,1.74],"paint":"chest"},
+    {"center":[2,1,0],"radii":[1.62,1.25,1.55],"paint":"throat"},
+    {"center":[-1,1,0],"radii":[3.24,1.53,2.27],"growth":[0.45,0.25,0.4],"paint":"mantle"},
+    {"center":[-1,2,0],"radii":[2.7,0.5,1.5],"paint":"azure"},
+    {"center":[-1,2,0],"radii":[2.4,0.5,0.5],"paint":"stripe"},
+    {"center":[-4,1,0],"radii":[0.5,0.5,0.5],"paint":"stripe"}
+  ],
+  "legs": [
+    {"pair":true,"socket":[0,-1.5,1],"foot":[0.28,1.12],"pole":[-1,0,0],"lengths":[1,2],"group":0,"paint":["chest","flank","foot"]}
+  ],
+  "chains": [
+    {
+      "motion":"look",
+      "socket":[1.45,1.14,0],
+      "stiffness":95,
+      "links":[
+        {"offset":[1.2,1.08,0],"density":13,"shapes":[
+          {"center":[0,0,0],"radii":[2.56,2.18,2.3],"growth":[0.3,0.2,0.15],"paint":"crown"},
+          {"center":[0,-1,0],"radii":[2.26,1.38,1.94],"paint":"throat"},
+          {"center":[-1,0,0],"radii":[2.08,0.5,1.35],"paint":"azure"},
+          {"center":[-1,1,0],"radii":[1.6,0.5,2.16],"paint":"azure"},
+          {"center":[0,2,0],"radii":[1.74,0.5,1.2],"paint":"azure"},
+          {"center":[-1,2,0],"radii":[0.5,0.5,1.1],"paint":"stripe"},
+          {"center":[1,2,0],"radii":[0.5,0.5,1.1],"paint":"stripe"},
+          {"center":[0,-1,2],"radii":[1.6,0.5,0.5],"paint":"cheek"},
+          {"center":[0,-1,-2],"radii":[1.6,0.5,0.5],"paint":"cheek"},
+          {"center":[-2,0,2],"radii":[0.5,0.5,0.5],"paint":"throat"},
+          {"center":[-2,0,-2],"radii":[0.5,0.5,0.5],"paint":"throat"},
+          {"center":[0,0,2],"radii":[0.5,0.5,0.5],"paint":"cheek"},
+          {"center":[0,0,-2],"radii":[0.5,0.5,0.5],"paint":"cheek"},
+          {"center":[1,1,2],"radii":[0.5,0.5,0.5],"paint":"stripe"},
+          {"center":[1,1,-2],"radii":[0.5,0.5,0.5],"paint":"stripe"},
+          {"center":[1,0,2],"radii":[0.5,0.5,0.5],"paint":"eye"},
+          {"center":[1,0,-2],"radii":[0.5,0.5,0.5],"paint":"eye"},
+          {"center":[2,0,0],"radii":[1.1,0.6,1.3],"paint":"bill"},
+          {"center":[3,-1,0],"radii":[1.6,0.5,0.5],"paint":"foot"},
+          {"center":[4,0,0],"radii":[2.25,0.5,0.5],"paint":"ridge"},
+          {"center":[6,0,0],"radii":[1.2,0.5,0.5],"paint":"bill"}
+        ]}
+      ]
+    },
+    {
+      "motion":"follow",
+      "socket":[-2.94,0.48,0],
+      "stiffness":66,
+      "links":[
+        {"offset":[-0.55,0.12,0],"density":6,"shapes":[
+          {"center":[-1,0,0],"radii":[1.87,0.5,1.45],"growth":[0.38,0,0.18],"paint":"flight"},
+          {"center":[-2,0,0],"radii":[1.28,0.5,1.15],"paint":"azure"},
+          {"center":[-1,0,0],"radii":[1.2,0.5,0.5],"paint":"stripe"}
+        ]}
+      ]
+    },
+    {
+      "motion":"follow",
+      "socket":[-0.10,1.05,1.7],
+      "stiffness":92,
+      "links":[
+        {"offset":[0.75,0,0.55],"density":6,"shapes":[
+          {"center":[-1,0,2],"radii":[2.95,0.5,2.96],"growth":[0.32,0,0],"paint":"mantle"},
+          {"center":[-3,0,2],"radii":[0.5,0.5,2.1],"paint":"flight"},
+          {"center":[-1,-1,1],"radii":[1.6,0.5,1.5],"paint":"chest"},
+          {"center":[0,0,2],"radii":[1.5,0.5,2.24],"paint":"azure"},
+          {"center":[-2,0,1],"radii":[0.5,0.5,0.5],"paint":"stripe"},
+          {"center":[-2,0,3],"radii":[0.5,0.5,0.5],"paint":"stripe"},
+          {"center":[0,0,2],"radii":[0.5,0.5,0.5],"paint":"stripe"},
+          {"center":[0,0,4],"radii":[0.5,0.5,0.5],"paint":"stripe"}
+        ]},
+        {"offset":[0,0,5],"density":4,"shapes":[
+          {"center":[-1,0,2],"radii":[2.84,0.5,2.67],"growth":[0.55,0,0],"paint":"flight"},
+          {"center":[-2,0,4],"radii":[1.57,0.5,2.15],"growth":[0.2,0,0.46],"paint":"flight"},
+          {"center":[-1,0,2],"radii":[1.62,0.5,2.32],"paint":"mantle"},
+          {"center":[0,0,1],"radii":[0.5,0.5,1.51],"paint":"azure"},
+          {"center":[-1,0,3],"radii":[0.5,0.5,1.22],"paint":"azure"},
+          {"center":[-2,0,5],"radii":[0.5,0.5,0.5],"paint":"azure"}
+        ]}
+      ]
+    },
+    {
+      "motion":"follow",
+      "socket":[-0.10,1.05,-1.7],
+      "stiffness":92,
+      "links":[
+        {"offset":[0.75,0,-0.55],"density":6,"shapes":[
+          {"center":[-1,0,-2],"radii":[2.95,0.5,2.96],"growth":[0.32,0,0],"paint":"mantle"},
+          {"center":[-3,0,-2],"radii":[0.5,0.5,2.1],"paint":"flight"},
+          {"center":[-1,-1,-1],"radii":[1.6,0.5,1.5],"paint":"chest"},
+          {"center":[0,0,-2],"radii":[1.5,0.5,2.24],"paint":"azure"},
+          {"center":[-2,0,-1],"radii":[0.5,0.5,0.5],"paint":"stripe"},
+          {"center":[-2,0,-3],"radii":[0.5,0.5,0.5],"paint":"stripe"},
+          {"center":[0,0,-2],"radii":[0.5,0.5,0.5],"paint":"stripe"},
+          {"center":[0,0,-4],"radii":[0.5,0.5,0.5],"paint":"stripe"}
+        ]},
+        {"offset":[0,0,-5],"density":4,"shapes":[
+          {"center":[-1,0,-2],"radii":[2.84,0.5,2.67],"growth":[0.55,0,0],"paint":"flight"},
+          {"center":[-2,0,-4],"radii":[1.57,0.5,2.15],"growth":[0.2,0,0.46],"paint":"flight"},
+          {"center":[-1,0,-2],"radii":[1.62,0.5,2.32],"paint":"mantle"},
+          {"center":[0,0,-1],"radii":[0.5,0.5,1.51],"paint":"azure"},
+          {"center":[-1,0,-3],"radii":[0.5,0.5,1.22],"paint":"azure"},
+          {"center":[-2,0,-5],"radii":[0.5,0.5,0.5],"paint":"azure"}
+        ]}
+      ]
+    }
+  ]
+}

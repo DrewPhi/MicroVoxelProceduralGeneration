@@ -7,13 +7,24 @@ use frontier_creatures::{
     checkpoint::{take, Motion},
     swim::{self, Swimmer},
 };
-const MAGIC: &[u8; 8] = b"FVMOBS01";
+const LEGACY: &[u8; 8] = b"FVMOBS01";
+const MAGIC: &[u8; 8] = b"FVMOBS02";
 const MAX_BYTES: usize = 1024 * 1024;
 const BIRD: u64 = 0;
 const FISH: u64 = u64::MAX;
+// Reserved wire tags only. Commands and runtime identities always use
+// BIRD and FISH, regardless of the model selected for those slots.
+const CUSTOM_BIRD: u64 = FISH - 1;
+const CUSTOM_FISH: u64 = FISH - 2;
 
 impl Trial {
-    pub(in crate::mining) fn write(&self, out: &mut Vec<u8>) -> crate::Result<()> {
+    /// Pass the saved world for checkpoints. Motion traces have no edit
+    /// cursor to restore and serialize the current state verbatim.
+    pub(in crate::mining) fn write(
+        &self,
+        out: &mut Vec<u8>,
+        world: Option<&World>,
+    ) -> crate::Result<()> {
         let Some(s) = self.scene.as_ref() else {
             return Ok(());
         };
@@ -31,6 +42,8 @@ impl Trial {
         s.actors.len().write_motion(out);
         for a in &s.actors {
             let id = match a.owner {
+                Owner::Flyer if a.definition.is_some() => CUSTOM_BIRD,
+                Owner::Koi if a.definition.is_some() => CUSTOM_FISH,
                 Owner::Flyer => BIRD,
                 Owner::Walker(id) => id,
                 Owner::Koi => FISH,
@@ -40,14 +53,22 @@ impl Trial {
             a.returning.write_motion(out);
             match a.owner {
                 Owner::Walker(id) => {
-                    let tag = WALKERS
-                        .iter()
-                        .position(|(species, _, _)| *species == a.species)
-                        .ok_or("unknown walker rig")?;
-                    out.push(tag as u8);
+                    if let Some(text) = &a.definition {
+                        out.push(blueprint::CUSTOM);
+                        blueprint::write(text, out);
+                    } else {
+                        let tag = WALKERS
+                            .iter()
+                            .position(|(species, _, _)| *species == a.species)
+                            .ok_or("unknown walker rig")?;
+                        out.push(tag as u8);
+                    }
                     s.animal(id).write_motion(out);
                 }
                 Owner::Flyer => {
+                    if let Some(text) = &a.definition {
+                        blueprint::write(text, out);
+                    }
                     let f = s.flyer.as_ref().ok_or("missing bird")?;
                     f.heading.write_motion(out);
                     f.floor.write_motion(out);
@@ -55,6 +76,9 @@ impl Trial {
                     f.bird.write_motion(out);
                 }
                 Owner::Koi => {
+                    if let Some(text) = &a.definition {
+                        blueprint::write(text, out);
+                    }
                     let k = s.koi.as_ref().ok_or("missing fish")?;
                     k.birth.write_motion(out);
                     k.center.write_motion(out);
@@ -65,9 +89,14 @@ impl Trial {
                     k.swimmer.write_motion(out);
                 }
             }
-            a.damage.encode(out);
+            a.damage.encode(out, a.species);
         }
         s.pack.write_motion(out);
+        s.burrow.is_some().write_motion(out);
+        if let Some(task) = &s.burrow {
+            task.encode(out);
+        }
+        s.orders.write(out, world);
         let len = out.len() - mark - 8;
         if len > MAX_BYTES {
             return Err("creature save too large".into());
@@ -77,7 +106,8 @@ impl Trial {
     }
 
     pub(in crate::mining) fn read(world: &World, bytes: &mut &[u8]) -> crate::Result<Self> {
-        let Some(mut src) = bytes.strip_prefix(MAGIC) else {
+        let extended = bytes.starts_with(MAGIC);
+        let Some(mut src) = bytes.strip_prefix(if extended { MAGIC } else { LEGACY }) else {
             return Ok(Self::default());
         };
         let n: usize = take(&mut src)?;
@@ -85,7 +115,17 @@ impl Trial {
             return Err("oversized creature record".into());
         }
         let (mut body, rest) = src.split_at_checked(n).ok_or("short creature record")?;
-        let s = Box::new(Scene::read_motion(world, &mut body)?);
+        let mut s = Box::new(Scene::read_motion(world, &mut body, extended)?);
+        if extended && take(&mut body)? {
+            let task = burrow::Task::decode(&mut body)?;
+            if !task.accepts(&s) {
+                return Err("unmatched excavation task".into());
+            }
+            s.burrow = Some(task);
+        }
+        if extended {
+            s.orders = orders::Orders::read(&s, world, &mut body)?;
+        }
         if !body.is_empty() {
             return Err("trailing creature data".into());
         }
@@ -97,7 +137,7 @@ impl Trial {
     }
 }
 impl Scene {
-    fn read_motion(world: &World, src: &mut &[u8]) -> crate::Result<Self> {
+    fn read_motion(world: &World, src: &mut &[u8], extended: bool) -> crate::Result<Self> {
         let mut s = Self::empty(world);
         s.clock.tick = take(src)?;
         s.clock.debt = take(src)?;
@@ -117,7 +157,10 @@ impl Scene {
             return Err("invalid actor count".into());
         }
         for index in 0..count {
-            let owner = match take::<u64>(src)? {
+            let wire_id = take::<u64>(src)?;
+            let owner = match wire_id {
+                CUSTOM_BIRD if extended => Owner::Flyer,
+                CUSTOM_FISH if extended => Owner::Koi,
                 BIRD => Owner::Flyer,
                 FISH => Owner::Koi,
                 id if id <= MAX_WALKERS as u64 => Owner::Walker(id),
@@ -131,28 +174,51 @@ impl Scene {
             let seed = world.seed();
             match owner {
                 Owner::Walker(id) => {
-                    let (species, _, build) = WALKERS
-                        .get(take::<u8>(src)? as usize)
-                        .ok_or("unknown walker rig")?;
-                    let mut a = Animal::new(build(individual_seed(seed, id)), home)?;
+                    let tag = take::<u8>(src)?;
+                    let individual = individual_seed(seed, id);
+                    let (species, rig, definition) = if extended && tag == blueprint::CUSTOM {
+                        let (rig, definition) =
+                            blueprint::read(blueprint::Controller::Walk, src, individual)?;
+                        (Species::Custom, rig, definition)
+                    } else {
+                        let (species, _, build) =
+                            WALKERS.get(tag as usize).ok_or("unknown walker rig")?;
+                        (*species, build(individual), None)
+                    };
+                    let mut a = Animal::new(rig, home)?;
                     a.read_motion(src)?;
-                    s.register(owner, *species, a.rig(), home, seed);
+                    s.register(owner, species, a.rig(), home, seed);
+                    s.actors[index].definition = definition;
                     s.pack.insert(id, a)?;
                 }
                 Owner::Flyer => {
+                    let key = seed as u32 ^ 0x1de8_97ad;
+                    let (bird, definition) = if wire_id == CUSTOM_BIRD {
+                        let (rig, text) = blueprint::read(blueprint::Controller::Fly, src, key)?;
+                        (Bird::from_rig(rig, home)?, text)
+                    } else {
+                        (Bird::new(key, home), None)
+                    };
                     let mut f = Flyer {
-                        bird: Bird::new(seed as u32 ^ 0x1de8_97ad, home),
+                        bird,
                         heading: take(src)?,
                         floor: take(src)?,
                         alert: take(src)?,
                     };
                     f.bird.read_motion(src)?;
                     s.register(owner, Species::Conure, f.bird.rig(), home, seed);
+                    s.actors[index].definition = definition;
                     s.flyer = Some(f);
                 }
                 Owner::Koi => {
+                    let key = individual_seed(seed, 0x6b6f69);
+                    let (rig, definition) = if wire_id == CUSTOM_FISH {
+                        blueprint::read(blueprint::Controller::Swim, src, key)?
+                    } else {
+                        (swim::rig(key), None)
+                    };
                     let mut k = fish::Koi {
-                        swimmer: Swimmer::new(swim::rig(individual_seed(seed, 0x6b6f69)), home)?,
+                        swimmer: Swimmer::new(rig, home)?,
                         birth: take(src)?,
                         center: take(src)?,
                         right: take(src)?,
@@ -169,6 +235,7 @@ impl Scene {
                     }
                     k.swimmer.read_motion(src)?;
                     s.register(owner, Species::Koi, k.swimmer.rig(), home, seed);
+                    s.actors[index].definition = definition;
                     s.koi = Some(k);
                 }
             }

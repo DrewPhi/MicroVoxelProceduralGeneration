@@ -95,6 +95,7 @@ uniform highp sampler2D shadow;
 uniform vec3 hip;
 uniform vec3 paw[${Math.max(1,study.legs)}];
 uniform float water;
+uniform float attenuation;
 uniform float aerial;
 float visibility(vec3 p,float cosine){
   vec3 s=(p-focus)*lightBasis;
@@ -145,7 +146,7 @@ void main(){
   }
   if(water>0. && p.y<water-.0001){
     float d=max(0.,-z);
-    float decay=1.-exp(-(.008*max(0.,water-p.y)+.052*d));
+    float decay=1.-exp(-(.008*max(0.,water-p.y)+.052*d)*attenuation);
     col=mix(col,vec3(.064,.31,.365),decay);
     if(water==16.){
       // The inlet surface is the top face of the water column.
@@ -154,7 +155,7 @@ void main(){
       float glint=pow(.5+.5*cos(2.8*surface.z+.38*surface.x+
         sin(2.07*surface.x+sin(surface.z))),12.);
       vec3 tint=mix(vec3(.28,.72,.71),vec3(.03,.30,.38),smoothstep(0.,40.,distanceToAir));
-      col=mix(col,tint,clamp(.23+.75*(1.-exp(-.066*distanceToAir)),0.,.94));
+      col=mix(col,tint,clamp(.23+.75*(1.-exp(-.066*distanceToAir*attenuation)),0.,.94));
       col+=glint*vec3(.055,.08,.085);
     }
     if(p.y<1.01){
@@ -205,7 +206,8 @@ function world(c,poses,origin,basis,width,frame,parts=study.parts){
   const floorView=c?.aerial||c?.water;
   const elevation=Math.hypot(basis[3],basis[5]);
   const along=origin[1]*basis[4];
-  const far=floorView?min(117,Math.ceil((h*.5+along+3)/max(.01,elevation))):31;
+  const bed=c?.water&&c.ground?.length?c.ground.reduce((low,g)=>min(low,g[0]),0):0;
+  const far=floorView?min(117,Math.ceil((h*.5+along-bed*basis[4]+3)/max(.01,elevation))):31;
   // The near edge of an elevated bank projects farther toward the
   // camera than a column on the bed. Cover both heights when orbiting.
   const bank=c?.water&&c.ground?.length?c.ground.reduce((top,g)=>max(top,g[0]),0):0;
@@ -221,7 +223,8 @@ function world(c,poses,origin,basis,width,frame,parts=study.parts){
     const hole=c.change&&frame>=c.change[0]&&x>=c.change[1]&&x<c.change[2]&&z>=-48&&z<48;
     const [y,m]=hole?[-1,3]:c.ground[x-c.x0]||[0,0];
     const tone=noise(x,z),patch=noise(floor(x/4),floor(z/4));
-    const col=[0xe0b47f,0xad7354,0x81c5db,0xac7950][m];
+    const mark=c.goal?Math.hypot(x+.5-c.goal[0],z+.5-c.goal[1]):Infinity;
+    const col=mark<.8||(mark>2.6&&mark<4)?0x854897:[0xe0b47f,0xad7354,0x81c5db,0xac7950][m];
     const shade=.914+tone*.079+patch*.074;
     block(x+.5,y-.5,z+.5,col,shade);
     if(y>0&&!c.water)block(x+.5,-.5,z+.5,0x9d6141,shade);
@@ -238,8 +241,8 @@ function world(c,poses,origin,basis,width,frame,parts=study.parts){
       if(patch>.85)block(x+.5,y+.5+count,z+.5,0xe9734b);
     }
   }
-  if(c?.blocks)for(const [x,y,z,rgb,end] of c.blocks){
-    if(frame<end)block(x+.5,y+.5,z+.5,rgb,.93+.11*noise(x+37*y,z));
+  if(c?.blocks)for(const [x,y,z,rgb,end,start=0] of c.blocks){
+    if(frame>=start&&frame<end)block(x+.5,y+.5,z+.5,rgb,.93+.11*noise(x+37*y,z));
   }
   const bodies=c?.prop?[...poses,c.prop.motion[frame]]:poses;
   for(const [index,[a,b,d,i,j,k,w]] of bodies.entries()){
@@ -264,6 +267,7 @@ function world(c,poses,origin,basis,width,frame,parts=study.parts){
     if(!sun){
       gl.uniform3fv(id('hip'),poses[0].slice(0,3));
       gl.uniform1f(id('water'),c?.water||0);
+      gl.uniform1f(id('attenuation'),c?.attenuation??1);
       gl.uniform1f(id('aerial'),c?.aerial?1:0);
       if(study.legs)gl.uniform3fv(id('paw[0]'),Array.from({length:study.legs},(_,i)=>poses[3*i+3].slice(0,3)).flat());
     }

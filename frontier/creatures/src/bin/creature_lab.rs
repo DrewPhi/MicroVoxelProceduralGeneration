@@ -256,6 +256,20 @@ fn capture(case: Case, seed: u32, study: &Study) -> Value {
 }
 fn specimen(name: &str, seed: u32) -> Study {
     match name {
+        "beetle" => {
+            use frontier_creatures::blueprint::{Blueprint, BEETLE};
+            Study {
+                name: "Jewel beetle",
+                rig: Blueprint::parse(BEETLE)
+                    .unwrap()
+                    .build(seed, frontier_world::voxel_size())
+                    .unwrap(),
+                scale: 1.12,
+                focus: [0., 3.8],
+                pace: 1.25,
+                elevation: 0.,
+            }
+        }
         "conure" => Study {
             name: "Sun conure",
             rig: frontier_creatures::conure::rig(seed),
@@ -280,7 +294,7 @@ fn specimen(name: &str, seed: u32) -> Study {
             pace: 1.,
             elevation: 0.,
         },
-        "humanoid" | "climber" | "collision" => Study {
+        "humanoid" | "climber" | "crossing" | "collision" => Study {
             name: "Humanoid",
             rig: frontier_creatures::humanoid::rig(seed),
             scale: 2.65,
@@ -364,13 +378,56 @@ fn main() {
     let name = args.next().unwrap();
     let mode = args.next();
     let herd = mode.as_deref() == Some("herd");
-    let study = specimen(&name, seed);
-    if mode.as_deref() == Some("play") {
-        if name == "conure" {
-            return aviary::play(seed);
+    use frontier_creatures::blueprint::{Blueprint, Controller, KINGFISHER, TROUT};
+    let source = match name.as_str() {
+        "kingfisher" => Some(KINGFISHER.to_owned()),
+        "trout" => Some(TROUT.to_owned()),
+        "custom" => Some(env::var("CREATURE_MODEL_JSON").expect("use ./eval visual --model FILE")),
+        _ => None,
+    };
+    let invalid = |e: String| -> ! {
+        eprintln!("Invalid model: {e}");
+        std::process::exit(2)
+    };
+    let blueprint = source
+        .as_deref()
+        .map(|s| Blueprint::parse(s).unwrap_or_else(|e| invalid(e)));
+    let kind = match blueprint.as_ref().map(Blueprint::controller) {
+        Some(Controller::Fly) => "conure",
+        Some(Controller::Swim) => "koi",
+        _ => &name,
+    };
+    let build = |seed| {
+        let Some(model) = &blueprint else {
+            return specimen(&name, seed);
+        };
+        let rig = model
+            .build(seed, frontier_world::voxel_size())
+            .unwrap_or_else(|e| invalid(e));
+        let (scale, focus) = match model.controller() {
+            Controller::Fly => (1.36, [-1., 4.]),
+            Controller::Swim => (1.22, [-2., 4.]),
+            Controller::Walk => {
+                let h = rig.clearance / rig.pitch;
+                ((h / 6.).max(1.), [0., 0.85 * h])
+            }
+        };
+        Study {
+            name: "Custom",
+            rig,
+            scale,
+            focus,
+            pace: 1.,
+            elevation: 0.,
         }
-        if name == "koi" {
-            return aquarium::play(seed);
+    };
+    let study = build(seed);
+    if mode.as_deref() == Some("play") {
+        if kind == "conure" {
+            return aviary::play(&study.rig);
+        }
+        if kind == "koi" {
+            return aquarium::play(&study.rig);
         }
         return live::play(&study);
     }
@@ -408,14 +465,14 @@ fn main() {
         edges
     }
     use Case::*;
-    let mut data = json!({"edges":edges,"skeleton":skeleton,"seed":seed,"cases":[],"pitch":rig.pitch,"name":study.name,
+    let mut data = json!({"edges":edges,"skeleton":skeleton,"seed":seed,"cases":[],"pitch":rig.pitch,"name":blueprint.as_ref().map_or(study.name, Blueprint::name),
         "focus":study.focus,"height":rig.clearance/rig.pitch,"legs":rig.limbs.len(),
-        "scale":study.scale,"elevation":study.elevation,"kind":name});
+        "scale":study.scale,"elevation":study.elevation,"kind":kind});
     if herd {
         let individuals: Vec<_> = (0..20)
             .map(|id| {
                 let key = frontier_creatures::individual_seed(seed as u64, id);
-                let mut animal = rest_parts(&specimen(&name, key).rig);
+                let mut animal = rest_parts(&build(key).rig);
                 animal["seed"] = json!(key);
                 animal["id"] = json!(id);
                 animal
@@ -424,7 +481,7 @@ fn main() {
         data["herd"] = Value::Array(individuals);
     } else {
         data["course"] = json!(live::surface());
-        data["cases"] = if let Some(cases) = studies::capture(&name, seed, rig) {
+        data["cases"] = if let Some(cases) = studies::capture(kind, seed, rig) {
             Value::Array(cases)
         } else {
             Value::Array(
@@ -437,10 +494,12 @@ fn main() {
             )
         };
         let mut animal = rest_parts(rig);
-        let rest = match name.as_str() {
-            "conure" => {
-                Some(frontier_creatures::conure::Bird::new(seed, V::Y * rig.clearance).poses())
-            }
+        let rest = match kind {
+            "conure" => Some(
+                frontier_creatures::conure::Bird::from_rig(rig.clone(), V::Y * rig.clearance)
+                    .unwrap()
+                    .poses(),
+            ),
             "koi" => Some(
                 frontier_creatures::swim::Swimmer::new(rig.clone(), V::Y * rig.clearance)
                     .unwrap()
@@ -473,7 +532,8 @@ fn main() {
     let template = fs::read_to_string("creatures/viewer.html").unwrap();
     fs::write(
         folder.join(if herd { "herd.html" } else { "index.html" }),
-        template.replace("__DATA__", &data.to_string()),
+        // Model names in the JSON are user input, including possible HTML.
+        template.replace("__DATA__", &data.to_string().replace('<', "\\u003c")),
     )
     .unwrap();
 }

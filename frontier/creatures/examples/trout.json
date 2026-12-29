@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "controller": "swim",
+  "name": "Rainbow trout",
+  "density": 1000,
+  "clearance": 1,
+  "stride": 1,
+  "lift": 1,
+  "swing_seconds": 0.2,
+  "palette": {
+    "silver": ["#92afae", "#d3ded4"],
+    "belly": ["#e7d7bb", "#ffefd0"],
+    "back": ["#364d44", "#71916d"],
+    "stripe": ["#b94863", "#ff9294"],
+    "gill": ["#8f334d", "#da776c"],
+    "ink": ["#102128", "#302139"],
+    "fin": ["#ae6844", "#ea9f60"],
+    "edge": ["#573947", "#845947"]
+  },
+  "body": [
+    {"center":[2,0,0],"radii":[4.35,2.07,1.68],"growth":[0.5,0.6,0.4],"paint":"silver"},
+    {"center":[-1,0,0],"radii":[1.6,1.65,1.1],"paint":"silver"},
+    {"center":[1,1,0],"radii":[3.2,1.32,1.42],"paint":"back"},
+    {"center":[0,2,0],"radii":[1.45,1.26,0.4],"paint":"back"},
+    {"center":[2,-1,0],"radii":[2.95,1.04,1.3],"growth":[0.8,0.4,0.35],"paint":"belly"},
+    {"center":[4,0,0],"radii":[2.12,1.31,1.29],"paint":"back"},
+    {"center":[5,-1,0],"radii":[1.4,0.45,1.14],"paint":"belly"},
+    {"center":[1,0,-1],"radii":[3.1,0.5,0.5],"paint":"stripe"},
+    {"center":[1,0,1],"radii":[3.1,0.5,0.5],"paint":"stripe"},
+    {"center":[-1,1,-1],"radii":[0.5,0.5,0.5],"paint":"ink"},
+    {"center":[-1,1,1],"radii":[0.5,0.5,0.5],"paint":"ink"},
+    {"center":[2,1,-1],"radii":[0.5,0.5,0.5],"paint":"ink"},
+    {"center":[2,1,1],"radii":[0.5,0.5,0.5],"paint":"ink"},
+    {"center":[4,0,-1],"radii":[0.5,0.5,0.5],"paint":"gill"},
+    {"center":[4,0,1],"radii":[0.5,0.5,0.5],"paint":"gill"},
+    {"center":[5,0,-1],"radii":[0.5,0.5,0.5],"paint":"ink"},
+    {"center":[5,0,1],"radii":[0.5,0.5,0.5],"paint":"ink"},
+    {"center":[6,0,0],"radii":[0.5,0.5,0.5],"paint":"gill"}
+  ],
+  "legs": [],
+  "chains": [
+    {
+      "motion":"follow",
+      "socket":[-2.5,0,0],
+      "stiffness":70,
+      "links":[
+        {"offset":[-0.5,0,0],"shapes":[
+          {"center":[0,0,0],"radii":[0.45,1.3,0.45],"paint":"silver"},
+          {"center":[0,1,0],"radii":[0.45,0.45,0.45],"paint":"back"},
+          {"center":[0,0,0],"radii":[0.45,0.45,0.45],"paint":"stripe"}
+        ]},
+        {"offset":[-2,0,0],"shapes":[
+          {"center":[0,0,0],"radii":[1.6,1.55,0.45],"paint":"silver"},
+          {"center":[0,1,0],"radii":[1.2,0.45,0.45],"paint":"back"},
+          {"center":[0,0,0],"radii":[1.2,0.45,0.45],"paint":"stripe"}
+        ]},
+        {"offset":[-4,0,0],"shapes":[
+          {"center":[1,0,0],"radii":[1.45,1.8,0.45],"paint":"back"},
+          {"center":[-1,1,0],"radii":[1.25,0.45,0.45],"paint":"fin"},
+          {"center":[-1,-1,0],"radii":[1.25,0.45,0.45],"paint":"fin"},
+          {"center":[-1,2,0],"radii":[1.25,0.45,0.45],"paint":"edge"},
+          {"center":[-1,-2,0],"radii":[1.25,0.45,0.45],"paint":"edge"},
+          {"center":[0,0,0],"radii":[0.45,0.45,0.45],"paint":"gill"}
+        ]}
+      ]
+    },
+    {
+      "motion":"follow",
+      "socket":[2,-1,-1.5],
+      "stiffness":45,
+      "links":[
+        {"offset":[0,0,-1.5],"shapes":[
+          {"center":[0,0,0],"radii":[0.45,0.45,1.1],"paint":"fin"},
+          {"center":[-1,0,0],"radii":[0.45,0.45,0.45],"paint":"fin"},
+          {"center":[-1,0,-1],"radii":[1.1,0.45,0.45],"paint":"edge"}
+        ]}
+      ]
+    },
+    {
+      "motion":"follow",
+      "socket":[2,-1,1.5],
+      "stiffness":45,
+      "links":[
+        {"offset":[0,0,1.5],"shapes":[
+          {"center":[0,0,0],"radii":[0.45,0.45,1.1],"paint":"fin"},
+          {"center":[-1,0,0],"radii":[0.45,0.45,0.45],"paint":"fin"},
+          {"center":[-1,0,1],"radii":[1.1,0.45,0.45],"paint":"edge"}
+        ]}
+      ]
+    }
+  ]
+}

@@ -29,7 +29,7 @@ mod construction;
 mod rotor_trial;
 #[path = "creature_trial.rs"]
 mod creature_trial;
-pub(crate) use creature_trial::{conure_enabled, has_walkers, koi_enabled, report_species};
+pub(crate) use creature_trial::{conure_enabled, has_walkers, koi_enabled, report_species, validate_creatures};
 #[path = "mining_foot.rs"]
 mod foot;
 #[path = "quarry_saw.rs"]
@@ -114,6 +114,7 @@ struct Aim {
 #[derive(Default)]
 pub struct Overlay {
     pub visible: bool,
+    creature: Option<creature_trial::Marker>,
     pub outline: Option<[[f32; 2]; 4]>,
     pub charge: Option<f32>,
     pulse: Option<[f32; 2]>,
@@ -128,6 +129,9 @@ pub struct Overlay {
 impl Overlay {
     pub fn draw(&self, ctx: &egui::Context) {
         use egui::{Color32, Shape, Stroke, Vec2};
+        if let Some(marker) = &self.creature {
+            marker.draw(ctx);
+        }
         if !self.visible && self.save_notice.is_none() {
             return;
         }
@@ -1604,6 +1608,7 @@ impl Mining {
         let (build_outlines, build_message) = self.build_overlay(camera, aspect);
         Overlay {
             pulse,
+            creature: self.creature_overlay(camera, aspect),
             bomb_label: bombs_enabled().then(|| self.bomb.label()),
             save_notice,
             build_outlines,

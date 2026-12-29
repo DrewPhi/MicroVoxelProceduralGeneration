@@ -1,18 +1,18 @@
-//! Sun conure keyboard inputs on an infinite native-cell sand plane.
+//! Flight controls on an infinite native-cell sand plane.
 //! Same 240 Hz drive as the recorded studies. One output per input line.
 use super::{compact, serialize_pose};
 use frontier_creatures::{
-    conure::{self, Bird, Flight, Mode},
-    Terrain, TICK,
+    conure::{Bird, Flight, Mode},
+    Rig, Terrain, TICK,
 };
 use frontier_world::{Cell, Material, VoxelGrid};
 use glam::{DQuat as Q, DVec3 as V};
 use std::io::{self, BufRead, Write};
 
-struct Sand;
+struct Sand(VoxelGrid);
 impl Terrain for Sand {
     fn grid(&self) -> VoxelGrid {
-        VoxelGrid::DEFAULT
+        self.0
     }
     fn material(&self, c: Cell) -> Material {
         if c.y < 0 {
@@ -25,9 +25,10 @@ impl Terrain for Sand {
 
 type Input = (u32, f64, f64, f64, bool, bool, bool, bool, bool);
 
-pub(super) fn play(seed: u32) {
-    let clearance = conure::rig(seed).clearance;
-    let spawn = || Bird::new(seed, V::Y * clearance);
+pub(super) fn play(rig: &Rig) {
+    let sand = Sand(VoxelGrid::new(rig.pitch).expect("valid flight model pitch"));
+    let spawn =
+        || Bird::from_rig(rig.clone(), V::Y * rig.clearance).expect("validated flight model");
     let mut bird = spawn();
     let (mut heading, mut rate) = (0_f64, 0_f64);
     let mut airborne = false;
@@ -83,7 +84,7 @@ pub(super) fn play(seed: u32) {
             };
             let velocity = Q::from_rotation_y(heading) * V::X * speed + V::Y * rise;
             bird.step(
-                &Sand,
+                &sand,
                 Flight {
                     velocity,
                     heading,

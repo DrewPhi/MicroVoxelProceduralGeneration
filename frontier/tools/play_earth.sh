@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Earth defaults to manual checkpoints. Never replay Highlands edits on another source.
 set -euo pipefail
+caller=$PWD
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 export FRONTIER_EARTH=1 FRONTIER_HIGHLANDS_SAVE=off
 unset FRONTIER_PROJECT FRONTIER_STUDIO FRONTIER_EARTH_SPILLWAY
@@ -8,6 +9,13 @@ if ! grep -aq FRONTIER_EARTH "${FRONTIER_HIGHLANDS_BIN:-target/release/frontier}
     echo 'Build the 6.8 release launcher first.' >&2
     exit 1
 fi
+case "${1:-}" in
+    beetle|kingfisher|trout|creature|burrow)
+        if ! grep -aq FRONTIER_DESKTOP_CREATURE "${FRONTIER_HIGHLANDS_BIN:-target/release/frontier}"; then
+            echo 'Build the creature-enabled launcher with ./eval quick launcher' >&2
+            exit 1
+        fi ;;
+esac
 case "${1:-}" in
     ship|jetski|rowboat)
         craft=$1
@@ -97,6 +105,47 @@ case "${1:-}" in
     headwall) shift; set -- --seed 3207388187 --eye -34370,1463.18,20266 --target -34465.012373,1431.992671,20266.000001 --sun-azimuth 293 --sun-elevation 20 "$@" ;;
     saddle) shift; set -- --seed 58588527 --eye -6607.934342,1753.24,-20682.065658 --target -6540.750448,1722.052671,-20749.249552 --sun-azimuth 293 --sun-elevation 20 "$@" ;;
     flowers) shift; set -- --seed 3744885251 --eye 11150,6.15,19104 --target 11219.840115,-9.493448,19173.840115 --sun-azimuth 298 --sun-elevation 24 "$@" ;;
+    beetle|kingfisher|trout|creature)
+        mode="$1"
+        shift
+        unset FRONTIER_BURROW FRONTIER_CREATURE_FILE FRONTIER_SWIMMER_FILE FRONTIER_FLYER_FILE
+        unset FRONTIER_KINGFISHER FRONTIER_TROUT
+        export FRONTIER_WALKERS='' FRONTIER_FOX=0 FRONTIER_CONURE=0 FRONTIER_KOI=0
+        case "$mode" in
+            kingfisher) export FRONTIER_KINGFISHER=1; type=fly ;;
+            trout) export FRONTIER_TROUT=1; type=swim ;;
+            beetle) type=walk ;;
+            creature)
+                type=walk
+                case "${1:-}" in walk|fly|swim) type=$1; shift ;; esac
+                file=${1:-}
+                [[ $file == /* ]] || file=$caller/$file
+                if [[ $# == 0 || ! -r $file || ! -f $file ]]; then
+                    echo "Use tools/play_earth.sh creature [walk|fly|swim] path/to/animal.json" >&2
+                    exit 2
+                fi
+                shift
+                case "$type" in
+                    fly) export FRONTIER_FLYER_FILE="$file" ;;
+                    swim) export FRONTIER_SWIMMER_FILE="$file" ;;
+                    walk) export FRONTIER_CREATURE_FILE="$file" ;;
+                esac ;;
+        esac
+        case "$type" in
+            swim)
+                export FRONTIER_KOI=1
+                set -- --seed 44 --eye -12976,-0.56,45056 --target -12976,-0.66,45059.2 --sun-azimuth 205 --sun-elevation 38 "$@" ;;
+            fly)
+                export FRONTIER_CONURE=1
+                set -- --seed 3744885251 --eye 11150,6.15,19104 --target 11219.840115,-9.493448,19173.840115 --sun-azimuth 298 --sun-elevation 24 "$@" ;;
+            walk)
+                export FRONTIER_WALKERS=custom
+                set -- --seed 1270969192 --eye -10531.1308,122.8,-10001.26379 --target -10461.1308,101.8,-9931.26379 --sun-azimuth 298 --sun-elevation 24 "$@" ;;
+        esac ;;
+    burrow)
+        shift
+        export FRONTIER_BURROW=1 FRONTIER_WALKERS=meerkat FRONTIER_FOX=0 FRONTIER_CONURE=0 FRONTIER_KOI=0
+        set -- --seed 1270969192 --eye -10528.09,122.82,-9998.67 --target -10527.08,121.88,-10000.5 --sun-azimuth 298 --sun-elevation 34 "$@" ;;
     companions|pack|wildlife)
         default_foxes=1
         if [[ $1 == pack ]]; then default_foxes=16; fi
@@ -122,7 +171,7 @@ case "${1:-}" in
         fi
         exec tools/play_highlands.sh waterfall "$@" --player-edit off ;;
     waterfall) shift; exec tools/play_highlands.sh waterfall "$@" --player-edit off ;;
-    -h|--help) echo "Usage: tools/play_earth.sh [ship|rowboat|jetski|bomb|cave|cavern|ravine|arch|glade|palms|cliffs|horn|arete|headwall|saddle|flowers|companions|pack|wildlife|koi|understory|treetops|waterfall|spillway|fjord|divide|estuary|plains|canyon|forest|taiga|desert|rainforest|savanna|tundra|marsh|autumn|spires|bloom|heather|scarlet|poppy|lupine|gorge|basin|canopy|needles|channels|summit|alpine|confluence|riverbend|lagoon|basalt|trough|rainshadow|isles|glen|barrens|icefield|vents|stacks|karst|mesa|sound|reef|caldera|erg|shingle|mineral|heath|cirque|delta|salt|grove|highpass|crater|inland|narrows|rolling|prairie|foothills|meadow|steppe|plateau|highland|--seed NUMBER] [game flags]"
+    -h|--help) echo "Usage: tools/play_earth.sh [ship|rowboat|jetski|bomb|cave|cavern|ravine|arch|glade|palms|cliffs|horn|arete|headwall|saddle|flowers|beetle|kingfisher|trout|creature [walk|fly|swim] FILE|burrow|companions|pack|wildlife|koi|understory|treetops|waterfall|spillway|fjord|divide|estuary|plains|canyon|forest|taiga|desert|rainforest|savanna|tundra|marsh|autumn|spires|bloom|heather|scarlet|poppy|lupine|gorge|basin|canopy|needles|channels|summit|alpine|confluence|riverbend|lagoon|basalt|trough|rainshadow|isles|glen|barrens|icefield|vents|stacks|karst|mesa|sound|reef|caldera|erg|shingle|mineral|heath|cirque|delta|salt|grove|highpass|crater|inland|narrows|rolling|prairie|foothills|meadow|steppe|plateau|highland|--seed NUMBER] [game flags]"
         echo "Use bomb [strength] to multiply blast volume (positive integer, default 1). Press G to throw and G again to detonate."
         echo "Use cave, cavern, ravine or arch followed by optional --seed NUMBER to scout a procedural site."
         exit 0 ;;

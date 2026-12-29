@@ -102,26 +102,30 @@ struct Planform {
     body: f64,
 }
 impl Planform {
+    // Extended lifting cells relative to the shoulder. Coverts in other
+    // local Y layers add mass but no planform area.
+    fn panels(chain: &Chain, pitch: f64) -> impl Iterator<Item = V> + '_ {
+        let mut arm = V::ZERO;
+        chain.links.iter().flat_map(move |(part, delta)| {
+            arm += *delta;
+            let offset = arm;
+            part.cells
+                .iter()
+                .filter(move |b| b.center.y.abs() <= pitch * 0.1)
+                .map(move |b| offset + b.center)
+        })
+    }
     fn new(r: &Rig) -> Self {
         let s = r.pitch;
         let mut wing = Self::default();
         for (c, a) in r.chains[2..].iter().zip(&mut wing.sides) {
-            let mut arm = 0.;
-            for (part, delta) in &c.links {
-                arm += delta.z;
-                for b in &part.cells {
-                    // Count the planform once even where layered coverts
-                    // are two cells deep.
-                    if b.center.y.abs() > s * 0.1 {
-                        continue;
-                    }
-                    let radius = (arm + b.center.z).abs();
-                    a.area += s * s;
-                    a.reach = a.reach.max(radius + c.socket.z.abs() + 0.5 * s);
-                    a.first += s * s * radius;
-                    a.second += s * s * radius.powi(2);
-                    a.third += s * s * radius.powi(3);
-                }
+            for panel in Self::panels(c, s) {
+                let radius = panel.z.abs();
+                a.area += s * s;
+                a.reach = a.reach.max(radius + c.socket.z.abs() + 0.5 * s);
+                a.first += s * s * radius;
+                a.second += s * s * radius.powi(2);
+                a.third += s * s * radius.powi(3);
             }
         }
         let mut silhouette = std::collections::BTreeSet::new();
@@ -283,6 +287,40 @@ impl Bird {
             roll_inertia,
         })
     }
+    /// Validate an authored flyer's lifting surfaces in the extended pose.
+    /// Procedural birds and saved rigs can continue to use `from_rig`.
+    pub fn from_blueprint(rig: Rig, at: V) -> Result<Self, &'static str> {
+        let bird = Self::from_rig(rig, at)?;
+        let pitch = bird.rig.pitch;
+        for chain in &bird.rig.chains[2..] {
+            let side = chain.socket.z.signum();
+            let mut panels = Vec::new();
+            for p in Planform::panels(chain, pitch) {
+                let p = p / pitch;
+                // The area moments assume positive outward radius. Folding
+                // a negative radius would reverse the sign of the stroke.
+                if side * p.z < -1e-9 {
+                    return Err("wing lifting cells must extend outwards from the shoulder");
+                }
+                panels.push(p);
+            }
+            // Project onto XZ before testing. Fractional offsets can cause
+            // partial overlap even between cells with distinct rounded IDs.
+            panels.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+            const EDGE: f64 = 1. - 1e-9;
+            for (i, p) in panels.iter().enumerate() {
+                for q in &panels[i + 1..] {
+                    if q.x - p.x >= EDGE {
+                        break;
+                    }
+                    if (q.z - p.z).abs() < EDGE {
+                        return Err("overlapping wing panels would count lifting area twice");
+                    }
+                }
+            }
+        }
+        Ok(bird)
+    }
     pub fn wing_area(&self, side: Side) -> f64 {
         self.wing.sides[side.index()].area
     }
@@ -437,6 +475,11 @@ impl Bird {
     }
     pub fn poses(&self) -> Vec<Pose> {
         let mut p = Vec::with_capacity(13);
+        self.poses_into(&mut p);
+        p
+    }
+    pub fn poses_into(&self, p: &mut Vec<Pose>) {
+        p.clear();
         let body = self.body();
         p.push(body);
         let yaw = Q::from_rotation_y(self.yaw.angle);
@@ -469,7 +512,6 @@ impl Bird {
                 });
             }
         }
-        p
     }
 
     // Velocity tracking allocates required forces between ordinary
@@ -846,15 +888,24 @@ impl Bird {
 }
 
 pub fn demo(seed: u32, case: usize) -> Vec<Sample> {
-    struct Course(bool);
+    demo_rig(&rig(seed), case)
+}
+
+/// Run the flight studies with any validated two-foot flyer. The course
+/// uses the model's own cell pitch, including the removable branch.
+pub fn demo_rig(rig: &Rig, case: usize) -> Vec<Sample> {
+    struct Course {
+        branch: bool,
+        grid: VoxelGrid,
+    }
     impl Terrain for Course {
         fn grid(&self) -> VoxelGrid {
-            VoxelGrid::DEFAULT
+            self.grid
         }
         fn material(&self, c: Cell) -> Material {
             if c.y < 0 {
                 Material::Sand
-            } else if self.0
+            } else if self.branch
                 && (-1..=1).contains(&c.x)
                 && ((c.y == 8 && (-16..=16).contains(&c.z))
                     || ((0..8).contains(&c.y) && (-12..=-10).contains(&c.z)))
@@ -865,12 +916,12 @@ pub fn demo(seed: u32, case: usize) -> Vec<Sample> {
             }
         }
     }
-    let mut course = Course(case == 2);
-    let r = rig(seed);
-    let mut bird = Bird::new(
-        seed,
-        V::Y * (r.clearance + if course.0 { 9. * r.pitch } else { 0. }),
-    );
+    let mut course = Course {
+        branch: case == 2,
+        grid: VoxelGrid::new(rig.pitch).expect("valid flight model pitch"),
+    };
+    let start = rig.clearance + if course.branch { 9. * rig.pitch } else { 0. };
+    let mut bird = Bird::from_rig(rig.clone(), V::Y * start).expect("validated flight model");
     let mut frames = Vec::new();
     for i in 0..150 {
         if case == 3 && i == 58 {
@@ -896,7 +947,7 @@ pub fn demo(seed: u32, case: usize) -> Vec<Sample> {
             _ => (Mode::Perch, 0., -1.7, 0., "Settle"),
         };
         if i == 60 {
-            course.0 = false;
+            course.branch = false;
         }
         let velocity = Q::from_rotation_y(heading) * V::X * x + V::Y * y;
         for _ in 0..8 {

@@ -16,16 +16,16 @@ pub(super) fn turn(from: Q, to: Q) -> Q {
 }
 
 impl Foot {
-    pub(super) fn leg_poses(&self, leg: &Limb, body: Pose) -> [Pose; 3] {
+    pub(super) fn leg_poses(&self, leg: &Limb, body: Pose, yaw: Q) -> [Pose; 3] {
         let hip = body.point(leg.socket);
         let mut knee = leg.knee(hip, self.at, body.orientation);
         if let Some(y) = self.knee_floor {
             knee = recovery::clear_knee(hip, self.at, knee, y);
         }
-        self.frames(body, hip, knee)
+        self.frames(body, hip, knee, yaw)
     }
 
-    fn frames(&self, body: Pose, hip: V, knee: V) -> [Pose; 3] {
+    fn frames(&self, body: Pose, hip: V, knee: V, yaw: Q) -> [Pose; 3] {
         let bone = |a, b| {
             let d: V = body.orientation.inverse() * (b - a);
             Pose {
@@ -39,7 +39,7 @@ impl Foot {
             bone(knee, self.at),
             Pose {
                 at: self.at,
-                orientation: Q::from_rotation_y(body.orientation.to_euler(glam::EulerRot::YXZ).0),
+                orientation: yaw,
             },
         ]
     }
@@ -47,9 +47,9 @@ impl Foot {
     // The inverse kinematics solution is a circle. Rotate the carried
     // bend toward the preferred one on that circle, keeping both segment
     // lengths. Transport the twist on each bone to its new direction.
-    pub(super) fn align_leg(&mut self, leg: &Limb, body: Pose) {
+    pub(super) fn align_leg(&mut self, leg: &Limb, body: Pose, yaw: Q) {
         let old = **self.inherited.as_ref().unwrap();
-        let desired = self.leg_poses(leg, body);
+        let desired = self.leg_poses(leg, body, yaw);
         let hip = desired[0].at;
         let axis = (self.at - hip).try_normalize().unwrap_or(-V::Y);
         let bend = desired[1].at - hip;
@@ -61,7 +61,7 @@ impl Foot {
         if let Some(y) = self.knee_floor {
             knee = recovery::clear_knee(hip, self.at, knee, y);
         }
-        let mut next = self.frames(body, hip, knee);
+        let mut next = self.frames(body, hip, knee, yaw);
         for i in 0..3 {
             let mut prior = old[i].orientation;
             if i < 2 {

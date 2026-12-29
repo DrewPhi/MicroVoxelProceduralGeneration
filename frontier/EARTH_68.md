@@ -20,7 +20,7 @@ meadow filter. The embedded launcher (`./eval quick launcher`) and
 packaged builds retain their previous defaults. Both builds share the same
 executable path, so repeat the development build command after an embedded run.
 
-## Checkpoints and water in the unreleased checkout
+## Checkpoints and water
 
 Earth starts fresh and does not autosave. On land, press **F5** to save
 your position, edits, loose pieces and local water in `output/earth-play/`.
@@ -39,10 +39,26 @@ See [watercraft controls and saves](WATER_68.md).
 
 `./tools/play_earth.sh companions` starts in the dunes near a fox and a
 sun conure. `./tools/play_earth.sh koi` starts just below the ocean
-surface with a swimming koi. The desktop menu has **Fox + bird** and
-**Koi** buttons for those same starting views. Try
+surface with a swimming koi. The desktop menu has a **Wildlife**
+option with an **Animals** menu for these and six other views. Try
 `./tools/play_earth.sh wildlife` for all five walking rigs and a conure
 or `./tools/play_earth.sh pack` for up to 16 foxes and a conure.
+Use `./tools/play_earth.sh burrow` to watch a meerkat excavate one
+surveyed dune. It can be interrupted by contact or a change to the site.
+The `beetle`, `kingfisher` and `trout` presets load the
+[JSON examples](creatures/BLUEPRINTS.md) embedded in the engine.
+Drop a local model file into the launcher to use an edited copy.
+The [public player](https://drewphi.github.io/microvoxel-gallery/creatures/physics/)
+has model downloads and footage captured in Earth.
+
+Click to capture the pointer. With no vehicle active, press **F2**
+to select an animal, then use the arrows to steer. Use **Page Up**
+and **Page Down** to climb or dive. Aim at the top of a solid cell
+within 32 m and press **F3** to send a walker there. The amber marker
+tracks your selection. The purple marker shows the goal. Press **F1**
+to let the animal move on its own. The burrow preset reserves its
+meerkat for the digging task.
+
 For another location, set
 `FRONTIER_CONURE=1`, `FRONTIER_FOX=1` or `FRONTIER_KOI=1` before the
 launch command. The fox needs open dry ground and the fish needs
@@ -50,11 +66,12 @@ enough water near the camera. The surface obscures the fish from above.
 
 For a custom group, use `FRONTIER_WALKERS=deer,meerkat,deer,humanoid ./tools/play_earth.sh companions`.
 Each entry gets a persistent ID. A missing spawn site leaves that slot
-vacant. The saved roster takes priority when you restore with **F9**.
+vacant. Wildlife presets in the same world share one save slot. The
+saved roster takes priority when you restore with **F9**.
 Manual checkpoints include actuator damage, detached limbs, motion and
 steering. Worlds without creatures still use the old file layout.
 
-For direct keyboard control of a flying or swimming creature, see the
+For interactive obstacle courses and flight or swimming trials, see the
 [motion lab and filmed examples](creatures/README.md#physics-studies).
 
 ## Throwable bombs

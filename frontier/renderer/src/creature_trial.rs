@@ -14,12 +14,20 @@ use frontier_world::{
 };
 use std::{cell::RefCell, sync::OnceLock};
 
+#[path = "creature_blueprint.rs"]
+mod blueprint;
+pub(crate) use blueprint::validate_creatures;
+#[path = "creature_burrow.rs"]
+mod burrow;
 #[path = "creature_contact.rs"]
 mod contact;
 #[path = "creature_damage.rs"]
 mod damage;
 #[path = "creature_fish.rs"]
 mod fish;
+#[path = "creature_orders.rs"]
+mod orders;
+pub(super) use orders::Marker;
 #[path = "creature_pair.rs"]
 mod pair;
 #[path = "creature_save.rs"]
@@ -44,6 +52,7 @@ struct Flyer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Species {
+    Custom,
     Conure,
     Fox,
     Meerkat,
@@ -88,6 +97,9 @@ fn walkers() -> &'static [Species] {
             .filter(|v| !v.is_empty())
             .take(MAX_WALKERS)
             .filter_map(|name| {
+                if name == "custom" {
+                    return Some(Species::Custom);
+                }
                 let entry = WALKERS.iter().find(|(_, key, _)| name == *key);
                 if entry.is_none() {
                     eprintln!("Unknown walker {name}, skipping");
@@ -104,6 +116,11 @@ pub(crate) fn report_species() -> impl Iterator<Item = (&'static str, bool, Spec
     [
         ("conure", conure_enabled(), Species::Conure),
         ("koi", koi_enabled(), Species::Koi),
+        (
+            "custom",
+            walkers().contains(&Species::Custom),
+            Species::Custom,
+        ),
     ]
     .into_iter()
     .chain(
@@ -114,6 +131,7 @@ pub(crate) fn report_species() -> impl Iterator<Item = (&'static str, bool, Spec
 }
 
 struct Actor {
+    definition: Option<String>,
     species: Species,
     owner: Owner,
     parts: std::ops::Range<usize>,
@@ -123,6 +141,8 @@ struct Actor {
     damage: damage::Damage,
 }
 struct Scene {
+    burrow: Option<burrow::Task>,
+    orders: orders::Orders,
     flyer: Option<Flyer>,
     koi: Option<fish::Koi>,
     pack: Population,
@@ -130,6 +150,7 @@ struct Scene {
     actors: Vec<Actor>,
     models: Vec<FallingBody>,
     offsets: Vec<DVec3>,
+    scratch: Vec<frontier_creatures::Pose>,
     cache: spawn::GroundCache,
     clock: frontier_physics::Clock,
     disturbance: Option<(DVec3, u64)>,
@@ -169,6 +190,12 @@ impl Flyer {
         let (forward, right) = basis(camera);
         let heading = (-right.z).atan2(right.x);
         let seed = world.seed() as u32 ^ 0x1de8_97ad;
+        let controller = blueprint::Controller::Fly;
+        let model = blueprint::configured(controller)
+            .ok()?
+            .map(|text| blueprint::model(controller, text, seed))
+            .transpose()
+            .ok()?;
         // Try open positions within the current view. Never carve a
         // spawn volume or move an existing bird to a new camera position.
         let mut bird = {
@@ -184,7 +211,11 @@ impl Flyer {
                 if world.contains_water(voxel_grid().checked_cell(at.to_array())?) {
                     return None;
                 }
-                let b = Bird::new(seed, at).facing(heading);
+                let b = match model.as_ref() {
+                    Some(rig) => Bird::from_rig(rig.clone(), at).ok()?,
+                    None => Bird::new(seed, at),
+                }
+                .facing(heading);
                 let free = b.rig().parts().zip(b.poses()).all(|(p, t)| {
                     p.cells.iter().all(|cell| {
                         voxel_grid()
@@ -211,7 +242,15 @@ impl Flyer {
         air: Air<'_>,
         walking: bool,
         tick: u64,
+        steering: Option<frontier_creatures::Drive>,
     ) {
+        if let Some(d) = steering {
+            self.heading = d.heading;
+            let wind = air.wind(self.bird.body().at).as_dvec3();
+            let goal = Flight::from_drive(d, wind, self.bird.grounded());
+            self.bird.step(ground, goal);
+            return;
+        }
         let (forward, right) = basis(camera);
         // Approach within arm's reach on the near side of the orbit
         // only when there is a physical walker.
@@ -262,6 +301,8 @@ impl Flyer {
 impl Scene {
     fn empty(world: &World) -> Self {
         Self {
+            burrow: None,
+            orders: Default::default(),
             water: Default::default(),
             flyer: None,
             koi: None,
@@ -269,6 +310,7 @@ impl Scene {
             actors: Vec::new(),
             models: Vec::new(),
             offsets: Vec::new(),
+            scratch: Vec::new(),
             cache: spawn::GroundCache::default(),
             clock: Default::default(),
             disturbance: None,
@@ -299,20 +341,20 @@ impl Scene {
                         f.bird.body().at,
                         world.seed(),
                     );
+                    scene.actors.last_mut().unwrap().definition =
+                        blueprint::configured(blueprint::Controller::Fly)
+                            .ok()?
+                            .map(str::to_owned);
                     scene.flyer = Some(f);
                 }
             }
             for (index, &species) in roster.iter().take(count).enumerate() {
-                let (_, _, build) = WALKERS.iter().find(|(s, _, _)| *s == species)?;
                 let id = index as u64 + 1;
-                if let Some(animal) = spawn::on_ground(
-                    world,
-                    camera,
-                    &ground,
-                    id,
-                    &scene.actors,
-                    build(individual_seed(world.seed(), id)),
-                ) {
+                let (rig, definition) =
+                    blueprint::build(species, individual_seed(world.seed(), id)).ok()?;
+                if let Some(animal) =
+                    spawn::on_ground(world, camera, &ground, id, &scene.actors, rig)
+                {
                     scene.register(
                         Owner::Walker(id),
                         species,
@@ -320,6 +362,7 @@ impl Scene {
                         animal.body().at,
                         world.seed(),
                     );
+                    scene.actors.last_mut().unwrap().definition = definition;
                     scene.pack.insert(id, animal).expect("unique actor id");
                 }
             }
@@ -345,6 +388,11 @@ impl Scene {
                 koi.swimmer.body().at,
                 world.seed(),
             );
+            self.actors.last_mut().unwrap().definition =
+                blueprint::configured(blueprint::Controller::Swim)
+                    .ok()
+                    .flatten()
+                    .map(str::to_owned);
             self.koi = Some(koi);
         }
     }
@@ -384,6 +432,7 @@ impl Scene {
         }
 
         self.actors.push(Actor {
+            definition: None,
             owner,
             species,
             parts: first..self.models.len(),
@@ -410,6 +459,9 @@ impl Scene {
     }
 
     fn publish(&mut self) {
+        // One buffer shared by the entire group, sized by the largest rig.
+        // The renderer consumes each pose before the next actor overwrites it.
+        let mut poses = std::mem::take(&mut self.scratch);
         for actor in &self.actors {
             if actor.damage.publish(
                 &mut self.models[actor.parts.clone()],
@@ -417,31 +469,46 @@ impl Scene {
             ) {
                 continue;
             }
-            let (poses, center, v, w) = match actor.owner {
+            let (center, v, w) = match actor.owner {
                 Owner::Flyer => {
                     let b = &self.flyer.as_ref().unwrap().bird;
-                    (b.poses(), b.body().at, b.velocity(), DVec3::ZERO)
+                    b.poses_into(&mut poses);
+                    (b.body().at, b.velocity(), DVec3::ZERO)
                 }
                 Owner::Koi => {
                     let a = &self.koi.as_ref().unwrap().swimmer;
-                    (a.poses(), a.center(), a.velocity(), a.spin())
+                    a.poses_into(&mut poses);
+                    (a.center(), a.velocity(), a.spin())
                 }
                 Owner::Walker(id) => {
                     let a = self.animal(id);
-                    (a.poses(), a.body().at, a.velocity(), a.spin())
+                    a.poses_into(&mut poses);
+                    (a.body().at, a.velocity(), a.spin())
                 }
             };
             debug_assert_eq!(actor.parts.len(), poses.len());
-            for (i, p) in actor.parts.clone().zip(poses) {
+            for (i, p) in actor.parts.clone().zip(&poses) {
                 let model = &mut self.models[i];
                 model.set_model_pose(p.point(self.offsets[i]), p.orientation.as_quat());
                 model.set_model_twist(center, v, w);
             }
         }
+        self.scratch = poses;
     }
 
     fn ticks(&self) -> u64 {
         self.clock.tick / PERIOD
+    }
+    fn display_name(&self, actor: &Actor) -> String {
+        if actor.definition.is_none() {
+            return format!("{:?}", actor.species);
+        }
+        let rig = match actor.owner {
+            Owner::Walker(id) => self.animal(id).rig(),
+            Owner::Flyer => self.flyer.as_ref().unwrap().bird.rig(),
+            Owner::Koi => self.koi.as_ref().unwrap().swimmer.rig(),
+        };
+        rig.trunk.name.clone()
     }
 
     #[cfg(test)]
@@ -486,7 +553,14 @@ impl Scene {
             // A solitary swimmer never needs a solid-only world snapshot.
             if self.actors.len() == 1 {
                 for tick in start..start + steps {
-                    k.step(world, player, tick, surface, &mut self.water);
+                    k.step(
+                        world,
+                        player,
+                        tick,
+                        surface,
+                        &mut self.water,
+                        self.orders.drive(Owner::Koi, 0.9),
+                    );
                 }
                 self.publish();
                 return;
@@ -513,14 +587,34 @@ impl Scene {
             }));
             for tick in start..start + steps {
                 if let Some(f) = self.flyer.as_mut().filter(|_| !skip_bird) {
-                    f.step(&flight_ground, camera, air, walking, tick);
+                    f.step(
+                        &flight_ground,
+                        camera,
+                        air,
+                        walking,
+                        tick,
+                        self.orders.drive(Owner::Flyer, 4.5),
+                    );
                 }
                 if let Some(k) = self.koi.as_mut().filter(|_| !skip_fish) {
-                    k.step(world, player, tick, surface, &mut self.water);
+                    k.step(
+                        world,
+                        player,
+                        tick,
+                        surface,
+                        &mut self.water,
+                        self.orders.drive(Owner::Koi, 0.9),
+                    );
                 }
                 if !self.pack.is_empty() {
                     if tick % 240 == 0 {
                         spawn::roam(&mut self.pack, &mut self.actors);
+                    }
+                    if self.orders.active() {
+                        // Plan on the current edited water volume. Temporary
+                        // capillary waves only affect physical propulsion.
+                        let terrain = self.water.terrain(world, None);
+                        self.orders.step(&mut self.pack, world, &terrain);
                     }
                     let threat = self
                         .disturbance
@@ -584,11 +678,11 @@ pub(crate) fn fox_count() -> usize {
 impl Mining {
     pub(crate) fn creature_trial(
         &mut self,
-        world: &World,
+        world: &mut World,
         camera: Camera,
         dt: f32,
         air: Air<'_>,
-        walker: Option<&mut crate::walking::WalkingCamera>,
+        mut walker: Option<&mut crate::walking::WalkingCamera>,
         surface: Option<&crate::voxel_waves::Surface>,
     ) {
         let (fly, roster, swim) = (conure_enabled(), walkers(), koi_enabled());
@@ -596,6 +690,9 @@ impl Mining {
             || !world.is_highlands()
             || dt <= 0.
         {
+            return;
+        }
+        if self.step_burrow(world, camera, dt, walker.as_deref_mut()) {
             return;
         }
         if self.companion.scene.is_none() {
@@ -659,6 +756,17 @@ impl Mining {
             0
         };
         (n, if n > 0 { s.ticks() - birth } else { 0 })
+    }
+    /// Report actual model names separately from the historical slot keys.
+    pub(crate) fn creature_names(&self, species: Species) -> Vec<String> {
+        let Some(s) = self.companion.scene.as_ref() else {
+            return vec![];
+        };
+        s.actors
+            .iter()
+            .filter(|a| a.species == species)
+            .map(|a| s.display_name(a))
+            .collect()
     }
     /// World-space spine positions, in persistent actor order. Only
     /// collected when a caller requests a report.

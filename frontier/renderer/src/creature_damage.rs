@@ -13,8 +13,8 @@ use glam::DQuat;
 
 #[derive(Default)]
 pub(super) struct Damage {
-    // Each bit is a weakened actuator, two wings or up to eight legs.
-    weak: u8,
+    // Each bit is a weakened actuator, two wings or up to sixteen legs.
+    weak: u16,
     fallen: Option<Box<Fallen>>,
 }
 
@@ -215,7 +215,7 @@ pub(super) fn stumble(scene: &mut Scene, index: usize) {
 const BREAK: f64 = 6.125;
 pub(super) const STUMBLE: f64 = 2.;
 
-fn weaken(scene: &mut Scene, index: usize, mask: u8) {
+fn weaken(scene: &mut Scene, index: usize, mask: u16) {
     scene.actors[index].damage.weak = mask;
     match scene.actors[index].owner {
         Owner::Flyer => {
@@ -385,8 +385,14 @@ pub(super) fn step(
 // Save the original joint frames as well as live segment motion. Rebinding
 // joints in the fallen pose would change their stops and reconnect pieces.
 impl Damage {
-    pub(super) fn encode(&self, out: &mut Vec<u8>) {
-        out.push(self.weak);
+    pub(super) fn encode(&self, out: &mut Vec<u8>, species: Species) {
+        // Built-in actors keep the original one-byte record. User-defined
+        // walkers may have more than eight independently driven legs.
+        if species == Species::Custom {
+            out.extend(self.weak.to_le_bytes());
+        } else {
+            out.push(self.weak.try_into().expect("built-in actuator mask"));
+        }
         let Some(f) = &self.fallen else {
             out.push(0);
             return;
@@ -401,9 +407,13 @@ impl Damage {
 }
 
 pub(super) fn restore(scene: &mut Scene, index: usize, input: &mut &[u8]) -> Result<(), String> {
-    let (h, tail) = input.split_at_checked(2).ok_or("missing injury record")?;
-    let (weak, n) = (h[0], usize::from(h[1]));
     let actor = scene.actors.get(index).ok_or("missing actor")?;
+    let mut tail = *input;
+    let mut weak = u16::from(take::<u8>(&mut tail)?);
+    if actor.species == Species::Custom {
+        weak |= u16::from(take::<u8>(&mut tail)?) << 8;
+    }
+    let n = usize::from(take::<u8>(&mut tail)?);
     let rig = match actor.owner {
         Owner::Flyer => scene.flyer.as_ref().ok_or("missing flyer")?.bird.rig(),
         Owner::Walker(id) => scene.animal(id).rig(),
@@ -415,8 +425,8 @@ pub(super) fn restore(scene: &mut Scene, index: usize, input: &mut &[u8]) -> Res
         Owner::Koi => 0,
     };
     if actor.damage.active()
-        || count > 8
-        || (u16::from(weak) >> count) != 0
+        || count > 16
+        || (u32::from(weak) >> count) != 0
         || (n != 0 && n != actor.parts.len())
     {
         return Err("invalid injury topology".into());
@@ -513,7 +523,9 @@ mod tests {
                 < 1e-6
         );
         let mut bytes = Vec::new();
-        scene.actors[0].damage.encode(&mut bytes);
+        scene.actors[0]
+            .damage
+            .encode(&mut bytes, scene.actors[0].species);
         let (_, mut loaded) = fixture(true);
         let mut short = &bytes[..bytes.len() - 1];
         assert!(restore(&mut loaded, 0, &mut short).is_err());
@@ -546,7 +558,7 @@ mod tests {
         assert_eq!(s.animal(1).feet()[0].strength(), 0.08);
         assert_eq!(s.animal(1).feet()[1].strength(), 1.);
         let mut bytes = Vec::new();
-        s.actors[0].damage.encode(&mut bytes);
+        s.actors[0].damage.encode(&mut bytes, s.actors[0].species);
         let (_, mut loaded) = fixture(false);
         restore(&mut loaded, 0, &mut bytes.as_slice()).unwrap();
         assert_eq!(loaded.animal(1).feet()[0].strength(), 0.08);
@@ -564,7 +576,9 @@ mod tests {
         assert!(f.bodies.pose(f.h.part(0)).at.y > 0.);
         loaded.publish();
         let mut bytes = Vec::new();
-        loaded.actors[0].damage.encode(&mut bytes);
+        loaded.actors[0]
+            .damage
+            .encode(&mut bytes, loaded.actors[0].species);
         let (_, mut again) = fixture(false);
         restore(&mut again, 0, &mut bytes.as_slice()).unwrap();
         assert!(again.pack.is_empty() && again.actors[0].damage.walker().is_some());
@@ -601,7 +615,7 @@ mod tests {
         };
         let snapshot = |t: &Trial| {
             let mut out = Vec::new();
-            t.write(&mut out).unwrap();
+            t.write(&mut out, None).unwrap();
             out
         };
         let mut gathering = false;
@@ -739,7 +753,7 @@ mod tests {
         let pos = f.bind[1].at;
         f.bind[1].at += DVec3::Y * 1e5;
         let mut buf = vec![];
-        s.actors[0].damage.encode(&mut buf);
+        s.actors[0].damage.encode(&mut buf, s.actors[0].species);
         let (_, mut restored) = fixture(false);
         assert!(restore(&mut restored, 0, &mut buf.as_slice()).is_err());
         assert!(!restored.actors[0].damage.active());
@@ -747,7 +761,7 @@ mod tests {
         f.bind[1].at = pos;
         assert!(f.bodies.sever(f.h.part(1)));
         buf.clear();
-        s.actors[0].damage.encode(&mut buf);
+        s.actors[0].damage.encode(&mut buf, s.actors[0].species);
         assert!(restore(&mut restored, 0, &mut buf.as_slice()).is_err());
         assert!(!restored.actors[0].damage.active());
     }

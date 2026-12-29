@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "name": "Jewel beetle",
+  "density": 275,
+  "clearance": 3.6,
+  "stride": 3.1,
+  "lift": 1.65,
+  "swing_seconds": 0.14,
+  "palette": {
+    "shell": ["#136f8a", "#28ac69"],
+    "edge": ["#49b3ce", "#9bea65"],
+    "throat": ["#0d344a", "#065044"],
+    "legs": ["#272437", "#28213a"],
+    "joint": ["#f98f26", "#ffd246"],
+    "eye": ["#fff491", "#ffdd53"]
+  },
+  "body": [
+    {"center":[-2,0,0], "radii":[4.1,2.0,2.6], "growth":[0.8,0.6,0.6], "paint":"throat"},
+    {"center":[-2,1,0], "radii":[4.2,1.9,2.8], "growth":[1.1,0.9,0.8], "paint":"shell"},
+    {"center":[-2,2,0], "radii":[3.6,1.1,0.5], "paint":"throat"},
+    {"center":[-2,2,-2], "radii":[2.6,0.5,0.6], "paint":"edge"},
+    {"center":[-2,2,2], "radii":[2.6,0.5,0.6], "paint":"edge"},
+    {"center":[2,0,0], "radii":[1.6,1.9,2.4], "paint":"throat"},
+    {"center":[2,1,0], "radii":[1.1,1.4,2.2], "paint":"edge"}
+  ],
+  "legs": [
+    {"pair":true,"socket":[2,0,1.5],"foot":[6,6],"pole":[0,1,0],"lengths":[4,6],"group":0,"paint":["throat","legs","joint"]},
+    {"pair":true,"socket":[0,0,1.5],"foot":[0,8],"pole":[0,1,0],"lengths":[4,6],"group":1,"paint":["throat","legs","joint"]},
+    {"pair":true,"socket":[-2,0,1.5],"foot":[-6,6],"pole":[0,1,0],"lengths":[4,6],"group":0,"paint":["throat","legs","joint"]}
+  ],
+  "chains": [
+    {
+      "motion":"look",
+      "socket":[2.5,0,0],
+      "stiffness":22,
+      "links":[
+        {"offset":[2,0,0],"shapes":[
+          {"center":[0,0,0],"radii":[1.4,1.5,1.9],"paint":"throat"},
+          {"center":[1,0,1],"radii":[0.5,0.5,0.5],"paint":"eye"},
+          {"center":[1,0,-1],"radii":[0.5,0.5,0.5],"paint":"eye"},
+          {"center":[1,1,1],"radii":[0.5,0.5,0.5],"paint":"legs"},
+          {"center":[1,1,-1],"radii":[0.5,0.5,0.5],"paint":"legs"},
+          {"center":[1,1,2],"radii":[0.5,0.5,0.5],"paint":"legs"},
+          {"center":[1,1,-2],"radii":[0.5,0.5,0.5],"paint":"legs"},
+          {"center":[2,1,2],"radii":[0.5,0.5,0.5],"paint":"legs"},
+          {"center":[2,1,-2],"radii":[0.5,0.5,0.5],"paint":"legs"},
+          {"center":[2,2,2],"radii":[0.5,0.5,0.5],"paint":"joint"},
+          {"center":[2,2,-2],"radii":[0.5,0.5,0.5],"paint":"joint"}
+        ]}
+      ]
+    }
+  ]
+}

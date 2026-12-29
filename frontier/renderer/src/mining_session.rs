@@ -267,7 +267,7 @@ pub(crate) fn trace_state(m: &Mining) -> Result<u64> {
     let mut bytes = Vec::new();
     crate::falling_body::checkpoint::write(&mut bytes, &m.detached, std::iter::empty());
     write_mining_state(&mut bytes, m)?;
-    m.companion.write(&mut bytes)?;
+    m.companion.write(&mut bytes, None)?;
     Ok(fingerprint(&bytes))
 }
 
@@ -355,7 +355,7 @@ fn encode_player(world: &World, m: &Mining, water: &mut Interactions, player: Op
     } else if fleet.is_some() {
         return Err("A shared checkpoint requires an active player".into());
     }
-    m.companion.write(&mut out)?;
+    m.companion.write(&mut out, Some(world))?;
     if water.rubble.enabled {
         if !water.rubble.selected.is_empty() {
             out.extend(SURVEY);

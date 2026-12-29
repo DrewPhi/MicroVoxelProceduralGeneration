@@ -67,7 +67,8 @@ small {display:block;margin-top:12px;color:var(--muted)}
 'use strict';
 const $=s=>document.querySelector(s);
 const params=new URLSearchParams(location.search);
-const seed=Number(params.get('seed')??68)>>>0;
+const release=null;
+const seed=release?.seed??(Number(params.get('seed')??68)>>>0);
 const recovery=params.has('recovery'),player=!recovery&&params.has('player');
 for(const name of ['motion','player','recovery']){
   const a=$('#'+name);
@@ -75,8 +76,9 @@ for(const name of ['motion','player','recovery']){
   a.hidden=name===(recovery?'recovery':player?'player':'motion');
 }
 $('#meta').textContent='Seed '+seed+'   ·   6.25 cm voxels   ·   240 Hz physics';
-$('#models').href='models.html?seed='+seed;
-$('#physics').href='physics.html?seed='+seed;
+$('#models').href=release?'models.mp4':'models.html?seed='+seed;
+$('#physics').href=release?'physics/':'physics.html?seed='+seed;
+if(release)$('#models').textContent='360° views ↗';
 const chapters=recovery?[[0,'On one side'],[5,'On the back'],[10,'Knockdown']]:
   [[0,'Walk'],[3.5,'Fast gait'],[6.8,'Ridge'],[10.8,'Shove'],[14.4,'Ice'],[19.6,'Motors off'],[21.8,'Lost footing'],[25,'Turn + skeleton']];
 const grid=$('#grid'),seek=$('#seek'),play=$('#play');
@@ -105,12 +107,15 @@ for(const name of player?['Humanoid']:cast){
   tile.innerHTML='<video playsinline muted preload="auto"></video><div class="error" hidden></div><figcaption><span></span><div class="row"><a>Interactive rig</a><a>MP4</a><button>Enlarge</button></div></figcaption>';
   tile.querySelector('span').textContent=name;
   const [rig,movie]=tile.querySelectorAll('a');
-  rig.href=base+'index.html';movie.href=base+slug+(recovery?'-recovery':'')+'.mp4';
+  const clip=slug+(recovery?'-recovery':'')+'.mp4';
+  rig.href=release?slug+'.html':base+'index.html';
+  movie.href=release?clip+'?v='+release.versions[clip]:base+clip;
   const v=tile.querySelector('video');
+  if(release)v.poster=slug+'.jpg';
   v.muted=true;
   v.onerror=()=>{
     const e=tile.querySelector('.error');e.hidden=false;
-    e.textContent='Missing or unsupported video. To regenerate, run ./eval visual --creature '+slug+' --seed '+seed+(recovery?' --recovery':' --film');
+    e.textContent=release?'Video unavailable. Try the MP4 link below.':'Missing or unsupported video. To regenerate, run ./eval visual --creature '+slug+' --seed '+seed+(recovery?' --recovery':' --film');
   };
   v.src=movie.href;
   if(player){tile.querySelector('button').hidden=true;v.style.cursor='pointer';v.onclick=()=>play.click()}
@@ -120,9 +125,9 @@ for(const name of player?['Humanoid']:cast){
 if(recovery){
   const lineup=document.createElement('figure');
   lineup.className='lineup';
-  const url='../output/engine/eval/deer-'+seed+'/herd.jpg';
+  const url=release?'herd.jpg':'../output/engine/eval/deer-'+seed+'/herd.jpg';
   lineup.innerHTML='<a href="'+url+'"><img src="'+url+'" alt="Twenty deer at the same scale"></a><figcaption>Deer herd<a href="'+url+'">View full size</a></figcaption>';
-  lineup.querySelector('img').onerror=()=>{lineup.querySelector('figcaption').textContent='./eval visual --creature deer --herd --seed '+seed};
+  lineup.querySelector('img').onerror=()=>{lineup.querySelector('figcaption').textContent=release?'Herd preview unavailable':'./eval visual --creature deer --herd --seed '+seed};
   grid.appendChild(lineup);
 }
 const videos=tiles.map(t=>t.querySelector('video'));

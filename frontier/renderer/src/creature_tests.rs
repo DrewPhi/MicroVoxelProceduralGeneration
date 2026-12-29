@@ -374,7 +374,7 @@ fn erg_keeps_the_air_and_ground_actors_visible() {
 
 fn snapshot(t: &Trial) -> Vec<u8> {
     let mut buf = Vec::new();
-    t.write(&mut buf).unwrap();
+    t.write(&mut buf, None).unwrap();
     buf
 }
 fn same_motion(a: &Trial, b: &Trial) {
@@ -544,4 +544,387 @@ fn different_ground_rigs_share_contacts_and_keep_their_identity_after_loading() 
                 .advance(&w, c, 0.025, calm(), None);
         }
     }
+}
+
+#[test]
+fn legacy_creature_section_without_orders_still_restores() {
+    let (world, camera) = fox_fixture();
+    let a = Trial {
+        scene: Scene::spawn(&world, camera, true, 1, false).map(Box::new),
+        retry: 0.,
+    };
+    let mut bytes = snapshot(&a);
+    assert_eq!(bytes.split_off(bytes.len() - 3), [0, 0, 0]);
+    bytes[..8].copy_from_slice(b"FVMOBS01");
+    let n = (bytes.len() - 16) as u64;
+    bytes[8..16].copy_from_slice(&n.to_le_bytes());
+    let mut input = bytes.as_slice();
+    let b = Trial::read(&world, &mut input).unwrap();
+    assert!(input.is_empty());
+    same_motion(&a, &b);
+}
+
+#[test]
+fn player_orders_survive_replanning_and_save_with_their_body() {
+    use winit::keyboard::KeyCode::{F1, F2, F3};
+    let (mut world, mut c) = fox_fixture();
+    let mut m = Mining::new(false);
+    m.companion.scene = Scene::spawn(&world, c, false, 1, false).map(Box::new);
+    let start = m.companion.scene.as_ref().unwrap().animal(1).body().at;
+    let goal = DVec3::new(start.x + 2.1, 0., start.z);
+    c.set_explicit_pose(
+        Some((goal + DVec3::Y * 2. - DVec3::Z * 2.).to_array()),
+        Some(goal.to_array()),
+    );
+    assert!(m.creature_overlay(c, 1.5).is_none());
+    assert!(m.creature_order(&world, c, F2));
+    assert!(m.creature_overlay(c, 1.5).is_some());
+    assert!(m.creature_order(&world, c, F3));
+    // Save twice, once with an unfinished search and again during locomotion.
+    for ticks in [1, 25] {
+        for _ in 0..ticks {
+            m.companion
+                .scene
+                .as_mut()
+                .unwrap()
+                .advance(&world, c, 0.01, calm(), None);
+        }
+        let bytes = snapshot(&m.companion);
+        let mut other = Trial::read(&world, &mut bytes.as_slice()).unwrap();
+        same_motion(&m.companion, &other);
+        for _ in 0..10 {
+            for t in [&mut m.companion, &mut other] {
+                t.scene
+                    .as_mut()
+                    .unwrap()
+                    .advance(&world, c, 0.01, calm(), None);
+            }
+            same_motion(&m.companion, &other);
+        }
+    }
+    // Distant water must not starve planning. Flooding a previously
+    // examined cell should restart it even with unchanged solid terrain.
+    {
+        use frontier_creatures::route::Progress;
+        let s = m.companion.scene.as_mut().unwrap();
+        assert_eq!(s.orders.progress(), Some(Progress::Walking));
+        let soil = world.solid_snapshot();
+        world.set_fluid_occupancy([(
+            Cell {
+                x: 500,
+                y: 0,
+                z: 500,
+            },
+            true,
+        )]);
+        s.advance(&world, c, 0.005, calm(), None);
+        assert_eq!(s.orders.progress(), Some(Progress::Walking));
+        let near = voxel_grid().checked_cell(goal.to_array()).unwrap();
+        world.set_fluid_occupancy([(near, true)]);
+        assert!(world.matches_solid_snapshot(&soil));
+        s.advance(&world, c, 0.005, calm(), None);
+        assert_eq!(s.orders.progress(), Some(Progress::Planning));
+        world.set_fluid_occupancy([(near, false)]);
+        for _ in 0..10 {
+            s.advance(&world, c, 0.01, calm(), None);
+        }
+        assert_eq!(s.orders.progress(), Some(Progress::Walking));
+    }
+    // Construct a new wall across the original direct path after walking
+    // has started. The actor should continue under its own power.
+    let wall = voxel_grid()
+        .checked_cell((start + DVec3::X * 1.25).to_array())
+        .unwrap();
+    world.set_batch((0..=15).flat_map(|y| {
+        (-6..=6).map(move |dz| {
+            (
+                Cell {
+                    x: wall.x,
+                    y,
+                    z: wall.z + dz,
+                },
+                Material::Stone,
+            )
+        })
+    }));
+    let s = m.companion.scene.as_mut().unwrap();
+    let mut side = 0f64;
+    for _ in 0..420 {
+        s.advance(&world, c, 1. / 30., calm(), None);
+        let at = s.animal(1).body().at;
+        side = side.max((at.z - start.z).abs());
+        if (at - goal).with_y(0.).length() < 0.2 {
+            break;
+        }
+    }
+    let at = s.animal(1).body().at;
+    assert!(
+        side > 0.4 && (at - goal).with_y(0.).length() < 0.25,
+        "from {start:?} to {goal:?}, got {at:?}, detour {side}"
+    );
+    assert!(m.creature_order(&world, c, F1));
+    assert!(m.creature_overlay(c, 1.5).is_none());
+}
+
+#[test]
+fn saving_between_a_terrain_edit_and_the_next_creature_tick_preserves_replanning() {
+    use crate::{mining::session, play_water::Interactions};
+    use frontier_creatures::route::Progress;
+    use winit::keyboard::KeyCode::F3;
+    let (mut world, mut camera) = fox_fixture();
+    let mut m = Mining::new(false);
+    let scene = Scene::spawn(&world, camera, false, 1, false).unwrap();
+    let start = scene.animal(1).body().at.with_y(0.);
+    let goal = start + DVec3::X * 2.1;
+    camera.set_explicit_pose(
+        Some((goal + DVec3::Y * 2. - DVec3::Z * 2.).to_array()),
+        Some(goal.to_array()),
+    );
+    m.companion.scene = Some(Box::new(scene));
+    assert!(m.creature_order(&world, camera, F3));
+    let step = |m: &mut Mining, w: &World| {
+        m.companion
+            .scene
+            .as_mut()
+            .unwrap()
+            .advance(w, camera, 0.01, calm(), None);
+    };
+    for _ in 0..24 {
+        step(&mut m, &world);
+    }
+    let progress = |m: &Mining| m.companion.scene.as_ref().unwrap().orders.progress();
+    let near = voxel_grid()
+        .checked_cell((start + DVec3::X).to_array())
+        .unwrap();
+    for (edit, expected) in [
+        (Cell { x: 500, ..near }, Progress::Walking),
+        (near, Progress::Planning),
+    ] {
+        world.set_batch((0..16).map(|y| (Cell { y, ..edit }, Material::Stone)));
+        let data = session::encode(&world, &m, &mut Interactions::default()).unwrap();
+        let (w, mut resumed, _) =
+            session::load(World::empty(7), false, vec![], Some(&data)).unwrap();
+        assert_eq!(progress(&m), Some(Progress::Walking));
+        assert_eq!(progress(&resumed), Some(expected));
+        step(&mut m, &world);
+        step(&mut resumed, &w);
+        same_motion(&m.companion, &resumed.companion);
+    }
+}
+
+#[test]
+fn blueprint_is_embedded_and_restored_without_file_access() {
+    let (w, c) = fox_fixture();
+    let seed = individual_seed(w.seed(), 1);
+    let text = frontier_creatures::blueprint::BEETLE.replace("Jewel beetle", "Dune beetle");
+    let rig = frontier_creatures::blueprint::Blueprint::parse(&text)
+        .unwrap()
+        .build(seed, voxel_size())
+        .unwrap();
+    let mut scene = Scene::empty(&w);
+    let at = DVec3::new(0., rig.clearance, 3.);
+    scene.register(Owner::Walker(1), Species::Custom, &rig, at, w.seed());
+    scene.actors[0].definition = Some(text.clone());
+    scene.pack.insert(1, Animal::new(rig, at).unwrap()).unwrap();
+    scene.advance(&w, c, 1. / 30., calm(), None);
+    let mut a = Trial {
+        scene: Some(Box::new(scene)),
+        retry: 0.,
+    };
+    let mut bytes = snapshot(&a);
+    let mut b = Trial::read(&w, &mut bytes.as_slice()).unwrap();
+    assert_eq!(
+        b.scene.as_ref().unwrap().animal(1).rig().trunk.name,
+        "Dune beetle"
+    );
+    for _ in 0..10 {
+        for t in [&mut a, &mut b] {
+            t.scene.as_mut().unwrap().advance(&w, c, 0.02, calm(), None);
+        }
+        same_motion(&a, &b);
+    }
+    let i = bytes
+        .windows(text.len())
+        .position(|w| w == text.as_bytes())
+        .unwrap();
+    bytes[i..i + 2].copy_from_slice(b"[]");
+    assert!(Trial::read(&w, &mut bytes.as_slice()).is_err());
+    bytes[i - 8..i].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(Trial::read(&w, &mut bytes.as_slice()).is_err());
+}
+
+#[test]
+fn tenth_leg_weakness_does_not_alias_another_actuator_or_break_reload() {
+    let (w, c) = fox_fixture();
+    let mut template: serde_json::Value =
+        serde_json::from_str(frontier_creatures::blueprint::BEETLE).unwrap();
+    let legs = template["legs"].as_array_mut().unwrap();
+    for x in [-1, 1] {
+        let mut leg = legs[1].clone();
+        leg["socket"][0] = x.into();
+        leg["foot"][0] = (x * 3).into();
+        legs.push(leg);
+    }
+    let text = template.to_string();
+    let r = frontier_creatures::blueprint::Blueprint::parse(&text)
+        .unwrap()
+        .build(individual_seed(w.seed(), 1), voxel_size())
+        .unwrap();
+    assert_eq!(r.limbs.len(), 10);
+    let at = DVec3::new(0., r.clearance, 3.);
+    let mut s = Scene::empty(&w);
+    s.register(Owner::Walker(1), Species::Custom, &r, at, w.seed());
+    s.actors[0].definition = Some(text);
+    s.pack.insert(1, Animal::new(r, at).unwrap()).unwrap();
+    damage::impact(&mut s, Owner::Walker(1), 30, at, 1., 1.);
+    s.advance(&w, c, 0.017, calm(), None);
+    let a = Trial {
+        scene: Some(Box::new(s)),
+        retry: 0.,
+    };
+    let b = Trial::read(&w, &mut snapshot(&a).as_slice()).unwrap();
+    same_motion(&a, &b);
+    let feet = b.scene.as_ref().unwrap().animal(1).feet();
+    assert_eq!(feet[9].strength(), 0.08);
+    assert!(feet[..9].iter().all(|f| f.strength() == 1.));
+}
+
+#[test]
+fn arrow_controls_change_walk_flight_and_release_without_teleporting() {
+    use winit::keyboard::KeyCode::*;
+    let (w, c) = fox_fixture();
+    let mut m = Mining::new(false);
+    m.companion.scene = Scene::spawn(&w, c, true, 1, false).map(Box::new);
+    let start = m.companion.scene.as_ref().unwrap().animal(1).body().at;
+    assert!(!m.creature_motor_key(ArrowUp, true));
+    assert!(m.creature_order(&w, c, F2));
+    assert!(m.creature_motor_key(ArrowUp, true));
+    assert_eq!(
+        m.companion.scene.as_ref().unwrap().animal(1).body().at,
+        start
+    );
+    for _ in 0..30 {
+        m.companion
+            .scene
+            .as_mut()
+            .unwrap()
+            .advance(&w, c, 1. / 30., calm(), None);
+    }
+    assert!(m.companion.scene.as_ref().unwrap().animal(1).body().at.x > start.x + 0.23);
+    // Held keys belong to the current window. Saves preserve the controller
+    // and heading but never synthesize a key press on load.
+    let mut restored = Trial::read(&w, &mut snapshot(&m.companion).as_slice()).unwrap();
+    m.release_creature_keys();
+    for _ in 0..10 {
+        for t in [&mut restored, &mut m.companion] {
+            t.scene.as_mut().unwrap().advance(&w, c, 0.01, calm(), None);
+        }
+        same_motion(&m.companion, &restored);
+    }
+    assert!(m.creature_order(&w, c, F2));
+    assert!(m.creature_motor_key(ArrowUp, true));
+    assert!(m.creature_motor_key(PageUp, true));
+    assert!(m.creature_motor_key(ArrowLeft, true));
+    let f = m.companion.scene.as_ref().unwrap().flyer.as_ref().unwrap();
+    let (start, h) = (f.bird.body().at, f.heading);
+    for _ in 0..18 {
+        m.companion
+            .scene
+            .as_mut()
+            .unwrap()
+            .advance(&w, c, 1. / 30., calm(), None);
+    }
+    let f = m.companion.scene.as_ref().unwrap().flyer.as_ref().unwrap();
+    assert!(f.heading - h > 1. && f.bird.body().at.distance(start) > 0.1);
+    assert!(m.creature_order(&w, c, F1));
+    assert!(!m.creature_motor_key(ArrowUp, true));
+}
+#[test]
+fn a_selected_koi_uses_the_solved_swimmer_and_can_be_released() {
+    use winit::keyboard::KeyCode::*;
+    let mut w = World::empty(44);
+    let mut c = Camera::fixture();
+    c.set_explicit_pose(Some([0., 2., 0.]), Some([0., 1.9, 3.2]));
+    w.set_fluid_occupancy((-25..=25).flat_map(|x| {
+        (13..=45).flat_map(move |y| (18..=72).map(move |z| (Cell { x, y, z }, true)))
+    }));
+    let mut m = Mining::new(false);
+    m.companion.scene = Scene::spawn(&w, c, false, 0, true).map(Box::new);
+    assert!(m.creature_order(&w, c, F2));
+    assert!(!m.creature_order(&w, c, F3));
+    assert!(m.creature_motor_key(PageDown, true));
+    assert!(m.creature_motor_key(ArrowRight, true));
+    assert!(m.creature_motor_key(ArrowUp, true));
+    let s = m.companion.scene.as_mut().unwrap();
+    let k = s.koi.as_ref().unwrap();
+    let (start, h) = (k.swimmer.body().at, k.heading);
+    for _ in 0..18 {
+        s.advance(&w, c, 1. / 30., calm(), None);
+    }
+    let k = s.koi.as_ref().unwrap();
+    assert!(k.heading < h - 0.6 && k.swimmer.body().at.distance(start) > 0.03);
+    let b = Trial::read(&w, &mut snapshot(&m.companion).as_slice()).unwrap();
+    same_motion(&m.companion, &b);
+    assert!(m.creature_order(&w, c, F1));
+}
+
+#[test]
+fn custom_flight_and_swimming_models_round_trip_without_external_files() {
+    use frontier_creatures::{
+        blueprint::{Controller, KINGFISHER, TROUT},
+        swim::Swimmer,
+    };
+    let (w, camera) = fox_fixture();
+    let mut s = Scene::empty(&w);
+    let seed = w.seed();
+    let at = camera.position + DVec3::Y * 4.;
+    let rig = blueprint::model(Controller::Fly, KINGFISHER, seed as u32 ^ 0x1de8_97ad).unwrap();
+    s.register(Owner::Flyer, Species::Conure, &rig, at, seed);
+    s.actors[0].definition = Some(KINGFISHER.into());
+    s.flyer = Some(Flyer {
+        bird: Bird::from_rig(rig, at).unwrap(),
+        heading: 0.,
+        floor: None,
+        alert: 0.,
+    });
+    let at = at + DVec3::Z * 5.;
+    let rig = blueprint::model(Controller::Swim, TROUT, individual_seed(seed, 0x6b6f69)).unwrap();
+    s.register(Owner::Koi, Species::Koi, &rig, at, seed);
+    s.actors[1].definition = Some(TROUT.into());
+    s.koi = Some(fish::Koi {
+        swimmer: Swimmer::new(rig, at).unwrap(),
+        birth: 0,
+        center: at,
+        right: DVec3::X,
+        forward: DVec3::Z,
+        heading: 0.,
+        flees: 0.,
+    });
+    s.publish();
+    let mut a = Trial {
+        scene: Some(Box::new(s)),
+        retry: 0.,
+    };
+    let bytes = snapshot(&a);
+    let mut input = bytes.as_slice();
+    let mut b = Trial::read(&w, &mut input).unwrap();
+    assert!(input.is_empty());
+    same_motion(&a, &b);
+    for t in [&mut a, &mut b] {
+        t.scene
+            .as_mut()
+            .unwrap()
+            .advance(&w, camera, 0.025, calm(), None);
+    }
+    same_motion(&a, &b);
+    assert!(blueprint::model(Controller::Walk, TROUT, 0).is_err());
+    assert!(blueprint::model(Controller::Fly, TROUT, 0).is_err());
+    assert!(blueprint::model(Controller::Swim, KINGFISHER, 0).is_err());
+    let mut broken = bytes;
+    let i = broken
+        .windows(KINGFISHER.len())
+        .position(|x| x == KINGFISHER.as_bytes())
+        .unwrap();
+    broken[i] = b']';
+    assert!(Trial::read(&w, &mut broken.as_slice()).is_err());
 }

@@ -4,13 +4,25 @@ use super::*;
 
 // During upright stance and swing the sole remains level. Each bottom
 // voxel contributes a rounded contact, including the toe and heel.
-pub(super) fn sole_contact(terrain: &impl Terrain, l: &Limb, p: V, yaw: Q, r: f64) -> Option<Hit> {
+pub(super) fn sole_contact(
+    terrain: &impl Terrain,
+    l: &Limb,
+    p: V,
+    yaw: Q,
+    r: f64,
+    support: bool,
+) -> Option<Hit> {
     let mut hit: Option<Hit> = None;
     for cell in &l.pieces[2].cells {
         if cell.center.y.abs() > 0.02 * r {
             continue;
         }
         if let Some(candidate) = overlap(terrain, p + yaw * cell.center, r) {
+            // Brushing a riser with the toe does not unload a planted heel.
+            // Keep side hits in the penetration solve after integration.
+            if support && candidate.n.y <= 0.65 {
+                continue;
+            }
             if hit.as_ref().is_none_or(|best| candidate.depth > best.depth) {
                 hit = Some(candidate);
             }
@@ -46,11 +58,12 @@ impl Animal {
         if self.double_support < duration * 0.16 {
             return;
         }
+        let dir = target.normalize_or_zero();
         let mut selected = None;
         let mut best = 0.;
         for (i, (l, f)) in rig.limbs.iter().zip(&self.feet).enumerate() {
             let error = flat(self.body.at + yaw * l.rest - f.at);
-            let trailing = error.dot(target.normalize_or_zero());
+            let trailing = error.dot(dir);
             let score = if speed > 0.08 {
                 trailing + 0.4 * error.length() + speed * duration * 0.15
                     - if self.last_group == Some(i) {
@@ -66,20 +79,42 @@ impl Animal {
                 selected = Some(i);
             }
         }
+        // If both boots lead a stalled pelvis, the trailing-foot scores
+        // can be negative indefinitely. Recover under the projected base
+        // using the more advanced foot, leaving the closer one loaded.
+        let recovery = selected.is_none() && target.length() > 0.08 && velocity.dot(dir) < 0.08;
+        if recovery {
+            let ahead =
+                |i: usize| (self.feet[i].at - self.body.at - yaw * rig.limbs[i].rest).dot(dir);
+            selected = Some(usize::from(ahead(1) > ahead(0)));
+        }
         let Some(i) = selected else {
             return;
         };
         let leg = &rig.limbs[i];
-        let f = &mut self.feet[i];
         // Project the base to touchdown, then place the foot ahead
         // of it for stance. Catch excess velocity on a pendulum time scale.
         let tau = (rig.clearance / G).sqrt();
-        let step =
-            velocity * duration + target * (0.56 * duration) + (velocity - target) * tau * 0.52;
+        let step = if recovery {
+            velocity * (duration + tau) - target * (0.25 * tau)
+        } else {
+            velocity * duration + target * (0.56 * duration) + (velocity - target) * tau * 0.52
+        };
         let mut to = self.body.at + yaw * leg.rest + step.clamp_length_max(rig.stride);
+        // During a turn, the velocity lead can put a boot on the far
+        // side of its stance partner. Leave room in the landing frame,
+        // before probing the floor and the path of the lifted foot.
+        let stance = 1 - i;
+        let span = yaw * flat(leg.rest - rig.limbs[stance].rest);
+        let lateral = span.normalize_or_zero();
+        let gap = (to - self.feet[stance].at).dot(lateral);
+        // Preserve catch steps (the pelvis may already be outside the
+        // stance) and allow a pivot when turning on the spot.
+        if target.length_squared() > 0. && (self.body.orientation * V::Y).y > 0.98 {
+            to += lateral * (0.70 * span.length() - gap).clamp(0., 0.80 * s);
+        }
+        let f = &mut self.feet[i];
         let r = s * 0.5;
-        let travel = flat(to - f.at);
-        let edge = travel.normalize_or_zero() * r;
         let floor = |at| {
             leg.pieces[2]
                 .cells
@@ -88,7 +123,59 @@ impl Animal {
                 .filter_map(|c| terrain.floor(at + yaw * c.center, rig.lift, rig.lift * 2.))
                 .max_by(f64::total_cmp)
         };
-        if floor(to - edge) != floor(to + edge) && floor(to + edge).is_some() {
+        // On a flight of steps the highest loaded sole cell can be a
+        // full toe length ahead of the ankle. Look for a rise of at least
+        // two terrain cells so an isolated shallow lip keeps its usual gait.
+        let (heel, toe) = leg.pieces[2]
+            .cells
+            .iter()
+            .filter(|c| c.center.y.abs() < 0.01 * s)
+            .map(|c| (yaw * c.center).dot(dir))
+            .fold((0_f64, 0_f64), |(a, b), x| (a.min(x), b.max(x)));
+        let toe = toe.min(rig.stride);
+        let base = self.body.at + yaw * leg.rest;
+        let uphill = toe > 0.
+            && terrain
+                .floor(base - dir * toe, rig.lift, rig.lift * 2.)
+                .zip(terrain.floor(
+                    base + dir * (rig.stride + 2. * toe),
+                    rig.lift * 2.5,
+                    rig.lift * 2.,
+                ))
+                .is_some_and(|(a, b)| b > a + 1.5 * terrain.grid().size_m());
+        if uphill {
+            // Compare tread width to the span of the contact centres.
+            // Average over four sole spans so the estimate is less
+            // sensitive to the exact position on a step.
+            let width = (toe - heel).min(rig.stride);
+            let narrow = terrain
+                .floor(base, rig.lift * 2., rig.lift * 2.)
+                .zip(terrain.floor(base + dir * (4. * width), rig.lift * 3., rig.lift * 2.))
+                .is_some_and(|(a, b)| b - a > 3.5 * terrain.grid().size_m());
+            // Aim the front of the boot near the projected pressure
+            // centre. Search outward in quarter-cell increments for a
+            // tread with about half a voxel diagonal of toe clearance.
+            // A tie favours the nearer tread. No contact is fabricated.
+            to -= dir * toe * if narrow { 1.00 } else { 0.80 };
+            let nominal = to;
+            let clear = dir * (s * 0.72);
+            // When the entire boot cannot fit on one tread, leave room
+            // behind the toe for a second row of load-bearing cells.
+            let rear = dir * s * if narrow { 1.5 } else { 0.72 };
+            for n in 0..=14 {
+                let shift = ((n + 1) / 2) as f64 * 0.25 * s * if n % 2 == 1 { -1. } else { 1. };
+                let q = nominal + dir * shift;
+                if let Some(y) = floor(q) {
+                    if floor(q + clear) == Some(y) && floor(q - rear) == Some(y) {
+                        to = q;
+                        break;
+                    }
+                }
+            }
+        }
+        let travel = flat(to - f.at);
+        let edge = travel.normalize_or_zero() * r;
+        if !uphill && floor(to - edge) != floor(to + edge) && floor(to + edge).is_some() {
             to += edge;
         }
         to.y = floor(to).map_or(to.y - rig.lift, |y| y + r);
@@ -112,13 +199,24 @@ impl Animal {
     }
 
     pub(super) fn actuate_biped(&mut self, terrain: &impl Terrain, drive: Drive, inertia: Matrix) {
+        self.actuate_biped_with_load(terrain, drive, inertia, V::ZERO, V::ZERO);
+    }
+
+    // External water loads and airborne limb forces both contribute to
+    // the wrench that must be balanced on the supporting sole(s).
+    pub(super) fn actuate_biped_with_load(
+        &mut self,
+        terrain: &impl Terrain,
+        drive: Drive,
+        inertia: Matrix,
+        mut air_force: V,
+        mut air_torque: V,
+    ) {
         let rig = &self.rig;
         let s = rig.pitch;
         let yaw = Q::from_rotation_y(drive.heading);
         let mut height = 0.;
         let mut count = 0;
-        let mut air_force = V::ZERO;
-        let mut air_torque = V::ZERO;
         for (l, f) in rig.limbs.iter().zip(&mut self.feet) {
             if f.supporting() {
                 count += 1;
@@ -288,4 +386,112 @@ pub(crate) fn arm_goal(
     let lean = (local * V::Y).z.abs();
     let brace = -(lean * 1.55).min(0.65) * chain.socket.z.signum();
     Q::from_rotation_x(brace) * Q::from_rotation_z(oppose + bend) * rest
+}
+
+#[cfg(test)]
+mod stair_tests {
+    use super::*;
+
+    struct Stairs {
+        tread: i64,
+        valley: bool,
+    }
+
+    impl Terrain for Stairs {
+        fn grid(&self) -> VoxelGrid {
+            VoxelGrid::DEFAULT
+        }
+
+        fn material(&self, c: Cell) -> Material {
+            let run = self.tread;
+            let floor = if self.valley {
+                -((20 * run - c.x.max(-1 - c.x)).max(0) / run)
+            } else {
+                c.x.max(0) / run
+            };
+            if c.y < floor {
+                Material::Sand
+            } else {
+                Material::Air
+            }
+        }
+    }
+
+    #[test]
+    fn planted_heel_can_hold_weight_while_the_toe_brushes_a_riser() {
+        let rig = crate::humanoid::rig(68);
+        let leg = &rig.limbs[0];
+        let s = rig.pitch;
+        let r = s * 0.5;
+        let p = V::new(0.51 * s, r - 1e-6, 0.);
+        let stair = Stairs {
+            tread: 3,
+            valley: false,
+        };
+        let contact = |support| sole_contact(&stair, leg, p, Q::IDENTITY, r, support);
+        assert!(contact(false).unwrap().n.x < -0.99);
+        assert!(contact(true).unwrap().n.y > 0.99);
+    }
+
+    #[test]
+    fn stalled_double_support_replants_the_forward_boot_without_sliding() {
+        let rig = crate::humanoid::rig(68);
+        let s = rig.pitch;
+        let ground = Stairs {
+            tread: 100,
+            valley: false,
+        };
+        let start = V::new(-1., rig.clearance, 0.);
+        let mut a = Animal::new(rig, start).unwrap();
+        a.double_support = 0.2;
+        for (f, lead) in a.feet.iter_mut().zip([1.8, 1.25]) {
+            f.at.x += lead * s;
+            f.grounded = true;
+        }
+        let stance = a.feet[1].at;
+        a.plan_biped(
+            &ground,
+            Drive {
+                velocity: V::X * 0.55,
+                ..Drive::default()
+            },
+        );
+        let swing = a.feet[0].swing.unwrap();
+        assert_eq!(swing.from, a.feet[0].at);
+        assert!(swing.to.x < start.x);
+        assert!(a.feet[1].supporting());
+        assert_eq!(a.feet[1].at, stance);
+    }
+
+    #[test]
+    fn biped_climbs_continuous_stairs_from_rest_and_a_flat_approach() {
+        for seed in [0, 68, 179, u32::MAX] {
+            for tread in [3, 4, 6] {
+                for valley in [true, false] {
+                    let rig = crate::humanoid::rig(seed);
+                    let ground = Stairs { tread, valley };
+                    // The valley starts with both ankles over a narrow gap.
+                    // Only the toes can meet the first raised tread.
+                    let start = if valley {
+                        V::new(0., rig.clearance + 0.0025 - 19. * rig.pitch, 0.)
+                    } else {
+                        V::new(-0.75, rig.clearance + 0.002, 0.)
+                    };
+                    let mut a = Animal::new(rig, start).unwrap();
+                    let drive = Drive {
+                        velocity: V::X * 0.55,
+                        ..Drive::default()
+                    };
+                    let mut low = 1_f64;
+                    for _ in 0..1600 {
+                        a.step(&ground, drive);
+                        low = low.min((a.body().orientation * V::Y).y);
+                    }
+                    let change = a.body().at - start;
+                    assert!(change.x > 2. && change.y > 0.14 && low > 0.9,
+                        "seed {seed} tread {tread} valley {valley} displacement {change} upright {low}");
+                }
+            }
+        }
+    }
 }

@@ -4,13 +4,19 @@
 use crate::{Cell, Material, Part, Pose, Terrain, V};
 use frontier_physics::{Mass, GRAVITY};
 
+mod ford;
+pub use ford::{ford_demo, ford_height};
+mod bank;
+pub use bank::{Shoreline, Support};
 mod interaction;
 mod koi;
 pub use interaction::{Hydrodynamics, WaterReaction};
 mod paddle;
-pub use koi::{demo, rig, Pond, Swimmer};
+pub use koi::{demo, demo_rig, rig, Pond, Swimmer};
 pub(crate) use paddle::Paddling;
 pub use paddle::{shore_demo, shore_height, Paddler};
+#[cfg(test)]
+mod crossing;
 #[cfg(test)]
 mod tests;
 

@@ -1,6 +1,10 @@
 use super::*;
 use frontier_creatures::{articulation::Scene, climb, conure, dig, population, swim, Sample};
 type Block = [i64; 5];
+#[path = "crossing.rs"]
+mod crossing;
+#[path = "route.rs"]
+mod route;
 
 fn sequence(
     rig: &Rig,
@@ -85,21 +89,20 @@ fn group_sequence(
 }
 pub(super) fn capture(name: &str, seed: u32, rig: &Rig) -> Option<Vec<Value>> {
     match name {
+        "beetle" => Some(vec![route::capture(rig, false), route::capture(rig, true)]),
+        "crossing" => Some(vec![crossing::capture(rig)]),
         "shore" => {
-            let mut c = sequence(
-                rig,
-                "Into the water",
-                (0.38, 0.37, 43.),
-                [0., 0., 0.],
-                swim::shore_demo(seed),
-                vec![],
-            );
-            c["water"] = json!(16);
-            c["ground"] = json!((-128..192)
-                .map(|x| [swim::shore_height(x), 0])
-                .collect::<Vec<_>>());
-            c["x0"] = json!(-128);
-            Some(vec![c])
+            let study = |title, frames, floor: fn(i64) -> i64| {
+                let mut c = sequence(rig, title, (0.38, 0.37, 43.), [0., 0., 0.], frames, vec![]);
+                c["water"] = json!(16);
+                c["ground"] = json!((-128..192).map(|x| [floor(x), 0]).collect::<Vec<_>>());
+                c["x0"] = json!(-128);
+                c
+            };
+            Some(vec![
+                study("Into the water", swim::shore_demo(seed), swim::shore_height),
+                study("Across the inlet", swim::ford_demo(seed), swim::ford_height),
+            ])
         }
         "pack" => Some(
             [
@@ -149,7 +152,7 @@ pub(super) fn capture(name: &str, seed: u32, rig: &Rig) -> Option<Vec<Value>> {
                         title,
                         camera,
                         [-2., 0., 0.],
-                        swim::demo(seed, i),
+                        swim::demo_rig(rig, i),
                         vec![],
                     );
                     c["water"] = json!(32);
@@ -188,7 +191,7 @@ pub(super) fn capture(name: &str, seed: u32, rig: &Rig) -> Option<Vec<Value>> {
                         (0.42, 0.52, 44.),
                     ][i],
                     [-1., 1.5, 0.],
-                    conure::demo(seed, i),
+                    conure::demo_rig(rig, i),
                     blocks,
                 );
                 flight["aerial"] = json!(true);

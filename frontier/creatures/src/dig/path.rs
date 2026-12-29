@@ -151,7 +151,7 @@ impl TunnelPath {
                     if m == Material::Air {
                         continue;
                     }
-                    if Excavator::resistance(m).is_none() {
+                    if self.tool.resistance_at(world, cell, m).is_none() {
                         self.halt = Some("Blocked");
                         return;
                     }
@@ -192,6 +192,17 @@ impl TunnelPath {
         // Brake on the existing supports and return the other forepaw
         // to the ground before unloading this one. A positive normal
         // reaction alone can also occur in the middle of a hard landing.
+        // A long sequence of cuts on one side can tip the torso over
+        // its remaining supports. Project lateral drift over the time
+        // it takes to plant the paw and interrupt the reach early.
+        let up = a.body().orientation * V::Y;
+        let horizon = a.rig().swing_seconds;
+        let head = a.body().at + up * a.rig().clearance;
+        let velocity = a.velocity() + a.spin().cross(head - a.body().at);
+        let drift = (head - a.body().at + velocity * horizon).dot(front.cross(V::Y));
+        if drift.abs() > self.pitch * 0.6 {
+            self.digging_paw = None;
+        }
         if self.digging_paw != Some(leg) {
             if a.velocity().length() > 0.065
                 || a.spin().length() > 0.8
@@ -312,6 +323,11 @@ impl TunnelPath {
             // yaw here would accumulate drift into a side wall.
             drive.heading = (-front.z).atan2(front.x);
             drive.gaze = front - side * (0.32 * lateral).clamp(-0.55, 0.55);
+        }
+        // A new approach, turn or pause ends the previous reach. Even if
+        // the same paw is needed next, brake and check its supports again.
+        if self.halt.is_some() || self.targets.is_empty() || (!self.turning && gap >= 0.18) {
+            self.digging_paw = None;
         }
         if let Some(reason) = self.halt {
             self.cue = reason;

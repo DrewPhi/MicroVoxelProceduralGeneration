@@ -1,12 +1,15 @@
 # Procedural creatures in MicroVoxel 6.8
 
 `frontier-creatures` is a Rust library for procedural walking, swimming,
-flight and articulated contact. Seven example rigs use 6.25 cm cells. A seed
+flight and articulated contact. Ten example rigs use 6.25 cm cells. A seed
 affects pigmentation, markings or anatomy depending on the rig. The
-animals are stylized for legibility. The spider is deliberately giant.
+animals are stylized for legibility. The spider and beetle are deliberately giant.
 The driver supplies a velocity, orientation goal and gaze. There are no
 joint animation clips, keyed poses, prescribed body trajectories or
 species branches in the solver.
+
+Try [building a creature from JSON](BLUEPRINTS.md) or
+[steering around new construction](#routing-through-an-edited-world).
 
 ## Drive a rig
 
@@ -42,6 +45,10 @@ From `frontier/`, build once and choose either the dunes or the underwater view.
 ./tools/play_earth.sh companions
 ./tools/play_earth.sh wildlife
 ./tools/play_earth.sh pack
+./tools/play_earth.sh beetle
+./tools/play_earth.sh kingfisher
+./tools/play_earth.sh trout
+./tools/play_earth.sh burrow
 ./tools/play_earth.sh koi
 ```
 
@@ -51,11 +58,11 @@ preset starts underwater. For other
 views, enable either or both independently, for example
 `FRONTIER_CONURE=1 FRONTIER_FOX=1 ./tools/play_earth.sh flowers`.
 The fox setting requests one to sixteen animals. `pack` requests the
-maximum. `wildlife` uses all five land rigs. Set
+maximum. `wildlife` uses the five built-in walkers. Set
 `FRONTIER_WALKERS=fox,deer,spider,meerkat,humanoid` to choose the
 order or repeat a name for multiple individuals. This overrides
 `FRONTIER_FOX`. A nearby spawn site needs
-open spot and dry ground for each fox. `FRONTIER_KOI=1` needs a nearby
+an open spot and dry ground for each walker. `FRONTIER_KOI=1` needs a nearby
 volume of water. The fish reads current water occupancy including edits.
 The water surface occludes submerged animal models viewed from above.
 Underwater, light attenuation on moving objects estimates the exit
@@ -68,8 +75,21 @@ keep their cells, motion and colliders. Each hit tests the current pose.
 Very fast wing motion can cross a contact between ticks. The joint model
 does not let players carve individual cells out of a creature.
 
+Click the game to capture the mouse. Outside a vehicle, press **F2**
+to select or cycle the active creatures. Use the **arrow keys** to steer
+the selected animal. **Page Up** and **Page Down** change altitude for
+the conure or depth for the koi. Releasing the keys leaves the controller
+in charge, with a zero speed request. The bird glides when airborne.
+**F1** returns control to the animal. **F3** directs a ground animal to
+the top face under the crosshair within 32 m. An amber ring identifies
+the selected animal. A purple ring marks the goal. The rings are UI
+markers and can remain visible through obstructions. The dedicated
+excavation preset owns the meerkat's controls while the task exists.
+
 On foot, **F5** saves the world and its inhabitants. Reopen the same
-world and press **F9** to restore the saved group. Save after the last
+world and press **F9** to restore the saved group. Wildlife presets at
+the same location share one world slot. Saving replaces the previous
+group there, including any imported creatures. Save after the last
 blast finishes. The game does not autosave on exit. Creature state is
 part of the same checksummed play file as terrain and water. Old saves
 without actors still load. The host regenerates immutable models from
@@ -79,31 +99,47 @@ An unloaded region has no background wildlife population or ecology.
 The active group remains simulated until the session ends.
 
 The motion lab isolates the controllers and contact cases. Open the
-[film player](physics.html) after recording the eight studies. Each
+[film player](physics.html) after recording the twelve studies. Each
 MP4 and 3D replay is written under `output/engine/eval/NAME-68/`.
 
 ```sh
-for animal in conure climber koi shore burrow pack injury collision
+for animal in conure climber koi shore crossing burrow pack injury collision beetle kingfisher trout
 do
     ./eval visual --creature "$animal" --film || break
 done
 ./eval visual --creature conure --stills
 ```
 
-Once all eight movies and the five `--in-game` captures for `fox`, `koi`,
-`wildlife`, `pack` and `conure` exist, run
+For the gallery, record four Earth clips using
+`./eval visual --creature NAME --in-game --film` with `beetle`, `trout`,
+`kingfisher` and `burrow`. The first three use 180 fixed game frames.
+The burrow uses 720 frames at 3× playback to show 72 seconds of simulation.
+The raw frames are temporary. Never use capture timing to estimate FPS.
+Once all twelve motion studies, four Earth clips and the five
+`--in-game` stills for `fox`, `koi`, `wildlife`, `pack` and `conure` exist, run
 `CREATURE_GALLERY=1 ./eval visual --creature conure --stills`.
 It writes a static site to `output/engine/eval/creature-gallery-68`,
 checks playback and chapter seeking in Chrome and checks phone width.
 The [public films](https://drewphi.github.io/microvoxel-gallery/creatures/physics/)
 use that layout. A link ending in `#climber/6` opens the sixth trial.
+Use `#burrow/earth` for the in-game excavation.
+
+To export the separate synchronized comparisons, record both `--film`
+and `--recovery` for the fox, deer, spider, meerkat and humanoid, the
+deer `--herd` and the `--turntable`. Run
+`CREATURE_GALLERY=1 ./eval visual --creature humanoid --stills`.
+It checks all three players and stages `output/engine/eval/creature-walk-68/`.
 
 | Study | What the solver is doing |
 | --- | --- |
+| `beetle` | Walks using the example JSON model and replans when a one-cell wall appears. |
+| `kingfisher` | Uses the flight controller with wings, tail and body mass defined in a JSON model. |
+| `trout` | Uses the same water forces as the koi with a separate tail, fin shapes and pigmentation. |
 | `conure` | Launches, banks, glides, loses a perch, and attempts a landing with one weakened wing. The bird is enlarged to make a recognizable parrot at this voxel pitch. |
 | `climber` | Uses a bar and rails, pushes up, lifts a weight, balances on a floating deck, then falls mid-stride and gets up again. |
 | `koi` | Generates thrust from tail motion, changes depth and turns across a current. |
-| `shore` | Walks into water and switches to paddling as buoyancy replaces support through the feet. |
+| `shore` | Walks into water, paddles and plants its feet again on the opposite bank. |
+| `crossing` | Follows one forward velocity request down a stepped bank, through a 13 m channel and back onto land using two legs. |
 | `burrow` | Digs through a bank in cross section, then follows a level route with a turn seen from above. Soil work is accelerated. |
 | `pack` | Five seed-varied foxes forage, flee and navigate around a wall using local sensing. |
 | `injury` | Reduces leg strength to 3.5%, then in a separate trial removes that limb. The detached limb inherits motion and can contact the ground and its former owner. |
@@ -283,7 +319,7 @@ edits it using `set_batch`. It records solved transforms and loads at
 30 frames per second. A small viewer traces the moving voxel boxes and
 shadows in the browser. The distant scenery is decoration. Playback
 does not run physics or measure the Earth renderer. For live wildlife,
-use **Fox + bird** or **Koi** in the desktop launcher.
+choose **Wildlife** in the desktop launcher.
 
 ## Connect a controller
 
@@ -330,6 +366,41 @@ bounded vertical interval so a bridge roof cannot replace the floor
 below it. Set `Drive::enabled` to false to remove motor forces. Pass
 a world-space point and an impulse in N·s to `Animal::push`.
 
+## Routing through an edited world
+
+Use `route::Journey::new(goal)` for ground movement. Supply a floor
+position in metres, including the Y of the intended floor. Use
+`Journey::crossing(goal)` if the actor has a paddling controller and
+the query returns liquid cells. Once per 240 Hz tick, call
+`journey.tick(&terrain, &animal, 4)` and submit the returned drive to
+`Animal::step`, `Paddler::step` or `Population::set_drive`. Check
+`journey.status()` for arrival, a blocked request or a search limit.
+Call `invalidate()` whenever relevant support or clearance changes.
+Earth tests the world's edit journal for changes to solid or fluid
+occupancy within the bounds of every probe since planning began. If the
+journal expires, Earth replans. Ripples affect actual propulsion separately
+from the underlying volume used for routing.
+
+The search uses A* on native support faces. Horizontal edges visit
+eight neighbours and a diagonal needs both side passages clear. The
+heuristic uses costs of 10 and 14 for axial and diagonal motion. Level
+changes incur an additional three per vertical cell. A node includes
+height, so the path can use the inside of a tunnel, its roof or both.
+The search tests the width and overhead clearance of an upright body.
+The real legs, tail, traction and obstacles in motion can still prevent
+arrival. The planner has no jumping, flight, climbing or timing model.
+
+The last argument in the example above is the maximum number of heap
+pops per tick, including superseded entries. Work per pop also depends
+on the rig's footprint and the cost of native material queries. Search
+stops at 16,384 discovered nodes or 131,072 cached column probes, checked
+between expansions. Use intermediate goals on long routes. For control
+over the planning budget without the drive controller, use
+`route::Search` directly. Its `path()` returns floor positions in metres.
+The save adapter stores paths and movement progress. A pending search
+rebuilds its transient caches once at load from the saved origin and
+work count. Held keys never become new key presses on load.
+
 ## How motion is produced
 
 1. Every three engine ticks (240 Hz), revalidate the contacts. Pick a
@@ -366,6 +437,31 @@ under the supported portion of the boots. Friction limits horizontal
 force and twist. Measured contact load limits ankle moments. Arm swing
 responds to measured foot separation and velocity. There is no gait timer
 driving the hands.
+
+On stairs, a toe can hit a vertical face while the heel still carries
+weight. The solver checks upward support separately from the deepest
+penetration of the boot. The swing planner accounts for the toe sticking
+out ahead of the ankle. The boots remain level, so short or very steep
+treads can leave only a small part of the sole in contact.
+
+### Walking through water
+
+Use `swim::Paddler` for one walker or `Population::step_amphibious` for
+a group. Return `Material::Water` for the flooded cells. Starting from
+the feet, water loads change the forces the stance must carry. In deeper
+water the controller compares displaced mass with the animal's mass.
+It starts paddling at a higher fraction than it stops, so a small
+change in immersion cannot switch the gait back and forth every tick.
+The loaded feet can still push against the bank. A foot off the bottom
+can generate thrust through a power stroke and a lower-drag return.
+
+The `crossing` study uses 6.25 cm sand steps with four horizontal cells
+per step, still water, and a forward velocity request of 0.55 m/s.
+Boot loads drive the two indicators in the video. The study shows a
+vertical kicking posture. The arms retain their walking controller.
+The controller has no breathing or fatigue model. Heavy, narrow or
+top-heavy bodies can roll or sink. Test the intended animal, current
+and bank geometry together before relying on a route through water.
 
 ### Getting up
 
@@ -431,9 +527,15 @@ For excavation use `dig::Excavator` for individual work strokes,
 `dig::Tunnel` for a straight bank or `dig::TunnelPath` for level
 waypoints. The path checks room for a turn including the tail, checks
 support and resamples changed terrain. It cannot plan a route around
-new construction or dig a sloping tunnel. Earth’s free-roaming
-meerkat uses the walking controller. It needs a digging task from
-the game developer before it will excavate.
+new construction or dig a sloping tunnel. In Earth, `./tools/play_earth.sh burrow`
+assigns one meerkat a route into a specific surveyed dune. Every
+successful stroke edits the native world. The digger stops when the
+site is disturbed. Placed blocks are protected from this task. Ordinary
+free-roaming animals do not excavate automatically. At this site
+the generated dune uses the Stone material. The host treats only its
+top 16 original cells as loose sediment. For the study, strokes can
+clear a cell within 5.5 pitches of a braced forepaw at most once per
+tick. The six-cell-wide corridor has no corresponding spoil pile.
 
 To instrument one joint, call `set_break_limits` with the child index
 and `BreakLimits::default()`. Read `joint_stress` after stepping. A force
@@ -491,20 +593,26 @@ The flat benchmark can certify entire body boxes free of obstacles via
 `Terrain::may_block`. Its default returns true, preserving all individual
 queries. The 128-fox run measures roaming and includes worker startup.
 The smaller counterflow run drives the animals together and counts actual
-contact pairs. Neither includes world streaming, presentation or drawing.
+contact pairs. The mixed run uses eight beetles, eight kingfishers and
+eight trout in separate lanes, including pose extraction and collecting
+water reactions. It excludes contacts between actors. Route planning
+measures a single search around a wall with four heap pops per tick.
+None of these timings include world streaming, presentation or drawing.
 
 The December 29, 2026 development run on a Ryzen 5 7640U used seed 68,
 12 warm-up samples and 80 timed samples. Each sample advanced 1/60 s.
 
 | Simulation | Workers | Median ms | 95th percentile ms |
 | --- | ---: | ---: | ---: |
-| Sun conure ascending | 1 | 0.020 | 0.021 |
-| Swimming koi | 1 | 0.044 | 0.046 |
-| Humanoid hanging from the bar | 1 | 0.144 | 0.206 |
-| Humanoid balancing on the raft | 1 | 0.475 | 0.511 |
-| 128 roaming foxes | 1 | 2.040 | 2.566 |
-| 128 roaming foxes | 4 | 0.818 | 1.128 |
-| 64 foxes running into each other | 1 | 2.366 | 2.821 |
+| 24 mixed JSON rigs | 1 | 0.886 | 0.901 |
+| Route planning for one fox | 1 | 0.006 | 0.045 |
+| Sun conure ascending | 1 | 0.021 | 0.022 |
+| Swimming koi | 1 | 0.047 | 0.049 |
+| Humanoid hanging from the bar | 1 | 0.143 | 0.165 |
+| Humanoid balancing on the raft | 1 | 0.447 | 0.454 |
+| 128 roaming foxes | 1 | 2.650 | 3.126 |
+| 128 roaming foxes | 4 | 1.020 | 1.328 |
+| 64 foxes running into each other | 1 | 3.381 | 3.826 |
 
 Roaming produced zero contact pairs in the measured interval. The last
 scenario peaked at 48 contact pairs in one tick. The two workloads
@@ -518,8 +626,9 @@ This is a reduced mechanical model. The base uses fixed rest inertia
 with mass from the proximal segments. Knees are reconstructed by IK.
 Trunk cells and feet use sphere contacts. Feet stay level relative to
 gravity, including while falling. Head, arm and tail links yield to
-terrain without sending loads back through the trunk. Limbs may
-intersect one another, corners can clip, and sufficiently large
+terrain without sending loads back through the trunk. Knee and arm
+clearance corrections reduce self-intersections. Corners, boots and
+folded limbs can still overlap. Sufficiently large
 impulses or ledges can cause a fall. A rig can remain down if confined,
 sliding on ice or unable to reach purchase. Very fast impacts can
 cross thin obstacles between contact samples. The two-link approximation

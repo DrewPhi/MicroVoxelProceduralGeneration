@@ -522,6 +522,7 @@ dependencies = [
  "frontier-physics",
  "frontier-world",
  "glam",
+ "serde",
  "serde_json",
 ]
 

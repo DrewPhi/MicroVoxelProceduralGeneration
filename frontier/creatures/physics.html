@@ -18,6 +18,10 @@ header div[aria-label] a{white-space:nowrap}
 header svg{width:28px}
 a{color:var(--lavender);text-underline-offset:4px;text-decoration:none;font-weight:550}
 a:hover{text-decoration:underline}
+.actions{display:flex;flex-wrap:wrap;gap:8px 17px;align-items:center}
+#game{color:var(--gold);border-bottom:1px solid currentColor}
+#modelNote{font-size:14px;color:var(--muted);margin-top:12px}
+video{scroll-margin-top:14px}
 header a,footer{font-size:14px}
 article{display:grid;grid-template-columns:minmax(0,1fr) minmax(224px,23%);gap:clamp(16px,2.4vw,40px);padding:26px 0}
 video{display:block;aspect-ratio:16/9;width:100%;background:#0e0d11;border-radius:10px}
@@ -57,7 +61,8 @@ footer a{white-space:nowrap}
   header a{font-size:12px}header strong{font-size:10px}
   header{flex-wrap:wrap;gap:10px}
   header div[aria-label]{gap:5px 12px}
-  .controls{gap:3px}.controls button{width:32px;height:32px;font-size:17px}
+  .controls{gap:3px}.controls button{width:36px;height:36px;font-size:17px}
+  .actions{font-size:14px}
 }
 </style>
 </head>
@@ -84,7 +89,13 @@ footer a{white-space:nowrap}
 <div class="index" id="index"></div>
 <h1 id="title"></h1>
 <p id="caption"></p>
-<a id="lab">Explore in 3D ↗</a> &nbsp; &nbsp; <a id="mp4" download>Download MP4 ↓</a>
+<div class="actions">
+<a id="game" hidden>Watch in Earth ↗</a>
+<a id="lab">Explore in 3D ↗</a>
+<a id="mp4" download>Download MP4 ↓</a>
+<a id="model" href="examples/beetle.json" hidden download>Get the model ↓</a>
+</div>
+<p id="modelNote" hidden>Drop the JSON file into the desktop launcher, then press Go. <a href="https://github.com/DrewPhi/MicroVoxelProceduralGeneration/blob/6.8-changes/frontier/creatures/BLUEPRINTS.md">Edit the model ↗</a></p>
 </div>
 <div class="controls"><button aria-label="Previous study" id="prev">←</button><button aria-label="Next study" id="next">→</button></div>
 </section>
@@ -103,10 +114,14 @@ for(const id of ['earth','dunes','wildlife','foxes','ocean']){
  preview.src=$(id).href;
 }
 const entries=[
+ ['beetle','Jewel beetle','Six legs and a detour',1,'A single JSON file defines the beetle’s shell, pigments and legs. In the second trial a wall goes up after it starts walking. Watch it find a new route to the purple ring. The yellow dots show which feet carry weight.'],
+ ['kingfisher','Kingfisher','Flight with a different wing',1,'Compare the short tail and broad blue wings with the sun conure. Each wing has two joints and its own feather density. Both birds use the same flight controller.'],
+ ['trout','Rainbow trout','A tail and two fins',1,'This trout gets its shape and markings from a JSON model. Watch the tail push against the water as the fish turns into a current.'],
  ['conure','Sun conure','Flight and perching',2,'Watch the feet unload at takeoff, the wings spread for a glide and the bird react when the perch disappears. The final flight reduces power in one wing.'],
  ['climber','Humanoid','Weight and balance',2,'Watch the hands take weight on a bar, two rails and the ground. The last trial releases every joint mid-stride. The humanoid falls, braces, gets up and walks on.'],
  ['koi','Koi','Swimming and current',1,'Tail strokes move the fish through the water. Compare powered swimming with gliding, a dive and a turn across the current.'],
- ['shore','Fox','From land to water','1-end','The fox receives one forward command. As the ground drops away, buoyancy supports its body and the paws propel it through the water.'],
+ ['shore','Fox','Crossing water','1-end','The fox receives one forward command. Watch it float, paddle across a flooded cut and get its feet back under it on the far bank.'],
+ ['crossing','Humanoid','Across the channel',1,'One forward command carries the walker down a stepped bank, into deep water and back onto land. Watch the two dots in the corner. They light up when the boots bear weight.'],
  ['burrow','Meerkat','Excavation',1,'See the tunnel in cross section, then follow a turn from overhead. The counter tracks cells the meerkat removes from the bank. Digging is accelerated for this study.'],
  ['pack','Foxes','Steering and contact',2,'Five individually generated foxes forage, scatter from a threat and find their way around a wall using nearby footing and clearance.'],
  ['injury','Meerkat','Adapting to injury','2-end','Compare a weakened leg with a detached one. In the second trial the meerkat stumbles over the loose limb, rights itself and continues walking on three legs.'],
@@ -118,21 +133,28 @@ const buttons=entries.map(([key,title,detail,frame],i)=>{
  const thumb=new Image();thumb.src=dir(key)+'case-'+frame+'.jpg';thumb.alt='';
  const name=document.createElement('span');name.textContent=title;
  const info=document.createElement('small');info.textContent=detail;name.append(info);
- button.append(thumb,name);button.onclick=()=>choose(i);
+ button.append(thumb,name);
+ button.onclick=()=>{
+   choose(i);
+   if($('film').getBoundingClientRect().top<0)$('film').scrollIntoView({block:'start'});
+ };
  document.querySelector('nav').append(button);
  return button;
 });
 let selected;
-function choose(which,chapter=0){
+function choose(which,chapter=0,inGame=false){
  selected=(which+entries.length)%entries.length;
  const [key,title,detail,frame,caption]=entries[selected];
- const movie=dir(key)+key+'.mp4'+(release?'?v='+release.versions[key]:'');
- const cuts=release?.chapters[key]||[];
+ const earth=key+'-earth';
+ const live=inGame&&!!release?.versions[earth];
+ const folder=live?earth+'/':dir(key);
+ const movie=folder+key+'.mp4'+(release?'?v='+release.versions[live?earth:key]:'');
+ const cuts=live?[]:(release?.chapters[key]||[]);
  const bar=$('chapters'),film=$('film');
  bar.hidden=cuts.length<2;
  bar.replaceChildren();
  const jump=n=>{
-   history.replaceState(null,'','#'+key+(n?'/'+(n+1):''));
+   history.replaceState(null,'','#'+key+(live?'/earth':n?'/'+(n+1):''));
    film.currentTime=(cuts[n]?.start||0)/30;
    film.play().catch(()=>{});
  };
@@ -148,27 +170,40 @@ function choose(which,chapter=0){
      frame>=cuts[i].start&&(!cuts[i+1]||frame<cuts[i+1].start))));
  };
  buttons.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===selected)));
- $('film').poster=dir(key)+'case-'+frame+'.jpg';
+ $('film').poster=live?folder+key+'.png':dir(key)+'case-'+frame+'.jpg';
  $('film').src=movie;
  $('film').setAttribute('aria-label',title+' · '+detail);
  $('missing').hidden=true;
  $('missing').textContent=release?'Playback failed. Try the MP4 download below.':'Build this film with ./eval visual --creature '+key+' --seed '+seed+' --film';
- $('index').textContent=String(selected+1).padStart(2,'0')+' / 08    ·    '+title.toUpperCase();
- $('title').textContent=detail;
- $('caption').textContent=caption;
+ $('index').textContent=String(selected+1).padStart(2,'0')+' / '+String(entries.length).padStart(2,'0')+'    ·    '+title.toUpperCase();
+ $('title').textContent=live?title+' in Earth':detail;
+ const game={
+   beetle:[1270969192,'The same six-legged rig walking on the dunes in the game. The sun casts a moving shadow from the individual voxel parts.'],
+   burrow:[1270969192,'At 3× playback, watch the meerkat cut into a real dune. Each successful stroke removes cells from the terrain the animal stands on. The digging rate is accelerated for this study.'],
+   trout:[44,'A rainbow trout swimming through a flooded volume in Earth. The camera starts below the water surface.'],
+   kingfisher:[3744885251,'A kingfisher takes flight over the wildflowers. The wings and tail move as the bird banks.']
+ }[key];
+ $('caption').textContent=live?game[1]:caption;
  $('lab').href=dir(key)+'index.html';
+ $('lab').hidden=live;
  $('mp4').href=movie;
+ $('game').hidden=!release?.versions[earth];
+ $('game').href='#'+key+(live?'':'/earth');
+ $('game').textContent=live?'Back to the motion study ↗':'Watch in Earth ↗';
+ $('spec').textContent=(live?'Earth seed '+game[0]:'Seed '+seed)+'   ·   6.25 cm cells   ·   240 physics ticks per second   ·   30 fps playback';
+ $('model').hidden=!['beetle','kingfisher','trout'].includes(key);
+ $('modelNote').hidden=$('model').hidden;
+ $('model').href=(release?'':'examples/')+key+'.json';
  film.onloadedmetadata=()=>jump(cuts[chapter]?chapter:0);
  film.play().catch(()=>{});
 }
 $('film').onerror=()=>{$('missing').hidden=false};
 $('prev').onclick=()=>choose(selected-1);
 $('next').onclick=()=>choose(selected+1);
-$('spec').textContent='Seed '+seed+'   ·   6.25 cm cells   ·   240 physics ticks per second   ·   30 fps playback';
 $('walk').href=release?'../':'watch.html?seed='+encodeURIComponent(seed);
 function openLink(){
  const [requested,trial]=location.hash.slice(1).split('/');
- choose(Math.max(0,entries.findIndex(e=>e[0]===requested)),Number(trial)-1);
+ choose(Math.max(0,entries.findIndex(e=>e[0]===requested)),Number(trial)-1,trial==='earth');
 }
 window.addEventListener('hashchange',openLink);
 openLink();

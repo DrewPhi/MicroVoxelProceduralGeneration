@@ -307,6 +307,56 @@ impl Swimmer {
         s.center -= s.local[0].pose.at;
         Ok(s)
     }
+
+    /// Check the authoring conventions for a new model. Existing
+    /// procedural rigs and checkpoints keep their original constructor.
+    pub fn from_blueprint(rig: Rig, at: V) -> Result<Self, &'static str> {
+        let fish = Self::new(rig, at)?;
+        // Stroke signs are defined in the rig's frame, independent of
+        // the eventual world heading. Allow swept and angled appendages.
+        let tail = &fish.rig.chains[0];
+        if tail.socket.x >= 0. || tail.links.iter().any(|(_, d)| d.x >= 0.) {
+            return Err("swimmer tail socket and links must extend towards -X");
+        }
+        for (fin, side) in fish.rig.chains[1..].iter().zip([-1., 1.]) {
+            if side * fin.socket.z <= 0. || side * fin.links[0].1.z <= 0. {
+                return Err("expected outward pectoral sockets and offsets in -Z, +Z order");
+            }
+        }
+        fish.check_rest_volume()?;
+        Ok(fish)
+    }
+
+    fn check_rest_volume(&self) -> Result<(), &'static str> {
+        // At rest all five hinges have zero angle. Sweep the parallel
+        // cubes along X before world placement, once per construction.
+        // Rounding to a grid would miss fractional interpenetration or
+        // incorrectly reject a fin sharing only a face with the body.
+        let mut centers = Vec::new();
+        for (part, link) in self.rig.parts().zip(&self.local) {
+            for b in &part.cells {
+                let p = link.pose.point(b.center) / self.rig.pitch;
+                if !p.is_finite() {
+                    return Err("invalid swimmer rest geometry");
+                }
+                centers.push(p);
+            }
+        }
+        centers.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+        const EDGE: f64 = 1. - 1e-9;
+        for (i, p) in centers.iter().enumerate() {
+            for q in &centers[i + 1..] {
+                if q.x - p.x >= EDGE {
+                    break;
+                }
+                if (q.y - p.y).abs() < EDGE && (q.z - p.z).abs() < EDGE {
+                    return Err("overlapping swimmer cells would displace water twice at rest");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Set an initial heading around +Y, preserving the spawn point.
     pub fn facing(mut self, heading: f64) -> Self {
         assert!(heading.is_finite());
@@ -605,7 +655,13 @@ impl Terrain for Pond {
 
 /// 150 samples at 30 fps. Water occupies 0..32 cells above a sandy bed.
 pub fn demo(seed: u32, case: usize) -> Vec<Sample> {
-    let mut a = Swimmer::new(rig(seed), V::Y * if case == 1 { 1.44 } else { 0.94 }).unwrap();
+    demo_rig(&rig(seed), case)
+}
+
+/// Run the same cruise, dive or current study on a validated swimmer rig.
+/// The caller keeps the original rig for rendering the returned poses.
+pub fn demo_rig(rig: &Rig, case: usize) -> Vec<Sample> {
+    let mut a = Swimmer::new(rig.clone(), V::Y * if case == 1 { 1.44 } else { 0.94 }).unwrap();
     let mut frames = Vec::with_capacity(150);
     for frame in 0..150 {
         let (cue, speed, vertical, heading, enabled) = match case {

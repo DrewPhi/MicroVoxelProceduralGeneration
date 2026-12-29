@@ -501,4 +501,66 @@ mod tests {
         scene.advance(&world, camera, 1. / 30., calm(), None);
         assert!(scene.pack.swimming(1));
     }
+
+    #[test]
+    fn one_f3_order_crosses_native_liquid_and_replants_on_the_far_bank() {
+        use frontier_creatures::swim::ford_height;
+        use winit::keyboard::KeyCode;
+
+        let mut world = World::empty(68);
+        let columns = || (-56..=56).flat_map(|x| (16..=94).map(move |z| (x, z)));
+        world.set_batch(columns().map(|(x, z)| {
+            (
+                Cell {
+                    x,
+                    y: ford_height(x) - 1,
+                    z,
+                },
+                Material::Sand,
+            )
+        }));
+        world.set_fluid_occupancy(
+            columns()
+                .flat_map(|(x, z)| (ford_height(x)..16).map(move |y| (Cell { x, y, z }, true))),
+        );
+        let revision = world.revision();
+        let mut camera = Camera::fixture();
+        camera.set_explicit_pose(Some([-2., 2.6, 0.]), Some([-2., 1.4, 4.]));
+        let mut mining = Mining::default();
+        mining.companion.scene = Some(Box::new(
+            Scene::spawn(&world, camera, false, 1, false).unwrap(),
+        ));
+        camera.set_explicit_pose(Some([-2., 3., 0.]), Some([2.25, 1., 3.45]));
+        assert!(mining.creature_order(&world, camera, KeyCode::F3));
+        let scene = mining.companion.scene.as_mut().unwrap();
+        assert!(scene.orders.active());
+        let mut unsupported = 0;
+        let mut mixed = 0;
+        let mut landed = 0;
+        for _ in 0..600 {
+            scene.advance(&world, camera, 1. / 30., calm(), None);
+            let fox = scene.animal(1);
+            let p = fox.body();
+            assert!((p.orientation * DVec3::Y).y > 0.65 && fox.velocity().length() < 3.);
+            let loaded = fox.feet().iter().any(|paw| paw.load > 1.);
+            if scene.pack.swimming(1) {
+                if loaded {
+                    mixed += 1;
+                } else {
+                    unsupported += 1;
+                }
+            } else if p.at.x > 1.95 && (p.at.z - 3.45).abs() < 0.45 && loaded {
+                landed += 1;
+                if landed == 12 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(world.revision(), revision);
+        assert!(
+            unsupported > 5 && mixed > 0 && landed == 12,
+            "swimming={unsupported} mixed={mixed} landed={landed} at {:?}",
+            scene.animal(1).body()
+        );
+    }
 }

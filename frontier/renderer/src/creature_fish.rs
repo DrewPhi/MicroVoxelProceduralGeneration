@@ -35,7 +35,12 @@ impl Koi {
                 survey.borrow_mut().sample_with(c, || world.material(c)) == Material::Water
             })
         };
-        let mut rig = None;
+        let controller = blueprint::Controller::Swim;
+        let mut rig = blueprint::configured(controller)
+            .ok()?
+            .map(|text| blueprint::model(controller, text, seed))
+            .transpose()
+            .ok()?;
         // Check the view ray first, then a few neighbouring depths. Do
         // not create a pond or move the player to make a spawn succeed.
         for (ahead, side) in [(2.32, -0.38), (2.5, 0.32), (1.84, -0.22), (3.05, -0.20)] {
@@ -96,7 +101,14 @@ impl Koi {
         tick: u64,
         surface: Option<&crate::voxel_waves::Surface>,
         water: &mut water::Aquatic,
+        steering: Option<Drive>,
     ) {
+        if let Some(mut d) = steering {
+            self.heading = d.heading;
+            d.enabled = self.swimmer.wet() > 0.01;
+            water.swim(&mut self.swimmer, world, player, surface, d);
+            return;
+        }
         // A home-relative loiter only requests a velocity. The tail has
         // to move actual water and there is no camera-follow correction.
         let phase = START + 0.8 * (tick - self.birth) as f64 * TICK;
