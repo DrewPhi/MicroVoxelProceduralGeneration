@@ -71,14 +71,11 @@ reconstruction/projection and quantization are dissipative, and there is no
 physical viscosity, surface tension, calibrated energy conservation or validated
 Navier–Stokes convergence.
 
-Run the focused library tests:
+Use [Evaluation](../../../EVALUATION.md) from `frontier/`.
+`./eval quick water` checks the active game and bulk water paths.
+This experimental solver has additional library fixtures outside that scope.
 
-```
-source /home/drew/Projects/voxels/.toolchains/env.sh
-cargo test -p frontier-world discrete_water --lib --offline
-```
-
-Coverage includes still water, sustained waterfall/outlet transport and exact
+The solver's fixtures include still water, sustained waterfall/outlet transport and exact
 ledger conservation, bit-identical restart continuation, corrupt restart,
 atomic edit rejection, adaptive work limits, acceleration above 4 m/s, source
 rate independence from substep partition, blocked supply suppression and legal

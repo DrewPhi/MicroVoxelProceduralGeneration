@@ -4,8 +4,8 @@ Local development evidence for [#69](https://github.com/DrewPhi/MicroVoxelProced
 [#71](https://github.com/DrewPhi/MicroVoxelProceduralGeneration/issues/71),
 [#72](https://github.com/DrewPhi/MicroVoxelProceduralGeneration/issues/72) and
 [#73](https://github.com/DrewPhi/MicroVoxelProceduralGeneration/issues/73).
-Read alongside [loading interpretation](../../LOADING_OPTIMIZATION.md),
-[disk format](../../DERIVED_DISK_CACHE.md), [GPU probe](../../GPU_SUMMARY_PROBE.md)
+Read alongside [loading interpretation](../../docs/history/LOADING_OPTIMIZATION.md),
+[disk format](../../docs/history/DERIVED_DISK_CACHE.md), [GPU probe](../../docs/history/GPU_SUMMARY_PROBE.md)
 and [reference contract](../README.md). The scoped profiling/reuse (#69), bounded
 GPU feasibility (#71) and disposable persistence (#72) outcomes are documented
 separately from promotion to a production GPU source path. The GPU summary stays

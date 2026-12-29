@@ -73,7 +73,7 @@ python3 tools/phasea_iteration_check.py --dry-run --headless \
 Remove `--dry-run` only for the hardware capture. Use a new output directory
 per run. Keep the frozen Legacy seed/source/camera, 6.25 cm voxels, 1920×1080,
 300 m clip, MSAA1, filtering and lighting from
-[PRIMARY_VISUAL_CHECK.md](../../PRIMARY_VISUAL_CHECK.md). These commands do not
+[PRIMARY_VISUAL_CHECK.md](../../docs/history/PRIMARY_VISUAL_CHECK.md). These commands do not
 enable disk caching. Both arms must use the same binary and all other settings.
 
 For this bounded appearance-only pass, require identical depth and coverage;

@@ -32,7 +32,7 @@ The artistic reference is a **bounded native-plant, supersampled raster
 reference**. Distant terrain retains the adaptive display approximation. It is
 neither the full-world exact-voxel oracle nor a path-traced reference. The
 [independent native-cell oracle](README.md) and the frozen
-[primary visual check](../PRIMARY_VISUAL_CHECK.md) remain separate correctness
+[primary visual check](../docs/history/PRIMARY_VISUAL_CHECK.md) remain separate correctness
 evidence.
 
 ## Reproduction

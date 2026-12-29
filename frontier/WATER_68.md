@@ -5,11 +5,11 @@ From `frontier/`, build with `./eval quick launcher`. Run one of these commands,
 | Start | Try this |
 | --- | --- |
 | `./tools/play_earth.sh waterfall --seed 44` | Fly down to the pool. Press **F** to switch to walking and wade across with **WASD**. In deep water hold **Space** to rise or **Ctrl** to dive. Free flight does not push water. |
-| `./tools/play_earth.sh ship --seed 44` | Sail USS *Constitution*. Tap **W/S** to set or shorten sail. Once moving, steer with **A/D** and center the wheel with **Space**. **C** changes views. **V** lets you walk the deck or retake the nearby wheel. See [sailing controls](CONSTITUTION.md). |
+| `./tools/play_earth.sh ship --seed 44` | Sail USS *Constitution*. Tap **W/S** to set or shorten sail. Once moving, steer with **A/D** and center the wheel with **Space**. **C** changes views. **V** lets you walk the deck or retake the nearby wheel. See [earlier sailing trial](docs/history/CONSTITUTION.md). |
 | `./tools/play_earth.sh jetski --seed 44` | Hold **W** for throttle, **A/D** to steer, **Shift** for boost and **S** to brake or reverse. **C** changes cameras. |
 | `./tools/play_earth.sh rowboat --seed 44` | Row with **W/S**, steer with **A/D** and reset with **R**. Watch the water at the oar tips. |
 
-Earth turns off automatic saves. On land, including at the waterfall, press **F5** for a [manual checkpoint](COLLISIONS_68.md) in `output/earth-play/`. Relaunch the same seed and spring configuration and press **F9** to restore the player, edits, loose bodies and local water. The falling sheet and spray regenerate from the restored channel, so their motion can restart.
+Water presets start fresh. Wildlife expeditions have a separate autosave. On land, including at the waterfall, press **F5** for a [manual checkpoint](COLLISIONS_68.md) in `output/earth-play/`. Relaunch the same seed and spring configuration and press **F9** to restore the player, edits, loose bodies and local water. The falling sheet and spray regenerate from the restored channel, so their motion can restart.
 
 For an older Earth waterfall checkpoint, use `./tools/play_earth.sh spillway --seed 44` with your original seed before **F9**. This selects the previous spring layout. Without a seed, `spillway` retains its seed-12 scenic view.
 
@@ -19,12 +19,16 @@ Watercraft launch separately. `renderer/src/ocean_launch.rs` checks sea clearanc
 
 * **Sea.** The eight wind-driven wave components from the sailing trial still drive buoyancy. `renderer/src/ocean.rs` also estimates water velocity from their phases, with motion decreasing at depth. Swimmers feel horizontal drift. Debris and aircraft use the moving water for drag through `renderer/src/medium.rs`. Boats retain their own drag models. The frigate uses 27 buoyancy probes.
 * **Waterfall.** The stream in `renderer/src/highlands_play.rs` follows gravity. Its impact drives pressure waves in the pool. Wading and swimming also disturb exposed water. `renderer/src/highlands_water.rs` checks each supplied column against the current solids and water. Place stone in the channel to displace water or split the sheet. Mining a new opening can release local flow. The spring keeps supplying water. The pool response does not redirect the incoming jet or drain an upstream reservoir.
-* **Wakes.** `renderer/src/voxel_waves.rs` solves the upper 42 cm of water at 120 Hz in up to four 8 × 8 m regions. Local lift is limited to eight cells (50 cm) either way. Whole 6.25 cm cells change occupancy for contacts and rendering. Smaller pressure changes tilt reflections in `renderer/src/bin/volume_fbm/trace.wgsl`. Passing ripples leave no permanent terrain edits.
+* **Wakes.** The [wake solver](physics/src/liquid/wakes.rs) selected in [voxel_waves.rs](renderer/src/voxel_waves.rs) advances the upper 42 cm of water at 120 Hz in up to four 8 × 8 m regions. Local lift is limited to eight cells (50 cm) either way. Whole 6.25 cm cells change occupancy for contacts and rendering. Smaller pressure changes tilt reflections in `renderer/src/bin/volume_fbm/trace.wgsl`. Passing ripples leave no permanent terrain edits.
 
 ## Local water after a cut
 
-The mine uses a separate 10 Hz volume solver for breached channels.
-It keeps at most eight 16³ regions resident (each 1 m³ here).
+The mine uses a separate 10 Hz [bulk solver](world/src/fluid/solver.rs) for breached channels.
+[play_water.rs](renderer/src/play_water.rs) selects the transport rule. The
+[simulation](renderer/src/simulation/water.rs) advances water and the
+[display view](renderer/src/water_view.rs) lends the results to the renderer.
+See [module ownership](docs/MODULES.md) before replacing either solver.
+Bulk water keeps at most eight 16³ regions resident (each 1 m³ here).
 Each cell holds up to 256 mass units. Any positive mass counts as wet
 in the world. Dormant water, dry overrides and displaced water stay in
 the checkpoint. These regions are distinct from the 120 Hz wake tiles.

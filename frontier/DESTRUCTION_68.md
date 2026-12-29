@@ -5,11 +5,16 @@ each energy transfer once**. A terrain cut, an impact and an explosion
 can each produce debris. They have different sources of mass and energy.
 See [projectiles and construction](COLLISIONS_68.md) for controls.
 
+For engine changes, [contact response](physics/src/contact.rs) and
+[terrain damage](renderer/src/destruction_damage.rs) have separate interfaces.
+The [module guide](docs/MODULES.md) describes selection and testing.
+Detached-body fracture and excavation retain their own accounting.
+
 ## What Earth play reaches
 
 | Entry | Current path and boundary |
 | --- | --- |
-| Bomb tool | The [desktop launcher](renderer/src/desktop.rs) allows a parked aircraft and the bomb together. [G](renderer/src/lib.rs) requires captured mining input outside the cockpit or rowing seat. The [projectile](renderer/src/mining_bomb_contact.rs) sweeps its center against standing and detached cells. A sticking impulse matches the hit point's velocity. Carriage then follows the face kinematically. |
+| Bomb tool | The [desktop launcher](renderer/src/desktop.rs) allows a parked aircraft and the bomb together. [G](renderer/src/app/controls.rs) requires captured mining input outside the cockpit or rowing seat. The [projectile](renderer/src/mining_bomb_contact.rs) sweeps its center against standing and detached cells. A sticking impulse matches the hit point's velocity. Carriage then follows the face kinematically. |
 | Direct blast | [Excavation](renderer/src/mining_bomb.rs) samples a sphere of radius `20 × cbrt(strength)` native cells around the containing cell. At 1× this covers 33,401 addresses. [World](world/src/lib.rs) writes air over occupied material including foliage, preserving water history. Directly removed solids currently leave the simulation. The report's `detached_voxels` includes those removals, so it cannot establish mass conservation. Strength specifies volume and supplies no calibrated energy. |
 | Impacts | Interactive Earth [aircraft and wreckage](renderer/src/destruction.rs) and [falling bodies](renderer/src/falling_impact.rs) can transfer a connected patch of up to 192 cells per impact into a rigid piece. Fracture costs spend part of the terrain allocation. Residual work, normal impulse and inferred impact speed bound launch. The fixed ground takes the reaction. Further support loss is a separate transfer. |
 | Other modes | [Rowboat](renderer/src/rowboat.rs), ship and jet ski start separately with player mining disabled. The [project editor](runtime/src/project_blast.rs) preflights reserved cells and distributes impulse among retained fragments. Its 24-cell radius limit, octant splits and 128-fragment limit are specific to authored projects. |
@@ -221,7 +226,7 @@ residual ≤ `0.0001 × max(1, sum of term magnitudes)`.
 **Provisional targets.** Extend `./eval visual` for the audit and
 `./eval perf` for three 20 s live runs on a Ryzen 5 7640U with Radeon
 760M at native 1280 × 720 and 6 km range. Orbit once at 24 m radius
-and 8 m height. Keep [live worker polling](renderer/src/lib.rs)
+and 8 m height. Keep [live worker polling](renderer/src/app/present.rs)
 and [120 Hz scene, 90 Hz body deadlines](physics/src/lib.rs).
 Exclude readback. Include submission, presentation and all worker debt.
 Every timed run must match the audit's cut and release counts.

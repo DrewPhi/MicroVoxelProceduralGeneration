@@ -66,5 +66,5 @@ cold/prefilled primitive attribute bits, profiles and certificates. The separate
 compares profiling enabled/disabled proxy primitive bits, packed native-quad
 bytes, profiles, certificates and source counts. These checks cover their bounded
 fixtures; the timed-out full-view profile does not establish full-view image
-parity. See [loading optimization](../../LOADING_OPTIMIZATION.md) for normal-mode
+parity. See [loading optimization](../../docs/history/LOADING_OPTIMIZATION.md) for normal-mode
 visual/performance acceptance and its remaining failures.

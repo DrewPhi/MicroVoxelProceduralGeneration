@@ -1,6 +1,6 @@
 # Curved sight lines through the existing Earth lattice
 
-Mathematical design for the 6.8 Earth renderer. No engine changes, new timing runs or hardware tests accompany this study. The geometric numbers below are calculations for an ideal spherical planet with radius 6,371 km. The workload baseline comes from [the flight survey](../LONG_RANGE_FLIGHT.md).
+Mathematical design for the 6.8 Earth renderer. No engine changes, new timing runs or hardware tests accompany this study. The geometric numbers below are calculations for an ideal spherical planet with radius 6,371 km. The workload baseline comes from [the flight survey](../docs/history/LONG_RANGE_FLIGHT.md).
 
 ## Decision
 
@@ -192,7 +192,7 @@ At a 6,370 km lower radius the bounds for 64 m, 256 m, 1,024 m and 12,288 m are 
 
 ## 5. Reject work before building a page
 
-The [recorded 256 km cockpit still](../LONG_RANGE_FLIGHT.md#moving-camera-and-native-hit-checks) selected 396 flat pages. A simple 90° horizontal sector to 256 km covers the area of about 341 of the 12.288 km square cores before grid boundaries, near exclusions and actual camera orientation. The area ratio is only a scale check. Still, many pages can genuinely touch samples. A stronger frustum test alone is unlikely to remove most demand. At 770 km the same sector has the area of about 3,084 cores.
+The [recorded 256 km cockpit still](../docs/history/LONG_RANGE_FLIGHT.md#moving-camera-and-native-hit-checks) selected 396 flat pages. A simple 90° horizontal sector to 256 km covers the area of about 341 of the 12.288 km square cores before grid boundaries, near exclusions and actual camera orientation. The area ratio is only a scale check. Still, many pages can genuinely touch samples. A stronger frustum test alone is unlikely to remove most demand. At 770 km the same sector has the area of about 3,084 cores.
 
 ### Inverse visibility for a horizontal node
 

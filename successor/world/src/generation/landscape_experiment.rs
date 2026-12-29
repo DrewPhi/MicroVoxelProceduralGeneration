@@ -1,6 +1,6 @@
 //! Isolated landscape-evolution experiment. Units: meters, years, square meters.
 //! Uplift and drainage shape the same surface; no post-hoc ridge noise/carving.
-//! References and scope: agent_context/TERRAIN_GENERATION_REPLACEMENT_PLAN.md.
+//! References and scope: frontier/docs/history/legacy/agent_context/TERRAIN_GENERATION_REPLACEMENT_PLAN.md.
 use super::{
     atlas_climate, atlas_hydrology,
     noise::{mix, noise, smoothstep},

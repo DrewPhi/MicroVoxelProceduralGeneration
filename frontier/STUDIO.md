@@ -15,7 +15,7 @@ From the extracted package or a built checkout, run
 ```
 
 For a fresh checkout, build first with the repository Rust toolchain
-(`cargo build --release --locked -p frontier-tools --bin frontier`).
+using `./eval quick launcher`.
 Use a Linux desktop with X11 or XWayland, a Vulkan driver, bash, coreutils and
 flock. Check the adapter name printed in the terminal. Software Vulkan can
 display the interface but will usually be slower.
@@ -69,9 +69,7 @@ To use another manifest, put its path immediately after `studio.sh`.
 Export requires a new directory. It includes the runtime, source manifest,
 saved scene if present, launcher, license and checksums. It starts at the
 manifest camera. It requires a compatible Linux system and graphics stack.
-It does not require Rust, Python or Codex. To build a Studio distribution
-from source, run `./tools/package_67.sh`. Extract its tarball and run
-`sha256sum -c SHA256SUMS` inside the extracted directory before launching.
+It does not require Rust, Python or Codex.
 
 ## Scope and data
 
@@ -85,22 +83,5 @@ A sequence of separate calls may need multiple undos. Use a copy for valuable
 projects. Stop starts a fresh model context on the next prompt.
 
 This preview targets scene editing, physics inspection and local export.
-The [longer roadmap](PLAN_6_7.md) also describes future scripting, named
-history, game-specific UI, capture and automated playtesting. Those features
-and game case studies are outside the current preview.
-
-## Release checks
-
-Run `./tools/verify_67.sh path/to/frontier-6.7.tar.gz` on a trusted local
-build to verify checksums, undo/redo, checkpoint reload and standalone scene
-export. This uses a temporary data directory and makes no model requests.
-
-A 1280×720 stationary Sandstone check on a Radeon 760M using RADV with
-40 warmup frames and 159 measured intervals per run gave these results.
-Intervals include presentation. The draft is paused, so the comparison
-does not isolate the overlay cost or predict performance under destruction.
-
-| Mode | Median | 95th percentile |
-| --- | ---: | ---: |
-| Standalone play | 6.02 ms | 6.90 ms |
-| Studio edit | 5.31 ms | 6.25 ms |
+The [original Studio notes](docs/history/STUDIO.md) document the 6.7 package.
+Use [Evaluation](EVALUATION.md) for current engine checks.

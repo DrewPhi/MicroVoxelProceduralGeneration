@@ -50,7 +50,7 @@ quick pickup, one charged pickup and one placement. The first capture click
 must not edit. The direct final image excludes the window HUD; the saved state
 is the action oracle, not a screenshot alone.
 
-Related evidence: [representation experiments](../../NOV16_REPRESENTATION_EXPERIMENTS.md),
+Related evidence: [representation experiments](../../docs/history/NOV16_REPRESENTATION_EXPERIMENTS.md),
 [existing optimization audit](EXISTING_OPTIMIZATIONS.md),
 [physical numerical contract](PHYSICAL_WATER_M0.md),
 [physical acceptance status](PHYSICAL_WATER_M1_STATUS.md).

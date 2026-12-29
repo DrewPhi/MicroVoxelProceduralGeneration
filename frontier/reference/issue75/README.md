@@ -47,7 +47,7 @@ clipmap **7.57 ms**, and adaptive **6.77 ms**, including presentation. These are
 MSAA1 results, not the earlier MSAA4 baseline. This single trial uses different
 visual approximations and establishes no optimization win. Page memory counters
 cover additional page buffers, not total residency; the experiment retains the
-hybrid sampler and native/collar machinery. See [the experiment contract](../../PHASE_A.md).
+hybrid sampler and native/collar machinery. See [the experiment contract](../../docs/history/PHASE_A.md).
 The final static and motion reports, commands and hashes are preserved in
 [page-runs.json](page-runs.json). Page initial preparation was about **1.14 s**
 including the retained hybrid work; adaptive first requested quality was about

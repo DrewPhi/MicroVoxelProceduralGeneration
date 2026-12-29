@@ -1,6 +1,6 @@
 # Loading optimization evidence
 
-See [implementation and interpretation](../../LOADING_OPTIMIZATION.md).
+See [implementation and interpretation](../../docs/history/LOADING_OPTIMIZATION.md).
 `development-measurements.json` preserves 30 sequential hardware reports with
 source/camera, stage and frame timings, quality failures, payload memory and
 process peak RSS. Groups are successive development checkpoints, not one frozen

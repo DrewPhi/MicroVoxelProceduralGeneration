@@ -39,6 +39,10 @@ a headless check of the keyboard and simulation path.
 
 ## Wildlife in Earth
 
+For roaming and social steering, see the [herd policy](src/population/policy.rs)
+and [module guide](../docs/MODULES.md). The simulation owns movement,
+feeding, navigation, terrain edits and saved state.
+
 Build once from `frontier/` after pulling changes. Then pick one launch command.
 
 ```sh

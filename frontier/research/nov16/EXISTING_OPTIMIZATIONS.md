@@ -9,7 +9,7 @@ None is ready to close on the evidence below. No rendering radius, native
 resolution, canonical source, or visual quality setting was reduced for this audit.
 
 The implementation and historical measurements are documented in
-[OPTIMIZATION_NOV14.md](../../OPTIMIZATION_NOV14.md). That checkpoint reports
+[OPTIMIZATION_NOV14.md](../../docs/history/OPTIMIZATION_NOV14.md). That checkpoint reports
 642 workspace tests and 509 renderer tests (33 ignored); those are historical
 results, not a claim that this working tree has rerun every gate. The root agent
 coordinates fresh compilation/tests and GPU measurements; this audit launches

@@ -1,6 +1,6 @@
 # Seeded world checkpoint evidence
 
-See [the playtest guide](../../SEEDED_WORLD.md) and [issue #87](https://github.com/DrewPhi/MicroVoxelProceduralGeneration/issues/87). Source 7 / appearance 2; native cells 0.0625 m. These records supplement the unchanged Legacy primary reference.
+See [the playtest guide](../../docs/history/SEEDED_WORLD.md) and [issue #87](https://github.com/DrewPhi/MicroVoxelProceduralGeneration/issues/87). Source 7 / appearance 2; native cells 0.0625 m. These records supplement the unchanged Legacy primary reference.
 
 `metrics.csv` and `biomes.csv` record sparse 257×257 CPU galleries for three seeds at 10 km and 100 km. They do not resolve every river or every native voxel. Rebuild with the gallery commands in the guide.
 

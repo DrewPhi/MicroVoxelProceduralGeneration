@@ -12,7 +12,9 @@ stage=$(mktemp -d output/engine/package.XXXXXXXX)
 root=$stage/frontier-6.6
 mkdir -p "$root"/{tools,examples,target/release}
 cp -p target/release/frontier "$root/target/release/"
-cp -p run.sh ../LICENSE PROJECTS.md EDITOR.md HIGHLANDS_GAME.md ENGINE_66.md "$root/"
+cp -p run.sh ../LICENSE docs/history/PROJECTS.md EDITOR.md docs/history/HIGHLANDS_GAME.md docs/history/ENGINE_66.md "$root/"
+# Flatten archived document paths back to the original distribution layout.
+sed -i -E 's@\]\(\.\./\.\./@](@g; /^> \*\*Historical record\./d' "$root"/*.md
 # Keep source and gallery links usable without shipping a checkout.
 base=https://github.com/DrewPhi/MicroVoxelProceduralGeneration/blob/6.6-changes/frontier
 sed -i -E "s@\]\(((reference|renderer|runtime|world)/|FBM_WILD.md|PHYSICS_6_4.md|PUBLICATION_CHECKLIST.md)@]($base/\1@g" "$root"/*.md

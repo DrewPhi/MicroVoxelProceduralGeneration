@@ -1,8 +1,8 @@
-# Native engine
+# Earlier native engine
 
-This workspace contains the current engine: dependency-free authoritative world
-code in `world/` and the wgpu/winit application in `viewer/`. Run from the repository
-root; see [the developer guide](../guide_for_devs.md).
+For 6.8 use the [active engine](../frontier/DOCUMENTATION.md). The
+following commands and behavior describe the earlier `successor/` workspace.
+See its [original guide](../frontier/docs/history/legacy/guide_for_devs.md).
 
 ```sh
 cargo run --locked --release --manifest-path successor/Cargo.toml -p microvoxel-successor
@@ -16,7 +16,7 @@ collection and shared GPU arenas reduce repeated work and allocation overhead.
 
 The selectable `ray` backend remains experimental. `--brick-study` is a separate
 GPU DDA correctness/performance experiment, not a selectable gameplay backend.
-Neither requires DAG storage. See the [implementation record](../agent_context/ENGINE_REDESIGN_IMPLEMENTATION.md)
+Neither requires DAG storage. See the [implementation record](../frontier/docs/history/legacy/agent_context/ENGINE_REDESIGN_IMPLEMENTATION.md)
 for measured results and limits.
 
 ## Reproducible comparisons

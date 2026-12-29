@@ -4,10 +4,12 @@ Work in `frontier/`. Use Linux, the pinned Rust toolchain, Python 3.10+,
 NumPy and Pillow. Visuals require Vulkan. Flights also need a display.
 Use `./eval quick`, `./eval visual` and `./eval perf` during development.
 Reserve `./eval regression` and `./eval release` for major milestones.
+To see cached compiler warnings, run the same check with `FRONTIER_EVAL_WARNINGS=1`.
+See [module ownership](docs/MODULES.md) to select checks by subsystem.
 
 | Command | Work |
 | --- | --- |
-| `./eval` or `./eval quick` | Select CPU checks from changes since HEAD, including new files. Clean trees run five Earth checks. Markdown-only changes skip tests. |
+| `./eval` or `./eval quick` | Select CPU checks from changes since HEAD, including new files. Clean trees run five Earth checks. Changes to the agent, module, evaluation or index guides run tool checks. Other Markdown-only changes skip automatic checks. |
 | `./eval quick earth tools` | Run the native Earth integration tests and Python tool tests explicitly. |
 | `./eval quick creatures` | Check voxel anatomy, gait, IK, physical contacts, editable terrain and deterministic replay. |
 | `./eval quick creature-game` | Check desktop wildlife, mixed Earth actors, wakes, impacts, recovery, cross-group interactions, offscreen turns and checkpoints. Follow a tree leaf through native browsing, ray queries, crown shadows, edit uploads and an on-disk save round trip. |
@@ -36,6 +38,8 @@ Reserve `./eval regression` and `./eval release` for major milestones.
 | `./eval visual --cached-pair REFERENCE REPLAY` | Recheck two complete, unmodified `gallery/` directories with matching cameras. Writes separate comparison files without running the game. |
 | `./eval visual --water-scene waterfall --seed 44 --ticks 60` | Capture a live game camera and simulation report after 60 fixed steps. Also accepts `ship`, `rowboat` and `jetski`. |
 | `./eval perf` | Time three fresh 120-frame Earth flights, with 30 warmup frames per flight. |
+| `./eval perf --sampling default --workload terrain --baseline /path/to/old/frontier` | Compare the two embedded desktop defaults. Both builds must report Adaptive, integrated meadow and interleaved frames on these routes. |
+| `./eval quick tools` | Check [module boundaries](docs/MODULES.md), guide links and evaluation tools. |
 | `./eval regression` | Run Python and engine CPU checks followed by three 240-frame flights. |
 | `./eval release` | Run regression CPU checks once, verify interactive Highlands including reload and destruction, then run three 3,031-frame Earth flights. |
 
@@ -55,6 +59,9 @@ Adaptive sampling and integrated meadow lighting. In-game creature
 captures also check both defaults, embedded shader use and the number
 of frames that actually used interleaved sampling. Survey and timed
 flight commands still request native rendering explicitly unless overridden.
+With `perf --sampling default`, both sides of a comparison leave sampling
+and meadow overrides unset. Other explicit samplers retain the native control.
+Copy the baseline executable out of `target/` before rebuilding.
 
 See [Water in Earth](WATER_68.md), [projectiles and construction](COLLISIONS_68.md)
 and the [destruction review](DESTRUCTION_68.md) for physics boundaries and controls.
@@ -153,7 +160,7 @@ and any saved baseline. Choose a consistent mode for repeated comparisons.
 
 ### Distant visibility experiments
 
-[Earth 6.8 results and limitations](OPTICS_68.md) cover the CPU prototypes,
+[Earth 6.8 results and limitations](docs/history/OPTICS_68.md) cover the CPU prototypes,
 integrated GPU path and matched timing controls.
 
 Use `./eval quick optics` for the clipped terrain projections and layered
@@ -202,7 +209,7 @@ groups. The tile metric takes the largest absolute mean **signed** change
 error among aligned 16 × 16 pixel tiles, padding partial tiles with zero.
 It detects coherent shading changes in a small area. Use fixed single rays
 for this test so rotating AA phases cannot mask the result. The hill replay
-tests overall appearance and motion with AA enabled. See [the measurements](OPTICS_68.md#continuous-meadow-visibility).
+tests overall appearance and motion with AA enabled. See [the measurements](docs/history/OPTICS_68.md#continuous-meadow-visibility).
 
 ### Display experiments
 
@@ -219,7 +226,7 @@ Review the gallery's edge contrast,
 error and change between adjacent poses alongside the images. A small
 mean error can hide missing branches, trails and shimmer.
 
-For the new anti-aliasing experiments see [Sampling in motion](AA_68.md).
+For the new anti-aliasing experiments see [Sampling in motion](docs/history/AA_68.md).
 Use `--sampling stable` for a jittered ray at every pixel, `fast` for
 a moving quarter-rate grid, `checker` for a half-rate control, `adaptive`
 for a second sample in selected 2×2 groups and `flight` for a sparse
@@ -327,7 +334,9 @@ its downward looking fan and clearance filters.
 Use `./eval perf --workload sonic` to repeat the stream starting poses at
 1,000 m/s for 120 frames at 30 simulated Hz. This stresses the publisher and
 camera, without a physical aircraft. At 33.33 m per frame the normal
-32 m history limit forces full frames. A temporal2 benchmark with no
+32 m history limit forces full frames. On this route `--sampling default`
+checks for 120 fresh frame seeds and zero history reuse on each build.
+On `sonic40`, desktop defaults must actually interleave. A temporal2 benchmark with no
 interleaved frames fails validation. Use `--workload sonic40` to run the
 same four seconds at 40 simulated Hz (25 m steps). The fixed 30-frame
 warmup excludes different distances. Neither workload paces to wall time.
@@ -518,7 +527,7 @@ changes from a nearly fixed viewpoint. It can alias badly. Use
 crop, `green_motion` for error in those changes and `green_error` for
 frame error against the paired capture. All are in display levels.
 Check edge contrast and strong edge errors alongside temporal statistics.
-[The AA study](AA_68.md#vertical-meadow-stability) gives the slot ranges
+[The AA study](docs/history/AA_68.md#vertical-meadow-stability) gives the slot ranges
 that exclude camera cuts and initialization.
 
 To check the adaptive sampler in both directions near its secondary
@@ -575,7 +584,7 @@ first command in place of `visual-RUN` for every candidate.
 ./eval visual --meadow --sampling adaptive --metrics-only --replay output/engine/eval/visual-RUN/gallery/frames.jsonl
 ```
 
-See the [64-sample results](AA_68.md#development-default-and-64-sample-measurements)
+See the [64-sample results](docs/history/AA_68.md#development-default-and-64-sample-measurements)
 for measured errors, retained changes and timing comparisons.
 
 For a convergence check, capture `renderer/tests/earth_reconstruction_convergence/frames.jsonl`
@@ -654,7 +663,7 @@ exercise Adaptive with native vegetation.
 
 Use the gallery paths printed by the first commands in place of
 `visual-HOLDOUT` and `visual-EDGES`. For the measured changes and
-tradeoffs see [the results](AA_68.md#adaptive-reconstruction-and-meadow-lighting).
+tradeoffs see [the results](docs/history/AA_68.md#adaptive-reconstruction-and-meadow-lighting).
 
 ### Pitch and subpixel motion
 

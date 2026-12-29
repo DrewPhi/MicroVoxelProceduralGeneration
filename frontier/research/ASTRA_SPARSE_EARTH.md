@@ -8,7 +8,7 @@ Replace the mandatory page build with a small set of typed queries. An unresolve
 
 I would first prototype **inverse drainage together with thresholded support** on the CPU. Both retain the current arithmetic, seed and terrain. They change which portions of the calculation execute. A generic sparse array around the current sampler would still run an entire catchment raster on the first miss and request exact seven-point averages down every new support path.
 
-The [current grid build](../renderer/src/bin/volume_fbm/grid.rs) reserves 4,100,625 control slots before knowing how many matter. The [flight survey](../LONG_RANGE_FLIGHT.md) establishes costly cold pages. It does not attribute that entire cost to any one function. The experiment should count and time raw geology, drainage, rooting, climate, vegetation, lights and scheduling separately. The goal is to eliminate unnecessary work even on a cold view. Spatial caching is a further benefit.
+The [current grid build](../renderer/src/bin/volume_fbm/grid.rs) reserves 4,100,625 control slots before knowing how many matter. The [flight survey](../docs/history/LONG_RANGE_FLIGHT.md) establishes costly cold pages. It does not attribute that entire cost to any one function. The experiment should count and time raw geology, drainage, rooting, climate, vegetation, lights and scheduling separately. The goal is to eliminate unnecessary work even on a cold view. Spatial caching is a further benefit.
 
 ## 1. Query contracts
 

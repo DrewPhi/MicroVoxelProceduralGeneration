@@ -105,7 +105,7 @@ physics. The contact solver can extract up to 192 native cells per impact.
 Launch consumes part of the available work, and the hit material is checked
 again before a queued aircraft strike alters a block.
 
-The [earlier rigid solver](DETACHED_VOXELS.md) sampled extreme corners
+The [earlier rigid solver](docs/history/DETACHED_VOXELS.md) sampled extreme corners
 in each spatial bin. A narrow post could pass between them. Pieces with
 up to 64 native cells now also sweep corners of cells omitted from that
 set. A cube turned 45 degrees can still straddle a post with every corner
