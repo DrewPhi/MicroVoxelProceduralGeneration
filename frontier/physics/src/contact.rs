@@ -4,6 +4,7 @@
 #[path = "constraint_graph.rs"]
 pub mod graph;
 
+use crate::hinge::{self, Motor, Reaction};
 use glam::{DMat3, DVec3};
 
 #[derive(Clone, Copy, Debug)]
@@ -37,12 +38,22 @@ pub struct Exchange {
     pub normal_loss: f64,
 }
 
-impl Exchange {
+/// Compile-time selection for direct contacts, joints and constraint islands.
+pub type EngineSolver = SequentialImpulse;
+
+/// One projection at a shared world-space anchor. The graph owns the sweep
+/// order, equal and opposite application, and cumulative motor budgets.
+pub trait Solver {
+    /// Return the impulse on A and irreversible loss. A closing pair has
+    /// negative relative velocity along the normal. A separating or
+    /// immovable pair must return zero.
+    fn impact(a: Site, b: Site, normal: DVec3, restitution: f64, friction: f64) -> Exchange;
+
     /// Off-axis drag can close a previously stopped contact again. Remove
     /// that inward component once, increasing the normal impulse and keeping
     /// the tangential impulse inside its original friction bound.
-    pub fn stop(a: Site, b: Site, normal: DVec3, friction: f64) -> Self {
-        let mut hit = Self::solve(a, b, normal, 0., friction);
+    fn stop(a: Site, b: Site, normal: DVec3, friction: f64) -> Exchange {
+        let mut hit = Self::impact(a, b, normal, 0., friction);
         if hit.impulse == DVec3::ZERO {
             return hit;
         }
@@ -59,20 +70,38 @@ impl Exchange {
         hit
     }
 
+    /// Impulse on A along a joint axis, limited by the motor budget.
+    fn axis(a: Site, b: Site, axis: DVec3, target: f64, budget: f64) -> DVec3 {
+        let n = axis.normalize_or_zero();
+        let k = n.dot(a.response(n) + b.response(n));
+        if k <= 0. || budget <= 0. {
+            return DVec3::ZERO;
+        }
+        n * ((target - n.dot(a.velocity - b.velocity)) / k).clamp(-budget, budget)
+    }
+
+    fn hinge(a: Site, b: Site, spin: DVec3, axis: DVec3, motor: Motor) -> Option<Reaction> {
+        hinge::solve_pin(a, b, spin, axis, motor)
+    }
+}
+
+pub struct SequentialImpulse;
+
+impl Solver for SequentialImpulse {
     /// Sequential normal and tangential impulses. The tangential part is
     /// limited both by the Coulomb cone and by the speed at the contact
     /// after the normal impulse, so it cannot add kinetic energy.
-    pub fn solve(a: Site, b: Site, normal: DVec3, restitution: f64, friction: f64) -> Self {
+    fn impact(a: Site, b: Site, normal: DVec3, restitution: f64, friction: f64) -> Exchange {
         let n = normal.normalize_or_zero();
         let relative = a.velocity - b.velocity;
         let closing = -n.dot(relative);
         if closing <= 0. {
-            return Self::default();
+            return Exchange::default();
         }
         let response = |j| a.response(j) + b.response(j);
         let k = n.dot(response(n));
         if k <= 0. {
-            return Self::default();
+            return Exchange::default();
         }
         let e = restitution.clamp(0., 1.);
         let j = closing * (1. + e) / k;
@@ -88,7 +117,7 @@ impl Exchange {
             impulse -= drag * t;
             loss += drag * (speed - 0.5 * d * drag);
         }
-        Self {
+        Exchange {
             impulse,
             loss,
             normal_loss,
@@ -96,16 +125,24 @@ impl Exchange {
     }
 }
 
+impl Exchange {
+    #[inline]
+    pub fn stop(a: Site, b: Site, normal: DVec3, friction: f64) -> Self {
+        <EngineSolver as Solver>::stop(a, b, normal, friction)
+    }
+
+    #[inline]
+    pub fn solve(a: Site, b: Site, normal: DVec3, restitution: f64, friction: f64) -> Self {
+        <EngineSolver as Solver>::impact(a, b, normal, restitution, friction)
+    }
+}
+
 /// Constrain relative velocity along one axis of a joint at a shared
 /// anchor. A motor can supply work up to its impulse budget. Setting zero
 /// target speed makes the constraint passive. Return impulse on A.
+#[inline]
 pub fn constrain(a: Site, b: Site, axis: DVec3, target: f64, budget: f64) -> DVec3 {
-    let n = axis.normalize_or_zero();
-    let k = n.dot(a.response(n) + b.response(n));
-    if k <= 0. || budget <= 0. {
-        return DVec3::ZERO;
-    }
-    n * ((target - n.dot(a.velocity - b.velocity)) / k).clamp(-budget, budget)
+    <EngineSolver as Solver>::axis(a, b, axis, target, budget)
 }
 
 #[cfg(test)]

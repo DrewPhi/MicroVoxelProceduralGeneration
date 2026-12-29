@@ -1,8 +1,8 @@
 //! Transient velocity constraints on a snapshot of rigid poses. The caller
 //! supplies stable body keys and per-pair feature keys. Indices are local
 //! to this snapshot, including on restore and after a fracture.
-use super::{constrain, Exchange, Site};
-use crate::hinge::{self, Motor};
+use super::{EngineSolver, Site, Solver};
+use crate::hinge::Motor;
 use glam::{DMat3, DVec3};
 
 #[derive(Clone, Copy, Debug)]
@@ -70,13 +70,13 @@ pub struct Resultant {
 }
 
 impl Edge {
-    fn project(self, bodies: &mut [Node], out: &mut Resultant) -> f64 {
+    fn project<S: Solver>(self, bodies: &mut [Node], out: &mut Resultant) -> f64 {
         let [i, j] = self.pair;
         let a = bodies[i].site(self.point);
         let b = bodies[j].site(self.point);
         let (impulse, couple) = match self.constraint {
             Constraint::Contact { normal, friction } => {
-                let exchange = Exchange::stop(a, b, normal, friction);
+                let exchange = S::stop(a, b, normal, friction);
                 out.peak_closing = out
                     .peak_closing
                     .max(-(a.velocity - b.velocity).dot(normal.normalize_or_zero()));
@@ -85,7 +85,7 @@ impl Edge {
                 (exchange.impulse, DVec3::ZERO)
             }
             Constraint::Axis { axis } => {
-                let impulse = constrain(a, b, axis, 0., f64::INFINITY);
+                let impulse = S::axis(a, b, axis, 0., f64::INFINITY);
                 out.loss += (-0.5 * impulse.dot(a.velocity - b.velocity)).max(0.);
                 (impulse, DVec3::ZERO)
             }
@@ -95,7 +95,7 @@ impl Edge {
                 motor.impulse_limit = (motor.impulse_limit - out.spent_impulse).max(0.);
                 motor.work_limit = (motor.work_limit - out.spent_work).max(0.);
                 let spin = bodies[i].spin - bodies[j].spin;
-                let Some(r) = hinge::solve(a, b, spin, axis, motor) else {
+                let Some(r) = S::hinge(a, b, spin, axis, motor) else {
                     return 0.;
                 };
                 out.spent_impulse += r.motor_impulse.abs();
@@ -136,7 +136,19 @@ impl Graph {
     /// Return per-edge integrated reactions in input order. Bodies must
     /// have unique IDs. A common static boundary never connects islands.
     /// No warm impulses survive changes of shape or topology.
+    #[inline]
     pub fn solve(&mut self, bodies: &mut [Node], edges: &[Edge], passes: usize) -> &[Resultant] {
+        self.solve_with::<EngineSolver>(bodies, edges, passes)
+    }
+
+    /// Use a different constraint solver for this snapshot, reusing the
+    /// same scratch space and deterministic sweep order as `solve`.
+    pub fn solve_with<S: Solver>(
+        &mut self,
+        bodies: &mut [Node],
+        edges: &[Edge],
+        passes: usize,
+    ) -> &[Resultant] {
         self.parent.clear();
         self.parent.extend(0..bodies.len());
         self.order.clear();
@@ -178,7 +190,7 @@ impl Graph {
                         island.len() - 1 - step
                     };
                     let k = island[index].4;
-                    delta = delta.max(edges[k].project(bodies, &mut self.results[k]));
+                    delta = delta.max(edges[k].project::<S>(bodies, &mut self.results[k]));
                 }
                 if delta < 1e-20 || island.len() == 1 {
                     break;
@@ -213,6 +225,41 @@ mod tests {
             },
         }
     }
+
+    #[test]
+    fn alternate_solver_keeps_tangential_motion_and_accounts_for_only_normal_loss() {
+        use super::super::{Exchange, SequentialImpulse};
+
+        struct Frictionless;
+        impl Solver for Frictionless {
+            fn impact(a: Site, b: Site, normal: DVec3, restitution: f64, _: f64) -> Exchange {
+                SequentialImpulse::impact(a, b, normal, restitution, 0.)
+            }
+        }
+
+        let mut slider = node(1, -1., 2.);
+        slider.velocity.y = 1.;
+        let mut wall = node(2, 0., 0.);
+        wall.inverse_mass = 0.;
+        wall.inverse_inertia = DMat3::ZERO;
+        let edges = [face(0, 1, -1.)];
+        let mut graph = Graph::default();
+        let mut pair = [slider, wall];
+        let slip = &graph.solve_with::<Frictionless>(&mut pair, &edges, 4)[0];
+        assert_eq!(pair[0].velocity, DVec3::Y);
+        assert_eq!(slip.impulse, -2. * DVec3::X);
+        assert_eq!(slip.loss, 2.);
+        assert_eq!(slip.normal_loss, slip.loss);
+
+        // Reuse the graph. Neither reactions nor solver selection may leak.
+        let mut pair = [slider, wall];
+        let stop = &graph.solve(&mut pair, &edges, 4)[0];
+        assert_eq!(pair[0].velocity, DVec3::ZERO);
+        assert_eq!(stop.impulse, -slider.velocity);
+        assert_eq!(stop.loss, 2.5);
+        assert_eq!(stop.normal_loss, 2.);
+    }
+
     #[test]
     fn simultaneous_squeeze_stable_across_order_and_separate_ground_islands() {
         let mut initial = [

@@ -1,7 +1,7 @@
 //! Five bilateral velocity constraints at a shared world-space anchor.
 //! The caller integrates the remaining rotation around the common axis
 //! and reconstructs the relative pose from the two local anchors.
-use crate::contact::Site;
+use crate::contact::{EngineSolver, Site, Solver};
 use glam::{DMat3, DVec3};
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -34,7 +34,18 @@ fn matrix(apply: impl Fn(DVec3) -> DVec3) -> DMat3 {
 /// Solve at coincident anchors with aligned axes. Pass world angular
 /// velocity of A minus B. Return None for a degenerate or immovable pair.
 /// Point velocities belong to the anchors, not the mass centres.
+#[inline]
 pub fn solve(
+    a: Site,
+    b: Site,
+    relative_spin: DVec3,
+    axis: DVec3,
+    motor: Motor,
+) -> Option<Reaction> {
+    <EngineSolver as Solver>::hinge(a, b, relative_spin, axis, motor)
+}
+
+pub(crate) fn solve_pin(
     a: Site,
     b: Site,
     relative_spin: DVec3,
