@@ -28,27 +28,28 @@ RENDERER = {
     "aircraft": ["sr71_high_altitude_acceleration", "da62_asymmetric_thrust",
                  "scout_takes_off_from_the_runway", "highlands_clearance_",
                  "new_wingtip_obstacle_blocks_flight"],
-    "water": ["actual_contact_reaches_water", "thin_sheet_survives",
+    "water": ["water_view::tests::", "actual_contact_reaches_water", "thin_sheet_survives",
               "grouping_native_steps", "highlands_contacts_use_published_wake",
               "native_wave_transfers_whole_cells", "storm_never_moves_water",
+              "fused_sea_tick_matches_snapshot_at_every_face", "alternate_solver_advances_all_regions_and_publishes_native_cells",
               "directed_wake_reconstructs", "native_patch_uses_the_actual_generated_pond",
               "cardinal_parcel_sweeps_match", "highlands_spring_", "frigate::hull::tests::",
               "local_flow_save::tests::", "a_generated_pond_fills_a_cut", "an_opened_barrier_admits_water"],
-    "destruction": ["highlands_edits_preserve", "edit_light_tests::", "highlands_save_identity", "settings::torch_tests::",
+    "destruction": ["impact_support::tests::", "highlands_edits_preserve", "edit_light_tests::", "highlands_save_identity", "settings::torch_tests::",
                     "falling_body::fracture", "mining::worker", "mining::bomb::", "isolated_native_cell_changes_owner",
                     "falling_body::contacts::", "falling_body::tests::", "short_sweeps_",
                     "highlands_clearance_fast_slab", "highlands_clearance_cut_releases",
                     "highlands_clearance_thin_", "highlands_clearance_wreckage_launch_",
                     "retained_material_can_reenter_", "impact_work_depends_on_mass_"],
     "unified": ["unified::tests::"],
-    "renderer": ["desktop_launcher_options", "wgsl_is_valid", "local_camera_is_stable", "highlands_edits_preserve",
+    "renderer": ["scene_view::tests::", "project_host::", "desktop_launcher_options", "wgsl_is_valid", "local_camera_is_stable", "highlands_edits_preserve",
                  "edit_light_tests::", "highlands_incremental_edits_match_fresh_traversal", "highlands_camera_",
                  "window_tests::"],
 }
 HABITAT = {
     "destruction": ["edited_crowns_"],
     "aircraft": ["highlands_clearance_"],
-    "flora": ["displaced_stands_have_unique_owners", "highlands_local_climate",
+    "flora": ["atlas_preserves_native_occupancy_for_alternate_model_source", "displaced_stands_have_unique_owners", "highlands_local_climate",
               "shoot_band_", "packed_stand_",
               "soil_cache_handles", "soil_margin_is_continuous",
               "atlas_rows_match_independent_native_rays", "empty_cubes_match_independent_summed_volumes"],
@@ -91,6 +92,10 @@ def select(paths):
             areas.add("creatures")
         elif name.endswith(("Cargo.lock", "Cargo.toml", "rust-toolchain.toml")):
             areas.update(set(AREAS) - {"physics-load"})
+        elif name.startswith("physics/src/liquid"):
+            areas.update(("physics", "water"))
+        elif name in ("physics/src/contact.rs", "physics/src/constraint_graph.rs", "physics/src/hinge.rs"):
+            areas.update(("physics", "destruction"))
         elif part in ("physics", "runtime", "tools", "reference") or name == "eval":
             areas.add("tools" if name == "eval" else part)
         elif part == "habitat":
@@ -102,6 +107,19 @@ def select(paths):
         elif name in ("world/src/beam_coverage.rs", "world/src/perspective_coverage.rs",
                       "world/src/layer_coverage.rs"):
             areas.add("optics")
+        elif name.startswith("renderer/src/simulation/") or name in (
+                "renderer/src/app/scene.rs", "renderer/src/scene_view.rs", "renderer/src/app/present.rs"):
+            areas.update(("renderer", "tools"))
+            system = Path(name).stem
+            if system in ("actors", "scene", "scene_view", "mod", "present"):
+                areas.update(("creature-game", "destruction"))
+            if system in ("water", "scene", "scene_view", "mod", "present"):
+                areas.add("water")
+            if system in ("movement", "scene", "mod", "present"):
+                areas.add("aircraft")
+        elif name.startswith(("renderer/src/gpu/", "renderer/src/app/")) or name in (
+                "renderer/src/earth.rs", "renderer/src/camera.rs", "renderer/src/native_eye.rs"):
+            areas.update(("renderer", "tools"))
         elif name.startswith("renderer/src/unified/"):
             areas.add("unified")
         elif name.startswith("renderer/src/creature_"):
@@ -769,6 +787,10 @@ def timings(report, frames):
 
 def check_sampling(report, expected):
     native = report.get("native_volume", {})
+    if expected == "default":
+        if not native.get("integrated_meadow") or native.get("worktree_shader") is not False:
+            raise ValueError("Expected embedded desktop defaults with integrated meadow")
+        expected = "adaptive"
     if native.get("display_sampling", "native") != expected:
         raise ValueError("Requested display sampler did not run")
     counter = "full_resolution_frames" if expected in ("temporal1", "stable") else "interleaved_frames"
@@ -861,17 +883,20 @@ def perf(mode, baseline, tolerance, width=1280, shaders=False, sampling="native"
     elif workload in ("stream", "sonic", "sonic40"):
         frames = {"stream": 360, "sonic": 120, "sonic40": 160}[workload]
         routes = ["sound", "saddle", "dash"]
+    desktop = sampling == "default"
+    control = "default" if desktop else "native"
     meta = dict(mode=mode, width=width, height=width * 9 // 16, candidate=digest(BIN), machine=machine_info(),
                 worktree_shaders={str(p): digest(p) for p in SHADERS} if shaders else None,
-                sampling=sampling, baseline_sampling="native" if baseline else None, workload=workload,
+                sampling=sampling, baseline_sampling=control if baseline else None, workload=workload,
                 display_horizon=horizon,
                 baseline=digest(baseline) if baseline else None,
                 max_p95_increase_percent=tolerance, routes={})
-    if sampling != "native":
-        print(f"Experimental {sampling} display reconstruction. Baselines always use native rays.")
-    meadow = os.environ.get("FRONTIER_EVAL_MEADOW") == "1"
+    if desktop:
+        print("Desktop defaults on both builds, verifying adaptive reconstruction and integrated meadow.")
+    elif sampling != "native":
+        print(f"Experimental {sampling} display reconstruction. Baselines use native rays.")
+    meadow = desktop or os.environ.get("FRONTIER_EVAL_MEADOW") == "1"
     if meadow:
-        print("Display experiment: integrated distant shoots, approximate hits")
         meta["integrated_meadow"] = True
     wide_history = os.environ.get("FRONTIER_EVAL_WIDE_HISTORY") == "1"
     if wide_history:
@@ -894,7 +919,7 @@ def perf(mode, baseline, tolerance, width=1280, shaders=False, sampling="native"
             check_display(report, cutoff, meadow)
             if report.get("native_volume", {}).get("history_limit_m", 32) != (48 if wide_history else 32):
                 raise ValueError("Unexpected temporal history limit")
-            check_sampling(report, sampling if label == "after" else "native")
+            check_sampling(report, sampling if label == "after" else control)
             if report.get("native_volume", {}).get("worktree_shader", False) != (shaders and label == "after"):
                 sys.exit("A baseline must be a self-contained build with embedded shaders")
             beyond = report.get("native_volume", {}).get("display_horizon", {})
@@ -1048,7 +1073,8 @@ def main():
                            default="flight", help="standard flights, walking and banking, dense "
                            "terrain and cliffs, slow meadow descent, 12-second streaming or 1000 m/s flights at 30 or 40 Hz")
             p.add_argument("--shaders", action="store_true", help=shader_help)
-            p.add_argument("--sampling", choices=SAMPLING, default="native", help=sampling_help)
+            p.add_argument("--sampling", choices=(*SAMPLING, "default"), default="native",
+                           help=sampling_help + ". Use default for embedded desktop settings on both builds.")
             p.add_argument("--horizon", action="store_true", help=horizon_help)
             p.add_argument("--width", type=int, choices=(1280, 1920), default=1280,
                            help="native flight output width (default 1280)")
@@ -1167,6 +1193,9 @@ def main():
         parser.error("Use ./eval perf --wildlife on its own")
     if getattr(args, "creatures", False) and sys.argv[2:] != ["--creatures"]:
         parser.error("Use ./eval perf --creatures on its own")
+    if args.mode == "perf" and args.sampling == "default" and (
+            args.shaders or args.horizon or args.meadow or args.wide_history or args.cutoffs):
+        parser.error("Desktop defaults require embedded shaders without overrides")
     baseline = getattr(args, "baseline", None)
     if baseline and (not os.access(baseline, os.X_OK) or not baseline.is_file() or baseline.resolve() == BIN.resolve()):
         parser.error("Save the previous executable at a separate path first")

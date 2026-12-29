@@ -32,7 +32,12 @@ flight() {
     if [[ $binary == - ]]; then return 0; fi
     local display=native extend=0
     if [[ $label == *-after ]]; then display=$sampling; extend=$horizon; fi
-    FRONTIER_EARTH_HORIZON="$extend" FRONTIER_SAMPLING="$display" FRONTIER_HIGHLANDS_BIN="$binary" tools/play_earth.sh --seed "$seed" --eye "$eye" --target "$target" \
+    # Desktop comparison uses neither override, on both sides of the pair.
+    local -a sampler=("FRONTIER_SAMPLING=$display")
+    if [[ $sampling == default ]]; then
+        sampler=(-u FRONTIER_SAMPLING -u FRONTIER_EVAL_MEADOW)
+    fi
+    env "${sampler[@]}" FRONTIER_EARTH_HORIZON="$extend" FRONTIER_HIGHLANDS_BIN="$binary" tools/play_earth.sh --seed "$seed" --eye "$eye" --target "$target" \
         --width "$width" --height "$height" \
         --route "$route" --route-clock frame --route-speed "$speed" --route-step "$step" \
         --benchmark-input-lock --uncapped --warmup 30 --frames "$frames" --report "$out/$label.json" \
