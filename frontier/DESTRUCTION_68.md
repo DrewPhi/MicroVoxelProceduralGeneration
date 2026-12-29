@@ -420,7 +420,28 @@ goals. The long fixed-replay frame waited for publication at detonation.
 The first experimental live version took 38.52 s and accumulated 9.38 s
 of debt. Treat the later improvement as a result for the whole build.
 
-Each hangar run transferred all 413,696 original cells exactly once.
+### Where the long frames occur
+
+Across 2,189 live intervals, all 240 before detonation took longer
+than the 16.67 ms budget for 60 FPS. Their median interval was 24.85 ms
+with just 1.15 ms of median preparation. Over the full runs, the
+asynchronous `gpu_full_render` medians were 24.14–24.64 ms from
+614–626 samples per run. The initial native trace alone had medians of
+12.24–12.53 ms. Uploads and presentation are outside those timestamps.
+GPU samples are unpaired and can overlap CPU work.
+
+After six seconds, 417 of 1,480 intervals exceeded 33.33 ms. Of those
+417 intervals, 397 already exceeded that budget in frame preparation.
+Pair `frame_observations.frames[i].prepare_ms` with `frame_ms` on
+row `i+1`. The worst interval took 86.23 ms including 85.58 ms in
+preparation. This includes waiting and several physics ticks. It cannot
+attribute the entire delay to a single solver. Future profiling should
+separate pile contacts, fracture publication and aircraft work on each
+tick, and measure the native trace on the intact structure separately.
+
+### Cell ownership and repeatability
+
+Each hangar run accounted for all 413,696 original cells exactly once.
 The direct cut removed 69,070, the support solver released 64,418 and
 280,208 remained standing. All 64 bores passed the geometry checks.
 Subsequent motion **diverged between live runs**. The audited publication
