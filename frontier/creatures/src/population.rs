@@ -14,7 +14,9 @@ mod checkpoint;
 mod collision;
 pub mod ecology;
 mod navigation;
+mod policy;
 mod timing;
+pub use policy::{EngineHerd, HerdCourse, HerdPolicy, HerdSense, NaturalHerd};
 pub use timing::profile_serial;
 #[cfg(test)]
 mod tests;
@@ -266,6 +268,21 @@ impl Population {
         terrain: &impl Terrain,
         ground: &impl Terrain,
         threat: Option<V>,
+        may_be_wet: impl FnMut(u64, V, V) -> bool,
+        current: impl FnMut(u64, V) -> V,
+        react: impl FnMut(u64, crate::swim::Reaction),
+    ) {
+        self.step_near_water_with::<EngineHerd>(
+            terrain, ground, threat, may_be_wet, current, react,
+        );
+    }
+
+    /// Apply the same roaming policy on both sides of the water broad phase.
+    pub fn step_near_water_with<P: HerdPolicy>(
+        &mut self,
+        terrain: &impl Terrain,
+        ground: &impl Terrain,
+        threat: Option<V>,
         mut may_be_wet: impl FnMut(u64, V, V) -> bool,
         mut current: impl FnMut(u64, V) -> V,
         mut react: impl FnMut(u64, crate::swim::Reaction),
@@ -286,14 +303,14 @@ impl Population {
             }
         }
         if !self.amphibious {
-            self.step(ground, threat);
+            self.step_with::<P>(ground, threat);
             return;
         }
         let mut batch = Batch {
             size: self.len().max(1),
             groups: &mut [&mut self.members[..]],
         };
-        self.scene.prepare(&mut batch, terrain, threat);
+        self.scene.prepare_with::<P>(&mut batch, terrain, threat);
         for m in &mut *batch.groups[0] {
             if let Some(p) = &mut m.paddle {
                 let id = m.id;
@@ -326,12 +343,18 @@ impl Population {
     }
 
     pub fn step(&mut self, terrain: &impl Terrain, threat: Option<V>) {
+        self.step_with::<EngineHerd>(terrain, threat);
+    }
+
+    /// Substitute a roaming policy for this tick. Choices persist until
+    /// the next perception sample, exactly like the built-in controller.
+    pub fn step_with<P: HerdPolicy>(&mut self, terrain: &impl Terrain, threat: Option<V>) {
         self.leave_water();
         let mut batch = Batch {
             size: self.len().max(1),
             groups: &mut [&mut self.members[..]],
         };
-        self.scene.prepare(&mut batch, terrain, threat);
+        self.scene.prepare_with::<P>(&mut batch, terrain, threat);
         integrate(batch.groups[0], terrain);
         self.scene.contact(&mut batch);
     }
@@ -340,13 +363,22 @@ impl Population {
     /// updates. The caller integrates one group. No worker is spawned for
     /// a one-tick call, small population or a single configured worker.
     pub fn advance(&mut self, terrain: &(impl Terrain + Sync), threat: Option<V>, ticks: usize) {
+        self.advance_with::<EngineHerd>(terrain, threat, ticks);
+    }
+
+    pub fn advance_with<P: HerdPolicy>(
+        &mut self,
+        terrain: &(impl Terrain + Sync),
+        threat: Option<V>,
+        ticks: usize,
+    ) {
         if ticks > 0 {
             self.leave_water();
         }
         let count = self.workers.min(self.len().div_ceil(4));
         if count <= 1 || ticks <= 1 {
             for _ in 0..ticks {
-                self.step(terrain, threat);
+                self.step_with::<P>(terrain, threat);
             }
             return;
         }
@@ -368,7 +400,7 @@ impl Population {
                 });
             }
             for _ in 0..ticks {
-                self.scene.prepare(
+                self.scene.prepare_with::<P>(
                     &mut Batch {
                         size,
                         groups: &mut groups,
@@ -473,6 +505,15 @@ fn clear(terrain: &impl Terrain, a: V, b: V, mut blocked: impl FnMut(crate::Cell
 
 impl Scene {
     fn prepare(&mut self, batch: &mut Batch, terrain: &impl Terrain, threat: Option<V>) {
+        self.prepare_with::<EngineHerd>(batch, terrain, threat);
+    }
+
+    fn prepare_with<P: HerdPolicy>(
+        &mut self,
+        batch: &mut Batch,
+        terrain: &impl Terrain,
+        threat: Option<V>,
+    ) {
         if self.tick % SENSE_PERIOD == 0 {
             let range = if batch.iter().any(|m| m.mind.is_some()) {
                 ecology::SIGHT
@@ -535,7 +576,7 @@ impl Scene {
                 }
                 let obs = &self.decisions[i];
                 if m.mind.is_some() {
-                    ecology::steer(
+                    ecology::steer::<P>(
                         m,
                         terrain,
                         threat,
@@ -546,18 +587,7 @@ impl Scene {
                     );
                     continue;
                 }
-                let (social, n) = (obs.social, obs.count);
-                let mut behavior = if n > 0. {
-                    Behavior::Follow
-                } else {
-                    Behavior::Forage
-                };
                 let p = m.animal.body().at;
-                let noise =
-                    individual_seed(self.seed ^ (self.tick / 192), m.id) as f64 / u32::MAX as f64;
-                let normal = V::new(1., 0., 0.68 * (noise - 0.5));
-                let mut direction = normal + social / (n.max(1.)).sqrt();
-                let mut pace = m.cruise * (0.90 + noise * 0.20);
                 if let Some(danger) =
                     threat.filter(|&q| p.distance(q) < RANGE && visible(terrain, p, q))
                 {
@@ -565,12 +595,17 @@ impl Scene {
                     m.fleeing_until = self.tick + 192;
                 }
                 if self.tick < m.fleeing_until {
-                    behavior = Behavior::Flee;
-                    direction = m.escape + social * 0.12;
-                    pace = 1.4 * m.cruise;
+                    let direction = (m.escape + obs.social * 0.12)
+                        .try_normalize()
+                        .unwrap_or(m.drive.gaze);
+                    navigation::steer(m, terrain, direction, Behavior::Flee, 1.4 * m.cruise);
+                } else if m.goal.is_some() {
+                    navigation::steer(m, terrain, V::X, Behavior::Seek, m.cruise);
+                } else {
+                    let noise = individual_seed(self.seed ^ (self.tick / 192), m.id) as f64
+                        / u32::MAX as f64;
+                    policy::steer::<P>(m, terrain, obs, self.seed, self.tick, noise, V::ZERO);
                 }
-                direction = direction.try_normalize().unwrap_or(m.drive.gaze);
-                navigation::steer(m, terrain, direction, behavior, pace);
             }
         }
         let mut pursuing = false;

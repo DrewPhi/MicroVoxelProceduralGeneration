@@ -13,7 +13,7 @@ mod browse;
 pub(super) const SIGHT: f64 = 8.;
 const SOCIAL: f64 = 4.5;
 const DT: f64 = TICK * SENSE_PERIOD as f64;
-const fn ticks(seconds: f64) -> u64 {
+pub(super) const fn ticks(seconds: f64) -> u64 {
     (seconds / TICK) as u64
 }
 
@@ -564,7 +564,7 @@ fn eat(
     }
 }
 
-pub(super) fn steer(
+pub(super) fn steer<P: super::HerdPolicy>(
     m: &mut Member,
     terrain: &impl Terrain,
     threat: Option<V>,
@@ -735,40 +735,11 @@ pub(super) fn steer(
         }
     }
 
-    let mind = m.mind.as_mut().unwrap();
-    let epoch = (tick + 13 * (m.id % 83)) / ticks(6.);
-    let angle =
-        individual_seed(seed ^ epoch, m.id) as f64 / u32::MAX as f64 * std::f64::consts::TAU;
-    let wander = V::new(angle.cos(), 0., angle.sin());
     let foreign_avoid = external.map_or(V::ZERO, |(_, q)| {
         let away = flat(p - q);
         away.normalize_or_zero() * (1. - away.length() / (3.1 * m.bounds.half.x)).max(0.) * 3.4
     });
-    let return_home = home.normalize_or_zero() * (0.55 * (distance - 3.).max(0.)).min(2.8);
-    let direction = (wander * 0.68
-        + return_home
-        + obs.social / obs.count.max(1.).sqrt()
-        + obs.avoid
-        + foreign_avoid)
-        .try_normalize()
-        .unwrap_or(wander);
-    let group = obs.count > 0.;
-    mind.activity = if group {
-        Activity::Herd
-    } else {
-        Activity::Roam
-    };
-    let behavior = if group {
-        Behavior::Follow
-    } else {
-        Behavior::Forage
-    };
-    let pace = if distance > 5. {
-        1.
-    } else {
-        0.69 + noise * 0.11
-    };
-    navigation::steer(m, terrain, direction, behavior, pace * m.cruise);
+    super::policy::steer::<P>(m, terrain, obs, seed, tick, noise, foreign_avoid);
 }
 
 #[cfg(test)]

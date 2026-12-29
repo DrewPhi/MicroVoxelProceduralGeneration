@@ -19,6 +19,67 @@ impl Terrain for Flat {
 }
 
 #[test]
+fn migration_policy_controls_both_walkers_and_herds_across_water_broad_phase() {
+    struct Migration;
+    impl HerdPolicy for Migration {
+        fn roam(s: &HerdSense) -> HerdCourse {
+            let course = if s.herd == 7 { -V::Z } else { V::Z };
+            HerdCourse::new(course, 0.5 * s.cruise, s.neighbors > 0).unwrap()
+        }
+    }
+    assert!(HerdCourse::new(V::Y, 1., false).is_none());
+    assert!(HerdCourse::new(V::X, f64::NAN, false).is_none());
+    for broad in [false, true] {
+        let mut p = herd(68, 2);
+        for id in 0..2 {
+            p.set_ecology(id, ecology::Role::Prey, V::ZERO).unwrap();
+            p.set_herd(id, 7).unwrap();
+        }
+        p.step_near_water_with::<Migration>(
+            &SAND,
+            &SAND,
+            None,
+            |_, _, _| broad,
+            |_, _| V::ZERO,
+            |_, _| {},
+        );
+        for m in &p.members {
+            assert_eq!(m.destination, -V::Z);
+            assert_eq!(m.pace, 0.5 * m.cruise);
+            assert_eq!(p.activity(m.id), Some(ecology::Activity::Herd));
+        }
+    }
+    let mut walkers = herd(68, 8);
+    walkers.set_workers(2);
+    walkers.advance_with::<Migration>(&SAND, None, 2);
+    assert!(walkers.members.iter().all(|m| m.destination == V::Z));
+}
+
+#[test]
+fn urgent_steering_precedes_custom_roaming() {
+    struct Never;
+    impl HerdPolicy for Never {
+        fn roam(_: &HerdSense) -> HerdCourse {
+            panic!("roaming must yield to explicit orders and threats")
+        }
+    }
+    for ecological in [false, true] {
+        let mut p = herd(68, 1);
+        if ecological {
+            p.set_ecology(0, ecology::Role::Prey, V::ZERO).unwrap();
+        }
+        p.set_goal(0, Some(V::X * 3.)).unwrap();
+        p.advance_with::<Never>(&SAND, None, SENSE_PERIOD as usize);
+        assert_eq!(p.behavior(0), Some(Behavior::Seek));
+        p.step_with::<Never>(&SAND, Some(V::new(1., 0.35, 0.)));
+        assert_eq!(p.behavior(0), Some(Behavior::Flee));
+        p.set_drive(0, Some(Drive::default())).unwrap();
+        p.advance_with::<Never>(&SAND, None, SENSE_PERIOD as usize);
+        assert_eq!(p.behavior(0), Some(Behavior::Controlled));
+    }
+}
+
+#[test]
 fn decisions_and_poses_ignore_insertion_order_and_worker_count() {
     let mut original = herd(68, 13);
     let mut reorder = herd(68, 13);
