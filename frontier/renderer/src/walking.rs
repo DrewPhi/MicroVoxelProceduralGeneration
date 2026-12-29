@@ -6,6 +6,8 @@ use glam::DVec3;
 
 type Hull<'a> = (&'a mut Boat, BodyCollider<'a>);
 
+#[path = "walking_impact.rs"]
+pub(crate) mod impact;
 #[path = "walking_save.rs"]
 pub(crate) mod save;
 
@@ -40,6 +42,8 @@ pub struct WalkingCamera {
     grounded: bool,
     jump_was_held: bool,
     last_eye: Option<[f64; 3]>,
+    // Transient physical start of this tick. Do not persist a stale sweep.
+    impact_start: Option<[f64; 3]>,
     samples: HashMap<Cell, bool>,
     presented_eye: Option<[f64; 3]>,
     dive_held: bool,
@@ -56,6 +60,7 @@ impl WalkingCamera {
         self.grounded = false;
         self.jump_was_held = false;
         self.last_eye = None;
+        self.impact_start = None;
         self.samples.clear();
         self.presented_eye = None;
         self.dive_held = false;
@@ -276,6 +281,7 @@ impl WalkingCamera {
         // used for foot sweeps. Only the top of the AABB changes.
         eye[1] += self.crouch;
         let start = eye;
+        self.impact_start = Some(start);
         let elapsed = dt.min(0.25);
         if self.dive_held
             && crate::physics::enabled()

@@ -4,7 +4,7 @@ set -euo pipefail
 caller=$PWD
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 export FRONTIER_EARTH=1 FRONTIER_HIGHLANDS_SAVE=off
-unset FRONTIER_PROJECT FRONTIER_STUDIO FRONTIER_EARTH_SPILLWAY
+unset FRONTIER_PROJECT FRONTIER_STUDIO FRONTIER_EARTH_SPILLWAY FRONTIER_EARTH_DEMOLITION
 if ! grep -aq FRONTIER_EARTH "${FRONTIER_HIGHLANDS_BIN:-target/release/frontier}"; then
     echo 'Build the 6.8 release launcher first with ./eval quick launcher.' >&2
     exit 1
@@ -51,7 +51,17 @@ case "${1:-}" in
             echo "Row with W/S, steer with A/D, V to swim or board, H to breach or patch, B to bail, F5/F9 to save or resume." >&2
         fi
         exec tools/play_highlands.sh "$craft" --seed "$seed" "$@" --player-edit off ;;
-    bomb)
+    bomb|demolition|hangar)
+        if [[ $1 == demolition || $1 == hangar ]]; then
+            if ! grep -aq FRONTIER_EARTH_DEMOLITION "${FRONTIER_HIGHLANDS_BIN:-target/release/frontier}"; then
+                echo 'Build the demolition range first with ./eval quick launcher' >&2
+                exit 1
+            fi
+            export FRONTIER_EARTH_DEMOLITION=1
+            if [[ $1 == hangar ]]; then
+                export FRONTIER_EARTH_DEMOLITION=hangar
+            fi
+        fi
         shift
         strength=1
         if (( $# )) && [[ $1 != --* ]]; then
@@ -67,6 +77,10 @@ case "${1:-}" in
             exit 1
         fi
         export FRONTIER_EARTH_BOMBS=1 FRONTIER_BOMB_STRENGTH="$strength"
+        if [[ ${FRONTIER_EARTH_DEMOLITION:-} == hangar ]]; then
+            if [[ ${1:-} != --seed ]]; then set -- --seed 44 "$@"; fi
+            exec tools/play_highlands.sh random "$@" --start-xz 0,0 --player-edit off
+        fi
         exec tools/play_highlands.sh random "$@" --player-edit off
         ;;
     cave|cavern|ravine|arch)
@@ -217,8 +231,11 @@ case "${1:-}" in
         fi
         exec tools/play_highlands.sh waterfall "$@" --player-edit off ;;
     waterfall) shift; exec tools/play_highlands.sh waterfall "$@" --player-edit off ;;
-    -h|--help) echo "Usage: tools/play_earth.sh [ship|rowboat|jetski|bomb|cave|cavern|ravine|arch|glade|palms|cliffs|horn|arete|headwall|saddle|flowers|beetle|kingfisher|trout|creature [walk|fly|swim] FILE|burrow|companions|pack|wildlife|herd|hunt|nature|flock|school|browse|expedition|koi|understory|treetops|waterfall|spillway|fjord|divide|estuary|plains|canyon|forest|taiga|desert|rainforest|savanna|tundra|marsh|autumn|spires|bloom|heather|scarlet|poppy|lupine|gorge|basin|canopy|needles|channels|summit|alpine|confluence|riverbend|lagoon|basalt|trough|rainshadow|isles|glen|barrens|icefield|vents|stacks|karst|mesa|sound|reef|caldera|erg|shingle|mineral|heath|cirque|delta|salt|grove|highpass|crater|inland|narrows|rolling|prairie|foothills|meadow|steppe|plateau|highland|--seed NUMBER] [game flags]"
+    -h|--help) echo "Usage: tools/play_earth.sh [ship|rowboat|jetski|bomb|demolition|hangar|cave|cavern|ravine|arch|glade|palms|cliffs|horn|arete|headwall|saddle|flowers|beetle|kingfisher|trout|creature [walk|fly|swim] FILE|burrow|companions|pack|wildlife|herd|hunt|nature|flock|school|browse|expedition|koi|understory|treetops|waterfall|spillway|fjord|divide|estuary|plains|canyon|forest|taiga|desert|rainforest|savanna|tundra|marsh|autumn|spires|bloom|heather|scarlet|poppy|lupine|gorge|basin|canopy|needles|channels|summit|alpine|confluence|riverbend|lagoon|basalt|trough|rainshadow|isles|glen|barrens|icefield|vents|stacks|karst|mesa|sound|reef|caldera|erg|shingle|mineral|heath|cirque|delta|salt|grove|highpass|crater|inland|narrows|rolling|prairie|foothills|meadow|steppe|plateau|highland|--seed NUMBER] [game flags]"
         echo "Use bomb [strength] to multiply blast volume (positive integer, default 1). Press G to throw and G again to detonate."
+        echo "Use demolition [strength] [--seed NUMBER] for a timber lookout or hangar for a parked DA62 and 64 roof panels."
+        echo "Press 0 to build, then K for corners or U to bore. F4 fires the practice charge outside the cockpit."
+        echo "Strength scales thrown bombs and the lookout charge. The hangar charge stays at 125×."
         echo "Use cave, cavern, ravine or arch followed by optional --seed NUMBER to scout a procedural site."
         echo "Use expedition [--fresh] [--species FILE] [--seed NUMBER] to find wildlife or nature to watch a herd and a flock in a meadow."
         echo "Use browse to watch a deer feeding from a low tree branch."

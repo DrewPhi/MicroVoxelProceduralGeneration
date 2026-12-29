@@ -589,14 +589,31 @@ impl Surface {
             if old.revision() != world.revision() {
                 let min = patch.origin;
                 let max = min.map(|v| v + SIDE as i64);
-                let changed = world
-                    .edit_boundaries_in_columns(min, max)
-                    .into_iter()
-                    .chain(old.edit_boundaries_in_columns(min, max))
-                    .any(|c| {
-                        old.material(c) != world.material(c)
-                            || (world.is_highlands() && old.cell_overrides(c) != world.cell_overrides(c))
-                    });
+                // Query small impacts by the intervening edits. Enumerating
+                // every layer of both snapshots for each falling fragment
+                // would scale with the entire structure above a wave patch.
+                // A spent journal, changed crown masks or compact cavities
+                // require the original boundary comparison.
+                let differs = |c| {
+                    (world.is_highlands() && old.cell_overrides(c) != world.cell_overrides(c))
+                        || old.material(c) != world.material(c)
+                };
+                let local_change = |c: Cell| {
+                    (min[0]..max[0]).contains(&c.x) && (min[1]..max[1]).contains(&c.z)
+                        && differs(c)
+                };
+                let cursor = old.edit_cursor();
+                let changed = if let Some(recent) = world.edit_candidates(&cursor) {
+                    recent.into_iter().any(local_change)
+                } else if let Some(cut) = world.dense_edit_candidates(&cursor) {
+                    cut.iter().copied().any(local_change)
+                } else if let Some(mut span) = world.terrain_write_span(&cursor) {
+                    span.any(|(cell, _, _)| local_change(cell))
+                } else {
+                    world.edit_boundaries_in_columns(min, max).into_iter()
+                        .chain(old.edit_boundaries_in_columns(min, max))
+                        .any(differs)
+                };
                 if changed {
                     self.patch = None;
                     self.bounds = None;
@@ -1239,6 +1256,42 @@ mod tests {
             vec![0.4; COUNT],
             [0.; 2],
         )
+    }
+
+    #[test]
+    fn collapse_edits_invalidate_only_the_affected_wave_patch() {
+        let mut world = World::empty(44);
+        let local = Cell { x: 0, y: 8, z: SIDE as i64 - 1 };
+        let remote = Cell { x: SIDE as i64, ..local };
+        let make = |world: &World| Surface {
+            patch: Some(flat()), source: Some(world.clone()), ..Default::default()
+        };
+        let mut waves = make(&world);
+        world.set(remote, frontier_world::Material::Wood);
+        waves.observe(&world);
+        assert!(waves.patch.is_some());
+        let fork = world.clone();
+        world.set(local, frontier_world::Material::Wood);
+        waves.observe(&world);
+        assert!(waves.patch.is_none());
+        let mut waves = make(&world);
+        waves.observe(&fork);
+        assert!(waves.patch.is_none(), "reverting to a sibling snapshot");
+        let mut waves = make(&fork);
+        let mut branch = fork.clone();
+        branch.set_fluid_occupancy([(local, true)]);
+        waves.observe(&branch);
+        assert!(waves.patch.is_none());
+        let mut waves = make(&fork);
+        let mut large = fork.clone();
+        large.set_batch((0..5000).map(|y| (Cell { y, ..local }, frontier_world::Material::Wood)));
+        waves.observe(&large);
+        assert!(waves.patch.is_none(), "dense edit");
+        // Two large changes cross the one-step dense journal boundary.
+        let mut waves = make(&fork);
+        large.set_batch((0..5000).map(|y| (Cell { y, ..remote }, frontier_world::Material::Stone)));
+        waves.observe(&large);
+        assert!(waves.patch.is_none(), "skipped-revision fallback");
     }
 
     #[test]

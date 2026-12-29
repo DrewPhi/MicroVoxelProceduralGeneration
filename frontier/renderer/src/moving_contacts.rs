@@ -4,6 +4,8 @@ use super::*;
 #[path="moving_islands.rs"]
 mod islands;
 pub(super) use islands::Batch;
+#[path="moving_carry.rs"]
+mod crowded;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct State {
@@ -42,6 +44,7 @@ impl Travel {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Hit {
     samples: usize,
     penetration: f64,
@@ -161,7 +164,13 @@ pub(super) fn support_sweep(
     segments: usize,
     probes: impl Iterator<Item = (usize, Vec3)> + Clone,
 ) -> Option<Contact> {
-    sampled_sweep::<false>(before, after, segments, probes, |cell| shape.local_material(cell))
+    let bounds = moving_bounds::Region::whole(shape);
+    sweep_probes(before, after, segments, probes, |from, to, p| {
+        if !meets_box(from, to, bounds.lo, bounds.hi) {
+            return None;
+        }
+        relative_segment(shape, from, to, p)
+    })
 }
 
 // Depenetrating one pair can push a corner slightly into the terrain.
@@ -172,7 +181,25 @@ pub(in crate::falling_body) fn sampled_sweep<const TERRAIN: bool>(
     after: Pose,
     segments: usize,
     probes: impl Iterator<Item = (usize, Vec3)> + Clone,
+    ceiling: f64,
     mut sample: impl FnMut(Cell) -> Option<Material>,
+) -> Option<Contact> {
+    sweep_probes(before, after, segments, probes, |from, to, p| {
+        // These are the actual endpoints of each interpolated chord.
+        // A full arc can dip lower than the initial and final pose.
+        if TERRAIN && from.y > ceiling && to.y > ceiling {
+            return None;
+        }
+        sampled_segment::<TERRAIN>(&mut sample, from, to, p)
+    })
+}
+
+fn sweep_probes(
+    before: Pose,
+    after: Pose,
+    segments: usize,
+    probes: impl Iterator<Item = (usize, Vec3)> + Clone,
+    mut segment: impl FnMut(DVec3, DVec3, Vec3) -> Option<Contact>,
 ) -> Option<Contact> {
     let mut a = before;
     for i in 0..segments {
@@ -181,7 +208,7 @@ pub(in crate::falling_body) fn sampled_sweep<const TERRAIN: bool>(
         for (node, local) in probes.clone() {
             let from = a.center + (a.orientation * local).as_dvec3();
             let to = b.center + (b.orientation * local).as_dvec3();
-            if let Some(mut hit) = sampled_segment::<TERRAIN>(&mut sample, from, to, local) {
+            if let Some(mut hit) = segment(from, to, local) {
                 if first.is_none_or(|prior: Contact| hit.fraction < prior.fraction) {
                     hit.node = node;
                     first = Some(hit);
@@ -205,6 +232,13 @@ fn sweep(mover: &FallingBody, from: State, shape: &FallingBody, previous: State)
 }
 
 fn sweep_to(
+    mover: &FallingBody, from: State, to: State,
+    shape: &FallingBody, previous: State, target: State,
+) -> Option<Hit> {
+    sweep_chords::<true>(mover, from, to, shape, previous, target)
+}
+
+fn sweep_chords<const CULL: bool>(
     mover: &FallingBody, from: State, to: State,
     shape: &FallingBody, previous: State, target: State,
 ) -> Option<Hit> {
@@ -242,9 +276,7 @@ fn sweep_to(
     } else {
         &mover.pair_probes
     };
-    let [offset, half] = shape.solid_box.map(|v| v.as_dvec3());
-    let min = origin + offset - half - DVec3::splat(0.001);
-    let max = origin + offset + half + DVec3::splat(0.001);
+    let bounds = moving_bounds::Region::whole(shape);
     // A small rotating target can require many angular substeps, even
     // when most probes on a long moving piece cannot possibly touch it.
     // For each endpoint, bound the world displacement relative to the
@@ -261,6 +293,7 @@ fn sweep_to(
         let motion = translation + 2. * f64::from(mover.radius) * (1. - cosine*cosine).sqrt();
         // Include the padded DDA box and a scale-dependent margin for f32
         // quaternion normalization, conversion, and small-angle slerp.
+        let [offset, half] = shape.solid_box.map(|v| v.as_dvec3());
         let radius = (offset.abs() + half + DVec3::splat(0.001)).length();
         let limit = (radius + motion + 0.002 * (1. + f64::from(reach)))
             / (std::f64::consts::FRAC_PI_2 / segments as f64).cos();
@@ -288,11 +321,19 @@ fn sweep_to(
                 rigid_rotation::interpolate(shape_from, shape_to, t),
             )
         };
+        let clip = if CULL && probes.len() >= 32 {
+            moving_bounds::Clip::new(shape, bounds, start, end)
+        } else {
+            None
+        };
         // Simultaneous corners make one face impulse at their centroid.
         for &p in probes {
+            if clip.as_ref().is_some_and(|clip| !clip.contains(p)) {
+                continue;
+            }
             let from = start.center + (start.orientation * p).as_dvec3();
             let to = end.center + (end.orientation * p).as_dvec3();
-            if !meets_box(from, to, min, max) {
+            if !meets_box(from, to, bounds.lo, bounds.hi) {
                 continue;
             }
             // An already interlocked corner is not an entering impact.
@@ -681,9 +722,9 @@ pub(super) fn collide(
 // interval only, project a compact group onto common motion about the
 // support. This keeps relative poses fixed. No permanent joint, second
 // gravity kick or fracture impulse is introduced by the continuation.
-fn pivot_island(
+fn pivot_island<I: Iterator<Item = (usize, Option<State>)>>(
     bodies: &mut [FallingBody],
-    active: &[Travel],
+    nearby: impl Fn(DVec3, DVec3) -> I,
     members: &[usize],
     begin: f64,
     pivot: DVec3,
@@ -753,16 +794,17 @@ fn pivot_island(
         let b = &bodies[i];
         let start = State::from_body(b);
         let probes = b.probes.iter().copied().enumerate().filter(|&(n, _)| !b.overlapping[n]);
-        if sampled_sweep::<true>(start.pose(), end.pose(), 1, probes, |cell| {
+        let (lo, hi) = b.swept_bounds(start.pose(), end.pose());
+        let ceiling = b.terrain_ceiling(world, (lo, hi));
+        if lo.y <= ceiling && sampled_sweep::<true>(start.pose(), end.pose(), 1, probes, ceiling, |cell| {
             cells.blocking_with(cell, |c| world.blocking_material(c))
         }).is_some() {
             return false;
         }
-        let (lo, hi) = b.swept_bounds(start.pose(), end.pose());
-        for (j, other) in bodies.iter().enumerate() {
-            if members.contains(&j) { continue; }
+        for (j, before) in nearby(lo, hi) {
+            let other = &bodies[j];
             let latest = State::from_body(other);
-            let before = active.iter().find(|t| t.index == j).map_or(latest, |t| t.before);
+            let before = before.unwrap_or(latest);
             let pose = rigid_rotation::interpolate(before.pose(), latest.pose(), begin as f32);
             let prior = State { center: pose.center, rotation: pose.orientation };
             let (a, z) = other.swept_bounds(prior.pose(), latest.pose());
@@ -786,12 +828,13 @@ fn pivot_island(
 
 const MAX_CARRY_EVENTS: usize = 128;
 const EARLY_CONTACT: f64 = 0.25;
+const MAX_MEMBERS: usize = 8;
 
 // An early collision constrains relative motion only. Rewinding both
 // endpoints on every step can suspend an entire falling stack mid-air.
 // Recover the common translation of a compact, fully rewound island, with
-// no relative motion, new impulse, or additional gravity step. Dense scenes
-// retain the ordinary CCD solve rather than adding an unbounded second pass.
+// no relative motion, new impulse, or additional gravity step. The overflow
+// sentinel still disables continuation for an incomplete contact graph.
 pub(super) fn carry_islands(
     bodies: &mut [FallingBody],
     active: &[Travel],
@@ -799,10 +842,13 @@ pub(super) fn carry_islands(
     world: &World,
     cells: &mut destruction::CollisionCells,
 ) {
-    if events.is_empty() || bodies.len() > 64 || events.len() > MAX_CARRY_EVENTS
+    if events.is_empty() || events.len() > MAX_CARRY_EVENTS
         || !crate::physics::enabled() || !events.iter().any(|e| e.hit.fraction <= EARLY_CONTACT)
     {
         return;
+    }
+    if bodies.len() > 64 {
+        return crowded::carry(bodies, active, events, world, cells);
     }
     let mut links = [0u64; 64];
     let mut rejected = 0u64;
@@ -841,101 +887,123 @@ pub(super) fn carry_islands(
             pending = (pending | links[i]) & !group;
         }
         visited |= group;
-        if group & rejected != 0 || members.len() > 8 {
+        if group & rejected != 0 || members.len() > MAX_MEMBERS {
             continue;
         }
         members.sort_unstable_by_key(|&i| bodies[i].id);
         let begin = members.iter().map(|&i| last[i]).fold(0., f64::max);
-        let mut mass = 0.;
-        let mut momentum = DVec3::ZERO;
-        let mut missed = DVec3::ZERO;
-        for &i in &members {
-            let m = f64::from(bodies[i].mass);
-            mass += m;
-            momentum += m * bodies[i].velocity.as_dvec3();
-            missed += m * omitted[i];
-        }
-        // Parallel to total momentum so orbital angular momentum is
-        // unchanged. Never raise the centre of mass or spend more travel
-        // than was actually discarded by the contact solver.
-        let axis = momentum.normalize_or_zero();
-        let length = (missed.dot(axis) / mass)
-            .min(momentum.length() * (1. - begin) * f64::from(STEP) / mass)
-            .min(voxel_size() * 0.5);
-        if axis.y > 0. || length < 1e-6 {
+        let count = bodies.len();
+        let nearby = move |_: DVec3, _: DVec3| {
+            (0..count).filter(move |&i| group & (1u64 << i) == 0)
+                .map(move |i| (i, active.iter().find(|t| t.index == i).map(|t| t.before)))
+        };
+        carry_group(bodies, &members, begin, members.iter().map(|&i| omitted[i]), nearby, world, cells);
+    }
+}
+
+// Both paths use the same clipped native sweeps. Read the other body's
+// latest state at query time, including any earlier accepted continuation.
+fn carry_group<I: Iterator<Item = (usize, Option<State>)>>(
+    bodies: &mut [FallingBody],
+    members: &[usize],
+    begin: f64,
+    omitted: impl Iterator<Item = DVec3>,
+    nearby: impl Fn(DVec3, DVec3) -> I,
+    world: &World,
+    cells: &mut destruction::CollisionCells,
+) {
+    let mut mass = 0.;
+    let mut momentum = DVec3::ZERO;
+    let mut missed = DVec3::ZERO;
+    for (&i, delta) in members.iter().zip(omitted) {
+        let m = f64::from(bodies[i].mass);
+        mass += m;
+        momentum += m * bodies[i].velocity.as_dvec3();
+        missed += m * delta;
+    }
+    // Parallel to total momentum so orbital angular momentum is
+    // unchanged. Never raise the centre of mass or spend more travel
+    // than was actually discarded by the contact solver.
+    let axis = momentum.normalize_or_zero();
+    let length = (missed.dot(axis) / mass)
+        .min(momentum.length() * (1. - begin) * f64::from(STEP) / mass)
+        .min(voxel_size() * 0.5);
+    if axis.y > 0. || length < 1e-6 {
+        return;
+    }
+    // Clip against stationary obstacles first. Moving third bodies
+    // must then be tested against the *shortened* trajectory. A shorter
+    // path through a crossing is not necessarily collision free.
+    let mut limit = length;
+    for &i in members {
+        let body = &bodies[i];
+        let start = State::from_body(body);
+        let end = State { center: start.center + axis * limit, ..start };
+        // Match the primary terrain sweep's pre-existing overlap mask.
+        let probes = body.probes.iter().copied().enumerate()
+            .filter(|&(k, _)| !body.overlapping[k]);
+        let swept = body.swept_bounds(start.pose(), end.pose());
+        let ceiling = body.terrain_ceiling(world, swept);
+        if swept.0.y > ceiling {
             continue;
         }
-        // Clip against stationary obstacles first. Moving third bodies
-        // must then be tested against the *shortened* trajectory. A shorter
-        // path through a crossing is not necessarily collision free.
-        let mut limit = length;
-        for &i in &members {
+        if let Some(h) = sampled_sweep::<true>(start.pose(), end.pose(), 1, probes, ceiling, |cell| {
+            cells.blocking_with(cell, |c| world.blocking_material(c))
+        }) {
+            limit = (limit * h.fraction - 0.00025).max(0.);
+            // Use the landing skin of the primary terrain solver. The
+            // continuation rechecks every member before committing.
+            if limit <= 0.001 && h.normal.y > 0.99 && h.hit.normal != [0; 3]
+                && pivot_island(bodies, &nearby, members, begin, h.point, world, cells)
+            {
+                limit = 0.;
+            }
+        }
+        if limit <= 1e-6 { break; }
+    }
+    if limit <= 1e-6 { return; }
+    // A fixed support can clip both members. A moving non-member
+    // instead vetoes this optional continuation, keeping the primary
+    // impulse and its original collision pose.
+    for moving in [false, true] {
+        for &i in members {
             let body = &bodies[i];
             let start = State::from_body(body);
             let end = State { center: start.center + axis * limit, ..start };
-            // Match the primary terrain sweep's pre-existing overlap mask.
-            let probes = body.probes.iter().copied().enumerate()
-                .filter(|&(k, _)| !body.overlapping[k]);
-            if let Some(h) = sampled_sweep::<true>(start.pose(), end.pose(), 1, probes, |cell| {
-                cells.blocking_with(cell, |c| world.blocking_material(c))
-            }) {
-                limit = (limit * h.fraction - 0.00025).max(0.);
-                // Use the landing skin of the primary terrain solver. The
-                // continuation rechecks every member before committing.
-                if limit <= 0.001 && h.normal.y > 0.99 && h.hit.normal != [0; 3]
-                    && pivot_island(bodies, active, &members, begin, h.point, world, cells)
-                {
-                    limit = 0.;
+            let (lo, hi) = body.swept_bounds(start.pose(), end.pose());
+            for (j, before) in nearby(lo, hi) {
+                let other = &bodies[j];
+                let latest = State::from_body(other);
+                let mut prior = before.unwrap_or(latest);
+                if (prior != latest) != moving { continue; }
+                if moving && begin > 0. {
+                    let pose = rigid_rotation::interpolate(prior.pose(), latest.pose(), begin as f32);
+                    prior = State { center: pose.center, rotation: pose.orientation };
                 }
-            }
-            if limit <= 1e-6 { break; }
-        }
-        if limit <= 1e-6 { continue; }
-        // A fixed support can clip both members. A moving non-member
-        // instead vetoes this optional continuation, keeping the primary
-        // impulse and its original collision pose.
-        for moving in [false, true] {
-            for &i in &members {
-                let body = &bodies[i];
-                let start = State::from_body(body);
-                let end = State { center: start.center + axis * limit, ..start };
-                let (lo, hi) = body.swept_bounds(start.pose(), end.pose());
-                for (j, other) in bodies.iter().enumerate() {
-                    if group & (1u64 << j) != 0 {
-                        continue;
-                    }
-                    let latest = State::from_body(other);
-                    let mut prior = active.iter().find(|t| t.index == j).map_or(latest, |t| t.before);
-                    if (prior != latest) != moving { continue; }
-                    if moving && begin > 0. {
-                        let pose = rigid_rotation::interpolate(prior.pose(), latest.pose(), begin as f32);
-                        prior = State { center: pose.center, rotation: pose.orientation };
-                    }
-                    let (min, max) = other.swept_bounds(prior.pose(), latest.pose());
-                    if lo.cmpgt(max).any() || hi.cmplt(min).any() {
-                        continue;
-                    }
-                    let hits = [
-                        sweep_to(body, start, end, other, prior, latest),
-                        sweep_to(other, prior, latest, body, start, end),
-                    ];
-                    for h in hits.into_iter().flatten() {
-                        limit = if moving {
-                            0.
-                        } else {
-                            limit.min(((end.center - start.center).length() * h.fraction - 0.00025).max(0.))
-                        };
-                    }
-                    if limit <= 1e-6 { break; }
+                let (min, max) = other.swept_bounds(prior.pose(), latest.pose());
+                if lo.cmpgt(max).any() || hi.cmplt(min).any() {
+                    continue;
+                }
+                let hits = [
+                    sweep_to(body, start, end, other, prior, latest),
+                    sweep_to(other, prior, latest, body, start, end),
+                ];
+                for h in hits.into_iter().flatten() {
+                    limit = if moving {
+                        0.
+                    } else {
+                        limit.min(((end.center - start.center).length() * h.fraction - 0.00025).max(0.))
+                    };
                 }
                 if limit <= 1e-6 { break; }
             }
             if limit <= 1e-6 { break; }
         }
-        if limit > 1e-6 {
-            for i in members {
-                bodies[i].center += axis * limit;
-            }
+        if limit <= 1e-6 { break; }
+    }
+    if limit > 1e-6 {
+        for &i in members {
+            bodies[i].center += axis * limit;
         }
     }
 }
@@ -1136,6 +1204,9 @@ mod tests {
             &mut destruction::CollisionCells::default(),
             &mut Vec::new(),
             STEP,
+            None,
+            0,
+            1,
         );
         assert!(b.center.y > start.y + f64::from(STEP));
         assert!(b.velocity.y > 1. && b.velocity.y < 2.);
@@ -1233,7 +1304,7 @@ mod tests {
             }
             let energy = pair.iter().map(FallingBody::kinetic_energy).sum::<f32>();
             let moved = pivot_island(
-                &mut pair, &[], &[0, 1], 0., pivot, &world,
+                &mut pair, |_, _| std::iter::empty(), &[0, 1], 0., pivot, &world,
                 &mut destruction::CollisionCells::default(),
             );
             assert_eq!(moved, !barrier);
@@ -1286,6 +1357,246 @@ mod tests {
                 assert!(pair[i].center.distance(expected) < 1e-9);
                 assert_eq!(pair[i].velocity, -Vec3::Y);
             }
+        }
+    }
+
+    fn interrupted(bodies: &[FallingBody], pair: [usize; 2], fraction: f64) -> Event {
+        let [a, b] = pair.map(|i| Travel::new(i, State::from_body(&bodies[i]), &bodies[i]));
+        let [after_a, after_b] = [a, b].map(|t| State {
+            center: t.before.center - DVec3::Y * f64::from(STEP),
+            ..t.before
+        });
+        Event {
+            a,
+            b,
+            after_a,
+            after_b,
+            hit: Hit {
+                samples: 1,
+                penetration: 0.,
+                cells: [Cell::default(); 2],
+                fraction,
+                point: (a.before.center + b.before.center) * 0.5,
+                normal: -Vec3::X,
+            },
+        }
+    }
+
+    #[test]
+    fn crowded_carry_native_pairs_recover_their_fall_in_either_order() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let world = World::empty(44);
+        let trial = |reverse| {
+            let mut bodies = Vec::new();
+            for x in 0..64 {
+                for side in [0, 1] {
+                    let mut b = block(
+                        Cell {
+                            x: 8 * x + side,
+                            y: 200,
+                            z: -47,
+                        },
+                        Material::Wood,
+                    );
+                    b.velocity = Vec3::new(if side == 0 { 1. } else { -1. }, -2., 0.);
+                    bodies.push(b);
+                }
+            }
+            if reverse {
+                bodies.reverse();
+            }
+            let mut active: Vec<_> = bodies
+                .iter_mut()
+                .enumerate()
+                .map(|(slot, b)| {
+                    let before = State::from_body(b);
+                    b.center += b.velocity.as_dvec3() * f64::from(STEP);
+                    Travel::new(slot, before, b)
+                })
+                .collect();
+            let mut events = Vec::new();
+            collide(
+                &mut bodies,
+                &mut active,
+                &mut events,
+                &mut Vec::new(),
+                &mut Batch::default(),
+            );
+            assert_eq!(events.len(), 64);
+            assert!(events.iter().all(|e| e.hit.fraction < EARLY_CONTACT));
+            let before: Vec<_> = bodies.iter().map(|b| (b.center, b.velocity, b.angular)).collect();
+            carry_islands(
+                &mut bodies,
+                &active,
+                &events,
+                &world,
+                &mut destruction::CollisionCells::default(),
+            );
+            for (b, (p, v, w)) in bodies.iter().zip(before) {
+                assert!(p.y - b.center.y > f64::from(STEP));
+                assert!((b.center - p).length() <= voxel_size() * 0.5 + 1e-10);
+                assert_eq!((b.velocity, b.angular), (v, w));
+            }
+            if reverse {
+                bodies.reverse();
+            }
+            bodies.into_iter().map(|b| b.center).collect::<Vec<_>>()
+        };
+        assert_eq!(trial(false), trial(true));
+    }
+
+    #[test]
+    fn crowded_carry_matches_small_scene_for_floors_and_crossing_sweeps() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        for obstacle in 0..=4 {
+            let trial = |padding| {
+                let mut world = World::empty(44);
+                let c = Cell { x: -35, y: 90, z: 14 };
+                let floor = Cell { y: c.y - 1, ..c };
+                let mut bodies: Vec<_> = (0..padding)
+                    .map(|i| {
+                        let mut sleeper = block(Cell { x: 500 + i, ..c }, Material::Wood);
+                        sleeper.resting = true;
+                        sleeper
+                    })
+                    .collect();
+                let i = bodies.len();
+                bodies.push(block(c, Material::Wood));
+                bodies.push(block(Cell { x: c.x + 1, ..c }, Material::Stone));
+                for b in &mut bodies[i..] {
+                    b.velocity = -Vec3::Y;
+                }
+                let event = interrupted(&bodies, [i, i + 1], 0.125);
+                let mut active = vec![event.a, event.b];
+                match obstacle {
+                    1 => world.set(floor, Material::Stone),
+                    2 => bodies.push(block(floor, Material::Stone)),
+                    3 | 4 => {
+                        // Both endpoints miss. Only the first sweep crosses
+                        // at the pair's height. The second passes above it.
+                        let extra = if obstacle == 3 { 0 } else { 2 };
+                        let mut other = block(
+                            Cell {
+                                x: c.x - 80,
+                                y: c.y + extra,
+                                ..c
+                            },
+                            Material::Stone,
+                        );
+                        let start = State::from_body(&other);
+                        other.center.x += 160. * voxel_size();
+                        active.push(Travel::new(bodies.len(), start, &other));
+                        bodies.push(other);
+                    }
+                    _ => {}
+                }
+                let start = bodies[i].center;
+                carry_islands(
+                    &mut bodies,
+                    &active,
+                    &[event],
+                    &world,
+                    &mut destruction::CollisionCells::default(),
+                );
+                start.y - bodies[i].center.y
+            };
+            let reference = trial(0);
+            assert_eq!(trial(127), reference);
+            if obstacle == 0 || obstacle == 4 {
+                assert!((reference - 0.875 * f64::from(STEP)).abs() < 1e-9);
+            } else {
+                assert_eq!(reference, 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn crowded_carry_propagates_rejection_only_inside_a_connected_group() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let mut bodies: Vec<_> = (0..96)
+            .map(|x| {
+                let mut b = block(Cell { x, y: 110, z: 10 }, Material::Wood);
+                b.velocity = -Vec3::Y;
+                b
+            })
+            .collect();
+        bodies[24].resting = true;
+        let mut events: Vec<_> = (0..8).map(|i| interrupted(&bodies, [i, i + 1], 0.)).collect();
+        for pair in [
+            [23, 24],
+            [21, 22],
+            [22, 23],
+            [30, 31],
+            [31, 32],
+            [91, 92],
+            [89, 90],
+            [90, 91],
+        ] {
+            events.push(interrupted(&bodies, pair, 0.125));
+        }
+        events.push(interrupted(&bodies, [32, 33], 0.75));
+        let active: Vec<_> = events.iter().flat_map(|e| [e.a, e.b]).collect();
+        let world = World::empty(44);
+        let mut cells = destruction::CollisionCells::default();
+        let start = bodies[0].center.y;
+        // Never continue from a truncated graph, even when its visible
+        // prefix consists entirely of otherwise valid early contacts.
+        let clipped = vec![interrupted(&bodies, [91, 92], 0.); MAX_CARRY_EVENTS + 1];
+        carry_islands(&mut bodies, &active, &clipped, &world, &mut cells);
+        assert!(bodies.iter().all(|b| b.center.y == start));
+        carry_islands(&mut bodies, &active, &events, &world, &mut cells);
+        for (i, b) in bodies.iter().enumerate() {
+            let drop = if (89..=92).contains(&i) {
+                0.875 * f64::from(STEP)
+            } else {
+                0.
+            };
+            assert!((start - b.center.y - drop).abs() < 1e-9, "body {i}");
+        }
+    }
+
+    #[test]
+    fn crowded_carry_rechecks_motion_already_accepted_in_this_tick() {
+        if !crate::physics::enabled() {
+            return;
+        }
+        let mut bodies: Vec<_> = (0..64)
+            .map(|x| block(Cell { x, y: 1900, z: 44 }, Material::Stone))
+            .collect();
+        for (side, speed) in [(0., 2.), (1., -2.)] {
+            for z in [0, 1] {
+                let mut b = block(Cell { x: -17, y: 1900, z }, Material::Wood);
+                b.center.x += side * (voxel_size() + 0.030);
+                b.velocity.x = speed;
+                bodies.push(b);
+            }
+        }
+        let events = [[64, 65], [66, 67]].map(|pair| {
+            let mut event = interrupted(&bodies, pair, 0.);
+            event.after_a.center =
+                event.a.before.center + bodies[pair[0]].velocity.as_dvec3() * f64::from(STEP);
+            event.after_b.center =
+                event.b.before.center + bodies[pair[1]].velocity.as_dvec3() * f64::from(STEP);
+            event
+        });
+        let active: Vec<_> = events.iter().flat_map(|e| [e.a, e.b]).collect();
+        let start: Vec<_> = bodies.iter().map(|b| b.center).collect();
+        carry_islands(
+            &mut bodies,
+            &active,
+            &events,
+            &World::empty(44),
+            &mut destruction::CollisionCells::default(),
+        );
+        for i in 64..68 {
+            let dx = if i < 66 { 2. * f64::from(STEP) } else { 0. };
+            assert!((bodies[i].center.x - start[i].x - dx).abs() < 1e-9);
         }
     }
 
@@ -1481,6 +1792,9 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "moving_bounds_tests.rs"]
+mod bounds_tests;
 #[cfg(test)]
 #[path = "contact_scale.rs"]
 mod scale;

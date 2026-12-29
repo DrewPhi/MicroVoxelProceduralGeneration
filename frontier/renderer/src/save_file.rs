@@ -1,4 +1,4 @@
-//! Publish a complete checkpoint by renaming a synced sibling. Only the
+//! Publish a complete file from a synced sibling. Only the
 //! process that created the temporary file may clean up a failed write.
 use std::{
     fs::File,
@@ -13,6 +13,23 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub(crate) fn publish_with(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    stage(path, write, |tmp| std::fs::rename(tmp, path))
+}
+
+/// Publish into a free slot, including when another writer is racing us.
+/// A hard link is atomic and never replaces an existing destination.
+pub(crate) fn publish_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    stage(path, |file| file.write_all(bytes), |tmp| {
+        std::fs::hard_link(tmp, path)?;
+        std::fs::remove_file(tmp)
+    })
+}
+
+fn stage(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     // A killed process can leave a partial sibling and its PID can be
     // reused. Never truncate a sibling we did not create, even on restart.
@@ -32,7 +49,7 @@ pub(crate) fn publish_with(
         write(&mut file)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)
+        publish(Path::new(&tmp))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);

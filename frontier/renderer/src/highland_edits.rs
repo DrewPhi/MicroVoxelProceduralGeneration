@@ -122,15 +122,19 @@ impl Page {
 }
 type Pages = HashMap<Point, Box<Page>>;
 
-fn put(pages: &mut Pages, p: Point, update: impl FnOnce(u8) -> u8) {
-    let page = pages.entry(p.map(|v| v >> 3)).or_insert_with(|| {
+fn page_at(pages: &mut Pages, p: Point) -> &mut Page {
+    pages.entry(p.map(|v| v >> 3)).or_insert_with(|| {
         Box::new(Page {
             lo: p,
             hi: p,
             columns: 0,
             cells: None,
         })
-    });
+    })
+}
+
+fn put(pages: &mut Pages, p: Point, update: impl FnOnce(u8) -> u8) {
+    let page = page_at(pages, p);
     for (i, v) in p.into_iter().enumerate() {
         page.lo[i] = page.lo[i].min(v);
         page.hi[i] = page.hi[i].max(v);
@@ -139,6 +143,34 @@ fn put(pages: &mut Pages, p: Point, update: impl FnOnce(u8) -> u8) {
     let cells = page.materialize();
     let old = cells[word];
     cells[word] = (old & !(255 << shift)) | (u32::from(update((old >> shift) as u8)) << shift);
+}
+
+// Terrain leaf order is X,Y,Z. Write each contiguous row in a single
+// page lookup. A gap in the row can still contain an archived cut.
+fn put_terrain(pages: &mut Pages, edits: impl Iterator<Item = (Cell, u8)>) {
+    let mut points = edits.filter_map(|(c, code)| Some((point(c)?, code))).peekable();
+    while let Some((p @ [x, y, z], code)) = points.next() {
+        let page = page_at(pages, p);
+        let (word, shift) = address([x, y, 0]);
+        let cells = page.materialize();
+        let mut write = |h: i32, code: u8| {
+            let dst = &mut cells[word + 16 * (h & 7) as usize];
+            *dst = (*dst & !(255 << shift)) | (u32::from(code) << shift);
+        };
+        write(z, code);
+        let mut end = z;
+        while let Some((q, code)) = points.next_if(|(q, _)| {
+            q[0] == x && q[1] == y && q[2] >> 3 == z >> 3
+        }) {
+            end = q[2];
+            write(end, code);
+        }
+        for (k, v) in p.into_iter().enumerate() {
+            page.lo[k] = page.lo[k].min(v);
+            page.hi[k] = page.hi[k].max(v);
+        }
+        page.hi[2] = page.hi[2].max(end);
+    }
 }
 
 // The point journal stores only the endpoints of archived quarry runs.
@@ -159,14 +191,7 @@ fn cut_column(pages: &mut Pages, low: Cell, high: i64) {
     };
     while p[1] <= top[1] {
         let end = (p[1] | 7).min(top[1]);
-        let page = pages.entry(p.map(|v| v >> 3)).or_insert_with(|| {
-            Box::new(Page {
-                lo: p,
-                hi: p,
-                columns: 0,
-                cells: None,
-            })
-        });
+        let page = page_at(pages, p);
         for (k, v) in p.into_iter().enumerate() {
             page.lo[k] = page.lo[k].min(v);
             page.hi[k] = page.hi[k].max(v);
@@ -198,6 +223,12 @@ fn leaf_flags(words: &[u32]) -> u32 {
     let cut = u32::from(CUT) * 0x01010101;
     let full = if common & cut == cut { ALL_CUT } else { 0 };
     LEAF | full | (mask & 0xf0)
+}
+
+// Every nonzero edit byte has a class in its high nibble. Keep one bit
+// per occupied byte so multiplication by 255 expands it to a lane mask.
+fn live_bytes(word: u32) -> u32 {
+    ((word >> 4) | (word >> 5) | (word >> 6) | (word >> 7)) & 0x0101_0101
 }
 
 // A zeroed extremum can shrink an 8³ page. Refit once after all writes.
@@ -260,6 +291,33 @@ pub(super) struct DryGuard {
     support_epoch: u64,
 }
 
+// A repaint inside unchanged bounds can replace just the affected words.
+// Coalesce on the original leaf regions before trimming the outer writes,
+// so even adjacent one-word updates do not multiply queue submissions.
+#[derive(Default)]
+struct Touched {
+    bounds: bool,
+    shrink: bool,
+    payload: Option<std::ops::Range<u8>>,
+}
+
+impl Touched {
+    fn record(&mut self, word: usize, occupancy_changed: bool) {
+        self.bounds |= occupancy_changed;
+        if !self.bounds {
+            let w = word as u8;
+            let r = self.payload.get_or_insert(w..w + 1);
+            r.start = r.start.min(w);
+            r.end = r.end.max(w + 1);
+        }
+    }
+}
+
+struct Dirty {
+    record: std::ops::Range<usize>,
+    payload: Option<std::ops::Range<u8>>,
+}
+
 // The initial save tree stays in place. New pages form a forest of balanced
 // trees in the same preorder stream. Merge only a suffix of smaller trees
 // when appending a batch. Each absorbed tree grows by at least half its
@@ -271,7 +329,7 @@ pub(super) struct Edits {
     leaves: HashMap<Point, usize>,
     parents: HashMap<usize, usize>,
     roots: Vec<(usize, usize)>, // word offset, number of pages
-    dirty: Vec<std::ops::Range<usize>>,
+    dirty: Vec<Dirty>,
     empty: usize,
     // A transient overlay on top of the journal. Changes here do not
     // advance the world cursor.
@@ -289,11 +347,7 @@ impl Edits {
         for (low, high) in world.stone_cuts() {
             cut_column(&mut pages, low, high);
         }
-        for (c, m) in world.terrain_edits() {
-            if let Some(p) = point(c) {
-                put(&mut pages, p, |_| terrain(m));
-            }
-        }
+        put_terrain(&mut pages, world.terrain_edits().map(|(c, m)| (c, terrain(m))));
         let strip = world.fbm_terrain().and_then(|t| t.dirt_runway());
         for (c, wet) in world.fluid_edits() {
             if let Some(p) = point(c) {
@@ -303,9 +357,7 @@ impl Edits {
                 put(&mut pages, p, |old| fluid(old, wet, strip, c));
             }
         }
-        let full = pages.values().filter(|p| p.full()).count();
-        let mut words = Vec::with_capacity(3 * WORDS + pages.len() * 18 * WORDS - full * 128);
-        words.resize(3 * WORDS, 0);
+        let mut words = vec![0; 3 * WORDS];
         for m in Material::ALL {
             let [r, g, b] = m.color().map(|v| (v * 255.).round() as u32);
             words[m as usize] = r | (g << 8) | (b << 16);
@@ -314,7 +366,7 @@ impl Edits {
             words,
             strip,
             cursor: world.edit_cursor(),
-            leaves: HashMap::with_capacity(pages.len()),
+            leaves: HashMap::new(),
             parents: HashMap::new(),
             roots: Vec::new(),
             dirty: Vec::new(),
@@ -329,8 +381,12 @@ impl Edits {
         }
         edits.root();
         edits.dirty.clear();
-        edits.dirty.push(0..edits.words.len());
+        edits.mark(0..edits.words.len());
         edits
+    }
+
+    fn mark(&mut self, record: std::ops::Range<usize>) {
+        self.dirty.push(Dirty { record, payload: None });
     }
 
     fn emit(&mut self, pages: &mut [Box<Page>], parent: usize) {
@@ -361,9 +417,9 @@ impl Edits {
             } else {
                 leaf_flags(pages[0].materialize())
             };
-            // The immutable base tree can omit the payload when all 512
-            // cells agree. Mutable suffix trees always have fixed-size leaves.
-            if self.roots.len() != 1 || flags != DRY_PAGE {
+            // Suffix merges also understand implicit dry pages. A complete
+            // excavation saves the same 512 payload bytes in every tree.
+            if flags != DRY_PAGE {
                 self.words.extend_from_slice(pages[0].materialize());
             }
             flags
@@ -382,6 +438,7 @@ impl Edits {
     }
 
     fn append(&mut self, mut pages: Pages) {
+        self.leaves.reserve(pages.len());
         while self.roots.len() > 1 && self.roots.last().unwrap().1.ilog2() <= pages.len().ilog2() {
             let (start, _) = self.roots.pop().unwrap();
             let mut i = start;
@@ -391,26 +448,41 @@ impl Edits {
                     i += WORDS;
                     continue;
                 }
+                let next = self.words[i + 7] as usize * WORDS;
+                let compressed = next == i + WORDS;
+                if compressed && self.words[i + 3] == LEAF {
+                    // A refill retired this skip slot. Its replacement is
+                    // already present in pages or in a more recent suffix.
+                    i = next;
+                    continue;
+                }
                 let lo = std::array::from_fn(|k| self.words[i + k] as i32);
                 let hi = std::array::from_fn(|k| self.words[i + 4 + k] as i32);
-                let cells = self.words[i + WORDS..i + LEAF_WORDS].try_into().unwrap();
+                let cells = (!compressed).then(|| {
+                    debug_assert_eq!(next, i + LEAF_WORDS);
+                    Box::new(self.words[i + WORDS..next].try_into().unwrap())
+                });
                 pages.insert(
                     lo.map(|v| v >> 3),
                     Box::new(Page {
                         lo,
                         hi,
-                        columns: 0,
-                        cells: Some(Box::new(cells)),
+                        columns: if compressed { u64::MAX } else { 0 },
+                        cells,
                     }),
                 );
-                i += LEAF_WORDS;
+                i = next;
             }
             self.words.truncate(start);
         }
         let start = self.words.len();
+        let nodes = 2 * pages.len() - 1;
+        let payloads = pages.values().filter(|p| !p.full()).count();
+        self.parents.reserve(nodes);
+        self.words.reserve(nodes * WORDS + payloads * 128);
         self.roots.push((start, pages.len()));
         self.emit(&mut pages.into_values().collect::<Vec<_>>(), ROOT);
-        self.dirty.push(start..self.words.len());
+        self.mark(start..self.words.len());
     }
 
     fn root(&mut self) {
@@ -437,7 +509,7 @@ impl Edits {
         header[7] = (self.words.len() / WORDS) as u32;
         if self.words[ROOT..ROOT + WORDS] != header {
             self.words[ROOT..ROOT + WORDS].copy_from_slice(&header);
-            self.dirty.push(ROOT..ROOT + WORDS);
+            self.mark(ROOT..ROOT + WORDS);
         }
     }
 
@@ -502,26 +574,29 @@ impl Edits {
             self.rebuild(world);
             return true;
         }
-        let small = world.edit_candidates(&self.cursor);
-        let dense;
-        let changes = if let Some(ref cells) = small {
-            cells.as_slice()
+        let changed = if let Some(cells) = world.edit_candidates(&self.cursor) {
+            if cells.is_empty() {
+                return false;
+            }
+            self.apply_cells(world, cells.into_iter().map(|c| (c, None)))
+        } else if let Some(writes) = world.terrain_write_span(&self.cursor) {
+            let mut pages = Pages::new();
+            put_terrain(&mut pages, writes.map(|(c, m, wet)| {
+                let base = terrain(m);
+                let code = wet.or_else(|| self.displaced.get(&c).copied())
+                    .map_or(base, |wet| fluid(base, wet, self.strip, c));
+                (c, code)
+            }));
+            self.apply_pages(pages)
         } else if let Some(cells) = world.dense_edit_candidates(&self.cursor)
             .filter(|c| c.len() * 4 <= world.terrain_edits().len() + world.fluid_edits().len())
         {
-            // A large cut in a much larger save can update touched pages
-            // only. Prefer a linear rebuild for the first large excavation.
-            dense = cells;
-            dense.as_ref()
+            self.apply_cells(world, cells.iter().map(|&c| (c, None)))
         } else {
             self.rebuild(world);
             return true;
         };
-        if changes.is_empty() {
-            return false;
-        }
         self.cursor = world.edit_cursor();
-        let changed = self.apply_cells(world, changes.iter().map(|&c| (c, None)));
         // Compact tombstones after substantial rollback or fluid migration.
         // A rebuild resets the transient overlay, which is applied next.
         if self.needs_compaction() {
@@ -533,6 +608,67 @@ impl Edits {
 
     fn needs_compaction(&self) -> bool {
         self.empty > 64 && self.empty > self.leaves.len() / 4
+    }
+
+    fn retire_compressed(&mut self, key: Point, leaf: usize) {
+        self.leaves.remove(&key);
+        self.words[leaf + 3] = LEAF;
+        self.words[leaf + 4] = ((self.words[leaf] as i32) - 1) as u32;
+        self.mark(leaf..leaf + WORDS);
+    }
+
+    // Only point writes reach here. A zero lane means untouched, so the
+    // bounds can grow but never shrink. Rollback, wake migration and other
+    // deletions use the ordinary per-cell path or a fresh tree.
+    fn apply_pages(&mut self, mut pages: Pages) -> bool {
+        let mut touched = HashMap::<usize, Touched>::new();
+        let mut support_changed = false;
+        pages.retain(|&key, page| {
+            let Some(&leaf) = self.leaves.get(&key) else {
+                support_changed = true;
+                return true;
+            };
+            if self.words[leaf + 7] as usize * WORDS == leaf + WORDS {
+                let mut changed = false;
+                for dst in page.materialize() {
+                    *dst |= DRY_WORD & !(live_bytes(*dst) * 255);
+                    changed |= *dst != DRY_WORD;
+                }
+                if !changed {
+                    return false;
+                }
+                self.retire_compressed(key, leaf);
+                touched.insert(leaf, Touched::default());
+                page.lo = key.map(|v| v << 3);
+                page.hi = key.map(|v| (v << 3) + 7);
+                return true;
+            }
+            let mut change = Touched::default();
+            let payload = &mut self.words[leaf + WORDS..leaf + LEAF_WORDS];
+            for (word, (dst, &src)) in payload.iter_mut().zip(page.materialize().iter()).enumerate() {
+                if src == 0 {
+                    continue;
+                }
+                let live = live_bytes(src);
+                let next = (*dst & !(live * 255)) | src;
+                if next != *dst {
+                    change.record(word, live & !live_bytes(*dst) != 0);
+                    *dst = next;
+                }
+            }
+            if change.bounds {
+                support_changed = true;
+                for k in 0..3 {
+                    self.words[leaf + k] = (self.words[leaf + k] as i32).min(page.lo[k]) as u32;
+                    self.words[leaf + k + 4] = (self.words[leaf + k + 4] as i32).max(page.hi[k]) as u32;
+                }
+            }
+            if change.bounds || change.payload.is_some() {
+                touched.insert(leaf, change);
+            }
+            false
+        });
+        self.finish_updates(pages, touched, false, support_changed)
     }
 
     /// Apply only changed wet/dry cells. A departing wake restores the
@@ -570,7 +706,7 @@ impl Edits {
         let mut added = Pages::new();
         let mut refit_added = false;
         let mut support_changed = false;
-        let mut touched = HashMap::new();
+        let mut touched = HashMap::<usize, Touched>::new();
         for (c, displaced) in changes {
             let Some(p) = point(c) else { continue };
             let (m, wet) = world.cell_overrides(c);
@@ -592,11 +728,8 @@ impl Edits {
                 // Refill of a compressed base leaf. Retire the old bounds and
                 // append the materialized page, keeping all skip links stable.
                 support_changed |= code == 0;
-                self.leaves.remove(&key);
-                self.words[leaf + 3] = LEAF;
-                self.words[leaf + 4] = ((self.words[leaf] as i32) - 1) as u32;
-                self.dirty.push(leaf..leaf + WORDS);
-                touched.insert(leaf, false);
+                self.retire_compressed(key, leaf);
+                touched.insert(leaf, Touched::default());
                 refit_added |= code == 0;
                 added.insert(
                     key,
@@ -618,9 +751,10 @@ impl Edits {
             }
             support_changed |= old == 0 || code == 0;
             *value = (*value & !(255 << shift)) | (u32::from(code) << shift);
-            let shrink = touched.entry(leaf).or_insert(false);
-            if code == 0 && !*shrink {
-                *shrink = (0..3).any(|k| self.words[leaf + k] as i32 == p[k]
+            let change = touched.entry(leaf).or_default();
+            change.record(word, old == 0 || code == 0);
+            if code == 0 && !change.shrink {
+                change.shrink = (0..3).any(|k| self.words[leaf + k] as i32 == p[k]
                     || self.words[leaf + k + 4] as i32 == p[k]);
             } else if old == 0 {
                 for (k, v) in p.into_iter().enumerate() {
@@ -629,6 +763,16 @@ impl Edits {
                 }
             }
         }
+        self.finish_updates(added, touched, refit_added, support_changed)
+    }
+
+    fn finish_updates(
+        &mut self,
+        mut added: Pages,
+        touched: HashMap<usize, Touched>,
+        refit_added: bool,
+        support_changed: bool,
+    ) -> bool {
         if touched.is_empty() && added.is_empty() {
             return false;
         }
@@ -636,10 +780,16 @@ impl Edits {
             self.support_epoch = self.support_epoch.wrapping_add(1);
         }
         let mut inner = std::collections::BTreeSet::new();
-        for (i, shrink) in touched {
+        for (i, change) in touched {
             if self.words[i + 7] as usize * WORDS != i + WORDS {
                 let flags = leaf_flags(&self.words[i + WORDS..i + LEAF_WORDS]);
-                if shrink {
+                if !change.bounds && self.words[i + 3] == flags {
+                    // These are the only child fields ancestors inspect.
+                    // Unchanged bounds and flags also certify every parent.
+                    self.dirty.push(Dirty { record: i..i + LEAF_WORDS, payload: change.payload });
+                    continue;
+                }
+                if change.shrink {
                     let p = std::array::from_fn(|k| self.words[i + k] as i32);
                     let end = if flags == LEAF { i + WORDS } else { i + LEAF_WORDS };
                     let (lo, hi) = live_bounds(p, &self.words[i + WORDS..end]);
@@ -649,7 +799,7 @@ impl Edits {
                 self.empty -= usize::from(self.words[i + 3] == LEAF);
                 self.empty += usize::from(flags == LEAF);
                 self.words[i + 3] = flags;
-                self.dirty.push(i..i + LEAF_WORDS);
+                self.mark(i..i + LEAF_WORDS);
             }
             let mut node = self.parents[&i];
             while node != ROOT && inner.insert(node) {
@@ -674,7 +824,7 @@ impl Edits {
             node[7] = self.words[i + 7];
             if self.words[i..i + WORDS] != node {
                 self.words[i..i + WORDS].copy_from_slice(&node);
-                self.dirty.push(i..i + WORDS);
+                self.mark(i..i + WORDS);
             }
         }
         if !added.is_empty() {
@@ -686,13 +836,28 @@ impl Edits {
 
     fn ranges(&mut self) -> Vec<std::ops::Range<usize>> {
         let mut out: Vec<std::ops::Range<usize>> = Vec::new();
-        self.dirty.sort_unstable_by_key(|r| r.start);
-        for r in self.dirty.drain(..) {
-            if let Some(last) = out.last_mut().filter(|last| r.start <= last.end + 32) {
+        self.dirty.sort_unstable_by_key(|d| d.record.start);
+        let mut covered = 0;
+        for Dirty { record, payload } in self.dirty.drain(..) {
+            let mut r = if let Some(p) = payload {
+                let base = record.start + WORDS;
+                base + usize::from(p.start)..base + usize::from(p.end)
+            } else {
+                record.clone()
+            };
+            // Several ticks can precede an upload. A suffix recompressed
+            // on the final tick may be shorter than a previous dirty range.
+            r.end = r.end.min(self.words.len());
+            if r.is_empty() {
+                continue;
+            }
+            if let Some(last) = out.last_mut().filter(|_| record.start <= covered + 32) {
+                last.start = last.start.min(r.start);
                 last.end = last.end.max(r.end);
             } else {
                 out.push(r);
             }
+            covered = covered.max(record.end);
         }
         out
     }
@@ -825,7 +990,7 @@ impl Edits {
                 }),
             );
             self.dirty.clear();
-            self.dirty.push(0..self.words.len());
+            self.mark(0..self.words.len());
         }
         // Keep the optional section anchored to the end. A moving water
         // front can append or retire ordinary leaves without recopying it.
@@ -837,7 +1002,7 @@ impl Edits {
         };
         if self.words[LIGHT] != base {
             self.words[LIGHT] = base;
-            self.dirty.push(LIGHT..LIGHT + 1);
+            self.mark(LIGHT..LIGHT + 1);
             self.relight = true;
         }
         if base != 0 && (grow || self.relight) {
@@ -1619,3 +1784,7 @@ fn highlands_edits_preserve_lighting_payload_when_fluid_compacts_the_forest() {
 #[cfg(test)]
 #[path = "construction_regression.rs"]
 mod construction_regression;
+
+#[cfg(test)]
+#[path = "highland_edit_batches.rs"]
+mod batches;

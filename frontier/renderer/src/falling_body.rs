@@ -35,6 +35,8 @@ pub(crate) mod impact;
 
 #[path = "falling_geometry.rs"]
 mod geometry;
+#[path = "moving_bounds.rs"]
+mod moving_bounds;
 #[path = "falling_body_construction.rs"]
 mod construction;
 #[path = "body_inspection.rs"]
@@ -80,6 +82,9 @@ struct Immersion {
 
 #[derive(Clone)]
 pub(crate) struct FallingBody {
+    // Optional Earth placement coordinates. Independent of the pose, so
+    // native wood grain and mineral bands rotate with the released cells.
+    pub(crate) pigment_frame: Option<([i32; 3], u32)>,
     stone: Option<Arc<[rock_runs::Span]>>,
     immersion: Immersion,
     pub(crate) id: u64,
@@ -105,6 +110,7 @@ pub(crate) struct FallingBody {
     anchors: Vec<Support>,
     resting: bool,
     bricks: Arc<HashMap<IVec3, usize>>,
+    page_index: Option<Arc<moving_bounds::PageIndex>>,
     revision: Option<u64>,
     contacts_revision: u64,
     contact_axes: Option<ColliderAxes>,
@@ -272,6 +278,23 @@ fn local_box(grids: &Grids, center: Vec3) -> [Vec3; 2] {
     ]
 }
 
+// On these sources the entire inclusive footprint has one dry floor
+// before edits. The Highlands grade also excludes its procedural flora.
+// Keep ordinary queries at boundaries and for every other source.
+fn dry_floor(world: &World, lo: Cell, hi: Cell) -> Option<i64> {
+    if world.vegetation_enabled() || world.topology_base_cells().is_some()
+        || !world.rock_formations().is_empty()
+    {
+        return None;
+    }
+    if world.is_empty_source() && !world.has_highlands_flora() {
+        return Some(i64::MIN);
+    }
+    let strip = world.fbm_terrain().filter(|t| t.is_highlands())?.dirt_runway()?;
+    let ([x0, z0], [x1, z1]) = strip.native_bounds();
+    (lo.x >= x0 && hi.x < x1 && lo.z >= z0 && hi.z < z1).then_some(strip.top_cells())
+}
+
 pub(crate) fn next_body_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -353,7 +376,7 @@ impl FallingBody {
             None,
             rock.len(),
             rock.cells(),
-            Some(rock.runs()),
+            Some(rock_runs::Input::World(rock.runs())),
             impulse,
             0,
             None,
@@ -365,7 +388,7 @@ impl FallingBody {
         module: Option<(Cell, usize, u8)>,
         count: usize,
         voxels: impl Iterator<Item = PlantVoxel> + Clone,
-        runs: Option<&[(Cell, i64, Material)]>,
+        runs: Option<rock_runs::Input<'_>>,
         impulse: Vec3,
         world_seed: u64,
         inherited_direction: Option<Vec3>,
@@ -398,7 +421,7 @@ impl FallingBody {
             radius = radius.max(p.length().max(q.length()) as f32);
         };
         if let Some(runs) = runs {
-            for &(base, top, material) in runs {
+            for (base, top, material) in runs.iter() {
                 accumulate(base, top, material);
             }
         } else {
@@ -428,12 +451,13 @@ impl FallingBody {
         // exact volume prove a filled box. Other blocking terrain can still
         // share repeated bricks after comparing their full material payload.
         let filled = runs.and_then(|runs| {
-            let material = runs.first()?.2;
+            let mut intervals = runs.iter();
+            let material = intervals.next()?.2;
             let volume = (max.as_i64vec3() - min.as_i64vec3() + glam::I64Vec3::ONE)
                 .to_array()
                 .into_iter()
                 .try_fold(1usize, |v, n| v.checked_mul(n as usize));
-            (count >= 16384 && volume == Some(count) && runs.iter().all(|r| r.2 == material))
+            (count >= rock_runs::MIN_CELLS && volume == Some(count) && intervals.all(|r| r.2 == material))
                 .then_some(material)
         });
         let stone: Option<Arc<[rock_runs::Span]>> = runs
@@ -444,9 +468,14 @@ impl FallingBody {
                     && r.iter().all(|r| r.2.is_blocking())
             })
             .map(|r| {
+                if let rock_runs::Input::Local(spans) = r {
+                    debug_assert_eq!(pivot, Cell::default());
+                    debug_assert!(spans.is_sorted_by_key(rock_runs::Span::key));
+                    return Arc::from(spans);
+                }
                 let mut spans: Vec<_> = r
                     .iter()
-                    .map(|&(base, top, material)| {
+                    .map(|(base, top, material)| {
                         let p = local(base);
                         rock_runs::Span {
                             material,
@@ -479,7 +508,7 @@ impl FallingBody {
             // The repeated-section builder computes its own exact bounds.
         } else if let Some(runs) = runs {
             // Each occupied brick needs only the extrema of its intersection.
-            for &(base, top, _) in runs {
+            for (base, top, _) in runs.iter() {
                 let mut p = local(base);
                 let last = local(Cell { y: top, ..base }).y;
                 loop {
@@ -647,6 +676,7 @@ impl FallingBody {
         // Starting the center at rest drove the base sideways into the stump.
         let tip = axis * (0.95 / center_local.length().max(0.4).sqrt());
         Self {
+            pigment_frame: None,
             stone,
             id: next_body_id(),
             splinter: timber_chip(&grids),
@@ -654,6 +684,7 @@ impl FallingBody {
             local_box,
             mass,
             upload: grids.body_upload().map(Arc::new),
+            page_index: moving_bounds::PageIndex::new(&grids),
             grids: Arc::new(grids),
             cracks: Arc::default(),
             center_local,
@@ -705,6 +736,8 @@ impl FallingBody {
         // A lone brick already checks its own bounds and any interior gaps.
         let grid = if let [only] = self.grids.grid.as_slice() {
             only
+        } else if let Some(index) = &self.page_index {
+            &self.grids.grid[index.grid(c)?]
         } else {
             &self.grids.grid[*self.bricks.get(&(c >> 4))?]
         };
@@ -730,6 +763,35 @@ impl FallingBody {
         let cosine = before.orientation.dot(after.orientation).abs().min(1.);
         let margin = DVec3::splat(f64::from(self.radius * (1. - cosine) + 0.002));
         (min_a.min(min_b) - margin, max_a.max(max_b) + margin)
+    }
+
+    // swept_bounds encloses each probe's rotating chord and arc. Round
+    // outward past endpoint planes, including f32 local-frame roundoff.
+    // Cavities only remove matter. A single possible added solid keeps
+    // both native probes and the reverse placement sweep enabled.
+    fn terrain_ceiling(&self, world: &World, (min, max): (DVec3, DVec3)) -> f64 {
+        let grid = frontier_world::voxel_grid();
+        let scale = self.radius + self.center_local.abs().max_element();
+        // Query a complete extra cell for edited solids and nearby
+        // runways. The collision plane itself needs only the stopping
+        // offset (1 mm), support skin (3 mm) and roundoff allowance.
+        let error = f64::from(0.001 * self.radius + 32. * f32::EPSILON * scale);
+        let pad = grid.size_m().max(0.005) + error;
+        let (Some(lo), Some(hi)) = (
+            grid.checked_cell((min - pad).to_array()),
+            grid.checked_cell((max + pad).to_array()),
+        ) else { return f64::INFINITY };
+        let Some(top) = dry_floor(world, lo, hi) else { return f64::INFINITY };
+        let end = Cell {
+            x: hi.x.saturating_add(1),
+            y: hi.y.saturating_add(1),
+            z: hi.z.saturating_add(1),
+        };
+        if world.may_have_blocking_overrides(lo, end) {
+            return f64::INFINITY;
+        }
+        let height = top as f64 * grid.size_m();
+        height + 0.005 + error + 16. * f64::EPSILON * height.abs()
     }
 
     fn impact_cell(&self, point: Vec3) -> Cell {
@@ -799,7 +861,7 @@ impl FallingBody {
         if self.revision != Some(world.revision()) {
             cells.invalidate();
         }
-        self.advance_near(world, dt, &[], 0, &mut cells, &mut Vec::new(), None, None);
+        self.advance_near(world, dt, &[], 0, &mut cells, &mut Vec::new(), None, None, None);
         self.isolated_cells = cells;
     }
 
@@ -813,6 +875,7 @@ impl FallingBody {
         impacts: &mut Vec<impact::CollisionWork>,
         surface: Option<&crate::voxel_waves::Surface>,
         air: Option<crate::aircraft::Air<'_>>,
+        mut walker: Option<&mut crate::walking::impact::Walker>,
     ) {
         self.immersion.hydro.clear();
         let wave = self.resting && self.touched_by_wave(surface);
@@ -843,6 +906,7 @@ impl FallingBody {
             let flooded = self.resting
                 && (self.immersion.revision != self.revision || wave)
                 && self.can_float()
+                && !self.dry_at_pose(world, surface)
                 && self.submerged(world, surface).is_some_and(|(ratio, _)| ratio > 1.);
             if !supported || flooded {
                 self.anchors.clear();
@@ -855,7 +919,10 @@ impl FallingBody {
         let steps = crate::physics::steps(&mut self.timeline, dt, crate::physics::BODY, &mut self.clock, f32::INFINITY);
         for _ in 0..steps {
             if self.resting { break; }
-            if let Some(air) = air.filter(|_| crate::physics::enabled()) {
+            let air = air.filter(|_| crate::physics::enabled());
+            let dry = (air.is_some() || self.immersion.samples.len() > 4)
+                && self.dry_at_pose(world, surface);
+            if let Some(air) = air {
                 let [offset, half] = self.local_box;
                 let centers = std::array::from_fn(|i| {
                     let axis = i / 2;
@@ -864,7 +931,8 @@ impl FallingBody {
                     c
                 });
                 air.drag(
-                    crate::medium::Water { world, surface }, self.center, self.rotation,
+                    (!dry).then_some(crate::medium::Water { world, surface }),
+                    self.center, self.rotation,
                     crate::physics::air::Projection {
                         size: half * 2., centers, mass: self.mass,
                         inverse: self.inertia.world_inverse(Quat::IDENTITY).as_mat3() * self.mass.recip(),
@@ -872,18 +940,21 @@ impl FallingBody {
                     }, &mut self.velocity, &mut self.angular, STEP,
                 );
             }
-            self.apply_water_forces(world, surface);
+            if !dry {
+                self.apply_water_forces(world, surface);
+            }
+            // This pose may be dry even when the next step enters water.
             let n = self.water_steps(world, surface);
             if n == 0 {
-                self.tick(world, nearby, cells, impacts, STEP);
+                self.tick(world, nearby, cells, impacts, STEP, walker.as_deref_mut(), 0, 1);
                 continue;
             }
             // The input surface is immutable over this rigid tick only.
             let mut cache = hydrodynamics::DepthCache::new();
             let dt = STEP / n as f32;
-            for _ in 0..n {
+            for substep in 0..n {
                 self.apply_pressure(world, surface, dt, &mut cache);
-                self.tick(world, nearby, cells, impacts, dt);
+                self.tick(world, nearby, cells, impacts, dt, walker.as_deref_mut(), substep, n);
                 if self.resting || !self.anchors.is_empty() { break; }
             }
         }
@@ -932,6 +1003,32 @@ impl FallingBody {
                     Cell::from_meters((self.center + r).to_array()),
                 )
         })
+    }
+
+    // The atmospheric projection samples each face of the local box,
+    // including split faces on a long arm. A hollow corner may be farther
+    // from the mass centre than every occupied cell. Include both bounds
+    // and the checkpoint rotation tolerance in one dry test.
+    fn dry_at_pose(&self, world: &World, surface: Option<&crate::voxel_waves::Surface>) -> bool {
+        let [offset, half] = self.local_box;
+        let r = f64::from(self.radius.max((offset.abs() + half).length())) * 1.001 + voxel_size();
+        let grid = frontier_world::voxel_grid();
+        let (Some(lo), Some(hi)) = (
+            grid.checked_cell((self.center - r).to_array()),
+            grid.checked_cell((self.center + r).to_array()),
+        ) else { return false };
+        dry_floor(world, lo, hi).is_some()
+            && surface.is_none_or(|s| {
+                // Occupancy binary-searches this sorted stream, including
+                // snapshots without a published bounding box. A distant
+                // waterfall must not disable dry culling across the map.
+                let cells = &s.stream.cells;
+                let remote = cells.first().is_none_or(|&c| c > hi)
+                    || cells.last().is_some_and(|&c| c < lo);
+                lo.y > i64::from(s.ocean.field.limit() + crate::voxel_waves::MAX_LIFT)
+                    && remote && !s.touches(lo, hi)
+            })
+            && !world.may_touch_live_water(lo, hi)
     }
 
     fn submerged(&mut self, world: &World, surface: Option<&crate::voxel_waves::Surface>) -> Option<(f32, Vec3)> {
@@ -1014,6 +1111,7 @@ impl FallingBody {
     fn extra_contact_corners(
         &self,
         world: &World,
+        ceiling: f64,
         cells: &mut destruction::CollisionCells,
     ) -> Vec<Vec3> {
         let mut mask = self.unprobed;
@@ -1025,13 +1123,32 @@ impl FallingBody {
                 // As for the regular probes, an existing overlap at a cut
                 // has no entering face. Do not turn it into a new impact.
                 let start = self.center + (self.rotation * p).as_dvec3();
-                let c = Cell::from_meters(start.to_array());
-                if cells.blocking_with(c, |c| world.blocking_material(c)).is_none() {
-                    extra.push(p);
+                if start.y <= ceiling {
+                    let c = Cell::from_meters(start.to_array());
+                    if cells.blocking_with(c, |c| world.blocking_material(c)).is_some() {
+                        continue;
+                    }
                 }
+                extra.push(p);
             }
         }
         extra
+    }
+
+    // Rewind the predicted flight before exchanging any impulse. Gravity
+    // cannot supply torque or speed from the discarded part of the arc.
+    fn stop_at(
+        &mut self, before: Pose, after: Pose, t: f64, separation: DVec3,
+        pinned_energy: Option<f32>, dt: f32,
+    ) {
+        self.rotation = before.orientation.slerp(after.orientation, t as f32).normalize();
+        self.angular = self.spin_at(after.orientation, self.rotation);
+        self.center = before.center.lerp(after.center, t) + separation;
+        if let Some(start) = pinned_energy {
+            self.limit_pivot_work(start, before.center.y);
+        } else if crate::physics::enabled() {
+            self.velocity = self.velocity_at_drop(self.center.y - after.center.y, dt);
+        }
     }
 
     fn tick(
@@ -1041,6 +1158,9 @@ impl FallingBody {
         cells: &mut destruction::CollisionCells,
         impacts: &mut Vec<impact::CollisionWork>,
         dt: f32,
+        walker: Option<&mut crate::walking::impact::Walker>,
+        substep: usize,
+        count: usize,
     ) {
         let rotation = self.rotation;
         let pinned_energy =
@@ -1058,13 +1178,23 @@ impl FallingBody {
             orientation: next_rotation,
             center: next_center,
         };
-        let swept = (!nearby.is_empty()).then(|| self.swept_bounds(before, after));
-        let extra = self.extra_contact_corners(world, cells);
+        let swept = self.swept_bounds(before, after);
+        let ceiling = self.terrain_ceiling(world, swept);
+        let clear = swept.0.y > ceiling;
+        let extra = if clear && nearby.is_empty() {
+            Vec::new()
+        } else {
+            self.extra_contact_corners(world, ceiling, cells)
+        };
         let overlapping = &mut self.overlapping;
-        for (inside, p) in overlapping.iter_mut().zip(&self.probes) {
-            if *inside {
-                let cell = Cell::from_meters((self.center + (rotation * *p).as_dvec3()).to_array());
-                *inside = cells.blocking_with(cell, |p| world.blocking_material(p)).is_some();
+        if clear {
+            overlapping.fill(false);
+        } else {
+            for (inside, p) in overlapping.iter_mut().zip(&self.probes) {
+                if *inside {
+                    let cell = Cell::from_meters((self.center + (rotation * *p).as_dvec3()).to_array());
+                    *inside = cells.blocking_with(cell, |p| world.blocking_material(p)).is_some();
+                }
             }
         }
         let probes = || {
@@ -1076,12 +1206,16 @@ impl FallingBody {
                 .chain(extra.iter().copied().map(|p| (0, p)))
         };
         let segments = rigid_rotation::arc_segments(rotation, next_rotation, self.radius);
-        let mut hit = contacts::sampled_sweep::<true>(before, after, segments, probes(), |cell| {
-            cells.blocking_with(cell, |c| world.blocking_material(c))
-        });
+        let mut hit = if clear {
+            None
+        } else {
+            contacts::sampled_sweep::<true>(before, after, segments, probes(), ceiling, |cell| {
+                cells.blocking_with(cell, |c| world.blocking_material(c))
+            })
+        };
         let mut target = None;
         for body in nearby {
-            if !body.overlaps(swept.unwrap()) {
+            if !body.overlaps(swept) {
                 continue;
             }
             if let Some(contact) = body.sweep(before, after, segments, probes()) {
@@ -1091,10 +1225,33 @@ impl FallingBody {
                 }
             }
         }
-        let placed = self.placement_contact(world, before, after, hit);
+        let placed = if ceiling.is_finite() {
+            None
+        } else {
+            self.placement_contact(world, before, after, hit)
+        };
         if let Some(contact) = &placed {
             hit = Some(contact.hit);
             target = None;
+        }
+        if let Some(walker) = walker {
+            // A fixed support wins ties. A separating contact leaves both
+            // predictions intact so a later real landing can still occur.
+            let strike = walker.sweep(self, before, after, substep, count)
+                .filter(|s| hit.is_none_or(|old| s.fraction < old.fraction));
+            if let Some(strike) = strike {
+                let (velocity, angular) = (self.velocity, self.angular);
+                self.stop_at(before, after, strike.fraction, DVec3::ZERO, pinned_energy, dt);
+                let site = self.contact_site(strike.point);
+                if let Some(j) = walker.resolve(world, site, &strike) {
+                    self.contact_reaction(site, j);
+                    return;
+                }
+                self.center = before.center;
+                self.rotation = before.orientation;
+                self.velocity = velocity;
+                self.angular = angular;
+            }
         }
         let Some(hit) = hit else {
             self.rotation = next_rotation;
@@ -1120,20 +1277,7 @@ impl FallingBody {
                 }
             }
         }
-        self.rotation = rotation
-            .slerp(next_rotation, hit.fraction as f32)
-            .normalize();
-        self.angular = self.spin_at(next_rotation, self.rotation);
-        self.center = self.center.lerp(next_center, hit.fraction) + hit.normal.as_dvec3() * 0.001;
-        if let Some(start) = pinned_energy {
-            // The contact truncated this rotation. Gravity did not supply
-            // the full predicted torque along the discarded part of the arc.
-            self.limit_pivot_work(start, before.center.y);
-        } else if crate::physics::enabled() {
-            // A landing rewinds free flight just like a wall or pair
-            // contact. Lost time must not bank gravity in the new pivot.
-            self.velocity = self.velocity_at_drop(self.center.y - next_center.y, dt);
-        }
+        self.stop_at(before, after, hit.fraction, hit.normal.as_dvec3() * 0.001, pinned_energy, dt);
         let r = self.rotation * hit.local;
         let closing_speed = -(self.velocity + self.angular.cross(r))
             .dot(hit.normal)
@@ -1185,15 +1329,21 @@ impl FallingBody {
             let point = self.center + (self.rotation * local).as_dvec3();
             let below = point - DVec3::Y * 0.003;
             let above = point + DVec3::Y * 0.003;
+            if nearby.is_empty() && below.y > ceiling {
+                continue;
+            }
             let cell = Cell::from_meters(below.to_array());
-            let mut solid = |p: DVec3| {
-                let c = Cell::from_meters(p.to_array());
-                cells
-                    .blocking_with(c, |p| world.blocking_material(p))
-                    .is_some()
+            let upper = Cell::from_meters(above.to_array());
+            // One terrain cell cannot be both occupied and open. A
+            // rotated sleeper can still cross the skin within that cell.
+            if nearby.is_empty() && cell == upper {
+                continue;
+            }
+            let mut solid = |p: DVec3, c: Cell| {
+                (p.y <= ceiling && cells.blocking_with(c, |p| world.blocking_material(p)).is_some())
                     || nearby.iter().any(|b| b.contains(p))
             };
-            if solid(below) && !solid(above) {
+            if solid(below, cell) && !solid(above, upper) {
                 candidates.push(Support {
                     world: point,
                     local,
@@ -1376,6 +1526,158 @@ impl BodyCollider<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dry_floor_still_detects_live_and_placed_water_and_streams() {
+        let strip = frontier_world::DirtRunway::new([0, 0], 32, true);
+        let pivot = Cell { x: -6, y: 80, z: 1 };
+        let mut world = frontier_habitat::airfield(44, strip);
+        let mut raft = FallingBody::new(crate::voxel_waves::raft(pivot), Vec3::ZERO, 44);
+        raft.velocity = Vec3::X * 4.;
+        let sample = Cell::from_meters((raft.center + raft.immersion.samples[0].as_dvec3()).to_array());
+        let middle = Cell::from_meters(raft.center.to_array());
+        let mut surface = crate::voxel_waves::Surface::default();
+        world.set(Cell { x: pivot.x - 64, ..pivot }, Material::Wood);
+        assert!(raft.dry_at_pose(&world, Some(&surface)));
+        assert!(raft.immersion.revision.is_none());
+        assert_eq!(raft.water_steps(&world, Some(&surface)), 0);
+        world.set_fluid_occupancy([(sample, true), (middle, true)]);
+        assert!(!raft.dry_at_pose(&world, Some(&surface)));
+        assert!(raft.submerged(&world, Some(&surface)).is_some());
+        assert!(raft.water_steps(&world, Some(&surface)) > 0);
+        world.set_fluid_occupancy([(sample, false), (middle, false)]);
+        assert!(raft.dry_at_pose(&world, Some(&surface)));
+        for x in [sample.x - 2048, sample.x + 2048] {
+            surface.stream.cells = Arc::new(vec![Cell { x, ..sample }]);
+            assert!(raft.dry_at_pose(&world, Some(&surface)));
+        }
+        // A dynamic cell bypasses the static cache without a world edit.
+        surface.stream.cells = Arc::new(vec![sample]);
+        assert!(!raft.dry_at_pose(&world, Some(&surface)));
+        assert!(raft.submerged(&world, Some(&surface)).is_some());
+        assert!(raft.submerged(&world, None).is_none());
+        let mut placed = World::empty(44);
+        placed.set_batch([(sample, Material::Water), (middle, Material::Water)]);
+        assert!(!raft.dry_at_pose(&placed, None));
+        assert!(raft.submerged(&placed, None).is_some());
+        assert!(raft.water_steps(&placed, None) > 0);
+    }
+
+    #[test]
+    fn dry_air_loads_match_wet_queries_until_a_split_face_enters_water() {
+        let mut world = World::empty(12);
+        let body = FallingBody::new(crate::voxel_waves::raft(Cell::default()), Vec3::ZERO, 12);
+        let air = crate::aircraft::Air { frame: None, fraction: 0., fallback: Vec3::Y * 40. };
+        let [offset, half] = body.local_box;
+        let centers = std::array::from_fn(|i| {
+            let mut arm = offset;
+            let axis = i / 2;
+            arm[axis] += if i % 2 == 0 { half[axis] } else { -half[axis] };
+            arm
+        });
+        let drag = |world: &World, cull: bool| {
+            let mut velocity = Vec3::ZERO;
+            let mut spin = Vec3::ZERO;
+            let wet = crate::medium::Water { world, surface: None };
+            air.drag(
+                (!cull || !body.dry_at_pose(world, None)).then_some(wet),
+                body.center, Quat::IDENTITY,
+                crate::physics::air::Projection {
+                    size: half * 2., centers, mass: 1.,
+                    inverse: glam::Mat3::IDENTITY, max_area: 1.,
+                }, &mut velocity, &mut spin, STEP,
+            );
+            (velocity, spin)
+        };
+        let dry = drag(&world, false);
+        assert_eq!(drag(&world, true), dry);
+        let arm = centers[3] + Vec3::X * (half.x / 2.);
+        let p = Cell::from_meters((body.center + arm.as_dvec3()).to_array());
+        world.set_fluid_occupancy([(p, true)]);
+        assert!(!body.dry_at_pose(&world, None));
+        assert_ne!(drag(&world, false), dry);
+        assert_eq!(drag(&world, true), drag(&world, false));
+    }
+
+    #[test]
+    fn airborne_grade_clearance_preserves_rotation_posts_and_landing() {
+        let strip = frontier_world::DirtRunway::new([0, 0], 512, false);
+        let mut world = frontier_habitat::airfield(44, strip);
+        let pivot = Cell { x: -7, y: 552, z: -30 };
+        let mut raft = FallingBody::new(crate::voxel_waves::raft(pivot), Vec3::ZERO, 44);
+        let before = Pose { center: raft.center, orientation: Quat::IDENTITY };
+        let after = Pose {
+            center: raft.center - DVec3::Y * (20. * voxel_size()),
+            orientation: Quat::from_rotation_x(1.5),
+        };
+        let sweep = raft.swept_bounds(before, after);
+        assert!(sweep.0.y > raft.terrain_ceiling(&world, sweep));
+        // A low flight just clear of the grade should also skip DDA.
+        let ground_y = strip.top_cells() as f64 * voxel_size();
+        let hover = (sweep.0.with_y(ground_y + voxel_size() * 0.5), sweep.1);
+        let ceiling = raft.terrain_ceiling(&world, hover);
+        assert!(ceiling > ground_y + 0.004 && ceiling < hover.0.y);
+        let post = Cell { y: pivot.y - 10, ..pivot };
+        world.set(post, Material::Stone);
+        assert!(raft.terrain_ceiling(&world, sweep).is_infinite());
+        world.set(post, Material::Air);
+        assert!(sweep.0.y > raft.terrain_ceiling(&world, sweep));
+        let edge = strip.native_bounds().1[0];
+        assert!(dry_floor(&world, pivot, Cell { x: edge, ..pivot }).is_none());
+        let low = sweep.0 - DVec3::Y * (22. * voxel_size());
+        assert!(low.y < raft.terrain_ceiling(&world, (low, sweep.1)));
+
+        // A level landing on an authored floor must match the full
+        // terrain sweep at every step, including the first support face.
+        let mut slow = World::new(44);
+        let floor = (-24..8).flat_map(|x| (-38..-20).map(move |z| {
+            (Cell { x, y: 522, z }, Material::Wood)
+        })).collect::<Vec<_>>();
+        world.set_batch(floor.iter().copied());
+        slow.set_batch(floor);
+        let mut exact = raft.clone();
+        for _ in 0..160 {
+            raft.advance(&world, STEP);
+            exact.advance(&slow, STEP);
+            assert_eq!(raft.center, exact.center);
+            assert_eq!(raft.rotation, exact.rotation);
+            assert_eq!(raft.velocity, exact.velocity);
+            assert_eq!(raft.resting, exact.resting);
+        }
+        assert!(raft.resting && raft.anchors.iter().all(|a| a.cell.y == 522));
+    }
+
+    #[test]
+    fn graded_sweep_skips_empty_chords_and_keeps_a_mid_arc_hit() {
+        let strip = frontier_world::DirtRunway::new([0, 0], 80, false);
+        let world = frontier_habitat::airfield(44, strip);
+        let pivot = Cell { x: -3, y: 84, z: 5 };
+        let raft = FallingBody::new(crate::voxel_waves::raft(pivot), Vec3::ZERO, 44);
+        let from = Pose { center: raft.center, orientation: Quat::IDENTITY };
+        let to = Pose {
+            center: raft.center,
+            orientation: Quat::from_rotation_z(3.10),
+        };
+        // A flat plate starts and ends well above the floor, but an edge
+        // enters during the half-turn. Compare every contact coordinate.
+        let ceiling = raft.terrain_ceiling(&world, raft.swept_bounds(from, to));
+        assert!(raft.pose_bounds(from).0.y > ceiling);
+        assert!(raft.pose_bounds(to).0.y > ceiling);
+        let sweep = |limit| {
+            let mut queries = 0usize;
+            let probes = raft.probes.iter().copied().enumerate();
+            let h = contacts::sampled_sweep::<true>(from, to, 32, probes, limit, |cell| {
+                queries += 1;
+                let m = world.blocking_material(cell);
+                m.is_blocking().then_some(m)
+            }).unwrap();
+            ((h.node, h.hit.cell, h.fraction, h.normal, h.point, h.local), queries)
+        };
+        let (exact, full) = sweep(f64::INFINITY);
+        let (actual, clipped) = sweep(ceiling);
+        assert_eq!(actual, exact);
+        assert!(clipped > 0 && clipped * 2 < full, "{clipped} of {full} queries");
+    }
 
     #[test]
     fn log_rises_and_replays_from_a_submerged_checkpoint() {

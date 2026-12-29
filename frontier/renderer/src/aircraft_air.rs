@@ -21,7 +21,7 @@ impl Air<'_> {
     }
     pub fn drag(
         self,
-        water: Water<'_>,
+        water: Option<Water<'_>>,
         center: DVec3,
         q: Quat,
         shape: Projection,
@@ -30,12 +30,15 @@ impl Air<'_> {
         dt: f32,
     ) {
         let read = |p: DVec3| {
-            if water.wet(frontier_world::Cell::from_meters(p.to_array())) {
+            if water.is_some_and(|w| w.wet(frontier_world::Cell::from_meters(p.to_array()))) {
                 return None;
             }
+            let (wind, ratio) = self.frame.map_or((self.fallback, 1.), |frame| {
+                frame.wind_and_density(p, self.fraction)
+            });
             Some(Sample {
-                density: air::density(p.y) * self.ratio(p),
-                wind: q.conjugate() * self.wind(p),
+                density: air::density(p.y) * ratio,
+                wind: q.conjugate() * wind,
             })
         };
         // A single weather lookup for sub-quarter-metre chips. Wet

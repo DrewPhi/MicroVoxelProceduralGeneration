@@ -100,6 +100,53 @@ fn mineral_tint(cell:vec3i) -> vec3f {
     return mix(quartz,vec3f(.76,.71,.66),.78*seam);
 }
 
+// Material coordinates are carried by the immutable local grid. These
+// functions mirror trace.wgsl placedColor with an explicit source seed.
+// Unlike a standing cell a moving assembly has no static sky cache.
+fn bodyHash(seed:u32,p:vec3i,k:u32)->u32 {
+    var h=u32(p.x)*0x9e3779b9u ^ u32(p.y)*0x85ebca6bu ^ u32(p.z)*0xc2b2ae35u ^ seed ^ (k*0x27d4eb2du);
+    h=(h^(h>>16u))*0x7feb352du;
+    h=(h^(h>>15u))*0x846ca68bu;
+    return h^(h>>16u);
+}
+fn bodyNoise(seed:u32,q:vec2f)->f32 {
+    let cell=vec2i(floor(q));
+    let d=fract(q);
+    let f=d*d*(3.-2.*d);
+    let coord=vec2u(cell)*vec2u(0x9e3779b9u,0x85ebca6bu);
+    let next=coord+vec2u(0x9e3779b9u,0x85ebca6bu);
+    var h=vec4u(coord.x,next.x,coord.x,next.x)^vec4u(coord.yy,next.yy)^vec4u(seed);
+    h=(h^(h>>vec4u(16)))*0x7feb352du;
+    h=(h^(h>>vec4u(15)))*0x846ca68bu;
+    let a=vec4f(h>>vec4u(8))/16777216.;
+    let row=mix(a.xz,a.yw,f.x);
+    return mix(row.x,row.y,f.y);
+}
+fn releasedSurface(base:vec3f, material:u32, p:vec3i, seed:u32, face:vec3f, sun:vec3f, visibility:f32)->vec3f {
+    var pigment=base;
+    let coastal=true;
+    let q=vec3f(p);
+    let fleck=f32(bodyHash(seed,p,93u)&255u)/255.-.5;
+    if material==3u {
+        let grain=bodyNoise(seed,(q.xz+q.y*vec2f(.42,-.76))*.067)-.5;
+        let seam=bodyNoise(seed,vec2f(dot(q.xz,vec2f(.012,.014)),q.y*.18+grain))-.5;
+        let stain=select(0.,1.-smoothstep(-2.,12.,q.y+1440.+4.*grain),coastal);
+        pigment*=vec3f(.90,.88,.87)+vec3f(.32,.24,.16)*seam+.32*grain+.14*fleck;
+        pigment*=mix(vec3f(1.),vec3f(.46,.57,.54),stain);
+    } else if material==4u {
+        let grain=bodyNoise(seed,vec2f(q.x+.38*q.z,.09*q.y))-.5;
+        pigment*=.88+.42*grain+.11*fleck;
+    } else if material==2u || material==8u {
+        pigment*=.94+.18*fleck+.18*(bodyNoise(seed,q.xz*.1)-.5);
+    }
+    let warm=1.-smoothstep(.035,.51,sun.y);
+    let cover=smoothstep(.57,.98,view.sky.x);
+    let daylight=mix(vec3f(1.68,1.48,1.20),vec3f(2.10,.71,.31),warm)*(1.-.78*cover);
+    let direct=max(0.,dot(face,sun))*visibility;
+    let ambient=vec3f(.21,.28,.40)*(.76+.24*face.y);
+    return pigment*(ambient+daylight*(.16+.84*direct));
+}
+
 @fragment
 fn fragment(input: Vertex) -> Fragment {
     let ray = normalize(view.forward.xyz + input.ndc.x * view.right.xyz + input.ndc.y * view.up.xyz);
@@ -118,6 +165,13 @@ fn fragment(input: Vertex) -> Fragment {
         let sun = view.terrain_sun.xyz;
         let facing = dot(hit.normal, sun);
         let visibility=woodland_sun_visibility(ray*hit.distance+hit.normal*.20);
+        let local=grids[input.grid];
+        if local.inverse_rotation.w==2. && poses[0].high.w!=0. {
+            let cell=vec3i(local.inverse_rotation.xyz)+hit.cell;
+            let seed=u32(local.origin.y) | (u32(local.origin.z)<<16u);
+            let shaded=releasedSurface(rgb,material,cell,seed,hit.normal,sun,visibility);
+            return Fragment(clip.z/clip.w,vec4f(through_water(shaded,ray,hit.distance),1.));
+        }
         var light = mix(vec3f(.12,.105,.085),vec3f(.28,.33,.40),.5+.5*hit.normal.y)
             + vec3f(.78,.70,.58)*max(facing,0.)*visibility;
         if view.sky.w > .5 {

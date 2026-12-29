@@ -2,6 +2,19 @@
 use super::*;
 
 impl Viewer {
+    pub(crate) fn material_slot(key: KeyCode) -> Option<usize> {
+        match key {
+            KeyCode::Digit1 => Some(0),
+            KeyCode::Digit2 => Some(1),
+            KeyCode::Digit3 => Some(2),
+            KeyCode::Digit4 => Some(3),
+            KeyCode::Digit5 => Some(4),
+            KeyCode::Digit6 => Some(5),
+            KeyCode::Digit7 => Some(6),
+            _ => None,
+        }
+    }
+
     pub(crate) fn set_walking(&mut self, walking: bool) {
         self.throw_started = None;
         self.visual_settings.walking = walking;
@@ -195,7 +208,16 @@ impl Viewer {
         {
             return;
         }
+        if matches!(key, KeyCode::F5 | KeyCode::F9) && mining::demolition::requested() {
+            if state == ElementState::Pressed && !repeat {
+                self.range_checkpoint(key == KeyCode::F9);
+            }
+            return;
+        }
         if self.build_key(key, state, repeat) {
+            if state == ElementState::Released {
+                self.keys.remove(&key);
+            }
             return;
         }
         if self
@@ -241,8 +263,24 @@ impl Viewer {
                 return;
             }
             let seated = self.game.rowing.as_ref().is_some_and(|(boat,_)| boat.aboard());
+            if key == KeyCode::F4 && !repeat && self.can_mine() && mining::demolition::requested() {
+                let game = &mut self.game;
+                let mut scene = mining::FlightScene {
+                    parked: game.parked_aircraft.as_mut(), pilot: None, wreckage: &mut game.destruction,
+                };
+                game.mining.as_mut().unwrap().range_remote(&mut game.world, Some(&mut scene));
+                return;
+            }
             if key == KeyCode::KeyG && !repeat && self.can_mine() && mining::bombs_enabled() {
-                self.game.mining.as_mut().unwrap().throw_or_detonate(&mut self.game.world, self.game.camera);
+                let game = &mut self.game;
+                let mut flight = mining::FlightScene {
+                    parked: game.parked_aircraft.as_mut(),
+                    pilot: None,
+                    wreckage: &mut game.destruction,
+                };
+                game.mining.as_mut().unwrap().throw_or_detonate_in(
+                    &mut game.world, game.camera, Some(&mut flight), game.rowing.as_mut(),
+                );
                 return;
             }
             if shared && matches!(key, KeyCode::F5 | KeyCode::F9) {
@@ -336,17 +374,7 @@ impl Viewer {
                 boat.refit(layout,models);
             }
             if self.game.player_edit.enabled && !repeat {
-                let slot = match key {
-                    KeyCode::Digit1 => Some(0),
-                    KeyCode::Digit2 => Some(1),
-                    KeyCode::Digit3 => Some(2),
-                    KeyCode::Digit4 => Some(3),
-                    KeyCode::Digit5 => Some(4),
-                    KeyCode::Digit6 => Some(5),
-                    KeyCode::Digit7 => Some(6),
-                    _ => None,
-                };
-                if let (Some(slot), Some(live)) = (slot, &mut self.game.live_water) {
+                if let (Some(slot), Some(live)) = (Self::material_slot(key), &mut self.game.live_water) {
                     live.inventory_mut().select_slot(slot);
                 }
             }

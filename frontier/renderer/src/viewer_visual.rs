@@ -6,11 +6,12 @@ impl Viewer {
         if self.benchmark_input_lock {
             return false;
         }
+        let can_mine = self.can_mine();
         let Some(ui) = &mut self.settings_ui else {
             return false;
         };
         let was_open = ui.owns_cursor();
-        let consumed = ui.handle_event(self.window.as_ref().unwrap(), event);
+        let consumed = ui.handle_event(self.window.as_ref().unwrap(), event, can_mine);
         let open = ui.owns_cursor();
         if open != was_open {
             self.keys.clear();

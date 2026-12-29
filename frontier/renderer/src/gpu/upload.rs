@@ -131,7 +131,10 @@ impl Gpu {
         active: bool,
         now: Instant,
     ) {
-        let Some(mining) = mining.filter(|mining| mining.has_models(active) || vessel.is_some())
+        // Allocate the pipeline with the practice scene or held bomb.
+        // A first collapse should not compile shaders on the contact frame.
+        let practice = mining::demolition::requested();
+        let Some(mining) = mining.filter(|mining| practice || mining.has_models(active) || vessel.is_some())
         else {
             // The compositor restores the cached standing-only depth after
             // the last detached caster disappears from the scene.
@@ -140,13 +143,13 @@ impl Gpu {
             }
             return;
         };
-        if mining.has_creatures()
+        if (mining.has_detached() || mining.has_creatures() || practice || mining::bombs_enabled())
             && self
                 .earth.get_mut()
                 .is_some_and(|terrain| terrain.enable_moving_shadows(&self.device))
         {
             // Rebind even if a held tool already allocated the body display
-            // before an animal spawned or was restored from a checkpoint.
+            // before an animal or detached assembly appeared in the scene.
             self.mining_display = None;
         }
         let receiver = self

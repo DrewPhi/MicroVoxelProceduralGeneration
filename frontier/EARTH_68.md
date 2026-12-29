@@ -81,6 +81,54 @@ steering. Worlds without creatures still use the old file layout.
 For interactive obstacle courses and flight or swimming trials, see the
 [motion lab and filmed examples](creatures/README.md#physics-studies).
 
+## Build and demolish
+
+Choose **Build** in the desktop launcher or start one of these scenes
+from the checkout. The timber lookout has a practice charge at the base.
+
+```bash
+./tools/play_earth.sh demolition --seed 44
+./tools/play_earth.sh hangar
+```
+
+Click to capture input. **F4** fires the practice charge from outside
+the aircraft. **G** throws a separate bomb. Wait for any active bomb,
+flash and pending cut to finish before triggering the charge. The lookout
+takes the same optional strength and seed as the bomb mode.
+Use **F5** and **F9** for its own manual checkpoint. The hangar starts a fresh
+session with a parked DA62, 64 suspended panels and 64 loose blocks. Its roof
+charge is fixed at 125×. The optional strength changes the thrown bomb.
+The hangar does not save the aircraft or offer the ordinary mining checkpoint.
+
+In playable native terrain, press **0** on the number row to open or close
+the construction tool. Aim at an exposed face and press **K** to set the
+first corner. Aim along that face's plane and press **K** again to commit.
+Use **Backspace** to cancel. Build within 8 m. A selection can enclose
+up to 16,384 cells including any air in its bounding box.
+Cut and copy measure depth inward from the chosen face. For a wall
+four cells thick, choose depth 4 to copy both sides.
+
+| Keys | In build mode |
+| --- | --- |
+| **1–7** | Fill with grass, soil, stone, wood, sand, snow or ice |
+| **8** | Switch between adding outward and cutting inward |
+| **9** | Switch between a rectangle and a straight beam |
+| **− / =** | Decrease or increase depth in native cells |
+| **U** | In fill or cut mode, bore a 7 × 7 square at the selected depth through the first standing or detached solid |
+| **C**, **K**, **K** | Select a box of placed material to copy. Preserve the empty openings |
+| **, / .** | Rotate a stamp in quarter turns. **K** places another copy |
+| **End**, **Insert**, **Home** | Cycle the 16 local blueprint slots, save into an empty slot or load a preview |
+
+Press **C** while stamping to select another source. With a clipboard,
+**C** in fill mode recalls it. **Home** replaces the current clipboard.
+World saves exclude the clipboard. To keep a copy across restarts,
+press **Insert** while stamping. The current
+orientation becomes the starting orientation on recall. Occupied slots
+cannot be replaced. Saved assets live in `output/blueprints/` in a checkout.
+Boxes and stamps draw from a creative supply. The **J** deck tool spends
+material collected with **[**. See [construction contacts](COLLISIONS_68.md)
+for ownership and clearance rules.
+
 ## Throwable bombs
 
 Run `./tools/play_earth.sh bomb` for a fresh random Earth near the
@@ -102,8 +150,20 @@ as terrain edits accumulate.
 A bomb slows and sinks in still water.
 The blast cuts standing terrain, placed blocks and plants. It skips water
 cells and triggers a support check. A bomb can stick to a moving piece
-and strike it once on detonation, possibly breaking it. Nearby loose
-pieces and vehicles receive no radial blast.
+and strike it once on detonation, possibly breaking it. A pressure pulse
+also reaches nearby exposed pieces, loose chips and supported vehicles.
+Shielding is sampled before cutting. The crater can leave up to 32 real
+collectible chips. The remaining direct cut material leaves play.
+Unsupported walls, roofs and trees can fall as separate bodies. A charge
+cuts through detached voxel structures at their pose on detonation. The
+fragments inherit the latest motion when the cut finishes. Loose chips
+and aircraft use separate impact models. Use **U** for a precise moving cut.
+
+To try collisions where falling structures can shove a walking player, run
+`FRONTIER_WALKER_IMPACTS=1 ./tools/play_earth.sh demolition --walk on`.
+This experimental response is off by default. It has no crush injury model.
+Saves with new body pigment data need a build that reads `FVFALL08`.
+This version also reads older body records.
 
 ## Caves, caverns and ravines
 

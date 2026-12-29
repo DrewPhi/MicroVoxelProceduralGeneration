@@ -268,7 +268,7 @@ impl Viewer {
                 };
                 ui.set_mining_overlay(mining.overlay_near(
                     &self.game.world,
-                    self.game.camera,
+                    self.game.wildlife_lens.view(self.game.camera),
                     self.width as f32 / self.height as f32,
                     mining_active,
                     now,

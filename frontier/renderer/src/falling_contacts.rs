@@ -3,6 +3,8 @@
 use super::*;
 use destruction::Contact;
 
+#[path = "actor_sweeps.rs"]
+mod actors;
 #[path = "moving_contacts.rs"]
 mod moving;
 pub(super) use moving::sampled_sweep;
@@ -19,6 +21,7 @@ pub(super) struct SolidBody<'a> {
     // the lower corner of the pivot cell. The model pivots at its center.
     origin: DVec3,
     bounds: (DVec3, DVec3),
+    point_pad: f64,
 }
 
 impl<'a> SolidBody<'a> {
@@ -29,6 +32,10 @@ impl<'a> SolidBody<'a> {
             recoil: Default::default(),
             origin: body.center_local.as_dvec3() + DVec3::splat(voxel_size() / 2.),
             bounds: body.pose_bounds(Pose { center: body.center, orientation: body.rotation }),
+            // The inverse point query and forward bounds both round in
+            // f32. Include the allowed checkpoint quaternion tolerance.
+            point_pad: f64::from(0.001 * (1. + body.radius)
+                + 64. * f32::EPSILON * body.center_local.abs().max_element()),
         }
     }
 
@@ -46,6 +53,9 @@ impl<'a> SolidBody<'a> {
     }
 
     pub(super) fn contains(&self, point: DVec3) -> bool {
+        if !self.overlaps((point - self.point_pad, point + self.point_pad)) {
+            return false;
+        }
         self.material(Cell::from_meters(self.local_point(point).to_array()))
             .is_some()
     }
@@ -96,6 +106,7 @@ pub(crate) struct SettledBodies {
     awake: Vec<moving::Travel>,
     starts: Vec<(usize, u64, Pose)>,
     track_actors: bool,
+    pub(crate) walker: Option<crate::walking::impact::Walker>,
     pub(crate) split_timber: bool,
     terrain_only: bool,
     shields: splinter::Scene,
@@ -450,6 +461,9 @@ impl SettledBodies {
             self.shields.index();
         }
         for step in 0..substeps {
+            if let Some(walker) = &mut self.walker {
+                walker.slice(step, substeps);
+            }
             if self.terrain_only {
                 self.shields.next(step, substeps);
             }
@@ -565,6 +579,7 @@ impl SettledBodies {
         surface: Option<&crate::voxel_waves::Surface>,
         air: Option<crate::aircraft::Air<'_>>,
     ) {
+        let contact_start = crate::mining::Mining::profile_physics();
         if bodies.len() < self.ids.len()
             || self
                 .ids
@@ -610,10 +625,26 @@ impl SettledBodies {
         let mut work = std::mem::take(&mut self.work);
         work.clear();
         if ordered {
-            for (i, body) in bodies.iter().enumerate() {
-                if !idle(body, self.epoch) {
-                    work.push(i);
+            for (i, body) in bodies.iter_mut().enumerate() {
+                if idle(body, self.epoch) {
+                    continue;
                 }
+                // A struck sleeper invalidates neighbouring support buckets.
+                // Recheck independent terrain bearings before building all
+                // neighbouring colliders. A single missing bearing still
+                // requires the ordered stack sweep, as does potential lift.
+                if !self.terrain_only && body.resting && body.revision.is_some()
+                    && (!body.can_float() || body.dry_at_pose(world, surface))
+                    && body.anchors.iter().all(|p| {
+                        self.collision_cells.blocking_with(p.cell, |c| world.blocking_material(c)).is_some()
+                    })
+                {
+                    body.immersion.hydro.clear();
+                    body.revision = revision;
+                    body.contacts_revision = self.epoch;
+                    continue;
+                }
+                work.push(i);
             }
             // Equal-height load ramps already have a valid order. Tie
             // breaks use stable IDs for reproducible impact sequences.
@@ -653,7 +684,10 @@ impl SettledBodies {
                 })
                 .collect();
             let before = moving::State::from_body(body);
-            body.advance_near(world, dt, &nearby, self.epoch, &mut self.collision_cells, &mut self.impacts, surface, air);
+            body.advance_near(
+                world, dt, &nearby, self.epoch, &mut self.collision_cells,
+                &mut self.impacts, surface, air, self.walker.as_mut(),
+            );
             // Supports in the chip scene are kinematic, so their recoil
             // cannot index into the worker's unrelated chip array.
             if self.terrain_only {
@@ -695,6 +729,7 @@ impl SettledBodies {
         }
         self.work = work;
         if !self.terrain_only {
+            let pairs = crate::mining::Mining::profile_physics();
             moving::collide(
                 bodies,
                 &mut self.awake,
@@ -702,10 +737,15 @@ impl SettledBodies {
                 &mut self.impacts,
                 &mut self.batch,
             );
+            let group = crate::mining::Mining::profile_physics();
             moving::carry_islands(
                 bodies, &self.awake, &self.collisions, world, &mut self.collision_cells,
             );
             self.trace.record(bodies, &self.collisions);
+            if let (Some(a), Some(b), Some(c)) = (contact_start, pairs, group) {
+                eprintln!("physics_contacts awake={} collisions={} static_us={} pair_us={} carry_us={}",
+                    self.awake.len(), self.collisions.len(), (b-a).as_micros(), (c-b).as_micros(), c.elapsed().as_micros());
+            }
         }
         if let Some(eye) = eye {
             for t in &self.awake {
@@ -781,6 +821,33 @@ mod tests {
     }
 
     #[test]
+    fn sleeper_point_bounds_preserve_rotated_native_cells_and_seams() {
+        let pivot = Cell { x: -720_000, y: 14, z: -32 };
+        let mut body = FallingBody::new(crate::voxel_waves::raft(pivot), Vec3::ZERO, 44);
+        body.resting = true;
+        for i in 0..8 {
+            body.rotation = Quat::from_rotation_y(0.71 * i as f32)
+                * Quat::from_rotation_z(-0.32 * i as f32);
+            body.refresh_axes();
+            let solid = SolidBody::new(0, &body);
+            let mut hits = 0;
+            for x in -22..=22 {
+                for z in -12..=12 {
+                    for y in [-1., -0.9999, 0., 0.9999, 1.] {
+                        let local = Vec3::new(x as f32, y, z as f32) * (voxel_size() as f32 / 2.);
+                        let point = body.center + (body.rotation * local).as_dvec3();
+                        let c = Cell::from_meters(solid.local_point(point).to_array());
+                        let expected = body.local_material(c).is_some();
+                        assert_eq!(solid.contains(point), expected, "{local:?}");
+                        hits += usize::from(expected);
+                    }
+                }
+            }
+            assert!(hits > 0);
+        }
+    }
+
+    #[test]
     fn supports_match_live_sphere_scan_after_removal_and_reordering() {
         let pivot = Cell::default();
         let stone = FallingBody::new(
@@ -835,6 +902,44 @@ mod tests {
             bodies[1].resting = false;
             scene.wake(1, &bodies[1]);
         }
+    }
+
+    #[test]
+    fn a_local_recoil_keeps_independent_bearings_and_rechecks_stacked_sleepers() {
+        let mut world = World::empty(7);
+        let floor = |i: i64| Cell { x: 1 + 3 * i, y: 520, z: 8 };
+        let stone = |i, dy: i64| {
+            let pivot = Cell { y: 520 + dy, ..floor(i) };
+            FallingBody::new(DetachedVoxelBody {
+                pivot, module: None, voxels: vec![PlantVoxel {
+                    cell: pivot, material: Material::Stone, color: Material::Stone.color(),
+                }],
+            }, Vec3::ZERO, 7)
+        };
+        world.set_batch((0..8).map(|i| (floor(i), Material::Wood)));
+        let mut bodies: Vec<_> = (0..8).map(|i| stone(i, 2)).collect();
+        bodies.push(stone(7, 6));
+        let mut scene = SettledBodies::default();
+        for _ in 0..180 {
+            scene.advance(&mut bodies, &world, STEP);
+        }
+        assert!(bodies.iter().all(|b| b.resting));
+        let lifted = bodies[0].center.y;
+        shared::Motion { velocity: Vec3::Y * 3., angular: Vec3::ZERO }.apply(&mut bodies[0]);
+        scene.wake(0, &bodies[0]);
+        scene.advance(&mut bodies, &world, STEP);
+        assert!(bodies[0].center.y > lifted);
+        assert!(bodies[1..].iter().all(|b| b.resting));
+        if crate::physics::enabled() {
+            assert_eq!(scene.work, [0, 8]);
+        }
+        // Removing the actual floor must still release both layers.
+        world.set(floor(7), Material::Air);
+        for _ in 0..4 {
+            scene.advance(&mut bodies, &world, STEP);
+        }
+        assert!(!bodies[7].resting && !bodies[8].resting);
+        assert!(bodies[1..7].iter().all(|b| b.resting));
     }
 
     #[test]

@@ -9,7 +9,11 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+#[path = "support_blast.rs"]
+pub(crate) mod blast;
+
 struct Cut {
+    blast: Option<blast::Load>,
     cells: Vec<Cell>,
     impulse: Vec3,
 }
@@ -24,6 +28,7 @@ struct Prepared<E> {
     world: World,
     cache: SupportCache,
     bodies: Vec<FallingBody>,
+    transfers: Vec<(blast::Receipt, blast::Transfer)>,
     edit: Option<E>,
     #[cfg(test)]
     times_ms: [f64; 2],
@@ -65,20 +70,24 @@ impl<B: Builder> ImpactSupport<B> {
     // The single-batch blast is a complete sphere in this exact snapshot.
     // Keep the full list for retries and mixed impulses. If the queue is
     // busy or a publication fails, run the ordinary support search.
-    pub(crate) fn request_sphere(&mut self, world: &World, cells: Vec<Cell>, center: Cell, squared: i64) {
-        if self.cutting || self.active() || !world.is_highlands()
-            || !frontier_world::volume_fbm::earth::enabled()
-        {
-            self.request(world, cells, Vec3::ZERO);
-        } else if !cells.is_empty() {
-            self.pending.push(Cut { cells, impulse: Vec3::ZERO });
-            self.submit(world, None, Some((center, squared)));
+    pub(crate) fn request_blast(
+        &mut self, world: &World, cells: Vec<Cell>, load: blast::Load, full: bool,
+    ) {
+        if cells.is_empty() { return; }
+        let sphere = full && !self.cutting && !self.active() && world.is_highlands()
+            && frontier_world::volume_fbm::earth::enabled();
+        let bounds = (load.center, load.squared);
+        self.pending.push(Cut { cells, impulse: Vec3::ZERO, blast: Some(load) });
+        if sphere {
+            self.submit(world, None, Some(bounds));
+        } else {
+            self.start(world);
         }
     }
 
     pub(crate) fn request(&mut self, world: &World, cells: Vec<Cell>, impulse: Vec3) {
         if !cells.is_empty() {
-            self.pending.push(Cut { cells, impulse });
+            self.pending.push(Cut { cells, impulse, blast: None });
             self.start(world);
         }
     }
@@ -149,6 +158,7 @@ impl<B: Builder> ImpactSupport<B> {
                 changed.dedup();
                 #[cfg(test)]
                 let start = std::time::Instant::now();
+                let intact = task_cuts.iter().any(|c|c.blast.is_some()).then(||next.clone());
                 let (rocks, parts) = if let Some(load) = load {
                     next.fracture_platform(load)
                         .map(|(_, rocks, plants)| (rocks, plants))
@@ -185,14 +195,24 @@ impl<B: Builder> ImpactSupport<B> {
                 let mut bodies: Vec<_> = rocks
                     .into_iter()
                     .map(|rock| {
-                        let impact = impulse(rock.pivot());
-                        FallingBody::from_runs(rock, impact)
+                        let pivot = rock.pivot();
+                        let impact = impulse(pivot);
+                        let mut body = FallingBody::from_runs(rock, impact);
+                        if next.is_highlands() {
+                            body.pigment_frame = crate::highland_edits::point(pivot)
+                                .map(|at| (at, next.seed() as u32));
+                        }
+                        body
                     })
                     .chain(parts.into_iter().map(|part| {
                         let impact = impulse(part.pivot);
                         FallingBody::new(part, impact, next.seed())
                     }))
                     .collect();
+                let transfers = task_cuts.iter().filter_map(|cut| {
+                    let load = cut.blast.as_ref()?;
+                    Some((load.receipt.clone(), load.apply(intact.as_ref()?, &cut.cells, &mut bodies)))
+                }).collect();
                 FallingBody::share_payloads(&mut bodies);
                 // The initiating cut can be tiny even when it releases an
                 // entire ledge. Size this work from the detached geometry.
@@ -201,6 +221,7 @@ impl<B: Builder> ImpactSupport<B> {
                     .map(|builder| builder.build(&next));
                 Prepared {
                     world: next,
+                    transfers,
                     cache,
                     bodies,
                     edit,
@@ -263,18 +284,22 @@ impl<B: Builder> ImpactSupport<B> {
             for (total, ms) in self.times_ms.iter_mut().zip(ready.times_ms) {
                 *total += ms;
             }
+            // A disjoint removal cannot reconnect an island, but removing
+            // a hanging load can leave an otherwise failing section intact.
+            // A negative result is also invalid if a support disappeared.
+            let unchanged = world.shares_source_lineage(&job.source)
+                && world.shares_terrain_edits(&job.source);
             if ready.bodies.is_empty() {
-                // A former negative result proves nothing after a supporting
-                // column disappeared. Fluid-only changes do not matter.
-                if world.shares_source_lineage(&job.source)
-                    && world.shares_terrain_edits(&job.source)
-                {
+                if unchanged {
                     return Ok(());
                 }
-            } else if world.publish_support_result(&job.source, ready.world) {
+            } else if (unchanged || !self.cache.fractured_under_load())
+                && world.publish_support_result(&job.source, ready.world)
+            {
                 // Rebases and recenters are rejected by the lattice's
                 // revision and window checks before any GPU writes.
                 self.staged_edit = ready.edit;
+                for (receipt, event) in ready.transfers { receipt.record(event); }
                 bodies.append(&mut ready.bodies);
                 return Ok(());
             }
@@ -391,6 +416,29 @@ mod tests {
     }
 
     #[test]
+    fn removing_weights_before_publication_spares_an_overloaded_deck() {
+        let p = |x, y| Cell { x, y, z: 0 };
+        let pier = p(16, -1);
+        let mut w = World::empty(8).with_anchors([p(0, 0), p(32, 0), pier]).unwrap();
+        let weights: Vec<_> = [12, 20].into_iter()
+            .flat_map(|x| (-96..0).map(move |y| p(x, y)))
+            .collect();
+        w.set_batch((0..=32).map(|x| (p(x, 0), Material::Wood))
+            .chain([(pier, Material::Stone)])
+            .chain(weights.iter().map(|&c| (c, Material::Stone))));
+        w.set(pier, Material::Air);
+        let mut q = ImpactSupport::default();
+        q.request(&w, vec![pier], Vec3::ZERO);
+        assert!(q.worker.is_some());
+        w.set_batch(weights.iter().map(|&c| (c, Material::Air)));
+        q.request(&w, weights, Vec3::ZERO);
+        let mut bodies = Vec::new();
+        q.finish(&mut w, &mut bodies).unwrap();
+        assert!(bodies.is_empty() && !q.active());
+        assert!((0..=32).all(|x| w.material(p(x, 0)) == Material::Wood));
+    }
+
+    #[test]
     fn continuous_cuts_publish_before_the_last_request() {
         let mut w = World::new(8);
         let mut q = ImpactSupport::default();
@@ -450,6 +498,7 @@ mod tests {
                 support.worker = Some(Job {
                     source: world.clone(),
                     cuts: Arc::new(vec![Cut {
+                        blast: None,
                         cells: vec![c],
                         impulse: Vec3::ZERO,
                     }]),

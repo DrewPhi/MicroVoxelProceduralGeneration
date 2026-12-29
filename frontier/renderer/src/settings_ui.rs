@@ -8,6 +8,61 @@ use winit::{
     window::Window,
 };
 
+// The UI runs before gameplay. Only a fresh press with active range
+// controls can fall through to the remote. Escape still opens settings,
+// where F4 toggles radar regardless of which tool was active in play.
+fn consume_f4(
+    radar_open: &mut bool,
+    state: ElementState,
+    repeat: bool,
+    range: bool,
+    can_mine: bool,
+) -> bool {
+    if repeat || state == ElementState::Released {
+        return true;
+    }
+    if range && can_mine {
+        return false;
+    }
+    *radar_open = !*radar_open;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlands_camera_range_f4_passes_one_press_to_gameplay() {
+        let mut radar = false;
+        let mut dispatched = 0;
+        for (state, repeat) in [
+            (ElementState::Pressed, false),
+            (ElementState::Pressed, true),
+            (ElementState::Released, false),
+        ] {
+            if !consume_f4(&mut radar, state, repeat, true, true) {
+                dispatched += 1;
+            }
+            assert!(!radar);
+        }
+        assert_eq!(dispatched, 1);
+    }
+
+    #[test]
+    fn highlands_camera_range_f4_keeps_radar_in_menus_and_other_scenes() {
+        for (range, can_mine) in [(true, false), (false, true), (false, false)] {
+            let mut radar = false;
+            for expected in [true, false] {
+                assert!(consume_f4(&mut radar, ElementState::Pressed, false, range, can_mine));
+                assert!(consume_f4(&mut radar, ElementState::Pressed, true, range, can_mine));
+                assert!(consume_f4(&mut radar, ElementState::Released, false, range, can_mine));
+                assert_eq!(radar, expected);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LodEditor {
     Vegetation,
@@ -234,7 +289,7 @@ impl SettingsUi {
 
     /// Returns true for input owned by the menu. The caller still handles resize,
     /// close, focus and redraw events, and releases cursor grab while open.
-    pub fn handle_event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+    pub fn handle_event(&mut self, window: &Window, event: &WindowEvent, can_mine: bool) -> bool {
         if let Some(s) = &mut self.studio {
             if s.handle(event) { return true; }
             if s.editing() {
@@ -245,10 +300,13 @@ impl SettingsUi {
         }
         if let WindowEvent::KeyboardInput { event, .. } = event {
             if event.physical_key == PhysicalKey::Code(KeyCode::F4) {
-                if event.state == ElementState::Pressed && !event.repeat {
-                    self.radar.open = !self.radar.open;
-                }
-                return true;
+                return consume_f4(
+                    &mut self.radar.open,
+                    event.state,
+                    event.repeat,
+                    crate::mining::demolition::requested(),
+                    can_mine,
+                );
             }
             if event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
                 if event.state == ElementState::Pressed && !event.repeat {
@@ -371,6 +429,9 @@ impl SettingsUi {
                             .strong(),
                         );
                         if self.sailing.is_some() && !self.open { return; }
+                        if let Some(info) = self.mining_overlay.range.filter(|_| !self.open && !self.radar.open) {
+                            info.hud(ui, stats.flight.is_some());
+                        }
                         if stats.can_board && !self.open { ui.label("V · Board aircraft"); }
                         ui.horizontal(|ui| {
                             if let Some(ms) = stats.gpu_full_ms {
@@ -419,7 +480,12 @@ impl SettingsUi {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(observation.clock_label());
-                                if observation.frame.is_some() && ui.button("Weather radar · F4").clicked() {
+                                let radar = if crate::mining::demolition::requested() && !self.open && !self.radar.open {
+                                    "Weather radar"
+                                } else {
+                                    "Weather radar · F4"
+                                };
+                                if observation.frame.is_some() && ui.button(radar).clicked() {
                                     self.radar.open = !self.radar.open;
                                 }
                             });
@@ -536,6 +602,9 @@ impl SettingsUi {
                     egui::ScrollArea::vertical()
                         .max_height((available - 80.).max(80.))
                         .show(ui, |ui| {
+                            if let Some(info) = self.mining_overlay.range {
+                                info.settings(ui, stats.flight.is_some());
+                            }
                             ui.heading("World time");
                             crate::weather_panel::time_controls(ui, &mut self.settings);
                             if observation.frame.is_some() && ui.button("Open weather radar").clicked() {

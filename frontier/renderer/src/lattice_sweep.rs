@@ -2,6 +2,15 @@
 //! midpoint axes by the maximum displacement of corners from the chord.
 use super::*;
 
+#[path = "lattice_jobs.rs"]
+pub(crate) mod jobs;
+#[path = "lattice_axes.rs"]
+mod axes;
+pub(super) use axes::Packed;
+#[path = "lattice_columns.rs"]
+mod columns;
+pub(crate) use columns::{Candidate, Lattice};
+
 fn pose(a: Pose, b: Pose, t: f64) -> Pose {
     Pose {
         center: a.center.lerp(b.center, t),
@@ -36,10 +45,20 @@ pub(crate) struct BoxSweep {
 
 impl BoxSweep {
     pub(crate) fn new(relative: Quat, size: Vec3, edge: f32, pad: f32) -> Self {
+        Self::planes(relative, size, |v| edge * v.abs().element_sum(), pad)
+    }
+
+    /// A construction volume is one solid rectangular box. Test each posed
+    /// chip or wreckage voxel against all its cells in a single query.
+    pub(crate) fn boxes(relative: Quat, size: Vec3, stationary: Vec3) -> Self {
+        Self::planes(relative, size, |v| stationary.dot(v.abs()), 0.)
+    }
+
+    fn planes(relative: Quat, size: Vec3, stationary: impl Fn(Vec3) -> f32, pad: f32) -> Self {
         let unit = [Vec3::X, Vec3::Y, Vec3::Z];
         let axes = unit.map(|v| relative * v);
         let width = |v: Vec3| {
-            0.5 * (edge * v.abs().element_sum()
+            0.5 * (stationary(v)
                 + axes
                     .iter()
                     .zip(size.to_array())
@@ -120,6 +139,33 @@ impl BoxSweep {
     }
 }
 
+/// Test a stationary construction volume against the body's occupied
+/// cells. Intersect with its own grid before scanning. A diagonal slab
+/// around a small chip could otherwise visit millions of empty cells.
+pub(crate) fn intersects_box(body: &FallingBody, center: DVec3, size: Vec3) -> bool {
+    let edge = voxel_size() as f32;
+    let (origin, rotation) = body.world_pose();
+    let (com, low, high) = body.contact_grid();
+    let inverse = rotation.conjugate();
+    let p = inverse * (center - origin).as_vec3() + com;
+    // Match lattice_overlap_depth's tolerance for resting contacts.
+    let planes = BoxSweep::new(inverse, size, edge, -1e-6);
+    let lo = ((p - planes.bounds) / edge).ceil().as_ivec3().max(low);
+    let hi = ((p + planes.bounds) / edge).floor().as_ivec3().min(high);
+    for x in lo.x..=hi.x {
+        for y in lo.y..=hi.y {
+            for z in lo.z..=hi.z {
+                let c = Cell { x: x.into(), y: y.into(), z: z.into() };
+                let d = p - IVec3::new(x, y, z).as_vec3() * edge;
+                if body.local_material(c).is_some() && planes.entry(d, d).is_some() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn lattice(
     body: &FallingBody,
     from: Pose,
@@ -129,6 +175,19 @@ pub(crate) fn lattice(
     size: Vec3,
     points: impl Iterator<Item = Vec3> + Clone,
 ) -> Option<Hit> {
+    lattice_in(Lattice::raw(body), from, to, old, radius, size, points)
+}
+
+pub(crate) fn lattice_in(
+    cells: Lattice<'_>,
+    from: Pose,
+    to: Pose,
+    old: Pose,
+    radius: f32,
+    size: Vec3,
+    points: impl Iterator<Item = Vec3> + Clone,
+) -> Option<Hit> {
+    let body = cells.body;
     let corner = size.length() * 0.5;
     let (center, orientation) = body.world_pose();
     let end = Pose {
@@ -160,6 +219,7 @@ pub(crate) fn lattice(
         let inverse = dm.orientation.conjugate();
         let relative = inverse * hm.orientation;
         let planes = BoxSweep::new(relative, size, edge, pad);
+        let packed = Packed::new(&planes.planes);
         let bounds = planes.bounds + Vec3::splat(span * db * 0.5);
         let mut first = 2.;
         let mut normal = Vec3::ZERO;
@@ -181,40 +241,28 @@ pub(crate) fn lattice(
                 .floor()
                 .as_ivec3()
                 .min(high);
-            for x in lo.x..=hi.x {
-                for y in lo.y..=hi.y {
-                    for z in lo.z..=hi.z {
-                        let c = Cell {
-                            x: x.into(),
-                            y: y.into(),
-                            z: z.into(),
-                        };
-                        if body.local_material(c).is_none() {
-                            continue;
-                        }
-                        let r = IVec3::new(x, y, z).as_vec3() * edge - local_com;
-                        let p0 = u - inverse * (d0.orientation * r);
-                        let p1 = v - inverse * (d1.orientation * r);
-                        let Some((enter, axis)) = planes.entry(p0, p1) else { continue };
-                        if enter < -1e-6 || enter > first + 1e-6 {
-                            continue;
-                        }
-                        let t = enter.max(0.);
-                        if t < first - 1e-6 {
-                            first = t;
-                            normal = axis;
-                            sum = DVec3::ZERO;
-                            count = 0;
-                        }
-                        if axis.dot(normal) > 0.9999 {
-                            let cell0 = d0.center + (d0.orientation * r).as_dvec3();
-                            let cell1 = d1.center + (d1.orientation * r).as_dvec3();
-                            sum += (p.lerp(q, t as f64) + cell0.lerp(cell1, t as f64)) * 0.5;
-                            count += 1;
-                        }
-                    }
+            cells.visit(lo, hi, |c| {
+                let r = c.as_vec3() * edge - local_com;
+                let p0 = u - inverse * (d0.orientation * r);
+                let p1 = v - inverse * (d1.orientation * r);
+                let Some((enter, axis)) = packed.entry(p0, p1) else { return };
+                if enter < -1e-6 || enter > first + 1e-6 {
+                    return;
                 }
-            }
+                let t = enter.max(0.);
+                if t < first - 1e-6 {
+                    first = t;
+                    normal = axis;
+                    sum = DVec3::ZERO;
+                    count = 0;
+                }
+                if axis.dot(normal) > 0.9999 {
+                    let cell0 = d0.center + (d0.orientation * r).as_dvec3();
+                    let cell1 = d1.center + (d1.orientation * r).as_dvec3();
+                    sum += (p.lerp(q, t as f64) + cell0.lerp(cell1, t as f64)) * 0.5;
+                    count += 1;
+                }
+            });
         }
         if count > 0 {
             return Some(Hit {

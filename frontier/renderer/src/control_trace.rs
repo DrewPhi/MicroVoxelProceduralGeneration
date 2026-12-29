@@ -71,6 +71,22 @@ const KEYS: &[KeyCode] = {
         F3,
     ]
 };
+// These are instantaneous build actions. Keep KEYS and therefore the
+// recorded held-key fingerprint byte-for-byte compatible with FVINPUT3.
+const BUILD_KEYS: &[KeyCode] = &[
+    KeyCode::Digit0,
+    KeyCode::Backspace,
+    KeyCode::Minus,
+    KeyCode::Equal,
+    KeyCode::Digit9,
+    KeyCode::Comma,
+    KeyCode::Period,
+];
+
+fn tape_keys() -> impl Iterator<Item = KeyCode> {
+    KEYS.iter().chain(BUILD_KEYS).copied()
+}
+
 const FIELDS: [&str; 11] = [
     "camera/seat",
     "vessel",
@@ -316,8 +332,10 @@ impl Viewer {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     if key == KeyCode::Escape && event.state == ElementState::Pressed {
                         el.exit();
-                    } else if t.recording() && self.grabbed && !event.repeat {
-                        if let Some(i) = KEYS.iter().position(|k| *k == key) {
+                    } else if t.recording() && self.grabbed
+                        && (!event.repeat || matches!(key, KeyCode::Minus | KeyCode::Equal))
+                    {
+                        if let Some(i) = tape_keys().position(|k| k == key) {
                             t.push(8 + 2 * i as u8 + (event.state == ElementState::Pressed) as u8)
                         }
                     }
@@ -412,10 +430,12 @@ impl Viewer {
                     }
                 }
                 8.. => {
-                    let key = *KEYS
-                        .get(((op - 8) / 2) as usize)
+                    let key = tape_keys()
+                        .nth(((op - 8) / 2) as usize)
                         .ok_or("invalid recorded key")?;
-                    if key == KeyCode::F6 && self.control_trace.as_ref().unwrap().legacy {
+                    if (key == KeyCode::F6 || BUILD_KEYS.contains(&key))
+                        && self.control_trace.as_ref().unwrap().legacy
+                    {
                         return Err("invalid legacy input key".into());
                     }
                     self.play_key(
@@ -879,6 +899,16 @@ impl Mixed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlands_camera_build_actions_preserve_recorded_key_indices() {
+        assert!(tape_keys().count() <= (256 - 8) / 2);
+        assert_eq!(tape_keys().take(KEYS.len()).collect::<Vec<_>>(), KEYS);
+        for (index, key) in tape_keys().enumerate() {
+            assert_eq!(tape_keys().position(|k| k == key), Some(index));
+            assert!(!matches!(key, KeyCode::Insert | KeyCode::Home | KeyCode::End));
+        }
+    }
 
     #[test]
     fn trace_packets_preserve_legacy_layout_and_check_inputs_before_dispatch() {

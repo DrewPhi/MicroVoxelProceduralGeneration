@@ -115,7 +115,7 @@ impl Viewer {
     pub(crate) fn actors_block_edit(&self, eye: DVec3, dir: Vec3, distance: f64, place: Option<Cell>) -> bool {
         if place.is_some_and(|c| player_edit::intersects_body(
             c, self.visual_settings.walking.then_some(&self.game.walking), self.game.camera.position,
-        )) || self.game.mining.as_ref().is_some_and(|m| m.blocks_edit(eye, dir, distance, place)) {
+        )) || self.game.mining.as_ref().is_some_and(|m| m.blocks_edit(eye, dir, distance, place, &self.game.destruction.bodies)) {
             return true;
         }
         let reach = shared_world::Reach::near(eye, self.game.rowing.as_ref(), self.game.parked_aircraft.as_ref());

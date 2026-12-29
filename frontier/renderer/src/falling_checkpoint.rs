@@ -7,6 +7,7 @@ use glam::{DVec3, IVec3, Quat, Vec3};
 use std::collections::HashMap;
 
 const MAGIC: &[u8; 8] = b"FVFALL01";
+const PIGMENT_FRAMES: &[u8; 8] = b"FVFALL08";
 const MATERIAL_RUNS: &[u8; 8] = b"FVFALL07";
 const TIMED: &[u8; 8] = b"FVFALL06";
 const ORDERED: &[u8; 8] = b"FVFALL05";
@@ -48,12 +49,15 @@ pub(crate) fn write(
     // array out of birth order. Relative IDs break simultaneous sweep ties.
     // Record the permutation only. Absolute counters belong to the process.
     let timed = bodies.iter().any(|b| b.timeline.tick != 0 || b.timeline.pending_seconds() > 0.);
-    let materials = bodies.iter().any(|b| b.stone.as_ref().is_some_and(|spans| {
+    let pigment = bodies.iter().any(|b| b.pigment_frame.is_some());
+    let materials = pigment || bodies.iter().any(|b| b.stone.as_ref().is_some_and(|spans| {
         spans.iter().any(|s| s.material != Material::Stone)
     }));
     let reordered = materials || timed || bodies.windows(2).any(|w| w[0].id > w[1].id);
     let with_runs = reordered || bodies.iter().any(|b| b.stone.is_some());
-    out.extend(if materials {
+    out.extend(if pigment {
+        PIGMENT_FRAMES
+    } else if materials {
         MATERIAL_RUNS
     } else if timed {
         TIMED
@@ -80,6 +84,13 @@ pub(crate) fn write(
         }
     }
     for b in bodies {
+        if pigment {
+            out.push(b.pigment_frame.is_some() as u8);
+            if let Some((point, seed)) = b.pigment_frame {
+                for v in point { out.extend(v.to_le_bytes()); }
+                out.extend(seed.to_le_bytes());
+            }
+        }
         dvec(out, b.center);
         for v in [b.center_local, b.direction, b.velocity] {
             vec3(out, v);
@@ -452,6 +463,7 @@ impl<'a> Reader<'a> {
             0.
         } else { clock };
         Ok(FallingBody {
+            pigment_frame: None,
             timeline,
             stone,
             splinter: super::timber_chip(&grids),
@@ -462,6 +474,7 @@ impl<'a> Reader<'a> {
             id: super::next_body_id(),
             mass: (mass * voxel_size().powi(3)) as f32,
             upload: grids.body_upload().map(std::sync::Arc::new),
+            page_index: super::moving_bounds::PageIndex::new(&grids),
             grids: std::sync::Arc::new(grids),
             cracks: std::sync::Arc::new(cracks),
             center_local,
@@ -504,6 +517,8 @@ pub(crate) fn read(bytes: &[u8]) -> Result<(Saved, &[u8])> {
         (payload, 5)
     } else if let Some(payload) = bytes.strip_prefix(MATERIAL_RUNS) {
         (payload, 7)
+    } else if let Some(payload) = bytes.strip_prefix(PIGMENT_FRAMES) {
+        (payload, 8)
     } else {
         return Ok((Saved::default(), bytes));
     };
@@ -527,7 +542,21 @@ pub(crate) fn read(bytes: &[u8]) -> Result<(Saved, &[u8])> {
         }
     }
     for _ in 0..count {
-        saved.bodies.push(r.body(version, timed)?);
+        let frame = if version >= 8 && r.boolean()? {
+            let mut point = [0; 3];
+            for coord in &mut point {
+                *coord = i32::from_le_bytes(r.bytes()?);
+                if coord.unsigned_abs() > (1 << 24) + frontier_world::highlands::DATUM.unsigned_abs() {
+                    return Err("invalid placement pigment origin");
+                }
+            }
+            Some((point, u32::from_le_bytes(r.bytes()?)))
+        } else {
+            None
+        };
+        let mut body = r.body(version, timed)?;
+        body.pigment_frame = frame;
+        saved.bodies.push(body);
     }
     FallingBody::share_payloads(&mut saved.bodies);
     if !order.is_empty() {
@@ -642,6 +671,16 @@ mod tests {
         let mut repeated = Vec::new();
         write(&mut repeated, &again.bodies, std::iter::empty());
         assert_eq!(repeated, shuffled);
+        let mut placed = bodies.clone();
+        placed[0].pigment_frame = Some(([-8_100_064, 14, 83], u32::MAX));
+        let mut tinted = Vec::new();
+        write(&mut tinted, &placed, std::iter::empty());
+        assert!(tinted.starts_with(PIGMENT_FRAMES));
+        let (restored, rest) = read(&tinted).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(restored.bodies[0].pigment_frame, placed[0].pigment_frame);
+        assert_eq!(restored.bodies[1].pigment_frame, None);
+        assert!(read(&tinted[..tinted.len() - 1]).is_err());
         shuffled[24..32].copy_from_slice(&0u64.to_le_bytes());
         assert!(read(&shuffled).is_err());
         shuffled[24..32].copy_from_slice(&2u64.to_le_bytes());

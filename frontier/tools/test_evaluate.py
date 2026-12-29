@@ -8,11 +8,45 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from evaluate import (check_sampling, diagnostics, digest, flight_settings, quick, reusable,
+from evaluate import (check_sampling, check_live_hangar, collapse_intervals, diagnostics, digest, flight_settings, quick, reusable,
                       select, survey_options, timings, water_scene)
 
 
 class Evaluation(unittest.TestCase):
+    def test_collapse_intervals_capture_stall_at_trigger_excluding_warmup(self):
+        rows = [{"frame_ms": ms} for ms in [0, 500, 10, 10, 100, 10, 10]]
+        report = dict(frame_observations=dict(frames=rows), frames=dict(sample_count=5, accepted_frames=5))
+        phases = collapse_intervals(report, 7, 3)
+        self.assertAlmostEqual(phases["all"]["mean_fps"], 5000 / 140)
+        self.assertEqual(phases["before"]["mean_fps"], 100)
+        self.assertEqual(phases["first_second"]["worst_at"], 3)
+        self.assertEqual(phases["first_second"]["p99_ms"], 100)
+        self.assertEqual(phases["first_second"]["over_33ms"], 1)
+        with self.assertRaises(ValueError):
+            collapse_intervals(report, 8, 3)
+        rows[5]["frame_ms"] = float("nan")
+        with self.assertRaises(ValueError):
+            collapse_intervals(report, 7, 3)
+
+    def test_live_hangar_requires_all_deadlines_and_measured_intervals(self):
+        run = dict(complete=True, scene_steps=2400, scene_hz=120, wall_s=21.2,
+                   trigger_frame=12, six_second_frame=16)
+        clock = dict(requested_ns=20_000_000_000, admitted_ns=20_000_000_000, outstanding_ns=0)
+        report = dict(live_hangar=run, interactive_physics=clock, fixed_replay=False,
+                      frame_observations=dict(frames=[{"frame_ms": 10}] * 20),
+                      frames=dict(sample_count=9, accepted_frames=9))
+        self.assertEqual(check_live_hangar(report), 20)
+        phases = collapse_intervals(report, 20, 12, 16)
+        self.assertEqual(phases["seconds_2_to_6"]["count"], 4)
+        self.assertEqual(phases["later"]["count"], 3)
+        for part, key, value in [(run, "scene_steps", 2399), (clock, "outstanding_ns", 1),
+                                   (report, "fixed_replay", True), (report["frames"], "sample_count", 8)]:
+            old = part[key]
+            part[key] = value
+            with self.assertRaises(ValueError):
+                check_live_hangar(report)
+            part[key] = old
+
     def test_development_launcher_is_explicit(self):
         with patch("evaluate.build") as build, patch("builtins.print"):
             quick({"launcher"}, shaders=True)
@@ -170,7 +204,11 @@ printf '%s\\n' "$@"
         self.assertNotIn("physics-load", select({"Cargo.lock"}))
         with patch("evaluate.run") as run, patch("builtins.print"):
             quick({"physics-load"})
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 3)
+        self.assertIn("mixed_material_collapse_pressure", run.call_args_list[0].args[-1])
+        self.assertIn("highlands_edit_packet_pressure", run.call_args_list[1].args)
+        self.assertIn("compact_body_carve_pressure", run.call_args_list[1].args)
+        self.assertIn("earth_hangar_", run.call_args_list[2].args)
         for call in run.call_args_list:
             self.assertIn("--release", call.args)
             self.assertIn("--ignored", call.args)
@@ -206,6 +244,57 @@ printf '%s\\n' "$@"
                 self.assertIn(f"bomb {strength} --seed {seed}", result.stderr)
             for invalid in ["0", "-2", "2.5", "nan", ""]:
                 self.assertEqual(launch(invalid).returncode, 2)
+
+    def test_wreckage_debits_must_balance_solved_pair_loss(self):
+        from evaluate import verify_wreckage_work
+        damage = dict(wreckage_pair_loss_j=420., wreckage_pair_joints_j=350.,
+                      wreckage_pair_launch_j=30., wreckage_pair_heat_j=40.)
+        verify_wreckage_work(damage)
+        for extra in (float("nan"), 31., -10.):
+            with self.assertRaises(ValueError):
+                verify_wreckage_work(dict(damage, wreckage_pair_launch_j=extra))
+
+    def test_blast_checks_individual_owners_mass_and_work(self):
+        from evaluate import verify_blast
+        event = dict(chips=2, removed=9, retained=3, exported=6,
+                     detached_materials={"Wood": 3}, detached_exported=3, detached_exported_kg=.44,
+                     removed_kg=4.5, retained_kg=1.5, exported_kg=3.,
+                     pressure_work_j=10., pressure_damage_j=2., chip_motion_j=15.,
+                     release_motion_j=1., remaining_j=1572., budget_j=1600.,
+                     materials=dict(Stone=dict(removed=8, retained=3, exported=5),
+                                    Wood=dict(removed=1, retained=0, exported=1)))
+        verify_blast(event)
+        for key, bad in [("chips", 33), ("remaining_j", -1.), ("pressure_work_j", float("nan")),
+                         ("detached_exported", 2), ("detached_exported_kg", 0.),
+                         ("detached_materials", {"Wood": 4, "Stone": -1}), ("budget_j", 1599.), ("retained_kg", 0.9), ("exported", 7)]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verify_blast(dict(event, **{key: bad}))
+        event["materials"]["Stone"]["removed"] -= 1
+        event["materials"]["Wood"]["removed"] += 1
+        with self.assertRaises(ValueError):
+            verify_blast(event)
+
+    def test_range_flags_do_not_leak_to_regular_bombs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recorder = Path(tmp) / "frontier"
+            recorder.write_text("""#!/bin/bash
+echo "$FRONTIER_EARTH $FRONTIER_EARTH_BOMBS $FRONTIER_BOMB_STRENGTH $FRONTIER_HIGHLANDS_EXPLORE ${FRONTIER_EARTH_DEMOLITION:-no}"
+printf '%s\\n' "$@"
+""")
+            recorder.chmod(0o700)
+            for mode, args, seed, expected in [
+                    ("hangar", [], "44", "1 hangar"),
+                    ("hangar", ["--seed", "12"], "12", "1 hangar"),
+                    ("demolition", ["25", "--seed", "975"], "975", "25 1"),
+                    ("bomb", ["--seed", "7"], "7", "1 no")]:
+                result = subprocess.run(["./tools/play_earth.sh", mode, *args],
+                    capture_output=True, text=True, check=True,
+                    env=dict(os.environ, FRONTIER_HIGHLANDS_BIN=str(recorder), FRONTIER_EARTH_DEMOLITION="hangar"))
+                flags = result.stdout.splitlines()
+                strength, scene = expected.split()
+                self.assertEqual(flags[0], f"1 1 {strength} random {scene}")
+                self.assertEqual(flags[flags.index("--seed") + 1], seed)
+                self.assertEqual(flags[flags.index("--player-edit")+1], "off")
 
     def test_motion_error_is_relative_to_reference_change(self):
         from PIL import Image

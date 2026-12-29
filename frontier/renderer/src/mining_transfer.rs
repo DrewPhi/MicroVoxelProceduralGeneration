@@ -10,8 +10,15 @@ impl Mining {
     }
 
     pub(super) fn invalidate_terrain(&mut self, cells: &[Cell]) {
-        self.debris.wake_near(&mut self.fractures, cells);
-        if !self.broken_faces.is_empty() {
+        self.invalidate_cut(cells, None);
+    }
+
+    pub(super) fn invalidate_cut(&mut self, cells: &[Cell], mask: Option<&frontier_world::CutMask>) {
+        self.debris.wake_near(&mut self.fractures, cells, mask);
+        if let Some(index) = mask.filter(|_| self.broken_faces.len() < cells.len()) {
+            // A large cut often intersects a single old crack or none at all.
+            self.broken_faces.retain(|[a, b], _| !index.contains(*a) && !index.contains(*b));
+        } else if !self.broken_faces.is_empty() {
             for &c in cells {
                 for axis in [IVec3::X, IVec3::Y, IVec3::Z] {
                     self.broken_faces.remove(&[c, offset(c, axis)]);
@@ -29,6 +36,7 @@ impl Mining {
     }
 
     pub(super) fn transfer_faces(&mut self, start: usize) {
+        if self.hangar.is_some() { self.hangar_transfer(start); }
         if self.broken_faces.is_empty() || self.detached.len() == start {
             return;
         }

@@ -91,6 +91,7 @@ impl Player {
             grounded: Field::read_field(&mut p)?,
             jump_was_held: Field::read_field(&mut p)?,
             last_eye: Field::read_field(&mut p)?,
+            impact_start: None,
             presented_eye: Field::read_field(&mut p)?,
             dive_held: Field::read_field(&mut p)?,
             crouch: Field::read_field(&mut p)?,
@@ -202,7 +203,7 @@ impl Viewer {
     pub(crate) fn load_mine(&mut self, interactive: bool) -> Result<()> {
         let slot = self.mine_slot.as_mut().ok_or("No native play slot")?;
         let path = slot.restore_path()?.to_owned();
-        let (world, mining, mut water, mut player) = mining::session::start(
+        let (world, mut mining, mut water, mut player) = mining::session::start(
             &path,
             &slot.base,
             slot.red,
@@ -225,6 +226,9 @@ impl Viewer {
             self.game.parked_aircraft = fleet.parked;
             self.game.destruction = fleet.debris;
             self.keys.clear();
+        }
+        if let Some(previous) = self.game.mining.as_mut().filter(|_| interactive) {
+            mining.keep_blueprint(previous);
         }
         self.game.world = world;
         self.game.mining = Some(mining);

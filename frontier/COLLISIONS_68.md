@@ -10,15 +10,34 @@ the bomb and **G** again detonates it early. The positive integer after
 projectile mass unchanged.
 
 Right-click an exposed face to place a stone cell. **F** toggles walking.
-On foot, hold **[** to collect nearby fragments. **J** previews a deck
-made from matching solid pieces. **K** commits it and **J** closes the
-preview. The game rechecks the footprint on placement. A deck needs dry,
+While walking, hold **[** to collect nearby fragments. **J** previews
+a deck within 2.35 m. The first 0.5 m row needs at least eight cells of
+the same solid material. **K** commits it and **J** closes the preview. The game rechecks the footprint on placement. A deck needs dry,
 reachable space clear of the player, vehicles and debris. Removing support
 can release part of a build as a falling body.
 
 **B** places or retrieves a torch in the native mining mode. The terrain
 edit and the light slot commit together only after the aim ray and all
 five placement cells pass the same actor checks as ordinary building.
+
+## Native construction
+
+See the [build controls](EARTH_68.md#build-and-demolish). **0** opens
+creative construction. Boxes use the same material rules as the native
+[blueprint](world/src/construction.rs). Confirming a preview checks
+world identity, terrain revision and current occupancy. A copied asset
+contains only authored solid cells. Holes in a stamp stay open. Saved
+slots use the same FVBLUE01 encoding across worlds. Disk actions are
+manual and disabled in control traces.
+
+In fill or cut mode, **U** bores a 7 × 7 square to the selected depth
+within 8 m. On a detached piece, the cut stays inside that piece's
+own grid. On standing terrain, a deep bore can cross an air gap and
+cut a second wall. The carve worker keeps local coordinates and
+rebuilds the surviving components. Each child inherits the parent's rotation, angular
+velocity and velocity at its own center when the result is published.
+Changed ownership, intervening cracks or a pending joint can invalidate
+the operation. Removed cells leave play with their share of the motion.
 
 ## Building on land
 
@@ -37,8 +56,8 @@ Once a piece detaches, aim at it to strike and split its moving voxels.
 A thrown charge can stick to one of its moving cells. Radial removal still
 targets the standing terrain and vegetation, including placed blocks.
 Detonating a stuck charge applies one local impulse to the attached piece
-and can break its bonds. Other detached bodies do not receive a radial
-blast. The same limitation applies to vehicles.
+and can break its bonds. Exposed neighboring pieces, loose chips, aircraft,
+wreckage and a loaded vessel can share the pressure allowance.
 
 For a [manual checkpoint](renderer/src/walking_save.rs), wait for the
 blast to finish and press **F5**. An armed bomb or unfinished blast
@@ -83,21 +102,19 @@ load to the body. Very fast spins can still miss a thin feature. While a
 projectile is flying, contacts with detached bodies require the current
 frame's motion and can move worker time back onto the game thread.
 
-The attached pulse is a gameplay choice. It uses the 8 kg casing and the
-authored demolition speed limit of 20 m/s to set a 1,600 J budget. The
-effective mass at the attachment accounts for the piece's rotation.
-Recoil and fracture draw from this same budget. The escaping casing carries
-the opposite impulse implicitly. Strength still scales only terrain volume.
+The pulse uses a 1,600 J gameplay allowance per unit of strength.
+The [pressure solver](renderer/src/mining_bomb_pressure.rs) includes spin,
+current point velocity, exposure and an implicit reaction. A hull responds
+once even if the visible boat contains several grids. See
+[destruction accounting](DESTRUCTION_68.md) for the limits of this model.
 
-For large charges, direct removal visits at most 1,048,576 candidate cells
-per update. Support waits until all direct cuts finish. The outermost
-grid points along each axis identify the six-neighbor boundary
-of the sphere. A snapshot of the previous world distinguishes old holes
-from newly removed cells. This keeps the list of pending direct hits
-bounded. The edit map, the lifetime of the snapshot and the cost of the
-resulting support search can still grow with the size of the blast.
-When all queued cuts have the same impulse, each released piece uses it
-directly. Mixed impulses still require a nearest-cell search.
+Ordinary direct batches cover up to 65,536 candidate cells. In interactive
+play a large cut prepares one batch off thread and validates the original
+edits before committing. A separate shortcut above a graded surface checks
+only placed matter, with a bounded candidate count. Support publication
+waits until the full cut completes. The terrain edit map, the lifetime
+of its snapshot and subsequent support and contact costs can still grow
+with the requested strength.
 
 [Impact excavation](renderer/src/destruction.rs) now transfers connected
 chips from Earth aircraft, wreckage and falling-body impacts to detached

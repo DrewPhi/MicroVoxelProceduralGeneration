@@ -17,6 +17,7 @@ pub(super) struct Scene {
 // Do not copy hydraulic pressure faces, native probe clouds or GPU payloads.
 fn collider_snapshot(body: &FallingBody) -> FallingBody {
     FallingBody {
+        pigment_frame: body.pigment_frame,
         stone: body.stone.clone(),
         immersion: Immersion {
             hydro: Default::default(),
@@ -49,6 +50,7 @@ fn collider_snapshot(body: &FallingBody) -> FallingBody {
         anchors: Vec::new(),
         resting: body.resting,
         bricks: body.bricks.clone(),
+        page_index: body.page_index.clone(),
         revision: body.revision,
         contacts_revision: body.contacts_revision,
         contact_axes: body.contact_axes.clone(),

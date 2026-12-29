@@ -160,6 +160,18 @@ pub fn run() -> Result<()> {
     let voxel_filter = voxel_filter && !highlands;
     let mining_enabled = mining_enabled
         && !(highlands && std::env::var_os("FRONTIER_ROWBOAT").is_some());
+    let build_mode = if benchmark_input_lock && !route_realtime
+        && std::env::var("FRONTIER_FIXED_REPLAY").as_deref() == Ok("1") {
+        std::env::var("FRONTIER_BUILD_STUDY").ok()
+    } else { None };
+    let demolition = mining::demolition::requested() || build_mode.is_some();
+    let hangar = mining::demolition::hangar_requested();
+    let flight_aircraft = if hangar { aircraft_model::ModelKind::Da62 } else { flight_aircraft };
+    if demolition && (!highlands || spec.is_some() || flight_chase.is_some()
+        || shared_world::enabled() || player_edit_enabled || live_water_enabled
+        || (!benchmark_input_lock && !mining_enabled)) {
+        return Err("Use ./tools/play_earth.sh demolition on a fresh Earth seed with no other trial".into());
+    }
     if red_pickaxe && !mining_enabled {
         return Err("--red-pickaxe requires the playable native terrain renderer".into());
     }
@@ -237,8 +249,8 @@ pub fn run() -> Result<()> {
     let world = if spec.as_ref().is_some_and(|p| p.is_empty_source()) {
         World::empty(seed)
     } else if highlands {
-        if flight_parked || shared_world::enabled() {
-            let site = if std::env::var_os("FRONTIER_DESKTOP").is_some() {
+        if flight_parked || shared_world::enabled() || demolition {
+            let site = if demolition || std::env::var_os("FRONTIER_DESKTOP").is_some() {
                 aircraft::surface_runway(seed, start_xz)
                     .ok_or("No level runway site found. Try a different seed or Wilderness.")?
             } else if flight_aircraft == aircraft_model::ModelKind::Sr71 {
@@ -698,7 +710,32 @@ pub fn run() -> Result<()> {
         camera.far = far;
     }
     camera.set_explicit_pose(eye, explicit_target);
+    // Commit before the first terrain upload and camera streaming request.
     let mut parked_aircraft = None;
+    let mut build_study = None;
+    let demolition_trial = if demolition {
+        let mut tools = mining::Mining::new(false);
+        if hangar {
+            let site = world.fbm_terrain().and_then(|t| t.dirt_runway()).ok_or("Missing hangar site")?;
+            let mut plane = aircraft::Aircraft::park_on_runway(&world, &mut camera, site, flight_aircraft)
+                .ok_or("Unable to park the hangar aircraft")?;
+            plane.set_wind(flight_wind);
+            plane.enable_damage();
+            let (pose, _) = plane.step_out(&world, camera).ok_or("No clear aircraft door")?;
+            tools.setup_hangar(&mut world, &mut camera, pose, benchmark_input_lock)?;
+            parked_aircraft = Some((plane, pose));
+            visual_settings.walking = false;
+        } else if let Some(mode) = build_mode {
+            if seed != 44 || !matches!(mode.as_str(), "film" | "stills") {
+                return Err("Use ./eval visual --construction for locked build review".into());
+            }
+            visual_settings.walking = false;
+            build_study = Some(mining::BuildStudy::new(&world, &mut camera, mode == "film")?);
+        } else {
+            tools.setup_demolition(&mut world, &mut camera, benchmark_input_lock)?;
+        }
+        Some(tools)
+    } else { None };
     let aircraft = if let Some(chase) = flight_chase {
         let mut plane = if let Some(runway) = world.fbm_terrain().and_then(|t| t.dirt_runway()) {
             aircraft::Aircraft::park_on_runway(&world, &mut camera, runway, flight_aircraft)
@@ -1140,7 +1177,7 @@ pub fn run() -> Result<()> {
     let now = Instant::now();
     let adaptive_route_started =
         adaptive_view.is_none() && !(rolling_terrain && adaptive_wait_quality);
-    let mut mining = project.as_mut().and_then(|host| host.restored_mining.take())
+    let mut mining = demolition_trial.or_else(|| project.as_mut().and_then(|host| host.restored_mining.take()))
         .or_else(|| mining_enabled.then(|| mining::Mining::new(red_pickaxe)));
     if benchmark_input_lock && world.is_highlands()
         && (mining::conure_enabled() || mining::has_walkers() || mining::koi_enabled() || mining::expedition_enabled())
@@ -1177,7 +1214,8 @@ pub fn run() -> Result<()> {
         torch_check_revision: None,
         settings_ui: None,
         atmosphere: None,
-        visual_menu_enabled,
+        visual_menu_enabled: visual_menu_enabled || build_study.is_some(),
+        build_study,
         visual_started: now,
         display_frame_ms: 0.,
         throughput: Default::default(),
@@ -1289,6 +1327,7 @@ pub fn run() -> Result<()> {
         measure_scene: report_path.is_some(),
         input_wait: Default::default(),
         presentation: Default::default(),
+        live_hangar: live::LiveHangar::open(hangar, benchmark_input_lock, warmup)?,
         fps_start: now,
         frames: 0,
         capture_number: 0,
@@ -1345,14 +1384,18 @@ pub fn run() -> Result<()> {
         || std::env::var_os("FRONTIER_ROWBOAT").is_some()) {
         return Err("Use tools/world_64.sh with interactive seed 19 and native water".into());
     }
-    if play_path.is_some() || (physics::enabled() && viewer.game.mining.is_some()
+    if hangar && play_path.is_some() {
+        return Err("The hangar is a fresh destruction range. Use demolition for manual checkpoints.".into());
+    }
+    if play_path.is_some() || (!hangar && physics::enabled() && viewer.game.mining.is_some()
         && viewer.game.play_water.is_some() && water_path.is_none() && viewer.game.live_water.is_none()
         && !viewer.fixed_replay)
     {
         if water_path.is_some() || viewer.game.live_water.is_some() || viewer.game.play_water.is_none() || (viewer.game.mining.is_none() && !viewer.fixed_replay) {
             return Err("FRONTIER_WORLD_SAVE needs native play without separate water saves or the discrete driver".into());
         }
-        let slot = play_path.as_deref().or(expedition_slot.as_deref());
+        let range_slot = demolition.then(|| mining::demolition::checkpoint(&viewer.game.world)).flatten();
+        let slot = play_path.as_deref().or(range_slot.as_deref()).or(expedition_slot.as_deref());
         viewer.mine_slot = Some(walking::save::Slot::new(&viewer.game.world, viewer.game.camera, red_pickaxe, slot));
         if play_path.is_some() {
             viewer.load_mine(false)?;
@@ -1643,6 +1686,10 @@ pub fn run() -> Result<()> {
             }
             json.pop();
             json.push_str(&format!(r#","input_to_present":{}}}"#, viewer.input_wait.json(viewer.control_trace.is_some())));
+            if let Some(live) = &viewer.live_hangar {
+                json.pop();
+                json.push_str(&format!(r#","live_hangar":{}}}"#, live.report()));
+            }
             let p=&viewer.presentation;
             json.pop();
             json.push_str(&format!(
@@ -1930,6 +1977,10 @@ pub fn run() -> Result<()> {
             ",\"destruction\":{}}}",
             viewer.game.destruction.report()
         ));
+        if let Some(study) = &viewer.build_study {
+            json.pop();
+            json.push_str(&format!(",\"construction\":{}}}", study.report()));
+        }
         if let Some(mining) = &viewer.game.mining {
             for (name, enabled, species) in mining::report_species() {
                 let (count, ticks) = mining.creature_stats(species);
@@ -1943,7 +1994,8 @@ pub fn run() -> Result<()> {
                 }
             }
             json.pop();
-            json.push_str(&format!(",\"mining\":{}}}", mining.report()));
+            json.push_str(&format!(",\"mining\":{},\"rubble_aircraft\":{}}}",
+                mining.report(), viewer.game.destruction.rubble_contacts.json()));
             if let Some(report) = mining.wildlife_report() {
                 json.pop();
                 json.push_str(&format!(",\"wildlife\":{report}}}"));

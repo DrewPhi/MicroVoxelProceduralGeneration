@@ -13,6 +13,7 @@ impl<E: Send + 'static> Session<E> {
         edits: Option<impl EditStage<Edit = E>>,
     ) -> Result<()> {
         let Tick { dt, air, .. } = tick;
+        let start = crate::mining::Mining::profile_physics();
         if let Some(mining) = &mut self.mining {
             if !mining_active {
                 mining.release_creature_keys();
@@ -81,6 +82,13 @@ impl<E: Send + 'static> Session<E> {
                     || self.parked_aircraft.is_some()
                     || self.aircraft.is_some(),
             );
+            if tick.walking && !tick.teleporting && self.aircraft.is_none()
+                && self.rowing.as_ref().is_none_or(|(boat, _)| !boat.aboard())
+                && crate::walking::impact::enabled()
+            {
+                mining.contacts.walker = self.walking.rubble_target(mining.carried_kg());
+            }
+            let prepared = crate::mining::Mining::profile_physics();
             mining.advance_in_scene(
                 &mut self.world,
                 self.camera,
@@ -89,8 +97,18 @@ impl<E: Send + 'static> Session<E> {
                 surface,
                 self.rowing.as_mut(),
                 Some(air),
-                self.parked_aircraft.as_ref(),
+                Some(crate::mining::FlightScene {
+                    parked: self.parked_aircraft.as_mut(),
+                    pilot: self.aircraft.as_mut().map(|plane| {
+                        let pose = plane.exterior_pose().unwrap_or(self.camera);
+                        (plane, pose)
+                    }),
+                    wreckage: &mut self.destruction,
+                }),
             );
+            if let Some(walker) = mining.contacts.walker.take() {
+                walker.publish(&mut self.walking);
+            }
             if let Some(water) = self
                 .play_water
                 .as_mut()
@@ -98,6 +116,7 @@ impl<E: Send + 'static> Session<E> {
             {
                 mining.creature_wakes(&self.world, &mut water.motion);
             }
+            let integrated = crate::mining::Mining::profile_physics();
             if physics::enabled() && dt > 0. {
                 if let Some((plane, pose)) = &mut self.parked_aircraft {
                     plane.strike_debris(
@@ -120,6 +139,7 @@ impl<E: Send + 'static> Session<E> {
                         &mut self.destruction,
                     );
                 }
+                let struck = crate::mining::Mining::profile_physics();
                 if self.rowing.is_none() {
                     self.destruction.resolve_actors_in(
                         &mut mining.detached,
@@ -129,6 +149,10 @@ impl<E: Send + 'static> Session<E> {
                         dt,
                     );
                 }
+                if let (Some(a),Some(b),Some(c),Some(d)) = (start,prepared,integrated,struck) {
+                    eprintln!("physics_actors prepare_us={} integrate_us={} aircraft_us={} wreckage_us={}",
+                        (b-a).as_micros(), (c-b).as_micros(), (d-c).as_micros(), d.elapsed().as_micros());
+                }
             }
         }
         Ok(())
@@ -137,11 +161,15 @@ impl<E: Send + 'static> Session<E> {
     pub(crate) fn finish_impacts(&mut self, tick: Tick<'_>) -> Result<()> {
         let dt = tick.dt;
         if let Some(water) = &mut self.play_water {
+            let start = crate::mining::Mining::profile_physics();
             let impacts = self
                 .destruction
                 .falling_fragments()
                 .chain(self.mining.iter().flat_map(|m| m.water_impacts(dt)));
             water.impacts(&self.world, self.camera.position, impacts);
+            if let Some(t) = start {
+                eprintln!("physics_coupling water_us={}", t.elapsed().as_micros());
+            }
         }
         // Consume water sweeps with the original body indices before replacing
         // a parent with its children. Only deterministic replays join workers

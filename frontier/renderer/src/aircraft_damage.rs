@@ -669,7 +669,10 @@ impl Default for Damage {
 
 #[path = "aircraft_fragment_checkpoint.rs"]
 mod checkpoint;
+#[path = "aircraft_fragment_loads.rs"]
+mod fragment_loads;
 
+#[derive(Clone)]
 pub struct FragmentStructure {
     kind: ModelKind,
     mask: u64,
@@ -696,6 +699,23 @@ pub fn pose_joints(pose: aircraft::Presentation) -> [Mat4; Part::COUNT] {
 }
 
 impl FragmentStructure {
+    pub(crate) fn joint_at(&self, center: Vec3, local: Vec3) -> Option<usize> {
+        if self.mask.count_ones() <= 1 {
+            return None;
+        }
+        self.hull(center).contact_station(local, self)
+    }
+
+    pub(crate) fn hull(&self, center: Vec3) -> aircraft::hull::Hull {
+        aircraft::hull::Hull::from_assembly(aircraft::hull::Assembly {
+            kind: self.kind, attached: self.mask, flex: self.flex, joints: &self.joints, center,
+        })
+    }
+
+    pub(crate) fn ejected(&self, part: Part, cell: IVec3) -> bool {
+        self.excluded.iter().any(|chip| chip.part == part && chip.cell == cell)
+    }
+
     pub(crate) fn solid_contact(
         &self, world: &frontier_world::World, from: destruction::Pose, to: destruction::Pose,
         center: Vec3, ground: Option<&mut aircraft::hull::TerrainPages>,
@@ -705,9 +725,7 @@ impl FragmentStructure {
         };
         // Detached gear has no suspension. Ejected cells now belong to
         // independent bodies and must no longer hit on the assembly.
-        body.solid_contact(world, from, to, false, ground, |part, cell| {
-            self.excluded.iter().any(|chip| chip.part == part && chip.cell == cell)
-        })
+        body.solid_contact(world, from, to, false, ground, |part, cell| self.ejected(part, cell))
     }
 
     fn create(
@@ -720,21 +738,9 @@ impl FragmentStructure {
         angular: Vec3,
     ) -> destruction::Fragment {
         let asset = asset_for(self.kind);
-        let mass_of = |i: usize| {
-            if i == 0 {
-                self.root_mass
-            } else {
-                asset.structure[i].mass
-            }
-        };
+        let mass_of = |i| self.station(asset, i).0;
         let members = || (0..COUNT).filter(|&i| live(mask, i));
-        let center_of = |i: usize| {
-            if i == 0 {
-                self.root_center
-            } else {
-                asset.structure[i].center
-            }
-        };
+        let center_of = |i| self.station(asset, i).1;
         let excluded = || self.excluded.iter().filter(|chip| live(mask, chip.node));
         let mass =
             members().map(mass_of).sum::<f32>() - excluded().map(|chip| chip.mass).sum::<f32>();
@@ -743,11 +749,7 @@ impl FragmentStructure {
             / mass;
         let inertia = members().fold(Mat3::from_diagonal(Vec3::splat(mass * FRAGMENT_INERTIA)), |m, i| {
             let r = center_of(i) - center;
-            let local = if i == 0 && self.kind != ModelKind::Sr71 {
-                Mat3::from_diagonal(Vec3::new(2., 1.7, 0.52) * mass_of(i))
-            } else {
-                asset.inertia[i]
-            };
+            let local = self.station(asset, i).2;
             m + local + point_inertia(r) * mass_of(i)
         }) - excluded().fold(Mat3::ZERO, |m, chip| {
             m + point_inertia(chip.center - center) * chip.mass
@@ -1037,6 +1039,21 @@ pub fn fracture_fragment(
     remaining_j: &mut f64,
     spawned: &mut Vec<destruction::Fragment>,
 ) {
+    load_fragment(
+        body, hit.contact.point, hit.impulse, struck,
+        crate::physics::enabled().then_some(remaining_j), spawned,
+    );
+}
+
+/// Budget direct loads at the struck station without fabricating a terrain hit.
+pub(crate) fn load_fragment(
+    body: &mut destruction::Fragment,
+    point: DVec3,
+    impulse: Vec3,
+    struck: Option<usize>,
+    remaining_j: Option<&mut f64>,
+    spawned: &mut Vec<destruction::Fragment>,
+) {
     let Some(source) = &mut body.source else {
         return;
     };
@@ -1044,9 +1061,9 @@ pub fn fracture_fragment(
         return;
     }
     let orientation = body.pose.orientation;
-    let point = orientation.conjugate() * (hit.contact.point - body.pose.center).as_vec3()
+    let point = orientation.conjugate() * (point - body.pose.center).as_vec3()
         + body.shape.center;
-    let impulse = orientation.conjugate() * hit.impulse;
+    let impulse = orientation.conjugate() * impulse;
     let asset = asset_for(source.kind);
     let node = struck.unwrap_or_else(|| (0..COUNT)
         .filter(|&i| live(source.mask, i))
@@ -1058,20 +1075,25 @@ pub fn fracture_fragment(
         })
         .unwrap());
     const DURATION: f32 = 0.018;
-    let mut loads = [Load::default(); COUNT];
-    for (i, n) in asset
-        .structure
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| live(source.mask, *i))
-    {
-        let mass = if i == 0 { source.root_mass } else { n.mass };
-        loads[i].force -= impulse * (mass / body.shape.mass / DURATION);
-    }
-    loads[node].apply(impulse / DURATION, point - asset.structure[node].center);
+    let loads = if crate::physics::enabled() {
+        source.balanced_loads(&body.shape, node, point, impulse / DURATION)
+    } else {
+        let mut loads = [Load::default(); COUNT];
+        for (i, n) in asset
+            .structure
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| live(source.mask, *i))
+        {
+            let mass = if i == 0 { source.root_mass } else { n.mass };
+            loads[i].force -= impulse * (mass / body.shape.mass / DURATION);
+        }
+        loads[node].apply(impulse / DURATION, point - asset.structure[node].center);
+        loads
+    };
     let mut components = Vec::new();
     let order = asset.order.iter().copied();
-    let changed = if crate::physics::enabled() {
+    let changed = if let Some(remaining_j) = remaining_j {
         source.structure.solve_impact(
             &asset.structure, source.mask, &loads, DURATION, &mut components, order, remaining_j,
         )
@@ -1160,6 +1182,21 @@ fn test_wing() -> FragmentStructure {
         excluded: Vec::new(),
         flex: [0.12, 0.03],
     }
+}
+
+#[cfg(test)]
+pub(crate) fn paired_wing(origin: DVec3) -> (destruction::Fragment, DVec3) {
+    let source = FragmentStructure {
+        mask: (1 << 7) | (1 << 8),
+        joints: [Mat4::IDENTITY; Part::COUNT],
+        flex: [0.; 2],
+        ..test_wing()
+    };
+    let tip = asset_for(source.kind).cells[8].iter()
+        .map(|&(_, cell, _)| cell)
+        .max_by_key(|c| (c.x, c.y, c.z)).unwrap();
+    let part = source.create(source.mask, origin, Quat::IDENTITY, origin, Vec3::ZERO, Vec3::ZERO);
+    (part, origin + (tip.as_dvec3() + 0.5) * f64::from(EDGE))
 }
 
 #[cfg(test)]

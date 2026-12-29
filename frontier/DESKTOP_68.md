@@ -33,6 +33,11 @@ requires X11 or XWayland. Aircraft audio currently uses PulseAudio on Linux.
   beside the aircraft or choose cockpit or chase. Use V to board or
   leave a stopped aircraft. Shift and Ctrl change power. W/S control
   pitch, A/D roll, Q/E steering and C the camera.
+* **Build** opens a timber lookout or a DA62 hangar. Click the scene
+  to capture the mouse. **0** opens the builder and **K** sets each
+  corner. Press **F4** to fire the planted charge, **G** for a thrown
+  bomb. The hangar roof always uses 125×. Strength changes thrown
+  bombs and the lookout charge. See the [construction controls](EARTH_68.md).
 * Ground equipment includes bare hands, the reinforced pickaxe and
   quarry saw (Z or X), or a throwable bomb (G, then G again).
   Strength multiplies blast volume. Large edits can stall or exhaust memory.
@@ -46,12 +51,22 @@ position, edits, loose pieces, creatures and local water. Reopen the same seed a
 start mode, then press **F9** on foot. While piloting, these keys use a
 separate flight checkpoint. Use the same aircraft and terrain edits. The desktop
 launcher stores both under `.microvoxel/output/earth-play/`.
+The lookout has its own manual save. The hangar always starts fresh
+and disables both checkpoint keys. Desktop blueprint slots live under
+`.microvoxel/output/blueprints/` and persist across worlds. The checkout
+scripts use a separate `frontier/output/blueprints/` folder.
+On Linux the launcher uses `$XDG_CACHE_HOME/.microvoxel` when that
+variable is set, otherwise `$HOME/.microvoxel`. Back up the folder
+before clearing caches. A blueprint save needs a filesystem that supports
+hard links.
 
 A bomb can stick to a moving piece. Detonation strikes that piece once
 and can split it. The surrounding blast cuts standing terrain, placed
 blocks and plants. It can knock over a creature or break joints.
-Other loose pieces and vehicles receive no radial
-blast. Wait for the blast to finish before saving.
+Detonation also carves detached voxel structures and pushes exposed
+rubble and supported vehicles. The aircraft receives damage and impulse
+through its own flight model. Wait for the blast to finish before saving.
+Older builds cannot load saves containing the new body pigment format.
 See [construction and checkpoints](COLLISIONS_68.md).
 
 The [waterfall, ship, rowboat and jet ski](WATER_68.md) launch separately

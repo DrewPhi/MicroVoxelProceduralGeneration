@@ -50,6 +50,17 @@ impl Grid {
         self
     }
 
+    // posed_grid replaces the local origin and rotation before intersection.
+    // Two exact u16 halves keep arbitrary seeds away from float NaN patterns.
+    pub(crate) fn placed_pigment(mut self, frame: Option<([i32; 3], u32)>) -> Self {
+        if let Some(([x, y, z], seed)) = frame {
+            self.origin[1] = (seed & 65535) as f32;
+            self.origin[2] = (seed >> 16) as f32;
+            self.inverse_rotation = [x as f32, y as f32, z as f32, 2.];
+        }
+        self
+    }
+
     pub(crate) fn at_y(mut self, y: i32) -> Self {
         self.min[1] = y;
         self
@@ -152,16 +163,17 @@ impl Grids {
         let mut unique = std::collections::HashMap::<&[u32], u32>::new();
         let mut packed = Self::default();
         let mut sources = Vec::new();
-        // Compact stone uses prefixes of the same 4096 words for all
-        // solid bricks. Hash each prefix once, even for different shapes.
+        // Compact terrain can repeat many different payloads, each with
+        // its own boundary prefixes. Hash each addressed slice once.
+        let shared = self.grid.windows(2).any(|w| w[0].size_offset[3] >= w[1].size_offset[3]);
         let mut prefixes = std::collections::HashMap::new();
         let mut count = 0usize;
         for &original in &self.grid {
             let mut g = original;
             let [x, y, z, address] = g.size_offset;
             let len = x * y * z;
-            if address == 0 {
-                if let Some(&offset) = prefixes.get(&len) {
+            if shared {
+                if let Some(&offset) = prefixes.get(&(address, len)) {
                     g.size_offset[3] = offset;
                     packed.grid.push(g);
                     continue;
@@ -174,14 +186,15 @@ impl Grids {
                 count += words.len();
                 offset
             });
-            if address == 0 {
-                prefixes.insert(len, g.size_offset[3]);
+            // Distinct words can only accumulate. A low-redundancy body
+            // can stop before hashing or copying the remaining bricks.
+            if count > self.cells.len() / 2 {
+                return None;
+            }
+            if shared {
+                prefixes.insert((address, len), g.size_offset[3]);
             }
             packed.grid.push(g);
-        }
-        // Do not retain a second large copy for a low-redundancy body.
-        if count > self.cells.len() / 2 {
-            return None;
         }
         packed.cells.reserve_exact(count);
         for words in sources {

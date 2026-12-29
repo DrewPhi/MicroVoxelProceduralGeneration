@@ -435,7 +435,7 @@ mod torch_tests {
         let dir = Vec3::new(-2., -1., 0.).normalize();
         let plan = |mine: &Mining| PlacedTorch::plan(
             &slots, &world, eye.to_array(), dir.as_dvec3().to_array(),
-            |distance, place| mine.blocks_edit(eye, dir, distance, place),
+            |distance, place| mine.blocks_edit(eye, dir, distance, place, &[]),
         );
         // The oblique floor ray passes through (+9,+5) and misses
         // the upper four torch cells. Each candidate must still be clear.

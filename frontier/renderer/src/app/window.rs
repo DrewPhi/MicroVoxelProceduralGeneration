@@ -215,7 +215,7 @@ impl ApplicationHandler for Viewer {
                 }
                 self.minimized = value;
             }
-            WindowEvent::Focused(false) => {
+            WindowEvent::Focused(false) if self.build_study.is_none() => {
                 self.cockpit_cursor = false;
                 self.keys.clear();
                 self.grab(false);
@@ -318,6 +318,9 @@ impl ApplicationHandler for Viewer {
                     event_loop.exit();
                 }
                 if self.control_trace.as_ref().is_some_and(|t| t.done) {
+                    event_loop.exit();
+                }
+                if self.live_hangar.as_ref().is_some_and(|run| run.done) {
                     event_loop.exit();
                 }
                 if self.adaptive_route_started

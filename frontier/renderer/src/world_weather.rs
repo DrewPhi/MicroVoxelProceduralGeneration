@@ -138,8 +138,28 @@ impl Frame {
         };
         let time =
             self.previous.time + f64::from(fraction) * (self.current.time - self.previous.time);
-        let a = self.previous.sample(position);
-        let b = self.current.sample(position);
+        Self::local_density(
+            regional, position, time, fraction,
+            self.previous.sample(position), self.current.sample(position),
+        )
+    }
+
+    // Detached pieces can have twelve pressure points per step. Share
+    // both weather samples while keeping the wind and density equations.
+    pub(crate) fn wind_and_density(&self, position: DVec3, fraction: f32) -> (Vec3, f32) {
+        let time = self.previous.time + f64::from(fraction) * (self.current.time - self.previous.time);
+        let (wa, a) = weather::gust_with_air(&self.previous, position, time);
+        let (wb, b) = weather::gust_with_air(&self.current, position, time);
+        let density = self.current.regional.as_ref().map_or(1., |regional| {
+            Self::local_density(regional, position, time, fraction, a, b)
+        });
+        (wa.lerp(wb, fraction), density)
+    }
+
+    fn local_density(
+        regional: &regional::Frame, position: DVec3, time: f64, fraction: f32,
+        a: weather::Air, b: weather::Air,
+    ) -> f32 {
         let temperature = a.temperature_k + (b.temperature_k - a.temperature_k) * fraction;
         let vapor = a.vapor + (b.vapor - a.vapor) * fraction;
         let standard = 288.15 - 0.0065 * (position.y as f32).clamp(-500., 11_000.);
@@ -601,6 +621,24 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_samples_preserve_resolved_regional_and_distant_weather() {
+        let world = frontier_world::World::empty(17);
+        let frame = survey(&world, DVec3::ZERO, Regime::Regional, 0).unwrap();
+        for position in [
+            DVec3::new(-1., 4., 2.),
+            DVec3::new(123_456., 3570., -145_901.),
+            DVec3::new(7_500_000., 502., 0.),
+        ] {
+            for fraction in [0., 0.125, 0.52, 1.] {
+                assert_eq!(frame.wind_and_density(position, fraction), (
+                    frame.interpolate_wind(position, fraction),
+                    frame.density_ratio(position, fraction),
+                ));
+            }
+        }
+    }
 
     #[test]
     fn forecast_publishes_only_at_the_requested_tick() {

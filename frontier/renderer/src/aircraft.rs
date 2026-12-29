@@ -774,7 +774,7 @@ impl Aircraft {
     fn apply_structural_loads(
         &mut self, pose: Presentation,
         loads: &[frontier_runtime::structure::Load; aircraft_damage::COUNT],
-        impact_budget: Option<f64>,
+        impact_budget: Option<&mut f64>,
     ) {
         let Some(damage) = &mut self.damage else { return };
         let kind = pose.kind;
@@ -784,10 +784,10 @@ impl Aircraft {
         let omega = self.dynamics.angular_velocity;
         let mass = self.dynamics.loading.mass;
         let mut components = Vec::new();
-        let changed = if let Some(mut work) = impact_budget {
+        let changed = if let Some(work) = impact_budget {
             damage.structure.solve_impact(
                 &asset.structure, damage.active, loads, STEP,
-                &mut components, asset.order.iter().copied(), &mut work,
+                &mut components, asset.order.iter().copied(), work,
             )
         } else {
             damage.structure.solve_in_order(

@@ -35,11 +35,12 @@ RENDERER = {
               "directed_wake_reconstructs", "native_patch_uses_the_actual_generated_pond",
               "cardinal_parcel_sweeps_match", "highlands_spring_", "frigate::hull::tests::",
               "local_flow_save::tests::", "a_generated_pond_fills_a_cut", "an_opened_barrier_admits_water"],
-    "destruction": ["impact_support::tests::", "highlands_edits_preserve", "edit_light_tests::", "highlands_save_identity", "settings::torch_tests::",
-                    "falling_body::fracture", "mining::worker", "mining::bomb::", "isolated_native_cell_changes_owner",
+    "destruction": ["app::live::tests::", "collapse_edits_invalidate_", "pressure_samples_preserve_", "simultaneous_parked_wing_",
+                    "parked_wing_intercepts_", "walking::impact::tests::", "mining::construction::", "mining::demolition::", "mining::hangar::", "mining::transfer::tests::", "mining::debris::tests::", "mining::salvage::tests::", "impact_support::tests::", "impact_support::blast::tests::", "highlands_clearance_parked_", "highlands_edits_preserve", "edit_light_tests::", "highlands_save_identity", "settings::torch_tests::",
+                    "falling_body::sweep::", "falling_body::checkpoint::tests::", "falling_body::fracture", "falling_body::rock_runs::", "falling_body::stone_bricks::tests::", "mining::bore::", "mining::worker", "mining::bomb::", "isolated_native_cell_changes_owner",
                     "falling_body::contacts::", "falling_body::tests::", "short_sweeps_",
                     "highlands_clearance_fast_slab", "highlands_clearance_cut_releases",
-                    "highlands_clearance_thin_", "highlands_clearance_wreckage_launch_",
+                    "highlands_clearance_thin_", "highlands_clearance_wreckage_",
                     "retained_material_can_reenter_", "impact_work_depends_on_mass_"],
     "unified": ["unified::tests::"],
     "renderer": ["scene_view::tests::", "project_host::", "desktop_launcher_options", "wgsl_is_valid", "local_camera_is_stable", "highlands_edits_preserve",
@@ -47,7 +48,7 @@ RENDERER = {
                  "window_tests::"],
 }
 HABITAT = {
-    "destruction": ["edited_crowns_"],
+    "destruction": ["edited_crowns_", "highlands_forest_cut_releases_"],
     "aircraft": ["highlands_clearance_"],
     "flora": ["atlas_preserves_native_occupancy_for_alternate_model_source", "displaced_stands_have_unique_owners", "highlands_local_climate",
               "shoot_band_", "packed_stand_",
@@ -60,7 +61,7 @@ WORLD = {
               "surveyed_cascade_", "fluid::tests::"],
     "flora": ["coherent_meadow_and_colonies", "record_seed_drives_growth",
               "tree_clearance_crosses_negative_tile_borders"],
-    "destruction": ["excavated_native_ceiling", "bridge_last_abutment", "foliage_does_not_brace",
+    "destruction": ["excavation::tests::", "terrain_edits::tests::", "cut_mask::tests::", "structural_support::", "construction::tests::", "excavated_native_ceiling", "bridge_last_abutment", "foliage_does_not_brace",
                     "atlas_support::", "excavate_batch_"],
 }
 
@@ -132,7 +133,7 @@ def select(paths):
                 "water": ("water", "wave", "fluid", "ocean", "hydro", "drainage", "frigate", "jetski", "boat", "highlands_play"),
                 "flora": ("plant", "flora", "tree", "vegetation", "shoots", "habitat"),
                 "aircraft": ("aircraft", "runway", "flight"),
-                "destruction": ("destr", "falling", "fracture", "mining", "support", "stone", "edit"),
+                "destruction": ("destr", "falling", "fracture", "mining", "support", "stone", "edit", "cut_mask", "excavat", "construction", "section_load"),
             }.items():
                 if any(word in name for word in keywords):
                     areas.add(area)
@@ -187,13 +188,15 @@ def quick(areas, *, shaders=False):
     # Opt in explicitly. The smoke checks below turn off renderer optimization,
     # which would make the timings printed by these fixtures misleading.
     if "physics-load" in areas:
+        run(*cargo, "-p", "frontier-world", "--lib", "--", "--ignored", "--show-output",
+            "--test-threads=1", "structural_support::tests::mixed_material_collapse_pressure")
         run(*cargo, "-p", "frontier-renderer", "--lib", "--", "--ignored",
             "--show-output", "--test-threads=1",
             "settled_and_moving_voxel_groups_with_a_walker",
-            "native_airframe_parts_rotate_and_settle_far_from_origin")
+            "native_airframe_parts_rotate_and_settle_far_from_origin", "highlands_edit_packet_pressure", "compact_body_carve_pressure", "parked_panel_pressure")
         run(*cargo, "-p", "frontier-renderer", "--lib", "--", "--ignored",
             "--show-output", "--test-threads=1", "earth_blast_edit_cost",
-            "earth_blast_releases_supported_deck", earth=True)
+            "earth_blast_releases_supported_deck", "earth_hangar_", earth=True)
     if "optics" in areas:
         run(*cargo, "-p", "frontier-world", "--lib", "--", "--include-ignored",
             "--show-output", "beam_coverage::", earth=True)
@@ -213,8 +216,10 @@ def quick(areas, *, shaders=False):
             run(*cargo, *config, "-p", "frontier-" + crate, "--lib", "--", *filters)
     # The generator is fixed at process startup. Exercise the Earth-only
     # seam and climate fixtures separately from the classic smoke tests.
-    if areas.intersection(("flora", "aircraft")):
+    if areas.intersection(("flora", "aircraft", "destruction")):
         filters = []
+        if "destruction" in areas:
+            filters.extend(["earth_dense_blast_", "earth_shoot_excavation_"])
         if "flora" in areas:
             filters.extend(["earth_stem_crosses_666m", "earth_shoot_", "earth_conifer_",
                             "empty_cubes_match_independent_summed_volumes",
@@ -625,18 +630,7 @@ def creature_scene(species, film=False, model=None, expedition_seed=None):
             # These are actual post-composition GPU readbacks. Never compare
             # these frame times with perf runs. Keep raw frames temporary.
             movie = Path(tmp) / (camera + ".mp4")
-            subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-framerate", "30",
-                            "-i", str(Path(tmp) / "%06d.png"), "-frames:v", str(frames),
-                            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "16",
-                            "-threads", "3", "-movflags", "+faststart", str(movie)], check=True)
-            metadata = json.loads(subprocess.check_output([
-                "ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
-                "-show_entries", "stream=width,height,nb_read_frames,r_frame_rate",
-                "-of", "json", str(movie)]))["streams"][0]
-            if (metadata["width"], metadata["height"], metadata["r_frame_rate"],
-                    int(metadata["nb_read_frames"])) != (960, 540, "30/1", frames):
-                raise ValueError(f"Unexpected Earth recording {metadata}")
-            print("Verified Earth video", movie.name, frames, "frames at 30 fps")
+            encode_recording(tmp, movie, frames, 960, 540)
             movie.replace(folder / movie.name)
             if species == "browse":
                 browse_review(Path(tmp), json.loads(capture.read_text()), image, folder / movie.name)
@@ -645,6 +639,261 @@ def creature_scene(species, film=False, model=None, expedition_seed=None):
         for p in (image, path, capture):
             p.replace(folder / p.name)
     print("Earth companions", folder / image.name, flush=True)
+
+
+def encode_recording(tmp, movie, frames, width, height, rate=30):
+    subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-framerate", str(rate),
+                    "-i", str(Path(tmp) / "%06d.png"), "-frames:v", str(frames),
+                    "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "16",
+                    "-threads", "3", "-movflags", "+faststart", str(movie)], check=True)
+    metadata = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,nb_read_frames,r_frame_rate",
+        "-of", "json", str(movie)]))["streams"][0]
+    if (metadata["width"], metadata["height"], metadata["r_frame_rate"],
+            int(metadata["nb_read_frames"])) != (width, height, f"{rate}/1", frames):
+        raise ValueError(f"Unexpected Earth recording {metadata}")
+    print("Verified Earth video", movie.name, frames, f"frames at {rate} fps")
+
+
+def verify_blast(event):
+    """Account the direct edit and the finite dynamic work, independently."""
+    if not event or event["removed"] <= 0 or not 0 < event["chips"] <= 32:
+        raise ValueError(f"Missing excavation or physical debris {event}")
+    detached = event["detached_materials"].values()
+    mass = event["detached_exported_kg"]
+    if (any(type(n) is not int or n <= 0 for n in detached)
+            or sum(detached) != event["detached_exported"]
+            or not math.isfinite(mass) or mass < 0 or (mass > 0) != bool(sum(detached))):
+        raise ValueError("Invalid moving-body export")
+    parts = event["materials"].values()
+    for row in (*parts, event):
+        if not 0 <= row["retained"] <= row["removed"] or row["removed"] != row["retained"] + row["exported"]:
+            raise ValueError("Unbalanced removed material")
+    if any(sum(row[k] for row in parts) != event[k] for k in ("removed", "retained", "exported")):
+        raise ValueError("Material totals do not match the direct edit")
+    kg = [event[k] for k in ("removed_kg", "retained_kg", "exported_kg")]
+    if not all(math.isfinite(x) and x >= 0 for x in kg) or not math.isclose(kg[0], sum(kg[1:]), rel_tol=1e-9):
+        raise ValueError("Unbalanced direct mass")
+    costs = [event[k] for k in ("pressure_work_j", "pressure_damage_j", "chip_motion_j",
+                                 "release_motion_j", "remaining_j")]
+    if (not all(math.isfinite(x) and x >= 0 for x in costs)
+            or not math.isclose(event["budget_j"], sum(costs), rel_tol=1e-6, abs_tol=1e-5)):
+        raise ValueError("Unbalanced pressure work")
+
+
+def verify_wreckage_work(damage):
+    loss = damage["wreckage_pair_loss_j"]
+    costs = [damage["wreckage_pair_" + k + "_j"] for k in ("joints", "launch", "heat")]
+    if (not all(math.isfinite(x) and x >= 0 for x in (loss, *costs))
+            or not math.isclose(loss, sum(costs), rel_tol=1e-6, abs_tol=1e-5)):
+        raise ValueError("Unbalanced wreckage impact work")
+
+
+def verify_hangar(report, frames):
+    verify_wreckage_work(report["destruction"])
+    mine = report["mining"]
+    scene = mine["hangar"]
+    audit = scene["audit"]
+    impact = report["rubble_aircraft"]
+    print("Hangar", scene, "rubble contacts", impact, flush=True)
+    if not scene["scripted"] or (scene["standing"], scene["loose"]) != (413696, 512):
+        raise ValueError("Incorrect starting geometry")
+    if frames <= 120:
+        if scene["cut_frame"] is not None or mine["last_blast"] is not None:
+            raise ValueError("Hangar detonated ahead of schedule")
+        return
+    verify_blast(mine["last_blast"])
+    if scene["cut_frame"] != 120 or scene["sleeping_at_charge"] != 64:
+        raise ValueError("All 64 loose blocks must have fallen asleep before the scheduled cut")
+    if frames >= 210:
+        if (scene["blocks_woken"] != 64 or scene["direct"] != 69070
+                or audit["unique_standing_transfer"] is not True
+                or audit["standing_after"] != 280208 or audit["released"] != 64418
+                or any(audit[key] != 64 for key in ("panels_released", "bores_at_rest",
+                                                   "bores_at_release", "bores_in_flight"))):
+            raise ValueError("Hangar transfer, wake or native bore check failed")
+        if not impact["two_way_groups"]:
+            raise ValueError("No two-way parked aircraft contact was recorded")
+
+
+def collapse_intervals(report, frames, trigger, six=None):
+    """Frame i records the interval since frame i-1 started, including CPU work and waits."""
+    rows = report.get("frame_observations", {}).get("frames", [])
+    sample_count = report["frames"]["sample_count"]
+    if (len(rows) != frames or not 0 < sample_count < frames
+            or report["frames"].get("accepted_frames") != sample_count):
+        raise ValueError("Expected a complete untruncated frame trace with warmup")
+    intervals = [row["frame_ms"] for row in rows[-sample_count:]]
+    if any(not math.isfinite(x) or x <= 0 for x in intervals):
+        raise ValueError("Invalid measured frame interval")
+    start = frames - sample_count - 1
+
+    def stats(first, last):
+        xs = intervals[first-start:last-start]
+        ordered = sorted(xs)
+        return dict(first=first, count=len(xs), total_ms=sum(xs), mean_fps=1000 * len(xs) / sum(xs),
+                    p95_ms=ordered[math.ceil(len(xs) * .95) - 1],
+                    p99_ms=ordered[math.ceil(len(xs) * .99) - 1], worst_ms=ordered[-1],
+                    worst_at=first + xs.index(ordered[-1]), over_33ms=sum(x > 1000 / 30 for x in xs))
+
+    end = frames - 1
+    if not start < trigger < end:
+        raise ValueError("No measured intervals on both sides of the trigger")
+    if six is not None and not trigger < six < end:
+        raise ValueError("Missing live collapse window")
+    split = six if six is not None else min(end, trigger + 60)
+    result = {"all": stats(start, end), "before": stats(start, trigger),
+              ("seconds_2_to_6" if six is not None else "first_second"): stats(trigger, split)}
+    if end > split:
+        result["later"] = stats(split, end)
+    return result
+
+
+def check_live_hangar(report):
+    run = report["live_hangar"]
+    physics = report["interactive_physics"]
+    if (not run["complete"] or run["scene_steps"] != 2400 or run["scene_hz"] != 120
+            or physics["requested_ns"] != 20_000_000_000 or physics["admitted_ns"] != 20_000_000_000
+            or physics["outstanding_ns"] or report["fixed_replay"] or not 20 <= run["wall_s"] < 120
+            or not 0 < run["trigger_frame"] < run["six_second_frame"]):
+        raise ValueError(f"Live hangar did not finish all physics deadlines {run} {physics}")
+    count = len(report["frame_observations"]["frames"])
+    if count >= 3600 or report["frames"]["sample_count"] != count - 11:
+        raise ValueError("Unexpected live frame trace length")
+    return count
+
+
+def demolition_scene(args):
+    """Measure the unrecorded run separately from any readback or encoding."""
+    perf = args.mode == "perf"
+    live = perf and args.live
+    film = not perf and args.film
+    seed = 44 if perf or args.seed is None else args.seed
+    construction = getattr(args, "construction", False)
+    name = "construction" if construction else "hangar" if args.hangar else "lookout"
+    rate = 60 if perf or args.hangar else 30
+    frames = (1200 if args.hangar else 150) if perf else (args.ticks or (360 if args.hangar else 108))
+    if construction or (perf and args.profile_collapse):
+        frames = 360
+    width = args.width or (960 if film else 1280)
+    height = width * 9 // 16
+    if film and not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        raise ValueError("A recorded demolition needs ffmpeg and ffprobe")
+    # Reserve enough room for incompressible RGBA plus the final capture.
+    if film and shutil.disk_usage(OUT).free < frames * width * height * 4 + (384 << 20):
+        raise ValueError("Insufficient space for the temporary frames. Use fewer --ticks or a still.")
+    folder = Path(tempfile.mkdtemp(prefix=name + ("-live-" if live else "-" + args.mode + "-"), dir=OUT))
+    print("Construction" if construction else "Demolition", folder, flush=True)
+    path = folder / "report.json"
+    image = folder / (name + ".png")
+    preset = [] if construction else ["hangar" if args.hangar else "demolition"]
+    command = ["tools/play_earth.sh", *preset, "--seed", str(seed),
+               "--width", str(width), "--height", str(height), "--weather", "clear",
+               "--route", "static", "--route-clock", "frame",
+               "--route-step", "0.016666667" if rate == 60 else "0.033333333",
+               "--benchmark-input-lock", "--uncapped",
+               *(["--seconds", "120"] if live else ["--frames", str(frames)]),
+               "--warmup", "10" if perf else "0", "--report", str(path)]
+    if not perf and not construction:
+        command.extend(["--capture-on-exit", str(image)])
+    env = dict(os.environ, FRONTIER_FIXED_REPLAY="0" if live else "1",
+               FRONTIER_LIVE_HANGAR="1" if live else "0", FRONTIER_HIGHLANDS_SAVE="off",
+               FRONTIER_SERIAL_AIRCRAFT="1" if perf and args.serial_aircraft else "0",
+               FRONTIER_PHYSICS_TIMING="1" if perf and args.profile_collapse else "0")
+    if construction:
+        # Keep the construction overlay and suppress the variable frame-time panel.
+        env.update(FRONTIER_BUILD_STUDY="film" if film else "stills",
+                   FRONTIER_EARTH_BOMBS="0", FRONTIER_HIDE_HUD="1")
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        if film or construction:
+            env["FRONTIER_RECORD_FRAMES"] = str(Path(tmp).resolve())
+        peak_mib = None
+        if perf and sys.platform.startswith("linux"):
+            # Wait only for this process. The build often consumes more memory than play.
+            with subprocess.Popen(command, pass_fds=(9,), env=env) as proc:
+                _, status, usage = os.wait4(proc.pid, 0)
+                proc.returncode = os.waitstatus_to_exitcode(status)
+                if proc.returncode:
+                    raise subprocess.CalledProcessError(proc.returncode, command)
+                peak_mib = usage.ru_maxrss / 1024
+        else:
+            subprocess.run(command, pass_fds=(9,), env=env, check=True)
+        report = json.loads(path.read_text())
+        if live:
+            frames = check_live_hangar(report)
+        check_sampling(report, "default")
+        if (report["seed"] != seed or report.get("fixed_replay") != (not live)
+                or (not live and report["benchmark_requested_frames"] != frames) or report["benchmark_failed"]
+                or report["benchmark_interrupted"] or report["output"] != {"width": width, "height": height}
+                or report["native_volume"].get("display_sampling") != "adaptive"):
+            raise ValueError("Expected a complete native Earth demolition with embedded desktop settings")
+        mine = report["mining"]
+        if construction:
+            study = report["construction"]
+            if (mine["impacts"] != 3 or mine["detached_voxels"] != 7168
+                    or study["released_cells"] != 5120 or study["peak_drop_m"] < .35
+                    or study["peak_tilt_deg"] < 10 or mine["last_blast"] or mine["demolition"]):
+                raise ValueError(f"Construction did not release and tip the rotated arch {study}")
+            if film:
+                encode_recording(tmp, folder / "construction.mp4", frames, width, height, rate)
+            stills = {26: "panel-preview", 54: "panel", 91: "opening-preview", 122: "arch",
+                      158: "copy", 189: "rotated-stamp", 220: "pair", 254: "notch-preview",
+                      289: "release-preview", 310: "drop", 332: "tip", 359: "result"}
+            for frame, stage in stills.items():
+                shutil.move(Path(tmp) / f"{frame:06}.png", folder / f"{frame:03}-{stage}.png")
+            print("Construction", study, flush=True)
+            return
+        if args.hangar:
+            verify_hangar(report, 1200 if live else frames)
+        else:
+            drop = mine["demolition"]
+            event = mine["last_blast"]
+            if not drop["scripted"] or drop["placed"] < 10000:
+                raise ValueError(f"Missing lookout {drop}")
+            if frames <= 24:
+                if event or mine["rigid_bodies"] or drop["first_release"] is not None:
+                    raise ValueError("Lookout fell before its supports were cut")
+            else:
+                if drop["cut_frame"] != 24:
+                    raise ValueError("Lookout charge missed the scheduled frame")
+                verify_blast(event)
+            if frames >= 60 and (drop["first_release"] is None or drop["first_release"] < 24
+                    or drop["largest_piece_drop_m"] < 0.2 or not mine["rigid_bodies"]):
+                raise ValueError(f"No falling native structure detected {drop}")
+            print("Lookout", drop, "blast", event, flush=True)
+        if perf:
+            med, p95, p99 = timings(report, frames, live=live)
+            if live:
+                run = report["live_hangar"]
+                phases = collapse_intervals(report, frames, run["trigger_frame"], run["six_second_frame"])
+                if abs(phases["all"]["total_ms"] - run["wall_s"] * 1000) > .05:
+                    raise ValueError("Live trace dropped a measured interval")
+                print("Hangar live", run, report["interactive_physics"], flush=True)
+            else:
+                phases = collapse_intervals(report, frames, 120 if args.hangar else 24)
+            if peak_mib is not None:
+                phases["all"]["peak_process_mib"] = peak_mib
+                print(f"Peak RSS {peak_mib:.1f} MiB")
+            (folder / "intervals.json").write_text(json.dumps(phases, indent=2) + "\n")
+            info = phases["all"]
+            if report["frames"]["sample_count"] < frames - 11:
+                raise ValueError("Missing measured frames in the collapse")
+            print(f"{name} {width}x{height}, p50 {med:.2f} ms ({1000/med:.1f} median FPS), "
+                  f"p95 {p95:.2f} ms, p99 {p99:.2f} ms, worst {info['worst_ms']:.2f} ms, "
+                  f"{info['over_33ms']} over 33.3 ms, {info['mean_fps']:.1f} mean FPS", flush=True)
+            for key, phase in phases.items():
+                if key != "all":
+                    print(f"  {key} {phase['mean_fps']:.1f} FPS over {phase['count']} intervals, "
+                          f"p95 {phase['p95_ms']:.2f}, p99 {phase['p99_ms']:.2f}, "
+                          f"worst {phase['worst_ms']:.2f} ms after frame {phase['worst_at']}")
+        elif not image.is_file():
+            raise ValueError("Missing demolition capture")
+        elif film:
+            encode_recording(tmp, folder / (name + ".mp4"), frames, width, height, rate)
+            for frame in ((85, 121, 153, 179, 225, 300) if args.hangar else (15, 26, 38, 55, 85)):
+                if frame < frames:
+                    shutil.copyfile(Path(tmp) / f"{frame:06}.png", folder / f"frame-{frame}.png")
 
 
 def water_scene(args):
@@ -778,11 +1027,11 @@ def flight_settings(report, width=1280, route="Fly"):
             "route_step_seconds", "route_speed_mps", "msaa_samples")}
 
 
-def timings(report, frames):
+def timings(report, frames, *, live=False):
     stats = report["frames"]
     values = [stats[name + "_ms"] for name in ("p50", "p95", "p99")]
     if (report["benchmark_failed"] or report["benchmark_interrupted"]
-            or report["benchmark_requested_frames"] != frames
+            or (not live and report["benchmark_requested_frames"] != frames)
             or stats["sample_count"] < frames - 31 or report["projection"]["far_m"] != 6000
             or not all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0 for v in values)):
         raise ValueError("Invalid or incomplete flight report")
@@ -1040,7 +1289,10 @@ def main():
                    help="re-score two complete visual gallery folders without capturing again")
     v.add_argument("--water-scene", choices=("waterfall", "ship", "jetski", "rowboat"),
                    help="capture a live 30 Hz Earth water scene with physics and report")
-    v.add_argument("--ticks", type=int, help="fixed simulation frames for --water-scene (default 60)")
+    v.add_argument("--construction", action="store_true", help="build, copy, rotate and topple an Earth arch with optional --film")
+    v.add_argument("--hangar", action="store_true", help="capture falling panels above a DA62 with optional --film")
+    v.add_argument("--demolition", action="store_true", help="capture the live lookout collapse with optional --film")
+    v.add_argument("--ticks", type=int, help="fixed simulation frames for --water-scene (60) or --demolition (108)")
     v.add_argument("--desktop-package", type=Path, help="test a downloaded Linux executable without rebuilding")
     v.add_argument("--desktop", action="store_true", help="verify the packaged menu and Earth spawn modes")
     v.add_argument("--design", help="with --desktop, inspect a local design in the live launcher preview only")
@@ -1081,6 +1333,11 @@ def main():
             p.add_argument("--meadow", action="store_true", help=meadow_help)
             p.add_argument("--unified", action="store_true", help="time the analytic Earth visibility study")
             p.add_argument("--creatures", action="store_true", help="time fixed 240 Hz creature simulations")
+            p.add_argument("--hangar", action="store_true", help="measure a 20 second fixed-step orbit during a hangar collapse")
+            p.add_argument("--live", action="store_true", help="use wall time, asynchronous support and 120 Hz deadlines with --hangar")
+            p.add_argument("--serial-aircraft", action="store_true", help="disable parallel hit collection in the hangar profile")
+            p.add_argument("--profile-collapse", action="store_true", help="trace physics stages for the first six seconds of the fixed --hangar orbit")
+            p.add_argument("--demolition", action="store_true", help="measure the live 60 Hz native lookout collapse")
             p.add_argument("--wildlife", action="store_true", help="compare native Earth creature CPU cost with identical motion")
             p.add_argument("--cutoffs", nargs="+", type=int, choices=(64, 128, 256, 512, 1024, 2048, 4096, 6000),
                            help="diagnostic traversal range sweep in metres, 6000 is the full control")
@@ -1096,6 +1353,30 @@ def main():
         p.add_argument("--baseline", type=Path, help="saved game executable for paired flights")
         p.add_argument("--max-p95-increase", type=float, default=10, metavar="PERCENT")
     args = parser.parse_args()
+    if getattr(args, "serial_aircraft", False) and not args.profile_collapse:
+        parser.error("--serial-aircraft requires --profile-collapse")
+    if getattr(args, "profile_collapse", False) and (not args.hangar or args.live):
+        parser.error("--profile-collapse requires fixed perf --hangar")
+    if getattr(args, "live", False) and not args.hangar:
+        parser.error("--live requires perf --hangar")
+    construction = getattr(args, "construction", False)
+    if construction:
+        if any(k.split("=")[0] not in {"--construction", "--film", "--width"} for k in sys.argv[2:] if k.startswith("--")):
+            parser.error("--construction accepts only --film and --width")
+    elif getattr(args, "demolition", False) or getattr(args, "hangar", False):
+        allowed = {"--hangar" if args.hangar else "--demolition", "--width"}
+        if args.mode == "perf" and args.hangar:
+            allowed.update(("--live", "--profile-collapse", "--serial-aircraft"))
+        if args.mode == "visual":
+            allowed.update(("--film", "--seed", "--ticks"))
+            if args.hangar and args.seed not in (None, 44):
+                parser.error("The audited hangar uses seed 44")
+            if args.seed is not None and not 0 <= args.seed < 2**32:
+                parser.error("Expected an unsigned 32-bit seed")
+            if args.ticks is not None and args.ticks < 1:
+                parser.error("Expected a positive simulation frame count")
+        if any(k.split("=")[0] not in allowed for k in sys.argv[2:] if k.startswith("--")):
+            parser.error("Demolition uses desktop defaults. Options are " + ", ".join(sorted(allowed)))
     if args.mode == "quick" and set(args.areas) - set(AREAS):
         parser.error("Unknown area. Choose " + ", ".join(AREAS))
     if args.mode == "quick" and args.shaders and "launcher" not in args.areas:
@@ -1143,7 +1424,7 @@ def main():
                                                     "herd", "hunt", "flock", "school", "nature", "browse", "expedition") or
                              (args.seed is not None and args.creature != "expedition")):
             parser.error("Use --model FILE or a supported creature preset with --in-game. Only expedition accepts --seed.")
-        if (args.film or args.stills or args.herd or args.recovery or args.play) and not args.creature:
+        if (args.film or args.stills or args.herd or args.recovery or args.play) and not (args.creature or args.demolition or args.hangar or construction):
             parser.error("Creature captures need --creature NAME")
         if args.turntable and any(s.split("=")[0] not in ("--seed", "--turntable")
                                   for s in sys.argv[2:] if s.startswith("-")):
@@ -1173,7 +1454,7 @@ def main():
                 parser.error("Expected a positive simulation frame count")
             if args.seed is not None and not 0 <= args.seed < 2**32:
                 parser.error("Expected an unsigned 32-bit seed")
-        elif args.ticks is not None:
+        elif args.ticks is not None and not (args.demolition or args.hangar):
             parser.error("--ticks requires --water-scene")
         if args.metrics_only:
             if args.desktop or args.desktop_package or args.unified:
@@ -1263,6 +1544,10 @@ def main():
         run("target/release/creature_lab", "perf")
         return
     OUT.mkdir(parents=True, exist_ok=True)
+    if construction or getattr(args, "demolition", False) or getattr(args, "hangar", False):
+        build()
+        demolition_scene(args)
+        return
     if args.mode == "visual" and args.in_game:
         build()
         if args.creature == "expedition":

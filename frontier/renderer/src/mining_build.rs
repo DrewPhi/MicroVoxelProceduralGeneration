@@ -1,9 +1,20 @@
-//! On-foot construction with material gathered through the native salvage bag.
+//! Live construction. Salvage decks spend intact fragments. Solid boxes
+//! use the same unrestricted building supply as a single right-click.
 
 use super::*;
 use crate::{player_edit, shared_world::Reach};
-use frontier_world::construction::{Blueprint, EditPreview, History, QuarterTurn};
+use frontier_world::construction::{Blueprint, EditPreview, QuarterTurn};
 use winit::{event::ElementState, keyboard::KeyCode};
+
+#[path = "mining_box.rs"]
+mod solid;
+#[path = "mining_build_overlay.rs"]
+mod display;
+#[path = "mining_build_trial.rs"]
+mod trial;
+pub(crate) use trial::BuildStudy;
+pub(super) use display::BuildOverlay;
+pub(super) use solid::{obstructed, Tool as BuildTool};
 
 // Standing eye height is 1.6875 m. The working distance leaves room
 // to aim over the last row and extend it without standing on the edge.
@@ -11,10 +22,11 @@ const REACH: f64 = 2.35;
 const MAX_CELLS: usize = 256;
 
 #[derive(Default)]
-pub(super) struct Build {
-    enabled: bool,
-    message: String,
-    cells: Vec<Cell>,
+pub(super) enum Build {
+    #[default]
+    Off,
+    Deck { message: String, cells: Vec<Cell> },
+    Solid(Box<solid::Tool>),
 }
 
 struct Deck {
@@ -53,46 +65,51 @@ fn intersects_deck(
     .is_some()
 }
 
-fn loose_overlap(piece: &Loose, targets: &[DVec3]) -> bool {
-    // Scale the comparison into the tool's units so both native terrain
-    // and smaller instrument fragments use the same 15-axis box test.
-    let scale = EDGE / piece.edge;
-    let edge = voxel_size() as f32;
-    let radius = f64::from((piece.edge + edge) * 0.867);
-    let rotation = Mat3::from_quat(piece.body.pose.orientation);
-    piece.voxels.iter().any(|voxel| {
-        let local = voxel.cell.as_vec3() * piece.edge - piece.local_center;
-        let origin = piece.body.pose.center + (rotation * local).as_dvec3();
-        targets.iter().any(|&p| {
-            let d = p - origin;
-            d.length_squared() < radius * radius
-                && pickaxe::separation_scaled(
-                    Vec3::ZERO,
-                    rotation,
-                    d.as_vec3() * scale,
-                    Mat3::IDENTITY,
-                    edge * scale,
-                )
-                .0 < -1e-6
-        })
-    })
-}
-
 impl Mining {
+    pub(super) fn stow_build(&mut self) {
+        if matches!(self.build, Build::Solid(_)) {
+            let Build::Solid(mut tool) = std::mem::take(&mut self.build) else { unreachable!() };
+            tool.stow();
+            self.stowed_build = Some(tool);
+        }
+    }
+
+    pub(super) fn has_blueprint(&self) -> bool {
+        match &self.build {
+            Build::Solid(tool) => tool.has_blueprint(),
+            _ => self.stowed_build.as_ref().is_some_and(|tool| tool.has_blueprint()),
+        }
+    }
+
+    // Manual restore swaps the world, camera and simulation. Only the
+    // in-session clipboard and slot follow the player into the new scene.
+    pub(crate) fn keep_blueprint(&mut self, previous: &mut Self) {
+        previous.stow_build();
+        self.stowed_build = previous.stowed_build.take();
+    }
+
+    fn toggle_build(&mut self, key: KeyCode) {
+        let exit = matches!((key, &self.build),
+            (KeyCode::KeyJ, Build::Deck { .. }) | (KeyCode::Digit0, Build::Solid(_)));
+        self.stow_build();
+        self.build = if exit {
+            Build::Off
+        } else if key == KeyCode::KeyJ {
+            Build::Deck { message: String::new(), cells: Vec::new() }
+        } else {
+            Build::Solid(self.stowed_build.take().unwrap_or_default())
+        };
+    }
+
     /// A tied edge hit can place a cube off the exact line of sight.
     /// Query sleepers out to the opposite corner of that cube as well.
     pub(crate) fn blocks_edit(
-        &self, eye: DVec3, direction: Vec3, distance: f64, place: Option<Cell>,
+        &self, eye: DVec3, direction: Vec3, distance: f64, place: Option<Cell>, wreckage: &[Fragment],
     ) -> bool {
         // An upright torch can extend farther from the eye than its base.
         // Expand the search for sleepers, keeping the actual ray at the hit.
         let far = place.map_or(distance, |cell| distance.max(eye.distance(center(cell))));
         let range = (far + 2. * voxel_size()) as f32;
-        if self.creature_models().any(|body|
-            body.ray(eye, direction, distance).is_some()
-                || place.is_some_and(|c| body.overlaps_voxel(c))) {
-            return true;
-        }
         for index in self.contacts.near(&self.detached, eye, range) {
             let body = &self.detached[index];
             if body.ray(eye, direction, distance).is_some()
@@ -101,23 +118,16 @@ impl Mining {
                 return true;
             }
         }
-        let Some(cell) = place.filter(|_| !self.fractures.is_empty()) else { return false };
-        let point = center(cell);
-        let mut loose = Vec::new();
-        self.debris.near_walk(point, DVec3::splat(voxel_size()), self.fractures.len(), &mut loose);
-        loose.into_iter().any(|index| {
-            let piece = &self.fractures[index];
-            piece.body.pose.center.distance(point)
-                <= voxel_size() + f64::from(piece.body.shape.size.length())
-                && loose_overlap(piece, &[point])
-        })
+        let target = eye + direction.normalize_or_zero().as_dvec3() * distance;
+        solid::hand_blocked(self, eye, target, place, wreckage, None)
     }
 
     fn plan_deck(
         &self,
         world: &World,
         camera: Camera,
-        physical_eye: [f64; 3],
+        walker: Option<&crate::walking::WalkingCamera>,
+        wreckage: &[Fragment],
         owns: impl Fn(Cell) -> bool,
         reach: Reach<'_>,
     ) -> Result<Deck, String> {
@@ -215,10 +225,10 @@ impl Mining {
             .map_err(|e| e.to_string())?;
         let bodies: Vec<_> = self
             .contacts
-            .near(&self.detached, eye, (REACH + voxel_size()) as f32)
+            .near(&self.detached, eye, (REACH + 2. * voxel_size()) as f32)
             .into_iter()
             .map(|i| &self.detached[i])
-            .chain(self.creature_models().filter(|b| b.within(eye, REACH + voxel_size())))
+            .chain(self.creature_models().filter(|b| b.within(eye, REACH + 2. * voxel_size())))
             .collect();
         let mut loose = Vec::new();
         self.debris.near_walk(
@@ -232,20 +242,15 @@ impl Mining {
         loose.retain(|&i| {
             let chip = &self.fractures[i].body;
             chip.pose.center.distance(eye)
-                <= REACH + voxel_size() + f64::from(chip.shape.size.length())
+                <= REACH + 2. * voxel_size() + f64::from(chip.shape.size.length())
         });
         if bodies.len() > 128 || loose.len() > 128 {
             return Err("Clear nearby debris before building".into());
         }
-        let targets = edit
-            .changes()
-            .iter()
-            .map(|c| center(c.cell))
-            .collect::<Vec<_>>();
-        if loose
-            .iter()
-            .any(|&index| loose_overlap(&self.fractures[index], &targets))
-            || bodies.iter().any(|b| intersects_deck(b, &edit, eye))
+        let anchor = eye + direction.as_dvec3() * hit.distance;
+        if solid::hand_blocked(self, eye, anchor, None, wreckage, Some(&loose))
+            || bodies.iter().any(|b| b.ray(eye, direction, hit.distance).is_some()
+                || intersects_deck(b, &edit, eye))
         {
             return Err("Move the debris out of the deck footprint".into());
         }
@@ -253,7 +258,7 @@ impl Mining {
             let cell = change.cell;
             if !owns(cell)
                 || !player_edit::reachable(cell, camera, REACH)
-                || player_edit::intersects_player(cell, physical_eye)
+                || player_edit::intersects_body(cell, walker, camera.position)
             {
                 return Err(
                     "Deck footprint is outside reach, overlaps the player or is still loading"
@@ -265,6 +270,7 @@ impl Mining {
             let range = delta.length() + voxel_size() * 0.5;
             if reach.overlaps(cell)
                 || reach.blocked(eye, direction, range)
+                || solid::hand_blocked(self, eye, center(cell), Some(cell), wreckage, Some(&loose))
                 || bodies
                     .iter()
                     .any(|b| b.ray(eye, direction, range).is_some())
@@ -295,57 +301,88 @@ impl Mining {
         if count != deck.edit.changes().len() {
             return Err("Carried materials changed".into());
         }
-        let cells: Vec<_> = deck
-            .edit
-            .changes()
-            .iter()
-            .map(|change| change.cell)
-            .collect();
-        History::default()
-            .apply(world, deck.edit)
-            .map_err(|e| e.to_string())?;
+        self.apply_build(world, deck.edit)?;
         for index in deck.pieces {
             self.bag.pieces.remove(index);
         }
-        self.startle_near_edit(&cells);
-        self.terrain_changed(world, cells, Vec3::ZERO);
-        self.build.cells.clear();
+        if let Build::Deck { cells, .. } = &mut self.build {
+            cells.clear();
+        }
         Ok(())
     }
 
-    pub(super) fn build_overlay(
-        &self,
-        camera: Camera,
-        aspect: f32,
-    ) -> (Vec<[[f32; 2]; 4]>, Option<String>) {
-        if !self.build.enabled {
-            return (Vec::new(), None);
+    pub(in crate::mining) fn apply_build(&mut self, world: &mut World, edit: EditPreview) -> Result<(), String> {
+        // Each operation either fills dry air or removes occupied cells.
+        // As with a quarry kerf, cut cells leave play. Only disconnected
+        // survivors transfer into the body simulation via the support job.
+        let cut = edit.changes().first().is_some_and(|c| c.before != Material::Air);
+        let cells = edit.commit(world).map_err(|e| e.to_string())?;
+        if cut {
+            self.impacts += 1;
+            self.mined += cells.len();
         }
-        let matrix = camera.matrix(camera.position, aspect);
-        let edge = voxel_size();
-        let outlines = self
-            .build
-            .cells
-            .iter()
-            .filter_map(|&cell| {
-                let base = DVec3::from_array(cell.center_m()) - camera.position;
-                let mut outline = [[0.; 2]; 4];
-                for (point, (u, v)) in
-                    outline
-                        .iter_mut()
-                        .zip([(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)])
-                {
-                    let position = base + DVec3::new(u, 1.01, v) * edge * 0.5;
-                    let clip = matrix * position.as_vec3().extend(1.);
-                    if clip.w <= 0.025 {
-                        return None;
+        self.startle_near_edit(&cells);
+        self.terrain_changed(world, cells, Vec3::ZERO);
+        Ok(())
+    }
+}
+
+// The viewer owns the scene and window. Keep key transitions with the
+// tool so headless play uses the same repeat, release and tape rules.
+#[derive(Debug, Eq, PartialEq)]
+enum BuildEvent {
+    Pass,
+    Handled,
+    Confirm,
+    Bore(i32),
+    Deck,
+}
+
+impl Mining {
+    fn build_event(
+        &mut self,
+        key: KeyCode,
+        state: ElementState,
+        repeat: bool,
+        library: Option<&std::path::Path>,
+    ) -> BuildEvent {
+        let pressed = state == ElementState::Pressed && !repeat;
+        if matches!(key, KeyCode::KeyJ | KeyCode::Digit0) {
+            if pressed {
+                self.toggle_build(key);
+            }
+            return BuildEvent::Handled;
+        }
+        if let Build::Solid(tool) = &mut self.build {
+            match key {
+                KeyCode::KeyU if matches!(tool.mode, solid::Mode::Fill | solid::Mode::Cut) => {
+                    if pressed {
+                        return BuildEvent::Bore(tool.layers);
                     }
-                    *point = [clip.x / clip.w, clip.y / clip.w];
                 }
-                Some(outline)
-            })
-            .collect();
-        (outlines, Some(self.build.message.clone()))
+                KeyCode::Insert | KeyCode::Home | KeyCode::End => {
+                    if let Some(root) = library.filter(|_| pressed) {
+                        tool.library_action(root, key);
+                    }
+                }
+                KeyCode::KeyK => {
+                    if pressed {
+                        return BuildEvent::Confirm;
+                    }
+                }
+                _ if !tool.adjust(key, state, repeat) => return BuildEvent::Pass,
+                _ => {}
+            }
+            return BuildEvent::Handled;
+        }
+        if key != KeyCode::KeyK || matches!(self.build, Build::Off) {
+            return BuildEvent::Pass;
+        }
+        if pressed {
+            BuildEvent::Deck
+        } else {
+            BuildEvent::Handled
+        }
     }
 }
 
@@ -360,7 +397,8 @@ impl crate::Viewer {
         let deck = mining.plan_deck(
             &self.game.world,
             self.game.camera,
-            self.game.walking.physical_eye().unwrap_or(eye.to_array()),
+            self.visual_settings.walking.then_some(&self.game.walking),
+            &self.game.destruction.bodies,
             |cell| gpu.earth.active() || gpu.rolling.as_ref().is_some_and(|r| r.owns_column(cell)),
             Reach::near(eye, self.game.rowing.as_ref(), self.game.parked_aircraft.as_ref()),
         )?;
@@ -385,25 +423,56 @@ impl crate::Viewer {
         Ok(deck)
     }
 
+    fn update_box(&mut self, confirm: bool) {
+        let Some(gpu) = &self.gpu else { return };
+        let mining = self.game.mining.as_mut().unwrap();
+        let Build::Solid(mut tool) = std::mem::take(&mut mining.build) else { unreachable!() };
+        let scene = solid::Scene {
+            world: &self.game.world,
+            camera: self.game.camera,
+            unreserved_earth: gpu.earth.active() && self.game.project.is_none(),
+            walker: self.visual_settings.walking.then_some(&self.game.walking),
+            reach: Reach::near(self.game.camera.position, self.game.rowing.as_ref(), self.game.parked_aircraft.as_ref()),
+            wreckage: &self.game.destruction.bodies,
+            mining,
+        };
+        let earth = gpu.earth.active();
+        let project = self.game.project.as_ref();
+        let action = tool.step(&scene, confirm, |cell| {
+            (if earth { crate::highland_edits::point(cell).is_some() }
+                else { gpu.rolling.as_ref().is_some_and(|r| r.owns_column(cell)) })
+                && project.is_none_or(|p| !p.session.reserved_water_endpoint(cell))
+        });
+        if let Some(edit) = action {
+            if let Err(message) = mining.apply_build(&mut self.game.world, edit) {
+                eprintln!("Construction edit rejected: {message}");
+            }
+        }
+        mining.build = Build::Solid(tool);
+    }
+
     pub(crate) fn update_build_preview(&mut self) {
-        if !self.can_mine() || !self.game.mining.as_ref().is_some_and(|m| m.build.enabled) {
+        let Some(mining) = &self.game.mining else { return };
+        if matches!(mining.build, Build::Off) || !self.can_mine() {
+            return;
+        }
+        if matches!(mining.build, Build::Solid(_)) {
+            self.update_box(false);
             return;
         }
         let preview = self.deck();
-        let build = &mut self.game.mining.as_mut().unwrap().build;
-        build.cells.clear();
-        build.message = match preview {
+        let Build::Deck { cells, message } = &mut self.game.mining.as_mut().unwrap().build else { return };
+        cells.clear();
+        *message = match preview {
             Ok(deck) => {
-                build
-                    .cells
-                    .extend(deck.edit.changes().iter().map(|change| change.cell));
+                cells.extend(deck.edit.changes().iter().map(|change| change.cell));
                 format!(
-                    "K place {} {:?} cells · [ collect · J exit build",
-                    build.cells.len(),
+                    "K place {} {:?} cells · [ collect · 0 box · J exit",
+                    cells.len(),
                     deck.material
                 )
             }
-            Err(message) => format!("{message} · J exit build"),
+            Err(message) => format!("{message} · 0 box · J exit"),
         };
     }
 
@@ -416,20 +485,22 @@ impl crate::Viewer {
         {
             return false;
         }
-        if key == KeyCode::KeyJ {
-            let build = &mut self.game.mining.as_mut().unwrap().build;
-            if state == ElementState::Pressed && !repeat {
-                build.enabled = !build.enabled;
-                build.cells.clear();
-                build.message.clear();
+        let library = self.control_trace.is_none().then_some(std::path::Path::new("output"));
+        match self.game.mining.as_mut().unwrap().build_event(key, state, repeat, library) {
+            BuildEvent::Pass => return false,
+            BuildEvent::Handled => return true,
+            BuildEvent::Confirm => {
+                self.update_box(true);
+                return true;
             }
-            return true;
-        }
-        if key != KeyCode::KeyK || !self.game.mining.as_ref().unwrap().build.enabled {
-            return false;
-        }
-        if state != ElementState::Pressed || repeat {
-            return true;
+            BuildEvent::Bore(layers) => {
+                let result = self.bore(layers);
+                if let Build::Solid(tool) = &mut self.game.mining.as_mut().unwrap().build {
+                    tool.bore_result(result);
+                }
+                return true;
+            }
+            BuildEvent::Deck => {}
         }
         match self.deck() {
             Ok(deck) => {
@@ -505,7 +576,7 @@ mod tests {
         let mut camera = Camera::fixture();
         camera.set_explicit_pose(Some(eye.to_array()), Some(target.to_array()));
         let preview = |mining: &Mining, world: &World| {
-            mining.plan_deck(world, camera, eye.to_array(), |_| true, Reach::default())
+            mining.plan_deck(world, camera, None, &[], |_| true, Reach::default())
         };
         // An incomplete stack of another material does not hide the wood.
         mining.bag.pieces.push(fragment(1, Material::Ice));
@@ -531,6 +602,15 @@ mod tests {
         mining.fractures.push(chip);
         assert!(preview(&mining, &world).is_err());
         mining.fractures.clear();
+        let wreck = Fragment::voxel(
+            destruction::Pose { center: center(obstruction), orientation: Quat::IDENTITY },
+            Vec3::ZERO, Vec3::ZERO, edge as f32, 1., [1.; 3],
+        );
+        let wreckage = std::slice::from_ref(&wreck);
+        assert!(mining.plan_deck(&world, camera, None, wreckage, |_| true, Reach::default()).is_err());
+        assert!(mining.blocks_edit(eye, Vec3::Y, edge, Some(obstruction), wreckage));
+        assert!(!mining.blocks_edit(eye, Vec3::Y, edge, Some(obstruction), &[]));
+        assert!(preview(&mining, &world).is_ok());
         world.set(obstruction, Material::Stone);
         assert!(preview(&mining, &world).is_err());
         assert!(mining.place_deck(&mut world, stale).is_err());

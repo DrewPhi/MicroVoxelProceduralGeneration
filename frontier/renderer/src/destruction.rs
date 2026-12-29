@@ -549,6 +549,25 @@ pub struct Fragment {
 }
 
 impl Fragment {
+    fn balance_split(&mut self, node: crate::physics::contact::graph::Node, spawned: &[Fragment]) {
+        // Splinters have their own cube inertia. Keep their assigned
+        // motion, including recoil, and leave the exact remaining
+        // momentum about the old centre with the surviving root.
+        let mut linear = node.velocity / node.inverse_mass;
+        let mut angular = node.inverse_inertia.inverse() * node.spin;
+        for part in spawned {
+            let child = part.node();
+            let p = child.velocity / child.inverse_mass;
+            linear -= p;
+            angular -= (child.center - node.center).cross(p)
+                + child.inverse_inertia.inverse() * child.spin;
+        }
+        let root = self.node();
+        self.velocity = (linear * root.inverse_mass).as_vec3();
+        angular -= (root.center - node.center).cross(linear);
+        self.angular = (root.inverse_inertia * angular).as_vec3();
+    }
+
     pub fn voxel(
         pose: Pose,
         velocity: Vec3,
@@ -630,7 +649,7 @@ impl Fragment {
         let orientation = self.pose.orientation;
         if let Some(air)=air.filter(|_| crate::physics::enabled()){
             let shape=&self.shape;
-            air.drag(crate::medium::Water{world,surface},self.pose.center,orientation,
+            air.drag(Some(crate::medium::Water{world,surface}),self.pose.center,orientation,
                 crate::physics::air::Projection{
                     size:shape.size,centers:shape.pressure_centers,mass:shape.mass,
                     inverse:shape.inverse_inertia,max_area:shape.wet.projected_limit(),
@@ -812,11 +831,18 @@ impl ImpactWork {
 #[derive(Default)]
 pub struct Scene {
     work: ImpactWork,
+    pub(crate) rubble_contacts: crate::aircraft::parked_impacts::RubbleContacts,
     ejecta: Vec<crate::falling_body::FallingBody>,
     ejecta_j: f64,
     pair_loss_j: f64,
+    // Both debits are portions of pair_loss_j, independent of excavation.
+    pair_joints_j: f64,
+    pair_launch_j: f64,
     // Frame-local history is independent of the camera and liquid wake range.
     contact_starts: Vec<Pose>,
+    // Newly struck sections are visible immediately, but did not exist
+    // as free actors during the preceding native sweeps.
+    before_separation: Option<usize>,
     pub bodies: Vec<Fragment>,
     pub removed_cells: usize,
     // Only interactive worlds hand these cuts to the structural-gravity worker.
@@ -828,6 +854,46 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// A pulse can arrive between the rigids and the water pass. On a
+    /// split, never replay the former body's sweep with the new samples.
+    pub(crate) fn pressure_fragment(
+        &mut self, index: usize, station: Option<usize>, origin: DVec3,
+        impulse: DVec3, remaining_j: &mut f64,
+    ) {
+        let body = &mut self.bodies[index];
+        let mut node = body.node();
+        node.receive(origin - node.center, impulse, DVec3::ZERO);
+        body.velocity = node.velocity.as_vec3();
+        body.angular = node.spin.as_vec3();
+        body.sleep = 0.;
+        if station.is_none() {
+            return;
+        }
+        let mut spawned = Vec::new();
+        crate::aircraft_damage::load_fragment(
+            body, origin, impulse.as_vec3(), station, Some(remaining_j), &mut spawned,
+        );
+        if body.runtime_id != node.id {
+            body.balance_split(node, &spawned);
+            self.publish_split(index, spawned);
+        }
+    }
+
+    pub(crate) fn separate_on_contact(&mut self, spawned: &mut Vec<Fragment>) {
+        if !spawned.is_empty() {
+            self.before_separation.get_or_insert(self.bodies.len());
+            self.bodies.append(spawned);
+        }
+    }
+
+    fn publish_split(&mut self, index: usize, spawned: Vec<Fragment>) {
+        self.falling.retain(|&(slot, ..)| slot != index);
+        if let Some(pose) = self.contact_starts.get_mut(index) {
+            *pose = self.bodies[index].pose;
+        }
+        self.bodies.extend(spawned);
+    }
+
     fn supports_current(&self, world: &World) -> bool {
         self.last_source.as_ref().is_some_and(|(revision, cursor)| {
             *revision == world.revision() && world.matches_edit_source(cursor)
@@ -870,10 +936,14 @@ impl Scene {
             concat!("{{\"removed_terrain_cells\":{},\"fragments\":[{}],",
                 "\"secondary_contact_j\":{},\"secondary_excavation_j\":{},",
                 "\"terrain_ejection_j\":{},\"secondary_ejection_j\":{},",
-                "\"secondary_joints_j\":{},\"secondary_heat_j\":{},\"wreckage_pair_loss_j\":{}}}"),
+                "\"secondary_joints_j\":{},\"secondary_heat_j\":{},\"wreckage_pair_loss_j\":{},",
+                "\"wreckage_pair_joints_j\":{},\"wreckage_pair_launch_j\":{},",
+                "\"wreckage_pair_heat_j\":{}}}"),
             self.removed_cells, bodies.join(","), self.work.contact_j,
             self.work.excavation_j, self.ejecta_j, self.work.ejection_j,
-            self.work.joints_j, self.work.heat_j, self.pair_loss_j
+            self.work.joints_j, self.work.heat_j, self.pair_loss_j,
+            self.pair_joints_j, self.pair_launch_j,
+            (self.pair_loss_j - self.pair_joints_j - self.pair_launch_j).max(0.)
         )
     }
 
@@ -939,6 +1009,7 @@ impl Scene {
     ) {
         self.falling.clear();
         self.contact_starts.clear();
+        self.before_separation = None;
         let track = crate::physics::enabled();
         if track {
             self.contact_starts.extend(self.bodies.iter().map(|body| body.pose));

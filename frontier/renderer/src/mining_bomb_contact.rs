@@ -5,6 +5,10 @@ use super::*;
 use crate::falling_body::{contacts::SettledBodies, FallingBody};
 use glam::DMat3;
 
+#[path = "mining_bomb_pressure.rs"]
+mod pressure;
+pub(crate) use pressure::PulseReport;
+
 const CLEARANCE: f64 = 0.09;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,64 +41,6 @@ impl Mount {
         }
         *self = Self::Free;
         false
-    }
-}
-
-// Gameplay model for a charge fixed to a single solid cell. Use the
-// authored blast's 20 m/s ejection cap (runtime/src/project_blast.rs) as
-// the separation speed scale. The 8 kg casing is the reaction mass. This
-// represents one local pulse, independent of the terrain volume setting.
-const SEPARATION_SPEED: f64 = 20.;
-const PULSE_J: f64 = 0.5 * MASS * SEPARATION_SPEED * SEPARATION_SPEED;
-
-impl Mining {
-    pub(super) fn strike_bomb_owner(&mut self, world: &mut World) {
-        use crate::falling_body::impact;
-        let State::Armed { mount: Mount::Body { id, cell, offset }, .. } = self.bomb else {
-            return;
-        };
-        let Some(i) = self.detached.iter().position(|b| b.id == id) else {
-            return;
-        };
-        let body = &mut self.detached[i];
-        if body.local_material(cell).is_none() {
-            return;
-        }
-        // Push through the mounted face, along the line through the charge
-        // center. A change in owner or an ambiguous interior site gets no kick.
-        let half = DVec3::splat(voxel_size() * 0.5);
-        let face = offset.clamp(-half, half);
-        let (center, rotation) = body.face_pose(cell);
-        let rotation = rotation.as_dquat().normalize();
-        let Some(n) = (rotation * (face - offset)).try_normalize() else {
-            return;
-        };
-        let point = center + rotation * face;
-        let site = body.contact_site(point);
-        let inverse = MASS.recip() + n.dot(site.response(n));
-        // The owner (including its spin) and the vented casing receive
-        // opposite impulses. For reduced mass mu their relative motion costs
-        // J²/(2 mu). Reserve at most the same work again for blunt damage.
-        let speed = SEPARATION_SPEED.min((PULSE_J * inverse).sqrt());
-        let j = speed / inverse;
-        let impulse = n * j;
-        let recoil = 0.5 * j * j * inverse;
-        let work = impact::CollisionWork::charge(
-            body, cell, point, impulse.as_vec3(), speed as f32, (PULSE_J - recoil).max(0.) as f32,
-        );
-        self.worker.invalidate();
-        body.contact_reaction(site, impulse);
-        self.contacts.wake(i, body);
-        self.aim_signature = None;
-        if let Some(work) = work {
-            // A manual trigger can precede the next rigid tick, which clears
-            // the contact list. Process this one event now, but leave splits
-            // queued until the normal publication point so indices stay valid.
-            let cuts = impact::apply_into(
-                &mut vec![work], world, std::slice::from_mut(body), &mut self.body_fractures, None,
-            );
-            debug_assert!(cuts.is_empty());
-        }
     }
 }
 
@@ -218,6 +164,13 @@ fn sweep(
 }
 
 #[cfg(test)]
+#[path = "mining_bomb_chip_tests.rs"]
+mod chip_tests;
+#[cfg(test)]
+#[path = "mining_bomb_vehicle_tests.rs"]
+mod vehicle_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use frontier_world::{tree_felling::DetachedVoxelBody, vegetation::PlantVoxel};
@@ -234,11 +187,11 @@ mod tests {
         body
     }
 
-    fn stone(point: DVec3, speed: Vec3) -> FallingBody {
+    pub(super) fn stone(point: DVec3, speed: Vec3) -> FallingBody {
         piece([(Cell::default(), Material::Stone)], point, speed)
     }
 
-    fn shot(point: DVec3, velocity: DVec3, detached: Vec<FallingBody>) -> Mining {
+    pub(super) fn shot(point: DVec3, velocity: DVec3, detached: Vec<FallingBody>) -> Mining {
         let mut m = Mining::new(false);
         m.bomb = State::Armed { point, velocity, left: FUSE, mount: Mount::Free };
         m.ingest_prepared(detached);
@@ -258,6 +211,30 @@ mod tests {
     }
 
     #[test]
+    fn highlands_direct_cut_crosses_a_rotated_fallen_beam_at_the_native_radius() {
+        let mut world = frontier_habitat::airfield(44, crate::aircraft::highlands_runway());
+        let site = center(Cell { x: 9, y: 95_000, z: -71 });
+        let mut beam = piece((-30..=30).map(|x| (Cell { x, ..Cell::default() }, Material::Wood)),
+                             site, Vec3::ZERO);
+        beam.set_model_pose(site, Quat::from_rotation_y(0.9));
+        let mut mining = shot(site, DVec3::ZERO, vec![beam]);
+        mining.throw_or_detonate(&mut world, Camera::fixture());
+        // The current contact pass must retain stable indices.
+        assert_eq!(mining.detached[0].native_cells(), 61);
+        mining.finish_pending(&mut world).unwrap();
+        assert_eq!(mining.detached.iter().map(FallingBody::native_cells).sum::<usize>(), 20);
+        for x in -30_i64..=30 {
+            let count = mining.detached.iter().filter(|b| {
+                b.local_material(Cell { x, ..Cell::default() }) == Some(Material::Wood)
+            }).count();
+            assert_eq!(count, usize::from(x.abs() > 20));
+        }
+        assert_eq!(mining.last_blast.json()["detached_exported"], 41);
+        assert_eq!(mining.last_blast.json()["detached_materials"]["Wood"], 41);
+        assert!(!mining.pending());
+    }
+
+    #[test]
     fn attached_detonation_bounds_recoil_and_damage_for_light_and_heavy_owners() {
         let tiny = piece([(Cell::default(), Material::Snow)], DVec3::ZERO, Vec3::X * 3.);
         let slab = (0..16).flat_map(|x| (-8..=8).flat_map(move |y| {
@@ -269,7 +246,7 @@ mod tests {
             let mut world = World::empty(41);
             let before = body.node();
             let mut m = mounted(body, 0.);
-            let neighbor = stone(DVec3::Y * 0.9, Vec3::ZERO);
+            let neighbor = stone(DVec3::Y * 5., Vec3::ZERO);
             m.ingest_prepared(vec![neighbor]);
             if remote {
                 m.throw_or_detonate(&mut world, Camera::fixture());
@@ -280,14 +257,14 @@ mod tests {
             let after = m.detached[0].node();
             let j = (after.velocity - before.velocity) / before.inverse_mass;
             let inverse = MASS.recip() + before.inverse_mass;
-            let expected = SEPARATION_SPEED.min((PULSE_J * inverse).sqrt());
+            let expected = SEPARATION_SPEED.min((pulse_budget_j(1) * inverse).sqrt());
             assert!(j.x > 0. && (j.x * inverse - expected).abs() < 1e-4);
             assert!(after.spin.length() < 1e-4);
             let recoil = 0.5 * inverse * j.length_squared();
             let ledger = &m.body_fractures.ledger;
             assert_eq!(ledger.impacts, 1);
             assert!((ledger.input_j - recoil).abs() < 0.005);
-            assert!(ledger.input_j + recoil <= PULSE_J + 0.005);
+            assert!(ledger.input_j + recoil <= pulse_budget_j(1) + 0.005);
             assert!(ledger.unallocated_j() >= -1e-5);
             assert_eq!(m.detached[1].node().velocity, DVec3::ZERO);
             m.throw_or_detonate(&mut world, Camera::fixture());
@@ -333,7 +310,8 @@ mod tests {
     }
 
     #[test]
-    fn attached_detonation_skips_free_terrain_replaced_and_missing_cell_targets() {
+    fn stale_mount_or_missing_cell_only_receives_the_free_pressure() {
+        let mut free = None;
         for mode in 0..4 {
             let mut world = World::empty(55);
             let mut m = mounted(stone(DVec3::ZERO, Vec3::ZERO), 0.);
@@ -349,8 +327,234 @@ mod tests {
             }
             m.throw_or_detonate(&mut world, Camera::fixture());
             assert!(matches!(m.bomb, State::Burst { .. }));
-            assert_eq!(m.detached[0].node().velocity, DVec3::ZERO);
-            assert_eq!(m.body_fractures.ledger.impacts, 0);
+            let after = m.detached[0].node();
+            assert!(after.velocity.x > 0.);
+            let result = (after.velocity, after.spin, m.body_fractures.ledger.input_j);
+            assert_eq!(result, *free.get_or_insert(result));
+            assert_eq!(m.body_fractures.ledger.impacts, 1);
+        }
+    }
+
+    #[test]
+    fn attached_charge_shares_one_pulse_and_shields_a_piece_behind_its_owner() {
+        let mut world = World::empty(59);
+        let mut m = mounted(stone(DVec3::ZERO, Vec3::ZERO), 0.);
+        let State::Armed { point, .. } = m.bomb else { panic!() };
+        m.ingest_prepared(vec![
+            stone(point - DVec3::X * 0.3, Vec3::ZERO),
+            stone(point + DVec3::Y * 0.4, Vec3::ZERO),
+            stone(point + DVec3::X * 0.4, Vec3::ZERO),
+        ]);
+        m.throw_or_detonate(&mut world, Camera::fixture());
+        let report = m.last_blast.json();
+        assert_eq!(report["impacted_bodies"], 3);
+        assert_eq!(m.body_fractures.ledger.impacts, 3);
+        let speeds: Vec<_> = m.detached.iter().map(|b| b.node().velocity).collect();
+        assert!(speeds[0].x > 0. && speeds[1].x < 0. && speeds[2].y > 0.);
+        assert_eq!(speeds[3], DVec3::ZERO);
+        // A piece published by a later terrain batch misses this event.
+        m.ingest_prepared(vec![stone(point + DVec3::Z * 0.2, Vec3::ZERO)]);
+        m.advance_blast(&mut world);
+        m.advance_bomb(&mut world, 0.1, None);
+        for (body, before) in m.detached.iter().zip(speeds.into_iter().chain([DVec3::ZERO])) {
+            assert_eq!(body.node().velocity, before);
+        }
+        assert_eq!(m.body_fractures.ledger.impacts, 3);
+    }
+
+    #[test]
+    fn pressure_reaches_a_rotated_tip_but_passes_through_empty_bounds() {
+        let mut world = World::empty(12);
+        let mut frame = piece([-64, 0, 64].map(|x| {
+            (Cell { x, ..Cell::default() }, if x == 0 { Material::Leaf } else { Material::Stone })
+        }), DVec3::ZERO, Vec3::ZERO);
+        frame.launch(DVec3::ZERO, Quat::from_rotation_y(0.62), Vec3::ZERO, Vec3::ZERO);
+        let mut beam = piece((-40..=40).map(|x| (Cell { x, ..Cell::default() }, Material::Stone)),
+            DVec3::ZERO, Vec3::ZERO);
+        beam.launch(DVec3::Y * 4., Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            Vec3::ZERO, Vec3::ZERO);
+        let mut m = shot(DVec3::ZERO, DVec3::ZERO, vec![
+            frame, beam, stone(DVec3::X * 0.7, Vec3::ZERO),
+        ]);
+        let pulse = m.strike_bomb_pieces(&mut world, DVec3::ZERO, 1);
+        assert_eq!(pulse.impacted, 2);
+        assert_eq!(m.detached[0].node().velocity, DVec3::ZERO);
+        assert!(m.detached[1].node().velocity.y > 0.);
+        assert!(m.detached[2].node().velocity.x > 0.);
+    }
+
+    #[test]
+    fn pressure_wakes_visible_sleepers_and_tests_cover_before_excavation() {
+        let mut world = World::empty(35);
+        let root = Cell { x: -12, y: 10, z: -4 };
+        let wall = offset(root, -IVec3::X * 4);
+        let tops = [offset(root, IVec3::X * 8), offset(root, -IVec3::X * 8)];
+        world.set_batch(tops.into_iter().map(|p| (offset(p, -IVec3::Y), Material::Stone))
+            .chain([(wall, Material::Wood)]));
+        let mut m = shot(center(root), DVec3::ZERO, tops.into_iter()
+            .map(|p| stone(center(p) + DVec3::Y * 0.2, Vec3::ZERO)).collect());
+        for _ in 0..120 {
+            m.contacts.advance(&mut m.detached, &world, crate::physics::seconds(crate::physics::BODY));
+        }
+        assert!(m.detached.iter().all(FallingBody::sleeping));
+        // Enough distant additions to take the indexed query, even while
+        // they have yet to enter the settled buckets.
+        m.ingest_prepared((10..21).map(|i| stone(DVec3::Z * f64::from(i), Vec3::ZERO)).collect());
+        m.throw_or_detonate(&mut world, Camera::fixture());
+        assert_eq!(world.material(wall), Material::Air);
+        assert!(!m.detached[0].sleeping() && m.detached[0].node().velocity.x > 0.);
+        assert!(m.detached[1].sleeping());
+        assert_eq!(m.settled_material(tops[0]), None);
+        assert_eq!(m.settled_material(tops[1]), Some(Material::Stone));
+        assert_eq!(m.last_blast.json()["impacted_bodies"], 1);
+    }
+
+    #[test]
+    fn pressure_bounds_work_on_spinning_movers_and_balances_environment_reaction() {
+        let mut world = World::empty(48);
+        let bodies = DIRECTIONS.into_iter().enumerate().map(|(i, axis)| {
+            let n = axis.as_vec3();
+            let mut b = stone(DVec3::ZERO, Vec3::ZERO);
+            let drift = if i == 0 { -24. } else { 50. };
+            let sideways = n.cross(Vec3::Y) * 0.013;
+            b.launch((n * 0.09 + sideways).as_dvec3(), Quat::IDENTITY,
+                n * drift, Vec3::Y * 3.);
+            b
+        }).collect();
+        let mut m = shot(DVec3::ZERO, DVec3::ZERO, bodies);
+        let before: Vec<_> = m.detached.iter().map(FallingBody::node).collect();
+        let pulse = m.strike_bomb_pieces(&mut world, DVec3::ZERO, 1);
+        assert_eq!(pulse.impacted, 6);
+        assert!(pulse.damage_j > 0. && pulse.work_j + pulse.damage_j <= pulse.budget_j + 0.001);
+        assert!(pulse.impulse_ns <= MASS * SEPARATION_SPEED);
+        let mut momentum = pulse.reaction_ns;
+        let mut positive = 0.;
+        let mut lost = 0.;
+        for (b, a) in m.detached.iter().zip(before) {
+            let c = b.node();
+            let j = (c.velocity - a.velocity) / a.inverse_mass;
+            let k = a.inverse_inertia.inverse() * (c.spin - a.spin);
+            assert!((k + a.center.cross(j)).length() < 1e-5);
+            momentum += j;
+            let work = 0.5 * ((a.velocity + c.velocity).dot(j) + (a.spin + c.spin).dot(k));
+            positive += work.max(0.);
+            lost += (-work).max(0.);
+        }
+        assert!(momentum.length() < 1e-4 && lost > 0.);
+        assert!(m.detached[0].node().spin.y != 3.);
+        assert!((positive - pulse.work_j).abs() < 0.001);
+    }
+
+    #[test]
+    fn pressure_is_local_and_finite_for_the_largest_strength() {
+        let mut world = World::empty(6);
+        let mut m = shot(DVec3::ZERO, DVec3::ZERO, vec![
+            stone(DVec3::X * 25., Vec3::ZERO),
+            stone(DVec3::Y * 65., Vec3::ZERO),
+        ]);
+        let pulse = m.strike_bomb_pieces(&mut world, DVec3::ZERO, u64::MAX);
+        assert_eq!(pulse.budget_j, pulse_budget_j(u64::MAX));
+        assert!(pulse.budget_j.is_finite() && pulse.work_j + pulse.damage_j <= pulse.budget_j);
+        assert_eq!(pulse.impacted, 1);
+        assert_eq!(m.detached[0].node().velocity, DVec3::X * SEPARATION_SPEED);
+        assert_eq!(m.detached[1].node().velocity, DVec3::ZERO);
+    }
+
+    #[test]
+    fn stronger_pulse_recuts_detached_stone_only_after_paying_crush_work() {
+        let mut world = World::empty(36);
+        for strength in [1, 125] {
+            let cells = (0..31).map(|x| (Cell { x, ..Cell::default() }, Material::Stone));
+            let rod = piece(cells, DVec3::X * (15. * voxel_size() + 0.12), Vec3::ZERO);
+            let mut m = shot(DVec3::ZERO, DVec3::ZERO, vec![rod]);
+            let pulse = m.strike_bomb_pieces(&mut world, DVec3::ZERO, strength);
+            assert_eq!(pulse.impacted, 1);
+            assert!(pulse.work_j + pulse.damage_j <= pulse.budget_j);
+            m.finish_pending(&mut world).unwrap();
+            let ledger = &m.body_fractures.ledger;
+            if strength == 1 {
+                assert_eq!((ledger.crush_j, ledger.bond_j, m.detached.len()), (0., 0., 1));
+            } else {
+                assert!(ledger.crush_j > 0. && ledger.bond_j > 0.);
+                assert!(ledger.crush_j + ledger.bond_j <= pulse.damage_j);
+                assert!(m.detached.len() > 1);
+            }
+            assert_eq!(m.detached.iter().map(FallingBody::native_cells).sum::<usize>(), 31);
+        }
+    }
+
+    #[test]
+    fn pressure_survives_stale_contact_work_without_a_terrain_revision() {
+        let mut world = World::empty(91);
+        let bodies = std::iter::once(stone(DVec3::X * 0.3, Vec3::ZERO))
+            .chain((10..137).map(|i| stone(DVec3::Z * f64::from(i), Vec3::ZERO))).collect();
+        let mut m = shot(DVec3::ZERO, DVec3::ZERO, bodies);
+        m.interactive_contacts = true;
+        let dt = crate::physics::seconds(crate::physics::BODY);
+        m.step_contacts(&world, DVec3::ZERO, dt, None, None, false);
+        let busy = |m: &Mining| m.worker.report().contains("\"in_flight\":true");
+        assert!(busy(&m));
+        let revision = world.revision();
+        m.throw_or_detonate(&mut world, Camera::fixture());
+        assert_eq!(world.revision(), revision);
+        let kicked = m.detached[0].node().velocity;
+        assert!(kicked.x > 0.);
+        while busy(&m) {
+            m.step_contacts(&world, DVec3::ZERO, 0., None, None, false);
+            std::thread::yield_now();
+        }
+        assert!(m.worker.report().contains("\"discarded\":1"));
+        assert_eq!(m.detached[0].node().velocity, kicked);
+    }
+
+    #[test]
+    fn radial_crack_retries_split_once_and_children_resume_after_checkpoint() {
+        use crate::falling_body::checkpoint;
+        let mut world = World::empty(74);
+        // Exceed the asynchronous split threshold. An older connectivity
+        // job is in flight before the detonation changes the parent's cracks.
+        let cells = (0..2051).map(|x| (Cell { x, ..Cell::default() }, Material::Snow));
+        let rod = piece(cells, DVec3::X * (1025. * voxel_size() + 0.12), Vec3::ZERO);
+        let id = rod.id;
+        let mut m = shot(DVec3::ZERO, DVec3::ZERO, vec![rod]);
+        m.body_fractures.enqueue(id);
+        assert!(!m.body_fractures.drive(&mut m.detached, false));
+        m.throw_or_detonate(&mut world, Camera::fixture());
+        assert_eq!(m.detached[0].id, id);
+        assert_eq!(m.detached.len(), 1);
+        let speed = m.detached[0].node().velocity;
+        assert!(speed.x > 0.);
+        m.finish_pending(&mut world).unwrap();
+        m.finish_pending(&mut world).unwrap();
+        let ledger = &m.body_fractures.ledger;
+        assert_eq!((ledger.impacts, ledger.splits), (1, 1));
+        assert!(ledger.bond_j > 0. && ledger.unallocated_j() >= -1e-5);
+        assert!(ledger.peak_mass_error_kg < 1e-4 && ledger.peak_linear_error_ns < 1e-4);
+        assert!(ledger.peak_angular_error_nms < 1e-4 && ledger.peak_split_error_j < 1e-4);
+        assert!(m.detached.len() > 1);
+        assert!(m.detached.iter().all(|b| b.id != id && b.node().velocity == speed));
+        assert_eq!(m.detached.iter().map(FallingBody::native_cells).sum::<usize>(), 2051);
+        for x in 0..2051 {
+            let c = Cell { x, ..Cell::default() };
+            assert_eq!(m.detached.iter().filter(|b| b.local_material(c).is_some()).count(), 1);
+        }
+        let mut bytes = Vec::new();
+        checkpoint::write(&mut bytes, &m.detached, std::iter::empty());
+        let (saved, rest) = checkpoint::read(&bytes).unwrap();
+        assert!(rest.is_empty());
+        let mut restored = Mining::new(false);
+        restored.ingest_prepared(saved.bodies);
+        let origin = DVec3::Y * 0.25;
+        let first = m.strike_bomb_pieces(&mut world, origin, 1);
+        let replay = restored.strike_bomb_pieces(&mut world, origin, 1);
+        assert!(first.impacted > 0);
+        assert_eq!(first.impacted, replay.impacted);
+        assert_eq!(first.reaction_ns, replay.reaction_ns);
+        for (a, b) in m.detached.iter().zip(&restored.detached) {
+            assert_ne!(a.id, b.id);
+            assert_eq!(a.world_pose(), b.world_pose());
+            assert_eq!(a.node().velocity, b.node().velocity);
+            assert_eq!(a.node().spin, b.node().spin);
         }
     }
 

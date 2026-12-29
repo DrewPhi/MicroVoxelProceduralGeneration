@@ -25,6 +25,8 @@ const PLANES: [&str; 4] = ["da62", "scout", "skyhawk", "sr71"];
 const SIZES: [(u32, u32); 3] = [(960, 540), (1280, 720), (1920, 1080)];
 const EXPEDITION: usize = 15;
 const IMPORT: usize = 16;
+const LOOKOUT: usize = 17;
+const HANGAR: usize = 18;
 
 #[path = "desktop_creature.rs"]
 mod designer;
@@ -109,6 +111,18 @@ impl Default for Launch {
 }
 
 impl Launch {
+    fn demolition(&self) -> Option<&'static str> {
+        match self.spawn {
+            LOOKOUT => Some("1"),
+            HANGAR => Some("hangar"),
+            _ => None,
+        }
+    }
+
+    fn selected_tool(&self) -> usize {
+        if self.demolition().is_some() { 2 } else { self.tool }
+    }
+
     fn preset(&self) -> usize {
         if self.spawn == IMPORT {
             self.imported.as_ref().map_or(IMPORT, |m| {
@@ -147,7 +161,7 @@ impl Launch {
                 .parse::<u32>()
                 .map_err(|_| "Enter a seed from 0 to 4294967295, or clear it for a random seed.")?;
         }
-        if self.tool == 2 {
+        if self.selected_tool() == 2 {
             self.strength
                 .trim()
                 .parse::<std::num::NonZeroU64>()
@@ -283,7 +297,13 @@ impl Launch {
             cmd.env("FRONTIER_HIGHLANDS_EXPLORE", "random")
                 .args(["--walk", "off", "--sun-azimuth", "298", "--sun-elevation", "24"]);
         }
-        match self.tool {
+        if let Some(range) = self.demolition() {
+            cmd.env("FRONTIER_EARTH_DEMOLITION", range);
+            if self.spawn == HANGAR {
+                cmd.args(["--start-xz", "0,0"]);
+            }
+        }
+        match self.selected_tool() {
             1 => {
                 cmd.arg("--red-pickaxe").env("FRONTIER_QUARRY_SAW", "1");
             }
@@ -460,10 +480,14 @@ impl Menu {
                     ui.spacing_mut().interact_size.y=32.;
                     ui.add_enabled_ui(self.child.is_none(),|ui|{
                         let f=&mut self.launch;
-                        let mut start = f.spawn.min(2);
-                        row(ui,"Spawn",|ui|choices(ui,&mut start,&["Wilderness","Runway","Wildlife"]));
-                        if start == 2 {
-                            let mut study = f.spawn.saturating_sub(2);
+                        let mut start = if f.demolition().is_some() { 3 } else { f.spawn.min(2) };
+                        row(ui,"Spawn",|ui|choices(ui,&mut start,&["Wilderness","Runway","Wildlife","Build"]));
+                        if start == 3 {
+                            let mut range = usize::from(f.spawn == HANGAR);
+                            row(ui,"Structure",|ui|choices(ui,&mut range,&["Timber lookout","DA62 hangar"]));
+                            f.spawn = if range == 1 { HANGAR } else { LOOKOUT };
+                        } else if start == 2 {
+                            let mut study = if (2..=IMPORT).contains(&f.spawn) { f.spawn-2 } else { 0 };
                             row(ui,"Animals",|ui|{
                                 let scenes = [
                                     "Fox + sun conure", "Koi underwater", "Jewel beetle",
@@ -517,18 +541,21 @@ impl Menu {
                             row(ui,"Aircraft",|ui|choices(ui,&mut f.plane,&["DA62","Scout","Skyhawk","SR-71"]));
                             row(ui,"Start",|ui|choices(ui,&mut f.seat,&["Beside plane","Cockpit","Chase"]));
                         }
-                        row(ui,"Tool",|ui|choices(ui,&mut f.tool,&["Bare hands","Pickaxe + saw","Bomb"]));
-                        if f.tool==2 {
+                        if f.demolition().is_none() {
+                            row(ui,"Tool",|ui|choices(ui,&mut f.tool,&["Bare hands","Pickaxe + saw","Bomb"]));
+                        }
+                        if f.selected_tool()==2 {
                             row(ui,"Strength",|ui|{
                                 ui.horizontal(|ui|{
                                     ui.add_sized([102.,32.],egui::TextEdit::singleline(&mut f.strength).font(egui::TextStyle::Monospace));
-                                    ui.label("× blast volume");
+                                    ui.label(if f.spawn==HANGAR {"× thrown bomb volume   ·   roof charge fixed at 125×"} else {"× blast volume"});
                                 });
                             });
                         }
                         row(ui,"Resolution",|ui|choices(ui,&mut f.size,&["960 × 540","1280 × 720","1920 × 1080"]));
                         ui.add_space(4.);
                         let hints = if f.spawn==1 && f.seat!=0 {"Shift / Ctrl   throttle     ·     W / S   pitch     ·     C   camera"}
+                            else if f.demolition().is_some() {"0   build     ·     K   set corners     ·     F4   fire charge     ·     G   throw bomb"}
                             else if f.tool==2 {"G   throw     ·     G again   detonate     ·     F   walk or fly"}
                             else if f.tool==1 {"Click   swing     ·     Z / X   cut     ·     F   walk or fly"}
                             else {"Click   capture mouse     ·     WASD   move     ·     F   walk or fly"};
@@ -541,6 +568,8 @@ impl Menu {
                         }
                         ui.label(if f.spawn == IMPORT && f.preset() == EXPEDITION {"Autosaves on exit. Use this JSON and seed to resume.   F5   save    ·    F9   restore"}
                             else if f.preset() == EXPEDITION {"Autosaves on exit. Use the same seed to resume.   F5   save    ·    F9   restore"}
+                            else if f.spawn == HANGAR {"Fresh hangar each session. Save blueprints with Insert in stamp mode."}
+                            else if f.spawn == LOOKOUT {"F5   save lookout     ·     F9   restore this seed     ·     F   walk or fly"}
                             else if f.habitat().is_some() {"F5   save     ·     F9   restore     ·     One shared save per world"}
                             else {"Each session starts fresh. Use F5 to save and F9 to restore."});
                         let go=egui::Button::new(RichText::new("Go").strong().size(19.).color(INK)).fill(MINT).corner_radius(7);
@@ -787,7 +816,7 @@ pub(super) fn check() -> Result<()> {
     let art = artwork(&ctx)?;
     let mut menu = Menu::default();
     menu.launch.strength = "250".into();
-    for spawn in 0..IMPORT {
+    for spawn in (0..IMPORT).chain([LOOKOUT, HANGAR]) {
         menu.launch.spawn = spawn;
         let frame = ctx.run(egui::RawInput::default(), |ctx| menu.show(ctx, &art));
         if frame.shapes.is_empty() {
@@ -831,7 +860,11 @@ pub(super) fn check() -> Result<()> {
                         }
                         || parsed.flight_parked != (spawn == 1)
                         || parsed.flight_walkup != (spawn == 1 && seat == 0)
-                        || parsed.red_pickaxe != (tool == 1)
+                        || value("FRONTIER_EARTH_DEMOLITION") != match spawn {
+                            LOOKOUT => Some("1"), HANGAR => Some("hangar"), _ => None,
+                        }
+                        || flag("FRONTIER_EARTH_BOMBS") != (tool == 2 || spawn >= LOOKOUT)
+                        || parsed.red_pickaxe != (tool == 1 && spawn < LOOKOUT)
                         || !parsed.visual.native_lattice
                         || !parsed.rolling_terrain
                         || parsed.player_edit
@@ -934,6 +967,8 @@ pub(super) fn capture(dir: PathBuf) -> Result<()> {
     // Survey from outside the parked plane to keep the cockpit out of view.
     for (name, spawn, seat, seed) in [
         ("wilderness", 0, 0, 44),
+        ("lookout", LOOKOUT, 0, 44),
+        ("hangar", HANGAR, 0, 44),
         ("walkup", 1, 0, 44),
         ("pilot", 1, 1, 44),
         ("runway", 1, 0, 44),
@@ -950,7 +985,14 @@ pub(super) fn capture(dir: PathBuf) -> Result<()> {
         if name.starts_with("runway") {
             cmd.env("FRONTIER_DESKTOP_SURVEY", "1");
         }
-        let status = cmd.arg("--capture").arg(&png).status()?;
+        // The headless survey omits dynamic bodies and tools. Use the
+        // actual interactive renderer for the two construction starts.
+        let status = if menu.demolition().is_some() {
+            cmd.args(["--frames", "8", "--warmup", "0", "--capture-on-exit"])
+                .arg(&png).status()?
+        } else {
+            cmd.arg("--capture").arg(&png).status()?
+        };
         if !status.success() || !png.is_file() {
             return Err(format!("Desktop {name} capture failed").into());
         }

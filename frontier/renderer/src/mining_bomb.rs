@@ -4,6 +4,11 @@ use super::*;
 #[path = "mining_bomb_contact.rs"]
 mod contact;
 use contact::Mount;
+#[path = "mining_blast_batch.rs"]
+mod batch;
+#[path = "mining_blast_debris.rs"]
+pub(super) mod ejecta;
+pub(crate) use contact::PulseReport;
 
 pub(crate) fn bombs_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -18,8 +23,12 @@ const FLASH: f32 = 0.55;
 const RADIUS: i32 = 20;
 
 // The five-cell, 20 cm model has fixed mass independent of blast strength.
-const BODY_RADIUS: f64 = 0.10;
+pub(super) const BODY_RADIUS: f64 = 0.10;
 const MASS: f64 = 8.;
+pub(super) const SEPARATION_SPEED: f64 = 20.;
+fn pulse_budget_j(multiplier: u64) -> f64 {
+    0.5 * MASS * SEPARATION_SPEED * SEPARATION_SPEED * multiplier as f64
+}
 const GRAVITY: DVec3 = DVec3::new(0., -9.81, 0.);
 const AREA: f64 = std::f64::consts::PI * BODY_RADIUS * BODY_RADIUS;
 const VOLUME: f64 = AREA * (4. * BODY_RADIUS / 3.);
@@ -118,14 +127,18 @@ pub(crate) fn configure_bomb_strength() -> crate::Result<()> {
     Ok(())
 }
 
-fn strength() -> u64 {
+pub(super) fn strength() -> u64 {
     STRENGTH.get().copied().unwrap_or(1)
 }
 
 // Traverse from the point of impact, avoiding empty corners of the enclosing box.
 // Even at u64::MAX the radius fits i32 and the squared radius fits i64.
+fn symmetric_at(n: i32) -> i32 {
+    if n % 2 == 0 { n / 2 } else { -(n / 2 + 1) }
+}
+
 fn symmetric(bound: i32) -> impl Iterator<Item = i32> {
-    (0..=2 * bound).map(|n| if n % 2 == 0 { n / 2 } else { -(n / 2 + 1) })
+    (0..=2 * bound).map(symmetric_at)
 }
 
 fn squared_radius(multiplier: u64) -> i64 {
@@ -135,10 +148,18 @@ fn squared_radius(multiplier: u64) -> i64 {
 
 fn blast_columns(multiplier: u64) -> impl Iterator<Item = (i32, i32, i32)> {
     let squared = squared_radius(multiplier);
-    symmetric(squared.isqrt() as i32).flat_map(move |z| {
-        let slice = squared - i64::from(z).pow(2);
+    // Terrain edit leaves are ordered by X. Advance in contiguous strips
+    // on alternating sides of the origin to avoid revisiting every earlier
+    // leaf of the crater when publishing the next batch.
+    let r = squared.isqrt() as i32;
+    (0..=r / 8).flat_map(move |i| {
+        let lo = i * 8;
+        let hi = (lo + 7).min(r);
+        (lo..=hi).chain((lo.max(1)..=hi).map(|x| -x))
+    }).flat_map(move |x| {
+        let slice = squared - i64::from(x).pow(2);
         symmetric(slice.isqrt() as i32)
-            .map(move |x| (x, z, (slice - i64::from(x).pow(2)).isqrt() as i32))
+            .map(move |z| (x, z, (slice - i64::from(z).pow(2)).isqrt() as i32))
     })
 }
 
@@ -146,20 +167,39 @@ fn offsets(multiplier: u64) -> impl Iterator<Item = IVec3> {
     blast_columns(multiplier).flat_map(|(x, z, h)| symmetric(h).map(move |y| IVec3::new(x, y, z)))
 }
 
+// A batch reads a frozen scene, but a later one sees all earlier cuts.
+// Earth shoots disappear if a lower cell in the same column was removed.
+// Only where a column crosses a publication boundary, visit it top down
+// so even a column spanning many batches keeps its support until sampled.
+fn planted_offsets(multiplier: u64) -> impl Iterator<Item = IVec3> {
+    let mut used = 0;
+    blast_columns(multiplier).flat_map(move |(x, z, h)| {
+        used += 2 * h as usize + 1;
+        let split = used > BATCH;
+        used %= BATCH;
+        (0..=2 * h).map(move |i| {
+            let y = if split { h - i } else { symmetric_at(i) };
+            IVec3::new(x, y, z)
+        })
+    })
+}
+
 // Bound temporary work per update, never the size of the requested sphere.
-const BATCH: usize = 1 << 20;
+const BATCH: usize = 1 << 16;
 type Remaining = std::iter::Peekable<Box<dyn Iterator<Item = IVec3> + Send + Sync>>;
 
 // For a completed single-batch sphere, test actual hits in place. A face
 // neighbor can survive iff the longest outward step can leave the sphere.
 // We keep the original order, including ties, and never seed pre-existing air.
 pub(crate) fn retain_boundary(cells: &mut Vec<Cell>, center: Cell, squared: i64) {
-    cells.retain(|p| {
-        let x = (p.x - center.x).abs();
-        let y = (p.y - center.y).abs();
-        let z = (p.z - center.z).abs();
-        x * x + y * y + z * z + 2 * x.max(y).max(z) + 1 > squared
-    });
+    cells.retain(|&p| on_boundary(p, center, squared));
+}
+
+fn on_boundary(p: Cell, center: Cell, squared: i64) -> bool {
+    let x = (p.x - center.x).abs();
+    let y = (p.y - center.y).abs();
+    let z = (p.z - center.z).abs();
+    x * x + y * y + z * z + 2 * x.max(y).max(z) + 1 > squared
 }
 
 // A surviving face can touch only a line endpoint of the finished cut.
@@ -178,22 +218,35 @@ fn boundary((x, z, h): (i32, i32, i32)) -> impl Iterator<Item = IVec3> {
 
 pub(super) struct Frontier {
     before: World,
+    pending: Option<batch::Pending>,
+    // Above the exact shell cache limit, other writers could create new
+    // air tombstones. Continue the support flood, but never pay blast work
+    // to a face that cannot be attributed to this event.
+    last_solid: frontier_world::SolidSnapshot,
+    uncontested: bool,
+    // Keep actual exposed hits while the worst-case shell is small. For
+    // arbitrary radii use the bounded six-per-column reconstruction below.
+    shell: Option<Vec<Cell>>,
     columns: std::iter::Peekable<Box<dyn Iterator<Item = (i32, i32, i32)> + Send + Sync>>,
 }
 
 impl Frontier {
     fn for_large_blast(world: &World, multiplier: u64) -> Option<Box<Self>> {
-        // Through 27x all sampled unit cubes fit in a radius 61 ball
-        // (< BATCH). Skip even the column count on this common path.
+        // The unit sphere contains exactly 33,401 candidate cells.
         let mut n = 0;
-        if multiplier <= 27 || !blast_columns(multiplier).any(|(_, _, h)| {
+        if multiplier == 1 || !blast_columns(multiplier).any(|(_, _, h)| {
             n += 2 * h as usize + 1;
             n > BATCH
         }) {
             return None;
         }
         let columns: Box<dyn Iterator<Item = _> + Send + Sync> = Box::new(blast_columns(multiplier));
-        Some(Box::new(Self { before: world.clone(), columns: columns.peekable() }))
+        Some(Box::new(Self {
+            before: world.clone(), pending: None,
+            last_solid: world.solid_snapshot(), uncontested: true,
+            shell: (squared_radius(multiplier) <= 128 * 128).then(Vec::new),
+            columns: columns.peekable(),
+        }))
     }
 
     fn next_seeds(&mut self, world: &World, root: Cell) -> Vec<Cell> {
@@ -344,7 +397,15 @@ impl Mining {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn throw_or_detonate(&mut self, world: &mut World, camera: Camera) {
+        self.throw_or_detonate_in(world, camera, None, None);
+    }
+
+    pub(crate) fn throw_or_detonate_in(
+        &mut self, world: &mut World, camera: Camera, flight: Option<&mut FlightScene<'_>>,
+        vessel: Option<&mut (crate::rowboat::Boat, Mining)>,
+    ) {
         match self.bomb {
             State::Ready => {
                 let (point, dir) = crate::camera::pick_ray(world, camera);
@@ -355,16 +416,24 @@ impl Mining {
                     mount: Mount::Free,
                 };
             }
-            State::Armed { point, .. } => self.blast(world, point),
+            State::Armed { point, .. } => self.blast_at_strength_in(world, point, strength(), flight, vessel),
             State::Burst { .. } => {}
         }
     }
 
+    #[cfg(test)]
     pub(super) fn advance_bomb(
         &mut self,
         world: &mut World,
         dt: f32,
         surface: Option<&crate::voxel_waves::Surface>,
+    ) {
+        self.advance_bomb_in(world, dt, surface, None, None);
+    }
+
+    pub(super) fn advance_bomb_in(
+        &mut self, world: &mut World, dt: f32, surface: Option<&crate::voxel_waves::Surface>,
+        flight: Option<&mut FlightScene<'_>>, vessel: Option<&mut (crate::rowboat::Boat, Mining)>,
     ) {
         self.bomb_water = None;
         if !dt.is_finite() || dt <= 0. {
@@ -458,21 +527,42 @@ impl Mining {
         }
         if *left <= 0. {
             let location = *point;
-            self.blast(world, location);
+            self.blast_at_strength_in(world, location, strength(), flight, vessel);
         }
     }
 
-    fn blast(&mut self, world: &mut World, point: DVec3) {
-        // Both the fuse and remote trigger pass here exactly once. Later
-        // terrain batches no longer have an armed charge or an attachment.
-        self.strike_bomb_owner(world);
-        self.blast_at_strength(world, point, strength());
+    pub(super) fn blast_at_strength(&mut self, world: &mut World, point: DVec3, multiplier: u64) {
+        self.blast_at_strength_in(world, point, multiplier, None, None);
     }
 
-    fn blast_at_strength(&mut self, world: &mut World, point: DVec3, multiplier: u64) {
+    pub(super) fn blast_at_strength_in(
+        &mut self, world: &mut World, point: DVec3, multiplier: u64,
+        flight: Option<&mut FlightScene<'_>>, vessel: Option<&mut (crate::rowboat::Boat, Mining)>,
+    ) {
+        // Sample the intact scene once. Later terrain batches and their
+        // newly released pieces cannot receive this pressure a second time.
+        let pulse = self.strike_bomb_pieces_in(world, point, multiplier, flight, vessel);
+        self.last_blast = ejecta::Report::new(pulse);
+        self.last_blast.arm_release();
         self.blast_creature(world, point, (squared_radius(multiplier) as f64).sqrt() * voxel_size());
-        let cells: Box<dyn Iterator<Item = IVec3> + Send + Sync> = Box::new(offsets(multiplier));
-        let frontier = Frontier::for_large_blast(world, multiplier);
+        let root = Cell::from_meters(point.to_array());
+        let squared = squared_radius(multiplier);
+        // Freeze moving-owner cuts in the exact frame of this impact.
+        // Publication uses the fracture queue after contact indices retire.
+        if world.is_highlands() && crate::flags::enabled("FRONTIER_BLAST_RUBBLE", true) {
+            self.body_fractures.carve_ball(&self.detached, root, squared, &self.last_blast.rubble);
+        }
+        let placed = if multiplier > 1 && world.is_highlands() {
+            let mut sample = ejecta::Selection::new(root, &self.last_blast, self.fractures.len());
+            world.excavate_graded_ball(root, squared, |c,m| sample.observe(c,m,None))
+                .map(|hits| batch::Cut {hits, mask:None, sample})
+        } else { None };
+        let cells: Box<dyn Iterator<Item = IVec3> + Send + Sync> = if placed.is_some() {
+            Box::new(std::iter::empty())
+        } else if world.has_highlands_flora() {
+            Box::new(planted_offsets(multiplier))
+        } else { Box::new(offsets(multiplier)) };
+        let frontier = if placed.is_none() { Frontier::for_large_blast(world, multiplier) } else { None };
         self.support.cutting = frontier.is_some();
         self.bomb = State::Burst {
             point,
@@ -482,7 +572,11 @@ impl Mining {
             remaining: cells.peekable(),
             frontier,
         };
-        self.advance_blast(world);
+        if let Some(cut) = placed {
+            self.accept_cut(world,cut);
+        } else {
+            self.advance_blast(world);
+        }
     }
 
     fn advance_blast(&mut self, world: &mut World) {
@@ -490,7 +584,6 @@ impl Mining {
             point,
             squared,
             remaining,
-            removed,
             frontier,
             ..
         } = &mut self.bomb
@@ -498,25 +591,47 @@ impl Mining {
             return;
         };
         let root = Cell::from_meters(point.to_array());
-        if let Some(work) = frontier {
+        let cut = if let Some(work) = frontier {
             if !world.shares_terrain_source_lineage(&work.before) {
                 self.support.cutting = false;
                 self.bomb = State::Ready;
                 return;
             }
-            if remaining.peek().is_none() {
-                let seeds = work.next_seeds(world, root);
-                if work.columns.peek().is_none() {
+            if work.shell.is_none() {
+                work.uncontested &= world.matches_solid_snapshot(&work.last_solid);
+            }
+            if work.pending.is_none() && remaining.peek().is_none() {
+                let mut load = self.last_blast.load(root, *squared);
+                if !work.uncontested { load.reserve_j = 0.; }
+                let cached = work.shell.is_some();
+                let seeds = work.shell.take().unwrap_or_else(|| work.next_seeds(world, root));
+                if cached || work.columns.peek().is_none() {
                     *frontier = None;
                 }
                 self.support.cutting = false;
-                self.support.request(world, seeds, Vec3::ZERO);
+                self.support.request_blast(world, seeds, load, false);
                 return;
             }
-        }
-        let cells = world.excavate_batch(
-            remaining.by_ref().take(BATCH).map(|delta| offset(root, delta))
-        );
+            let Some(cut) = work.step(world, remaining, root, &self.last_blast,
+                self.fractures.len(), self.interactive_contacts) else { return };
+            if work.shell.is_none() {
+                work.last_solid = world.solid_snapshot();
+            }
+            if let Some(shell) = &mut work.shell {
+                shell.extend(cut.hits.iter().copied().filter(|&p| on_boundary(p, root, *squared)));
+            }
+            cut
+        } else {
+            let sample = ejecta::Selection::new(root, &self.last_blast, self.fractures.len());
+            batch::Cut::apply(world, root, remaining.by_ref().take(BATCH), sample)
+        };
+        self.accept_cut(world,cut);
+    }
+
+    fn accept_cut(&mut self, world: &mut World, cut: batch::Cut) {
+        let State::Burst { point, squared, removed, frontier, .. } = &mut self.bomb else { return; };
+        let root = Cell::from_meters(point.to_array());
+        let batch::Cut { hits: cells, mask, sample } = cut;
         if !cells.is_empty() {
             if *removed == 0 {
                 self.impacts += 1;
@@ -525,11 +640,12 @@ impl Mining {
             self.mined += cells.len();
             let squared = *squared;
             let multiple = frontier.is_some();
+            sample.publish(&mut self.last_blast, &mut self.fractures, *point, &self.broken_faces);
             // Wake debris and discard stale bond damage throughout the cut.
             // Only the face-based Earth solver can discard interior seeds.
-            self.invalidate_terrain(&cells);
+            self.invalidate_cut(&cells, mask.as_ref());
             if !multiple {
-                self.support.request_sphere(world, cells, root, squared);
+                self.support.request_blast(world, cells, self.last_blast.load(root, squared), true);
             }
         }
     }
@@ -688,13 +804,13 @@ mod tests {
     #[test]
     fn multibatch_cuts_the_entire_rod_before_releasing_only_its_tip() {
         let root = Cell { x: -122, y: 10, z: -71 };
-        let rod = |z: i32| offset(root, IVec3::Z * z);
+        let rod = |x: i32| offset(root, IVec3::X * x);
         let mut world = World::empty(7).with_anchors([root]).unwrap();
         world.set_batch((0..=102).map(|z| (rod(z), Material::Stone)));
         // An old tombstone on a different part of the sphere must not
         // wake an unrelated floating model just beyond it.
-        let hole = offset(root, IVec3::X * 100);
-        let unrelated = offset(hole, IVec3::X);
+        let hole = offset(root, IVec3::Z * 100);
+        let unrelated = offset(hole, IVec3::Z);
         world.replay_terrain_edits([(hole, Material::Air), (unrelated, Material::Wood)]);
         let mut mining = Mining::new(false);
         mining.broken_faces.insert([root, rod(1)], [Material::Stone; 2]);
@@ -709,7 +825,7 @@ mod tests {
         mining.finish_pending(&mut world).unwrap();
         assert!(mining.detached.is_empty());
         assert!(mining.check_bomb_save().is_err());
-        for _ in 0..8 {
+        for _ in 0..(4_200_000_usize.div_ceil(BATCH) + 2) {
             mining.advance_bomb(&mut world, 0.1, None);
             mining.finish_pending(&mut world).unwrap();
             if mining.check_bomb_save().is_ok() { break; }
@@ -721,6 +837,43 @@ mod tests {
         assert!((0..=102).all(|z| world.material(rod(z)) == Material::Air));
         assert_eq!(world.material(unrelated), Material::Wood);
         assert!(!mining.pending());
+    }
+
+    #[test]
+    fn split_blast_column_counts_shoot_before_cutting_its_support() {
+        use frontier_world::vegetation::PlantVoxel;
+
+        #[derive(Debug)]
+        struct Shoot(Cell);
+        impl frontier_world::highlands::HighlandsFlora for Shoot {
+            fn voxel(&self, c: Cell) -> Option<PlantVoxel> {
+                (c == self.0).then_some(PlantVoxel {
+                    cell: c, material: Material::Leaf, color: Material::Leaf.color(),
+                })
+            }
+            fn voxel_in_world(&self, c: Cell, world: &World) -> Option<PlantVoxel> {
+                let shoot = self.voxel(c)?;
+                (world.cell_overrides(offset(c, -IVec3::Y)).0 == Some(Material::Stone))
+                    .then_some(shoot)
+            }
+        }
+
+        // In the ordinary centre-first order the first address of batch
+        // two sits immediately above a cell in batch one.
+        let root = Cell { x: -11, y: 1_000_000, z: 23 };
+        let tip = offset(root, offsets(2).nth(BATCH).unwrap());
+        let soil = offset(tip, -IVec3::Y);
+        assert!(offsets(2).take(BATCH).any(|p| offset(root, p) == soil));
+        let mut world = World::highlands(7).with_highlands_flora(std::sync::Arc::new(Shoot(tip)));
+        world.set(soil, Material::Stone);
+        assert_eq!(world.material(tip), Material::Leaf);
+        let mut mining = Mining::new(false);
+        mining.blast_at_strength(&mut world, center(root), 2);
+        mining.advance_blast(&mut world);
+        assert_eq!((mining.impacts, mining.mined), (1, 2));
+        for c in [tip, soil] {
+            assert_eq!(world.cell_overrides(c).0, Some(Material::Air));
+        }
     }
 
     #[test]
@@ -768,25 +921,22 @@ mod tests {
             let mut world = base.clone();
             let mut pages = Edits::new(&world);
             let start = Instant::now();
-            let area = offsets(multiplier).take(BATCH).map(|d| offset(root, d));
+            let area = offsets(multiplier).map(|d| offset(root, d));
             let hits = if optimized {
-                world.excavate_batch(area)
-            } else {
-                let hits: Vec<_> = area.filter(|&cell| {
-                    !matches!(world.material_without_fluid(cell), Material::Air | Material::Water)
-                }).collect();
-                world.set_batch(hits.iter().map(|&c| (c, Material::Air)));
+                let mut report = ejecta::Report::new(contact::PulseReport { budget_j: pulse_budget_j(multiplier), ..Default::default() });
+                let mut sample = ejecta::Selection::new(root, &report, 0);
+                let (hits, mask) = world.excavate_indexed(area, |c,m,t| sample.observe(c,m,t));
+                std::hint::black_box(mask);
+                let mut chips = Vec::new();
+                sample.publish(&mut report, &mut chips, center(root), &HashMap::new());
+                std::hint::black_box((chips, report));
                 hits
+            } else {
+                world.excavate_batch(area)
             };
             let cpu = start.elapsed();
             let start = Instant::now();
-            if optimized {
-                assert!(pages.update(&world));
-            } else {
-                // Simulate the old journal miss on the same source.
-                assert!(hits.len() > 4096);
-                pages = Edits::new(&world);
-            }
+            assert!(pages.update(&world));
             let packing = start.elapsed();
             std::hint::black_box(&pages);
             (hits, world, [cpu.as_secs_f64() * 1e3, packing.as_secs_f64() * 1e3])
@@ -803,7 +953,9 @@ mod tests {
                     println!("Earth {strength}x, {} hits per pair, {repeats} measured pairs", a.len());
                     // Exercise the same worker inputs with and without interior
                     // cells. Check grouping, pivots, pigments and world ownership.
-                    let support = |mut scene: World, mut changed: Vec<Cell>, reduced: bool| {
+                    // Isolate the thread-local column and atlas caches. The worker
+                    // creation cost is outside both elapsed samples.
+                    let support = |mut scene: World, mut changed: Vec<Cell>, reduced: bool| std::thread::spawn(move || {
                         let timer = Instant::now();
                         if reduced {
                             retain_boundary(&mut changed, root, squared_radius(strength));
@@ -813,7 +965,7 @@ mod tests {
                         let result = scene.excavate_loaded(&changed);
                         let ms = timer.elapsed().as_secs_f64() * 1e3;
                         (scene, result, changed.len(), ms)
-                    };
+                    }).join().unwrap();
                     let (source, (rocks, plants), count, full_ms) = support(old, a, false);
                     let (test, (r, p), reduced, face_ms) = support(new, b, true);
                     assert!(source.terrain_edits().eq(test.terrain_edits()));
@@ -828,7 +980,7 @@ mod tests {
                         assert_eq!(before.module, after.module);
                         assert_eq!(before.voxels, after.voxels);
                     }
-                    println!("Earth {strength}x support seeds {count} -> {reduced}, single control-first \
+                    println!("Earth {strength}x support seeds {count} -> {reduced}, fresh workers control-first \
                               ms {full_ms:.3} -> {face_ms:.3}, {} rocks and {} plants", r.len(), p.len());
                     continue;
                 }
@@ -852,14 +1004,14 @@ mod tests {
         // At 125x the closed sphere has radius 100. The post goes in the
         // first batch and the marker in the last. The floor and deck are
         // one cell below and above the post, both outside the sphere.
-        let post = offset(root, IVec3::X * 100);
-        let late = offset(root, IVec3::Z * 100);
+        let post = offset(root, IVec3::Z * 100);
+        let late = offset(root, IVec3::X * 100);
         let mut edits = vec![(late, Material::Stone)];
         let mut deck = Vec::new();
         for x in -1..=9 {
             for z in -5..=4 {
                 for y in -1..=3 {
-                    let c = offset(post, IVec3::new(x, y, z));
+                    let c = offset(post, IVec3::new(z, y, x));
                     // Leave a one-cell air gap to the sides and roof.
                     // The rear wall connects the roof to the landing pad.
                     let m = if c == post || (x >= 0 && (y == -1 || y == 3 || x == 9)) {
@@ -897,6 +1049,7 @@ mod tests {
         mining.support.times_ms = [0.; 2];
         let mut phases = Vec::new();
         let mut queued = Vec::new();
+        let intact = world.clone();
         let samples = blast_columns(125).map(|(_, _, h)| 2 * h as usize + 1).sum::<usize>();
         let batches = samples.div_ceil(BATCH);
         // One frontier pass after the direct batches. A support barrier
@@ -967,6 +1120,7 @@ mod tests {
                   planned edit bytes without GPU growth or lighting {queued:?}",
                  mining.mined, mining.detached.len(), mining.support.times_ms);
 
+        let direct_hits = mining.mined;
         let camera = Camera { position: center(post) + DVec3::Y * 1.5, ..Camera::fixture() };
         let mut ticks = Vec::new();
         for _ in 0..180 {
@@ -985,10 +1139,17 @@ mod tests {
         assert!(landed.distance(release - DVec3::Y * voxel_size()) < 0.003);
         assert_eq!(world.material(offset(post, -IVec3::Y)), Material::Stone);
         assert!(deck.iter().all(|&c| world.material(c) == Material::Air));
-        assert_eq!(mining.settled_material(offset(post, IVec3::X * 4)), Some(Material::Wood));
+        assert_eq!(mining.settled_material(offset(post, IVec3::Z * 4)), Some(Material::Wood));
         println!("Earth landing and flash, {} synchronous scene steps including drains, \
                   total {:.3} ms, worst {:.3} ms", ticks.len(), ticks.iter().sum::<f64>(),
                  ticks.into_iter().fold(0., f64::max));
+
+        // Keep the independent point-query oracle out of timed work.
+        // It must see each shoot before any part of its stem was cut.
+        let expected = offsets(125).filter(|&p| {
+            !matches!(intact.material_without_fluid(offset(root, p)), Material::Air | Material::Water)
+        }).count();
+        assert_eq!(direct_hits, expected);
     }
 
     #[test]

@@ -23,8 +23,13 @@ struct Set<'a> {
     parts: &'a mut [Fragment],
     rocks: &'a mut [FallingBody],
     hull: Option<&'a mut Boat>,
+    loads: Vec<breakage::Strike>,
 }
 
+#[path = "actor_breakage.rs"]
+mod breakage;
+#[path = "actor_candidates.rs"]
+mod candidates;
 #[path = "actor_drift.rs"]
 mod drift;
 
@@ -144,8 +149,11 @@ impl Set<'_> {
                 for i in edge.pair {
                     saved[i].3 = true;
                 }
-                if matches!(saved[edge.pair[0]].0, Actor::Part(_)) {
+                if let Actor::Part(slot) = saved[edge.pair[0]].0 {
                     *loss += r.loss;
+                    if let Some(load) = breakage::Strike::capture(slot, &self.parts[slot], edge.point, r) {
+                        self.loads.push(load);
+                    }
                 }
             }
             for ((actor, end, spin, active), node) in saved.drain(..).zip(nodes.drain(..)) {
@@ -218,6 +226,7 @@ pub(crate) fn test_hull(
         parts: &mut [],
         rocks,
         hull: Some(boat),
+        loads: Vec::new(),
     }
     .solve(&mut events, &mut 0., None)
 }
@@ -254,13 +263,17 @@ impl Scene {
         if !crate::physics::enabled() {
             return;
         }
-        let mut events = Vec::new();
+        // A parked or piloted strike may have just separated new aircraft
+        // sections. Their first free sweep starts on the next tick. Neither
+        // detection nor continuation may rewind an old rock against them.
+        let end = self.before_separation.take().unwrap_or(self.bodies.len()).min(self.bodies.len());
+        let parts = &mut self.bodies[..end];
         // Render grids are exact rigid hull geometry. They have a different
         // pivot from the loaded boat and never contribute another mass.
         let old_hull =
             vessel
                 .as_mut()
-                .filter(|_| !self.bodies.is_empty())
+                .filter(|_| !parts.is_empty())
                 .map(|(boat, _, grid)| {
                     let (center, orientation) = grid.world_pose();
                     let (pivot, q) = boat.poses()[0];
@@ -270,44 +283,12 @@ impl Scene {
                         orientation,
                     }
                 });
-        for (slot, part) in self.bodies.iter().enumerate() {
-            let from = self.contact_starts.get(slot).copied().unwrap_or(part.pose);
-            let radius = part
-                .shape
-                .collision_points
-                .iter()
-                .map(|g| g.radius)
-                .fold(part.shape.size.length() * 0.5, f32::max);
-            if let (Some(old), Some((_, start, grid))) = (old_hull, vessel.as_ref()) {
-                let (end, _) = grid.world_pose();
-                if sweep::reaches(
-                    from.center - old.center,
-                    part.pose.center - end,
-                    f64::from(radius + grid.contact_radius()),
-                ) {
-                    if let Some(hit) = part.first_hit(grid, from, old) {
-                        events.push(Event {
-                            actors: [Actor::Part(slot), Actor::Hull],
-                            start: [from, *start],
-                            hit,
-                        });
-                    }
-                }
-            }
-            for (i, old) in contacts.swept_candidates(rocks, from.center, part.pose.center, radius)
-            {
-                if rocks[i].sleeping() && part.sleep >= 1.2 {
-                    continue;
-                }
-                if let Some(hit) = part.first_hit(&rocks[i], from, old) {
-                    events.push(Event {
-                        actors: [Actor::Part(slot), Actor::Rock(i)],
-                        start: [from, old],
-                        hit,
-                    });
-                }
-            }
-        }
+        let grid = old_hull.zip(vessel.as_ref()).map(|(old, (_, start, grid))| {
+            (&**grid, old, *start)
+        });
+        let mut events = candidates::detect(
+            parts, &self.contact_starts, rocks, contacts, grid, sweep::jobs::workers(),
+        );
         self.contact_starts.clear();
         let hull_start = vessel.as_ref().map(|(_, pose, _)| pose.center);
         let hull = vessel.map(|(boat, start, _)| {
@@ -317,8 +298,9 @@ impl Scene {
         });
         let mut set = Set {
             rocks,
-            parts: &mut self.bodies,
+            parts,
             hull,
+            loads: Vec::new(),
         };
         let mut impacts = Vec::new();
         let capture = continuation.is_some();
@@ -340,5 +322,9 @@ impl Scene {
                 hull_start,
             );
         }
+        // No shape or actor index may change while resolving the graph
+        // or continuing the unused part of an isolated sweep.
+        let loads = set.loads;
+        self.break_pairs(loads);
     }
 }

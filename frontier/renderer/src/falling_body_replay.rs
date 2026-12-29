@@ -529,7 +529,7 @@ fn native_stone_slabs_after_release() {
             None,
             count,
             voxels,
-            Some(&runs),
+            Some(rock_runs::Input::World(&runs)),
             Vec3::ZERO,
             world.seed(),
             None,

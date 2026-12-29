@@ -269,7 +269,9 @@ impl FallingBody {
         let lo = Cell::from_meters((self.center.min(end) - r).to_array());
         let hi = Cell::from_meters((self.center.max(end) + r).to_array());
         let mut near = surface.is_some_and(|s| s.touches(lo, hi));
-        if !near {
+        // The swept live-water check below already covers every edited
+        // cell on the centroid rays. Only generated water needs a survey.
+        if !near && !(crate::physics::enabled() && super::dry_floor(world, lo, hi).is_some()) {
             for point in [self.center, end] {
                 let c = Cell::from_meters(point.to_array());
                 let column = world.column(c.x, c.z);

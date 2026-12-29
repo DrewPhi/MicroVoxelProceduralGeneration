@@ -425,10 +425,22 @@ impl FallingBody {
         edge: Vec3,
         points: impl Iterator<Item = Vec3>,
     ) -> Option<(DVec3, DVec3, f32)> {
+        sweep::Lattice::raw(self).overlap_depth(pose, edge, points)
+    }
+}
+
+impl sweep::Lattice<'_> {
+    pub(crate) fn overlap_depth(
+        self,
+        pose: Pose,
+        edge: Vec3,
+        points: impl Iterator<Item = Vec3>,
+    ) -> Option<(DVec3, DVec3, f32)> {
+        let body = self.body;
         let own = voxel_size() as f32;
-        let inverse = self.rotation.conjugate();
+        let inverse = body.rotation.conjugate();
         let relative = inverse * pose.orientation;
-        let origin = inverse * (pose.center - self.center).as_vec3() + self.center_local;
+        let origin = inverse * (pose.center - body.center).as_vec3() + body.center_local;
         let local = [Vec3::X, Vec3::Y, Vec3::Z];
         let other = local.map(|v| relative * v);
         let width = |a: Vec3| {
@@ -453,63 +465,40 @@ impl FallingBody {
             let n = axis.normalize();
             (n, width(n))
         });
+        let packed = sweep::Packed::new(&axes);
         let mut depth = 0.;
         let mut normal = Vec3::ZERO;
         let mut sum = DVec3::ZERO;
         let mut count = 0;
         for arm in points {
             let p = origin + relative * arm;
-            if (p - self.center_local).length_squared()
-                > (self.radius + edge.length() * 0.5).powi(2)
+            if (p - body.center_local).length_squared()
+                > (body.radius + edge.length() * 0.5).powi(2)
             {
                 continue;
             }
             let low = ((p - bound) / own).ceil().as_ivec3();
             let high = ((p + bound) / own).floor().as_ivec3();
-            for x in low.x..=high.x {
-                for y in low.y..=high.y {
-                    'cell: for z in low.z..=high.z {
-                        let cell = Cell {
-                            x: i64::from(x),
-                            y: i64::from(y),
-                            z: i64::from(z),
-                        };
-                        if self.local_material(cell).is_none() {
-                            continue;
-                        }
-                        let center = IVec3::new(x, y, z).as_vec3() * own;
-                        let delta = p - center;
-                        let mut overlap = f32::INFINITY;
-                        let mut axis = Vec3::ZERO;
-                        for &(n, r) in &axes {
-                            let gap = delta.dot(n);
-                            let d = r - gap.abs();
-                            if d <= 1e-6 {
-                                continue 'cell;
-                            }
-                            if d < overlap {
-                                overlap = d;
-                                axis = n * gap.signum();
-                            }
-                        }
-                        if overlap > depth + 1e-6 {
-                            depth = overlap;
-                            normal = axis;
-                            count = 0;
-                            sum = DVec3::ZERO;
-                        }
-                        if (depth - overlap).abs() <= 1e-6 && axis.dot(normal) > 0.9999 {
-                            sum += ((center + p) * 0.5 - self.center_local).as_dvec3();
-                            count += 1;
-                        }
-                    }
+            self.visit(low, high, |cell| {
+                let center = cell.as_vec3() * own;
+                let delta = p - center;
+                let Some((overlap, axis)) = packed.overlap(delta) else { return };
+                if overlap > depth + 1e-6 {
+                    depth = overlap;
+                    normal = axis;
+                    count = 0;
+                    sum = DVec3::ZERO;
                 }
-            }
+                if (depth - overlap).abs() <= 1e-6 && axis.dot(normal) > 0.9999 {
+                    sum += ((center + p) * 0.5 - body.center_local).as_dvec3();
+                    count += 1;
+                }
+            });
         }
         (count > 0).then(|| {
             (
-                self.center + self.rotation.as_dquat() * (sum / f64::from(count)),
-                (self.rotation * normal).as_dvec3(),
+                body.center + body.rotation.as_dquat() * (sum / f64::from(count)),
+                (body.rotation * normal).as_dvec3(),
                 depth,
             )
         })

@@ -267,6 +267,15 @@ impl<'a> Reach<'a> {
             })
     }
 
+    pub(crate) fn overlaps_box(&self, center: glam::DVec3, size: glam::Vec3) -> bool {
+        let radius = f64::from(size.length()) * 0.5 + frontier_world::voxel_size();
+        self.boat.is_some_and(|m| m.detached.iter().any(|b| {
+            b.within(center, radius) && crate::falling_body::sweep::intersects_box(b, center, size)
+        })) || self.aircraft.as_ref().is_some_and(|(hull, origin, inverse)| {
+            hull.blocks_box(*inverse, (center - *origin).as_vec3(), size)
+        })
+    }
+
     pub(crate) fn parked_blocks(&self, eye: glam::DVec3, dir: glam::Vec3, distance: f64) -> bool {
         self.aircraft.as_ref().is_some_and(|(hull, origin, inverse)| {
             let start = (eye - *origin).as_vec3();

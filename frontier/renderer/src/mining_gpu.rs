@@ -90,6 +90,8 @@ pub struct Display {
     receiver: wgpu::BindGroup,
     shadows: Option<falling_shadow::Shadows>,
     pose_revision: u64,
+    earth_depth: std::cell::Cell<Option<(u64, DVec3, Vec3)>>,
+    pub(crate) shadow_focus: Option<DVec3>,
     pub samples: u32,
 }
 
@@ -179,6 +181,8 @@ impl Display {
             receiver,
             shadows: None,
             pose_revision: 0,
+            earth_depth: std::cell::Cell::new(None),
+            shadow_focus: None,
             pipeline,
             uniform,
             grid,
@@ -241,7 +245,8 @@ impl Display {
         let mut displaced = None;
         let mut breaks = breaks.into_iter();
         let mut boundary = breaks.next().unwrap_or(count);
-        if self.shadows.is_none() && count != 0 {
+        if self.shadows.is_none() && (count != 0 || crate::mining::bombs_enabled()
+            || crate::mining::demolition::requested()) {
             self.shadows = receiver
                 .filter(|r| r.texture.width() > 1)
                 .map(|_| falling_shadow::Shadows::new(device));
@@ -251,6 +256,8 @@ impl Display {
         // causes a large crown or vessel to be uploaded again.
         let mut index = 0;
         let mut first = 0;
+        let mut area = 0.;
+        let mut offset = DVec3::ZERO;
         while first < count {
             let animal_batch = first >= creature_start;
             if animal_batch {
@@ -310,7 +317,7 @@ impl Display {
                     });
                     upload
                         .grid
-                        .extend(src.grid.iter().map(|g| g.batched(slot, offset)));
+                        .extend(src.grid.iter().map(|g| g.batched(slot, offset).placed_pigment(body.pigment_frame)));
                 }
                 let cells = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("Detached body native voxel blocks"),
@@ -367,6 +374,22 @@ impl Display {
             let mut dirty = false;
             for (body, previous) in group.iter().zip(&mut gpu.poses) {
                 let (visible, caster) = body.visibility(camera);
+                // Center Earth's local map on the nearby assembly. Use
+                // apparent area so a flying chip cannot lead a large panel
+                // out of frame. Accumulate during the existing pose pass.
+                // Weight all nearby casters, including those behind the
+                // camera. Turning in place must not move the shadow map.
+                if caster && mining.has_detached() {
+                    let delta = body.world_pose().0 - camera.position;
+                    let d2 = delta.length_squared();
+                    if d2 < 48. * 48. {
+                        let r2 = f64::from(body.contact_radius()).powi(2);
+                        let t = ((48. - d2.sqrt()) / 16.).clamp(0., 1.);
+                        let weight = r2 * (t * t * (3. - 2. * t)) / (d2.max(1.) + r2);
+                        offset += delta * weight;
+                        area += weight;
+                    }
+                }
                 gpu.visible |= visible;
                 gpu.caster |= caster;
                 let (pivot, rotation) = body.model_pose();
@@ -386,6 +409,7 @@ impl Display {
                 queue.write_buffer(&gpu.pose, 0, bytemuck::cast_slice(&gpu.poses));
             }
         }
+        self.shadow_focus = (area > 0.).then(|| camera.position + offset / area.max(0.0001));
         if self.bodies.len() > index {
             self.bodies.truncate(index);
             self.pose_revision = self.pose_revision.wrapping_add(1);
@@ -421,6 +445,7 @@ impl Display {
             self.pose_revision = self.pose_revision.wrapping_add(1);
         }
         self.bodies.clear();
+        self.shadow_focus = None;
         self.creature_batches = None;
         self.grids.grid.clear();
         self.grids.cells.clear();
@@ -507,6 +532,12 @@ impl Display {
         if casters.clone().next().is_none() {
             return false;
         }
+        // Depth belongs to the world-aligned light frame. A translated eye
+        // updates the receiver transform but does not move the stored layer.
+        // A replacement receiver creates a new Display (and empty key).
+        let key = (self.pose_revision, projection.center, projection.light);
+        if self.earth_depth.get() == Some(key) { return true; }
+        self.earth_depth.set(Some(key));
         shadow.draw(
             queue,
             encoder,

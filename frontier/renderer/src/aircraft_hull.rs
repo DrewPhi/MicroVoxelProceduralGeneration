@@ -12,6 +12,8 @@ mod edits;
 mod immersion;
 #[path = "aircraft_ground.rs"]
 mod ground;
+#[path = "aircraft_pressure.rs"]
+mod pressure;
 pub(crate) use ground::TerrainPages;
 
 /// The pilot pose is relative to the model origin. A fragment rotates
@@ -162,7 +164,7 @@ pub(crate) struct Hull {
 impl Hull {
     /// Bound the posed assembly about its current centre of mass without
     /// touching the model lattice or allocating articulated sections.
-    pub(super) fn broad_radius(plane: &Aircraft, pose: Camera) -> f32 {
+    pub(crate) fn broad_radius(plane: &Aircraft, pose: Camera) -> f32 {
         let view = plane.presentation(pose);
         let joints = damage::pose_joints(view);
         edits::coarse_radius(view.kind, &joints, view.wing_flex) as f32
@@ -174,7 +176,7 @@ impl Hull {
         Self::from_assembly(Assembly::flight(plane.attached(), view, &damage::pose_joints(view)))
     }
 
-    fn from_assembly(body: Assembly<'_>) -> Self {
+    pub(crate) fn from_assembly(body: Assembly<'_>) -> Self {
         let mut hull = Self {
             kind: body.kind,
             attached: body.attached,

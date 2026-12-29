@@ -94,16 +94,61 @@ impl Hull {
     /// Test a sight line (edge = 0) or a stationary world voxel. Both
     /// endpoints are in world axes relative to the parked aircraft origin.
     pub(crate) fn blocks_edit(&self, inverse: Mat3, start: Vec3, end: Vec3, edge: f32) -> bool {
+        self.blocks_except(inverse, start, end, edge, |_, _| false)
+    }
+
+    pub(super) fn blocks_except(
+        &self, inverse: Mat3, start: Vec3, end: Vec3, edge: f32,
+        excluded: impl Fn(Part, IVec3) -> bool,
+    ) -> bool {
         debug_assert!(edge == 0. || start == end);
+        self.blocks_query::<false>(inverse, start, end, Vec3::splat(edge), excluded)
+    }
+
+    /// A parked plane can overlap one corner of a large construction.
+    /// Share the joint pose and one SAT per part across the whole volume.
+    pub(crate) fn blocks_box(&self, inverse: Mat3, center: Vec3, size: Vec3) -> bool {
+        self.blocks_query::<true>(inverse, center, center, size, |_, _| false)
+    }
+
+    fn blocks_query<const BOX: bool>(
+        &self, inverse: Mat3, start: Vec3, end: Vec3, size: Vec3,
+        excluded: impl Fn(Part, IVec3) -> bool,
+    ) -> bool {
         let a = inverse * start;
         let b = inverse * end;
-        let half = inverse.abs() * Vec3::splat(edge * 0.5);
+        let half = inverse.abs() * (size * 0.5);
         let lo = a.min(b) - half;
         let hi = a.max(b) + half;
         if lo.cmpgt(self.high).any() || hi.cmplt(self.low).any() { return false; }
         let model = structural_cells(self.kind);
         for s in &self.parts {
             if lo.cmpgt(s.high).any() || hi.cmplt(s.low).any() { continue; }
+            if BOX {
+                // Avoid scanning an entire diagonal rest-space AABB. Empty
+                // pages and completely detached stations never enter the SAT.
+                let (scale, rot, _) = s.joint.to_scale_rotation_translation();
+                let q = (Quat::from_mat3(&inverse.transpose()) * rot).normalize();
+                let planes = BoxSweep::boxes(q, scale.abs() * damage::EDGE, size);
+                for page in pages(self.kind, s.part) {
+                    if page.members & self.attached == 0 { continue; }
+                    let (mid, radius) = page.posed_box(s, self.flex_limit());
+                    if (a - mid).abs().cmpgt(half + radius + 0.0001).any() { continue; }
+                    let base = page.low & IVec3::splat(!7);
+                    for (z, mut bits) in page.layers.into_iter().enumerate() {
+                        while bits != 0 {
+                            let i = bits.trailing_zeros() as i32;
+                            bits &= bits - 1;
+                            let c = base + IVec3::new(i & 7, i >> 3, z as i32);
+                            let Some((_, local)) = self.posed_cell(s, c) else { continue };
+                            let delta = inverse.transpose() * local - start;
+                            if planes.entry(delta, delta).is_some() { return true; }
+                        }
+                    }
+                }
+                continue;
+            }
+            let edge = size.x;
             let rest = |p| s.inverse.transform_point3(p) / damage::EDGE - 0.5;
             let (first, last) = (rest(a), rest(b));
             let up = s.inverse.transform_vector3(Vec3::Y) / damage::EDGE;
@@ -117,7 +162,7 @@ impl Hull {
             });
             let mut hit = false;
             candidates(s.bounds, first, last, extent, |c| {
-                if hit || !model[s.part as usize].contains_key(&c) { return; }
+                if hit || !model[s.part as usize].contains_key(&c) || excluded(s.part, c) { return; }
                 let node = damage::owner_for(self.kind, s.part, c);
                 if !damage::live(self.attached, node) { return; }
                 let center = (c.as_vec3() + 0.5) * damage::EDGE;
@@ -357,6 +402,8 @@ mod tests {
         let reach = Reach::near(eye, None, Some(&parked));
         let block = Cell::from_meters(tip.to_array());
         assert!(reach.overlaps(block));
+        let pitch = frontier_world::voxel_size() as f32;
+        assert!(reach.overlaps_box(tip, Vec3::new(9., 1., 5.) * pitch));
         assert!(reach.blocked(eye, Vec3::Z, 0.5));
         let mut world = World::empty(71);
         world.set(target, Material::Snow);
@@ -369,7 +416,41 @@ mod tests {
         parked.0.dynamics.attached &= !(1 << 8);
         let clear = Reach::near(eye, None, Some(&parked));
         assert!(!clear.overlaps(block));
+        assert!(!clear.overlaps_box(tip, Vec3::splat(pitch)));
         assert!(mine.overlay_near(&world, camera, 1., true, now, &clear).outline.is_some());
+    }
+
+    #[test]
+    fn highlands_camera_build_parked_box_matches_native_cells_after_roll_and_flex() {
+        let mut plane = twin();
+        plane.dynamics.wing_flex = [0.32, -0.16];
+        let pose = Camera { yaw: 0.53, pitch: 0.24, roll: -0.35, ..level() };
+        let inverse = axes(pose).transpose();
+        let hull = Hull::new(&plane, pose);
+        let pitch = frontier_world::voxel_size() as f32;
+        let size = Vec3::new(5., 1., 3.) * pitch;
+        let mut tested = 0;
+        for section in &hull.parts {
+            // Include small child grids, flexed stations and empty spaces.
+            let Some(page) = pages(hull.kind, section.part).first() else { continue };
+            let base = page.low & IVec3::splat(!7);
+            let (z, bits) = page.layers.iter().enumerate().find(|(_, b)| **b != 0).unwrap();
+            let i = bits.trailing_zeros() as i32;
+            let cell = base + IVec3::new(i & 7, i >> 3, z as i32);
+            let Some((_, local)) = hull.posed_cell(section, cell) else { continue };
+            for shift in [0., 0.23, 40.] {
+                let center = inverse.transpose() * local + Vec3::Y * shift;
+                let exact = (-2..=2).any(|x| (-1..=1).any(|z| {
+                    let p = center + Vec3::new(x as f32, 0., z as f32) * pitch;
+                    hull.blocks_edit(inverse, p, p, pitch)
+                }));
+                assert_eq!(hull.blocks_box(inverse, center, size), exact);
+                if shift == 0. { assert!(exact); }
+                if shift == 40. { assert!(!exact); }
+            }
+            tested += 1;
+        }
+        assert!(tested > 1);
     }
 
     #[test]

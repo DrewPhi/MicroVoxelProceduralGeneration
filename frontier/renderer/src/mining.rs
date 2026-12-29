@@ -23,8 +23,11 @@ mod grove_trial;
 mod drive;
 #[path = "mining_pry.rs"]
 mod pry;
+#[path = "mining_bore.rs"]
+mod bore;
 #[path = "mining_build.rs"]
 mod construction;
+pub(crate) use construction::BuildStudy;
 #[path = "rotor_trial.rs"]
 mod rotor_trial;
 #[path = "creature_trial.rs"]
@@ -34,9 +37,21 @@ pub(crate) use creature_trial::{conure_enabled, expedition_enabled, expedition_v
 mod foot;
 #[path = "quarry_saw.rs"]
 mod quarry_saw;
+#[path = "mining_hangar.rs"]
+mod hangar;
+#[path = "mining_demolition.rs"]
+pub(crate) mod demolition;
 #[path = "mining_bomb.rs"]
 mod bomb;
 pub(crate) use bomb::{bombs_enabled, configure_bomb_strength, retain_boundary};
+
+/// Borrow the live flight owners only for this scene step. In chase view
+/// the pilot's camera and the aircraft body have different poses.
+pub(crate) struct FlightScene<'a> {
+    pub parked: Option<&'a mut (crate::aircraft::Aircraft, Camera)>,
+    pub pilot: Option<(&'a mut crate::aircraft::Aircraft, Camera)>,
+    pub wreckage: &'a mut destruction::Scene,
+}
 #[path = "mining_salvage.rs"]
 mod salvage;
 #[path = "mining_session.rs"]
@@ -120,10 +135,10 @@ pub struct Overlay {
     pulse: Option<[f32; 2]>,
     bomb_label: Option<String>,
     save_notice: Option<&'static str>,
+    pub(crate) range: Option<demolition::RangeInfo>,
     cracked: bool,
     bag_litres: Option<f64>,
-    build_outlines: Vec<[[f32; 2]; 4]>,
-    build_message: Option<String>,
+    build: construction::BuildOverlay,
 }
 
 impl Overlay {
@@ -160,27 +175,7 @@ impl Overlay {
             painter.line_segment(line, Stroke::new(1., Color32::from_rgb(255, 228, 192)));
         }
         let bright = Color32::from_rgb(244, 245, 237);
-        if let Some(message) = &self.build_message {
-            painter.text(
-                cursor + Vec2::new(0., 52.),
-                egui::Align2::CENTER_TOP,
-                message,
-                egui::FontId::proportional(14.),
-                bright,
-            );
-        }
-        for outline in &self.build_outlines {
-            let points = outline.map(|p| {
-                egui::pos2(
-                    rect.left() + (p[0] + 1.) * 0.5 * rect.width(),
-                    rect.top() + (1. - p[1]) * 0.5 * rect.height(),
-                )
-            });
-            painter.add(Shape::closed_line(
-                points.to_vec(),
-                Stroke::new(1.0, Color32::from_rgb(136, 237, 181)),
-            ));
-        }
+        self.build.draw(&painter, rect);
         if let Some(litres) = self.bag_litres {
             painter.text(
                 cursor + Vec2::new(0., 32.),
@@ -658,10 +653,15 @@ mod body_labels;
 pub struct Mining {
     quarry: quarry_saw::Trial,
     bomb: bomb::State,
+    last_blast: bomb::ejecta::Report,
+    demolition: Option<demolition::Trial>,
+    hangar: Option<hangar::Trial>,
     save_notice: Option<(Instant, &'static str)>,
     bomb_water: Option<crate::play_water::WaterSweep<'static>>,
     grove: grove_trial::Trial,
     build: construction::Build,
+    stowed_build: Option<Box<construction::BuildTool>>,
+    bore: Option<crate::falling_body::fracture::Carve>,
     rotor: rotor_trial::Trial,
     companion: creature_trial::Trial,
     labels: body_labels::Labels,
@@ -740,14 +740,14 @@ impl Mining {
         self.transfer_faces(previous);
     }
 
-    fn profile_physics() -> Option<std::time::Instant> {
+    pub(crate) fn profile_physics() -> Option<std::time::Instant> {
         static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         PROFILE.get_or_init(|| crate::flags::enabled("FRONTIER_PHYSICS_TIMING", false))
             .then(std::time::Instant::now)
     }
 
     pub(crate) fn pending(&self) -> bool {
-        self.support.active() || self.body_fractures.active()
+        self.bore.is_some() || self.support.active() || self.body_fractures.active()
     }
 
     pub(crate) fn finish_pending(&mut self, world: &mut World) -> crate::Result<()> {
@@ -759,6 +759,7 @@ impl Mining {
         drained?;
         let support = Self::profile_physics();
         self.body_fractures.finish(&mut self.detached);
+        self.poll_bore(true);
         let split = Self::profile_physics();
         self.contacts.advance(&mut self.detached, world, 0.);
         if let (Some(t), Some(a), Some(b)) = (start, support, split) {
@@ -791,7 +792,7 @@ impl Mining {
                 "\"active_loose_pieces\":{},\"terrain_cracks\":{},",
                 "\"rigid_bodies\":{},\"sleeping_bodies\":{},",
                 "\"contact_worker\":{},\"split_timber\":{},",
-                "\"body_words\":{},\"body_upload_words\":{},\"session_work\":{}}}"
+                "\"body_words\":{},\"body_upload_words\":{},\"last_blast\":{},\"demolition\":{},\"hangar\":{},\"session_work\":{}}}"
             ),
             self.impacts,
             self.mined,
@@ -804,6 +805,9 @@ impl Mining {
             self.contacts.split_timber,
             cpu_words,
             gpu_words,
+            self.last_blast.json(),
+            self.demolition.as_ref().map_or(serde_json::Value::Null, demolition::Trial::report),
+            self.hangar.as_ref().map_or(serde_json::Value::Null, hangar::Trial::report),
             self.ledger.report(&self.body_fractures.ledger)
         )
     }
@@ -813,6 +817,7 @@ impl Mining {
     }
 
     pub fn cancel(&mut self) {
+        self.stow_build();
         self.repeat_charge = None;
         self.recovery = None;
         self.held = None;
@@ -869,6 +874,39 @@ impl Mining {
         }
     }
 
+    fn nearest_solid(&self, world: &World, eye: DVec3, direction: Vec3, reach: f64) -> Option<Aim> {
+        let axis = direction.as_dvec3().normalize();
+        let mut aim = frontier_world::raycast_solid(
+            world,
+            eye.to_array(),
+            direction.as_dvec3().to_array(),
+            reach,
+        )
+        .map(|hit| Aim {
+            point: eye + axis * hit.distance,
+            body: None,
+            hit,
+        });
+        for index in self
+            .contacts
+            .near(&self.detached, eye, reach as f32)
+        {
+            let body = &self.detached[index];
+            let limit = aim.map_or(reach, |aim| aim.hit.distance);
+            if let Some(hit) = body.ray(eye, direction, limit) {
+                if hit.distance == limit && aim.is_some() { continue; }
+                aim = Some(Aim {
+                    hit,
+                    point: eye + axis * hit.distance,
+                    body: Some(body.id),
+                });
+            }
+        }
+        // Interior starts have no exposed face, but still occlude any
+        // exposed face behind them. Keep them until nearest-hit selection.
+        aim.filter(|aim| aim.hit.normal != [0; 3])
+    }
+
     fn aim_at(&mut self, world: &World, camera: Camera) {
         let (eye, direction) = crate::camera::pick_ray(world, camera);
         let key = (
@@ -883,41 +921,8 @@ impl Mining {
         if !self.aim_signature.as_ref().is_some_and(|(last, source)| {
             *last == key && world.matches_solid_snapshot(source)
         }) {
-            let axis = direction.as_dvec3().normalize();
-            let reach = if self.pick.is_some() {
-                PICK_REACH
-            } else {
-                HAND_REACH
-            };
-            self.aim = frontier_world::raycast_solid(
-                world,
-                eye.to_array(),
-                direction.as_dvec3().to_array(),
-                reach,
-            )
-            .map(|hit| Aim {
-                point: eye + axis * hit.distance,
-                body: None,
-                hit,
-            });
-            for index in self
-                .contacts
-                .near(&self.detached, eye, reach as f32)
-            {
-                let body = &self.detached[index];
-                let limit = self.aim.map_or(reach, |aim| aim.hit.distance);
-                if let Some(hit) = body.ray(eye, direction, limit) {
-                    if hit.distance == limit && self.aim.is_some() { continue; }
-                    self.aim = Some(Aim {
-                        hit,
-                        point: eye + axis * hit.distance,
-                        body: Some(body.id),
-                    });
-                }
-            }
-            // Interior starts have no exposed face, but still occlude any
-            // exposed face behind them. Keep them until nearest-hit selection.
-            self.aim = self.aim.filter(|aim| aim.hit.normal != [0; 3]);
+            let reach = if self.pick.is_some() { PICK_REACH } else { HAND_REACH };
+            self.aim = self.nearest_solid(world, eye, direction, reach);
             self.aim_signature = Some((key, world.solid_snapshot()));
         }
     }
@@ -1433,14 +1438,14 @@ impl Mining {
         surface: Option<&crate::voxel_waves::Surface>,
         mut vessel: Option<&mut (crate::rowboat::Boat, Mining)>,
         air: Option<crate::aircraft::Air<'_>>,
-        parked: Option<&(crate::aircraft::Aircraft, Camera)>,
+        mut flight: Option<FlightScene<'_>>,
     ) {
         self.quarry_trial(world, camera, dt);
         // Use the same completed pose sweep as other coupled actors.
         // Keep existing blast batches ahead of the support publication.
         let moving_bomb = self.bomb.tracks_motion(world);
         if !moving_bomb {
-            self.advance_bomb(world, dt, surface);
+            self.advance_bomb_in(world, dt, surface, flight.as_mut(), vessel.as_deref_mut());
         }
         if !active {
             self.cancel();
@@ -1456,6 +1461,7 @@ impl Mining {
             let seconds = self.repeat_charge.unwrap() + dt;
             if seconds >= CHARGE_SECONDS {
                 self.aim_at(world, camera);
+                let parked = flight.as_ref().and_then(|f| f.parked.as_deref());
                 let reach = crate::shared_world::Reach::near(camera.position, None, parked);
                 self.stroke = self.swing(world, camera, 1., &reach);
                 self.repeat_charge = Some(0.);
@@ -1499,13 +1505,14 @@ impl Mining {
             self.aim_signature = None;
         }
         let start = Self::profile_physics();
+        self.poll_bore(false);
         let wrecks = std::mem::take(&mut self.track_wreckage);
         let projectile = moving_bomb && !self.detached.is_empty();
         let coupled = vessel.is_some() || wrecks;
         self.contacts.track_actors(projectile || (coupled && crate::physics::enabled()));
         self.step_contacts(world, camera.position, dt, surface, air, coupled || projectile);
         if moving_bomb {
-            self.advance_bomb(world, dt, surface);
+            self.advance_bomb_in(world, dt, surface, flight.as_mut(), vessel.as_deref_mut());
         }
         let contact = Self::profile_physics();
         let count = self.contacts.impacts.len();
@@ -1569,11 +1576,12 @@ impl Mining {
         reach: &crate::shared_world::Reach<'_>,
     ) -> Overlay {
         let pulse = self.quarry.pulse(camera, aspect);
+        let range = demolition::RangeInfo::new(self, world, active);
         let save_notice = self.save_notice
             .filter(|(at, _)| now.saturating_duration_since(*at).as_secs() < 3)
             .map(|(_, text)| text);
         if !active {
-            return Overlay { visible: pulse.is_some(), pulse, save_notice, ..Default::default() };
+            return Overlay { visible: pulse.is_some(), pulse, save_notice, range, ..Default::default() };
         }
         let visible = self.visible_aim(world, camera, reach);
         let outline = visible.and_then(|aim| {
@@ -1607,14 +1615,19 @@ impl Mining {
                     })
             })
         });
-        let (build_outlines, build_message) = self.build_overlay(camera, aspect);
         Overlay {
             pulse,
             creature: self.creature_overlay(camera, aspect),
-            bomb_label: bombs_enabled().then(|| self.bomb.label()),
+            bomb_label: bombs_enabled().then(|| {
+                let label = self.bomb.label();
+                if self.bomb.ready() && (self.demolition.is_some() || demolition::requested()) {
+                    if self.hangar.is_some() { format!("{label}    F4   Roof charge 125×") }
+                    else { format!("{label}    F4   Base charge") }
+                } else { label }
+            }),
             save_notice,
-            build_outlines,
-            build_message,
+            range,
+            build: self.build.overlay(camera, aspect),
             visible: true,
             outline,
             charge: self.charge(now),
@@ -1754,9 +1767,9 @@ mod tests {
                 cell, material: Material::Stone, color: Material::Stone.color(),
             }],
         }], Vec3::ZERO, 71);
-        let blocked = |m: &Mining, place| m.blocks_edit(eye, Vec3::Z, 5. * edge, place);
+        let blocked = |m: &Mining, place| m.blocks_edit(eye, Vec3::Z, 5. * edge, place, &[]);
         assert!(blocked(&mine, None));
-        assert!(!mine.blocks_edit(eye, Vec3::Z, 3. * edge, None));
+        assert!(!mine.blocks_edit(eye, Vec3::Z, 3. * edge, None, &[]));
         // Face contact permits placement. After a 45° turn the corner
         // penetrates but the centre ray still misses.
         let adjacent = p + DVec3::X * edge;

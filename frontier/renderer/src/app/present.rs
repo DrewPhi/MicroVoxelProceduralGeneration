@@ -32,17 +32,33 @@ impl Viewer {
             return Ok(());
         }
         let fixed_step = self.fixed_replay || self.benchmark_flight;
+        let physics_interval = match &mut self.live_hangar {
+            Some(run) => run.interval(self.total_frames, self.warmup, now, interval, self.presentation.requested),
+            None => interval,
+        };
         let physics::FrameAdmission { steps, dt, simulation_seconds } = self.game.scene_time.admit_frame(
             &mut self.presentation,
             physics::FrameRequest {
-                interval,
+                interval: physics_interval,
                 fixed_seconds: fixed_step.then_some(self.route_step),
-                shared_world: shared_world::enabled(),
+                shared_world: shared_world::enabled() || self.live_hangar.is_some(),
                 control_trace: self.control_trace.is_some(),
                 timed_physics: physics::enabled(),
             },
         );
         self.last_frame = now;
+        if self.fixed_replay {
+            if let Some(mut study) = self.build_study.take() {
+                study.step(self)?;
+                self.build_study = Some(study);
+            } else if let Some(mining) = &mut self.game.mining {
+                let mut scene = mining::FlightScene {
+                    parked: self.game.parked_aircraft.as_mut(), pilot: None,
+                    wreckage: &mut self.game.destruction,
+                };
+                mining.range_frame(&mut self.game.world, self.total_frames, &mut self.game.camera, &mut scene)?;
+            }
+        }
         if shared_world::enabled() { self.sync_carried_load(); }
         if self.game.player_edit.enabled {
             self.retry_queued_player_action();
@@ -104,7 +120,18 @@ impl Viewer {
         let editing = self.studio_frame();
         for step in 0..if editing { 0 } else { steps } {
             let last = step + 1 == steps;
+            if let Some(run) = &mut self.live_hangar {
+                let mut flight = mining::FlightScene {
+                    parked: self.game.parked_aircraft.as_mut(), pilot: None,
+                    wreckage: &mut self.game.destruction,
+                };
+                let tools = self.game.mining.as_mut().ok_or("Missing hangar")?;
+                tools.live_range_step(&mut self.game.world, run.slice(self.total_frames), &mut self.game.camera, &mut flight)?;
+            }
             self.advance_scene(dt, now, weather_frame.as_deref(), weather_fraction, last)?;
+        }
+        if let Some(run) = &mut self.live_hangar {
+            run.finish(&mut self.game)?;
         }
         if self.measure_scene {
             // Keep the component breakdown of one actual frame, including
@@ -568,7 +595,9 @@ impl Viewer {
         if let (Some(probe), Some(slot)) = (&mut self.gpu_probe, timing) {
             probe.submitted(slot);
         }
-        if let Some(dir) = &self.record_frames {
+        if let Some(dir) = self.record_frames.as_ref().filter(|_| {
+            self.build_study.as_ref().is_none_or(|s| s.record(self.total_frames))
+        }) {
             frame_record::record(gpu, &frame.texture, dir, self.total_frames)?;
         }
         frame.present();

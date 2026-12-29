@@ -72,6 +72,7 @@ impl Mining {
     ) {
         let independent = self.interactive_contacts
             && !coupled
+            && self.contacts.walker.is_none()
             && surface.is_none_or(|s| s.shore.is_none() && s.dry_hull.is_none());
         // Dense crowns from older saves can contain thousands of loose
         // wood chips. Keep trunk/limb contacts on the live clock. Chips
@@ -298,6 +299,42 @@ mod tests {
     #[test]
     fn heavy_body_moves_every_tick_while_timber_chips_run_independently() {
         background_step(256);
+    }
+
+    #[test]
+    fn walker_invalidates_pending_motion_and_steps_foreground_once() {
+        let world = World::empty(7);
+        let dt = physics::seconds(physics::BODY);
+        let mut mining = Mining::new(false);
+        mining.interactive_contacts = true;
+        for i in 0..128 {
+            let pivot = Cell { x: i * 8, y: 128, z: 0 };
+            mining.detached.push(FallingBody::new(DetachedVoxelBody {
+                pivot, module: None,
+                voxels: vec![PlantVoxel {
+                    cell: pivot, material: Material::Wood, color: Material::Wood.color(),
+                }],
+            }, glam::Vec3::ZERO, 7));
+        }
+        mining.detached[0].launch(
+            DVec3::new(-0.75, 0.875, 0.), glam::Quat::IDENTITY,
+            glam::Vec3::X * (1.5 / dt), glam::Vec3::ZERO,
+        );
+        let mut expected = mining.detached[1].clone();
+        expected.advance(&world, dt);
+        mining.step_contacts(&world, DVec3::ZERO, dt, None, None, false);
+        let job = &mining.worker.step.as_ref().unwrap().job;
+        while !job.is_finished() { std::thread::yield_now(); }
+        let mut camera = crate::walking::WalkingCamera::default();
+        camera.leave_seat([0., crate::walking::EYE_HEIGHT, 0.], [0.; 3]);
+        mining.contacts.walker = camera.rubble_target(0.);
+        mining.step_contacts(&world, DVec3::ZERO, dt, None, None, false);
+        mining.contacts.walker.take().unwrap().publish(&mut camera);
+        assert!(mining.worker.step.is_none());
+        assert_eq!((mining.worker.published, mining.worker.discarded), (0, 1));
+        assert!(camera.velocity()[0] > 0.);
+        assert!(mining.detached[0].world_pose().0.x < 0.);
+        assert_eq!(mining.detached[1].world_pose(), expected.world_pose());
     }
 
     fn background_step(chips: i64) {

@@ -8,6 +8,13 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+#[path = "body_carve.rs"]
+mod carve;
+pub(crate) use carve::Carve;
+#[path = "body_sphere.rs"]
+mod sphere;
+pub(crate) use sphere::Receipt as VolumeReceipt;
+
 const AXES: [IVec3; 6] = [
     IVec3::X,
     IVec3::NEG_X,
@@ -421,11 +428,20 @@ impl Source {
         let priced = joint.and_then(|j|j.price(self.stone.as_deref()?,&self.cracks));
         let mut pieces = self.split(priced);
         FallingBody::share_payloads(&mut pieces);
-        Prepared { pieces, joint:priced }
+        Prepared { pieces, joint:priced, exports: Vec::new() }
     }
 
     fn split(&self, joint: Option<rock_runs::Joint>) -> Vec<FallingBody> {
+        self.rebuild(joint, None)
+    }
+
+    fn rebuild(
+        &self, joint: Option<rock_runs::Joint>, removed: Option<&HashSet<IVec3>>,
+    ) -> Vec<FallingBody> {
         if let Some(spans) = &self.stone {
+            if let Some(cut) = removed {
+                return rock_runs::carve(spans, &self.cracks, self.direction, cut);
+            }
             return rock_runs::split(spans, &self.cracks, self.direction, joint);
         }
         let mut occupied = Vec::new();
@@ -436,12 +452,16 @@ impl Source {
                     for x in 0..sx {
                         let i = (offset + x + sx * (y + sy * z)) as usize;
                         if self.grids.cells[i] != 0 {
-                            occupied.push((lo + IVec3::new(x as i32, y as i32, z as i32), i));
+                            let p = lo + IVec3::new(x as i32, y as i32, z as i32);
+                            if !removed.is_some_and(|cut| cut.contains(&p)) {
+                                occupied.push((p, i));
+                            }
                         }
                     }
                 }
             }
         }
+        if occupied.is_empty() { return Vec::new(); }
         let mut labels = vec![0u32; self.grids.cells.len()];
         let mut components = 0;
         let mut queue = Vec::new();
@@ -480,6 +500,21 @@ impl Source {
                             owners[labels[j] as usize] = 1;
                         }
                     }
+                    // A bore may remove both endpoints of an earlier
+                    // crack. Keep the components adjacent to the new cut
+                    // distinct, but unrelated crown islands on the trunk.
+                    if let Some(removed) = removed {
+                        for &p in removed {
+                            for n in AXES.map(|dir| p + dir) {
+                                // Zero is the unlabelled foliage sentinel.
+                                // Marking it would reassign every leaf to
+                                // the first fragment before propagation.
+                                if let Some(i) = self.address(n).filter(|&i| labels[i] != 0) {
+                                    owners[labels[i] as usize] = 1;
+                                }
+                            }
+                        }
+                    }
                     components = 0;
                     for owner in &mut owners[1..] {
                         if *owner != 0 {
@@ -487,7 +522,7 @@ impl Source {
                             *owner = components;
                         }
                     }
-                    if components == 1 {
+                    if components == 1 && removed.is_none() {
                         return Vec::new();
                     }
                     let parent = owners[trunk];
@@ -504,12 +539,12 @@ impl Source {
                     }
                 }
                 solid_components = components;
-                if solid_components == 1 {
+                if solid_components == 1 && removed.is_none() {
                     return Vec::new();
                 }
                 while let Some((p, label)) = propagated.pop_front() {
                     for (n, j) in self.edges(p) {
-                        if labels[j] == 0 && !blocks(j) {
+                        if labels[j] == 0 && !blocks(j) && !removed.is_some_and(|set| set.contains(&n)) {
                             labels[j] = label;
                             propagated.push_back((n, label));
                         }
@@ -544,7 +579,7 @@ impl Source {
                 while let Some(p) = queue.pop() {
                     let mut seed = false;
                     for (n, j) in self.edges(p) {
-                        if labels[j] != 0 {
+                        if labels[j] != 0 || removed.is_some_and(|set| set.contains(&n)) {
                             continue;
                         }
                         if blocks(j) == solids {
@@ -558,7 +593,7 @@ impl Source {
                 }
             }
         }
-        if components < 2 {
+        if components < 2 && removed.is_none() {
             return Vec::new();
         }
         let mut voxels = vec![Vec::new(); components as usize];
@@ -596,7 +631,7 @@ impl Source {
             let (Some(i), Some(j)) = (self.address(a), self.address(b)) else {
                 continue;
             };
-            if labels[i] == labels[j] {
+            if labels[i] != 0 && labels[i] == labels[j] {
                 Arc::make_mut(&mut pieces[labels[i] as usize - 1].cracks).insert([a, b]);
             }
         }
@@ -605,11 +640,13 @@ impl Source {
 }
 
 struct Prepared {
+    exports: Vec<[u64; Material::ALL.len()]>,
     pieces: Vec<FallingBody>,
     joint: Option<rock_runs::Joint>,
 }
 
 struct Pending {
+    cut_count: usize,
     joint: Option<rock_runs::Joint>,
     id: u64,
     cracks: Arc<HashSet<[IVec3; 2]>>,
@@ -621,6 +658,7 @@ pub(crate) struct Fractures {
     pub(crate) ledger: super::impact::CollisionLedger,
     pending: VecDeque<(u64, Option<rock_runs::Joint>)>,
     worker: Option<Pending>,
+    volumes: HashMap<u64, Vec<sphere::Volume>>,
 }
 
 impl Fractures {
@@ -664,17 +702,22 @@ impl Fractures {
                 let prepared = job
                     .worker
                     .join()
-                    .unwrap_or_else(|_| Source::read(&bodies[i]).prepare(job.joint));
+                    .unwrap_or_else(|_| Source::read(&bodies[i]).prepare_with_volumes(
+                        job.joint, self.volumes.get(&job.id).map_or(&[], Vec::as_slice),
+                    ));
                 // A later stronger fault may arrive with no new local cracks.
                 // Never consume the parent under that pending transaction.
                 let superseded = self.pending.iter().any(|(id, joint)| {
                     *id == job.id && joint.is_some_and(|j|job.joint.is_none_or(|q|j.work>q.work))
                 });
-                if !superseded && Arc::ptr_eq(&job.cracks, &bodies[i].cracks) {
+                let same_cuts = job.cut_count == self.volumes.get(&job.id).map_or(0, Vec::len);
+                if same_cuts && !superseded && Arc::ptr_eq(&job.cracks, &bodies[i].cracks) {
                     changed |= self.install(bodies, i, prepared);
                 } else {
                     self.queue_contact(job.id, job.joint);
                 }
+            } else {
+                self.volumes.remove(&job.id);
             }
         }
         while self.worker.is_none() {
@@ -682,19 +725,25 @@ impl Fractures {
                 break;
             };
             let Some(i) = bodies.iter().position(|b| b.id == id) else {
+                self.volumes.remove(&id);
                 continue;
             };
             let source = Source::read(&bodies[i]);
+            let cuts: &[sphere::Volume] = self.volumes.get(&id).map_or(&[], Vec::as_slice);
             if (source.stone.is_none() && source.grids.cells.len() <= 2048) || wait {
-                changed |= self.install(bodies, i, source.prepare(joint));
+                let prepared = source.prepare_with_volumes(joint, cuts);
+                changed |= self.install(bodies, i, prepared);
             } else {
                 let cracks = source.cracks.clone();
+                let cut_count = cuts.len();
+                let work = cuts.to_vec();
                 match thread::Builder::new()
                     .name("frontier-fracture-body".into())
-                    .spawn(move || source.prepare(joint))
+                    .spawn(move || source.prepare_with_volumes(joint, &work))
                 {
                     Ok(worker) => {
                         self.worker = Some(Pending {
+                            cut_count,
                             id,
                             joint,
                             cracks,
@@ -702,8 +751,8 @@ impl Fractures {
                         })
                     }
                     Err(_) => {
-                        changed |=
-                            self.install(bodies, i, Source::read(&bodies[i]).prepare(joint))
+                        let prepared = Source::read(&bodies[i]).prepare_with_volumes(joint, cuts);
+                        changed |= self.install(bodies, i, prepared)
                     }
                 }
             }
@@ -755,21 +804,21 @@ impl Fractures {
         index: usize,
         prepared: Prepared,
     ) -> bool {
-        let Prepared {mut pieces, joint}=prepared;
-        if pieces.is_empty() {
-            return false;
-        }
+        let Prepared {mut pieces, joint, exports}=prepared;
+        let cut = !exports.is_empty();
         let parent = &bodies[index];
-        let rotation = parent.rotation;
-        for piece in &mut pieces {
-            let arm = rotation * (piece.center_local - parent.center_local);
-            piece.center = parent.center + arm.as_dvec3();
-            piece.rotation = parent.rotation;
-            piece.angular = parent.angular;
-            piece.velocity = parent.velocity + parent.angular.cross(arm);
-            piece.clock = parent.clock;
-            piece.timeline = parent.timeline;
+        if let Some(volumes) = self.volumes.remove(&parent.id) {
+            for (volume, counts) in volumes.into_iter().zip(exports) {
+                volume.receipt.record(counts);
+            }
         }
+        if pieces.is_empty() {
+            // A fracture with no children kept one connected owner. A cut
+            // with positive exports and no children consumed the whole owner.
+            if cut { bodies.remove(index); }
+            return cut;
+        }
+        carve::inherit_motion(parent, &mut pieces);
         let mut recoil = 0.;
         if let Some(joint) = joint {
             self.ledger.joint_j += joint.cost;
@@ -778,7 +827,9 @@ impl Fractures {
                 self.ledger.recoil_j += recoil;
             }
         }
-        self.ledger.split(parent, &pieces, recoil);
+        // A direct volume export carries its share of mass and motion out
+        // of the simulation. Only an ordinary split is a closed system.
+        if !cut { self.ledger.split(parent, &pieces, recoil); }
         let mut iter = pieces.into_iter();
         bodies[index] = iter.next().unwrap();
         bodies.extend(iter);
@@ -840,6 +891,45 @@ mod tests {
         let parts = Source::read(&body).split(None);
         assert_eq!(parts.len(), 2);
         assert_eq!(geometry(&parts), original);
+    }
+
+    #[test]
+    fn adjacent_cuts_leave_each_crown_on_its_own_limb_through_checkpoint() {
+        let voxel = |p, material: Material| PlantVoxel {
+            cell: cell(p),
+            color: material.color(),
+            material,
+        };
+        let body = FallingBody::new(
+            DetachedVoxelBody {
+                pivot: Cell::default(),
+                module: None,
+                voxels: (-3i32..=3)
+                    .map(|x| voxel(IVec3::X * x, if x.abs() == 3 { Material::Leaf } else { Material::Wood }))
+                    .chain([voxel(IVec3::Y, Material::Leaf)])
+                    .collect(),
+            },
+            Vec3::ZERO,
+            7,
+        );
+        // The first cut borders a leaf. The second also borders a
+        // removed neighbour. Neither zero label is a solid component.
+        for removed in [HashSet::from([IVec3::ZERO]), HashSet::from([IVec3::ZERO, IVec3::X])] {
+            let pieces = Source::read(&body).rebuild(None, Some(&removed));
+            let mut bytes = Vec::new();
+            checkpoint::write(&mut bytes, &pieces, std::iter::empty());
+            let (saved, tail) = checkpoint::read(&bytes).unwrap();
+            assert!(tail.is_empty());
+            for parts in [&pieces, &saved.bodies] {
+                assert_eq!(parts.len(), 2);
+                assert_eq!(parts.iter().map(FallingBody::native_cells).sum::<usize>(), 8 - removed.len());
+                for axis in [IVec3::NEG_X, IVec3::X] {
+                    let limb = parts.iter().find(|b| b.word(axis * 2) != 0).unwrap();
+                    assert_eq!(limb.word(axis * 3), body.word(axis * 3));
+                    assert_eq!(limb.word(-axis * 3), 0);
+                }
+            }
+        }
     }
 
     #[test]

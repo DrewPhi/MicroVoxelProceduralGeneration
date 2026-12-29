@@ -5,6 +5,7 @@ use super::*;
 mod controls;
 mod edits;
 mod launch;
+pub(crate) mod live;
 mod present;
 mod scene;
 mod streaming;

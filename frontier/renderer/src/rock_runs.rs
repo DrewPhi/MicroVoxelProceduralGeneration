@@ -29,22 +29,41 @@ impl Span {
     }
 }
 
+/// Released terrain starts in world coordinates. Fractures and checkpoints
+/// already have sorted local spans, so borrow them through the packing pass.
+#[derive(Clone, Copy)]
+pub(super) enum Input<'a> {
+    World(&'a [(Cell, i64, Material)]),
+    Local(&'a [Span]),
+}
+
+impl<'a> Input<'a> {
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::World(r) => r.len(),
+            Self::Local(s) => s.len(),
+        }
+    }
+
+    pub(super) fn iter(self) -> impl Iterator<Item = (Cell, i64, Material)> + Clone + 'a {
+        let (world, local): (&[_], &[_]) = match self {
+            Self::World(r) => (r, &[]),
+            Self::Local(s) => (&[], s),
+        };
+        world.iter().copied().chain(local.iter().map(|s| {
+            let base = Cell {
+                x: s.x.into(),
+                y: s.low.into(),
+                z: s.z.into(),
+            };
+            (base, i64::from(s.high), s.material)
+        }))
+    }
+}
+
 pub(super) fn rebuild(spans: &[Span], direction: Vec3) -> FallingBody {
-    let runs: Vec<_> = spans
-        .iter()
-        .map(|s| {
-            (
-                Cell {
-                    x: s.x.into(),
-                    y: s.low.into(),
-                    z: s.z.into(),
-                },
-                s.high as i64,
-                s.material,
-            )
-        })
-        .collect();
-    let voxels = runs.iter().flat_map(|&(base, top, material)| {
+    let runs = Input::Local(spans);
+    let voxels = runs.iter().flat_map(|(base, top, material)| {
         (base.y..=top).map(move |y| PlantVoxel {
             cell: Cell { y, ..base },
             material,
@@ -56,7 +75,7 @@ pub(super) fn rebuild(spans: &[Span], direction: Vec3) -> FallingBody {
         None,
         spans.iter().map(|s| s.len()).sum(),
         voxels,
-        Some(&runs),
+        Some(runs),
         Vec3::ZERO,
         0,
         Some(direction),
@@ -196,34 +215,200 @@ pub(super) fn split(
     if cracks.is_empty() && joint.is_none() {
         return Vec::new();
     }
-    let mut vertical = HashMap::<_, Vec<_>>::new();
-    let mut horizontal = HashSet::new();
-    for &[a, b] in cracks {
-        if a.y != b.y {
-            vertical.entry((a.x, a.z)).or_default().push(a.y);
-        } else {
-            horizontal.insert((a.x, a.z, b.x, b.z));
+    let nodes = divide(spans, cracks, None).unwrap_or_else(|| spans.to_vec());
+    components(nodes, cracks, direction, joint, false)
+}
+
+/// Excise native addresses in the original body frame. Unlike a fracture,
+/// even one connected survivor needs new geometry and mass properties.
+pub(super) fn carve(
+    spans: &[Span],
+    cracks: &HashSet<[IVec3; 2]>,
+    direction: Vec3,
+    removed: &HashSet<IVec3>,
+) -> Vec<FallingBody> {
+    let surviving = cracks.iter().copied()
+        .filter(|[a, b]| !removed.contains(a) && !removed.contains(b))
+        .collect();
+    let nodes = divide(spans, &surviving, Some(removed)).unwrap_or_else(|| spans.to_vec());
+    components(nodes, &surviving, direction, None, true)
+}
+
+// A sphere intersects an integer column in at most one interval. Check
+// the two analytical endpoints with the same predicate as a dense body.
+// Cancellation near a tangent can shift them. Bisect those rare cases
+// between a known interior cell and the outside, even for huge radii.
+fn sphere_interval(s: Span, center: DVec3, radius_sq: f64) -> Option<(i32, i32)> {
+    let dx = f64::from(s.x) - center.x;
+    let dz = f64::from(s.z) - center.z;
+    let horizontal = dx * dx + dz * dz;
+    if horizontal > radius_sq {
+        return None;
+    }
+    let inside = |y: i32| DVec3::new(dx, f64::from(y) - center.y, dz).length_squared() <= radius_sq;
+    let nearest = (center.y.round() as i32).clamp(s.low, s.high);
+    if !inside(nearest) {
+        return None;
+    }
+    let half = (radius_sq - horizontal).max(0.).sqrt();
+    let edge = |limit: i32, estimate: i32| {
+        if inside(limit) {
+            return limit;
         }
-    }
-    for heights in vertical.values_mut() {
-        heights.sort_unstable();
-    }
-    // Every vertical crack separates two nodes. A gap in occupancy does
-    // the same, even when both sides are in the very same storage brick.
-    let mut nodes = Vec::with_capacity(spans.len() + cracks.len());
-    for &s in spans {
-        let mut low = s.low;
-        if let Some(ys) = vertical.get(&(s.x, s.z)) {
-            for &y in &ys[ys.partition_point(|&v| v < low)..] {
-                if y >= s.high {
-                    break;
-                }
-                nodes.push(Span { low, high: y, ..s });
-                low = y + 1;
+        let y = estimate.clamp(limit.min(nearest), limit.max(nearest));
+        if inside(y) && !inside(y + (limit - nearest).signum()) {
+            return y;
+        }
+        let (mut hit, mut miss) = (nearest, limit);
+        while hit.abs_diff(miss) > 1 {
+            let mid = hit + (miss - hit) / 2;
+            if inside(mid) {
+                hit = mid;
+            } else {
+                miss = mid;
             }
         }
-        nodes.push(Span { low, ..s });
+        hit
+    };
+    Some((
+        edge(s.low, (center.y - half).ceil() as i32),
+        edge(s.high, (center.y + half).floor() as i32),
+    ))
+}
+
+/// Cut in native coordinates before changing frames. Each sphere pays
+/// only for growth of the disjoint union on a material span. Delay copying
+/// untouched spans until a hit so misses and complete erasure stay cheap.
+pub(super) fn carve_spheres(
+    spans: &[Span],
+    cracks: &HashSet<[IVec3; 2]>,
+    direction: Vec3,
+    spheres: &[(DVec3, f64)],
+) -> (Vec<FallingBody>, Vec<[u64; Material::ALL.len()]>) {
+    let mut counts = vec![[0u64; Material::ALL.len()]; spheres.len()];
+    if spheres.is_empty() {
+        return (Vec::new(), counts);
     }
+    let mut remaining = Vec::new();
+    let mut holes = Vec::<(i32, i32)>::new();
+    let mut start = 0;
+    for (i, &s) in spans.iter().enumerate() {
+        holes.clear();
+        for (&(center, radius_sq), count) in spheres.iter().zip(&mut counts) {
+            let Some((mut lo, mut hi)) = sphere_interval(s, center, radius_sq) else {
+                continue;
+            };
+            let first = holes.partition_point(|&(_, high)| high + 1 < lo);
+            let mut end = first;
+            let mut prior = 0;
+            while end < holes.len() && holes[end].0 <= hi + 1 {
+                let (a, b) = holes[end];
+                prior += b - a + 1;
+                lo = lo.min(a);
+                hi = hi.max(b);
+                end += 1;
+            }
+            count[s.material as usize] += (hi - lo + 1 - prior) as u64;
+            if first == end {
+                holes.insert(first, (lo, hi));
+            } else {
+                holes[first] = (lo, hi);
+                holes.drain(first + 1..end);
+            }
+            if lo == s.low && hi == s.high {
+                break;
+            }
+        }
+        if holes.is_empty() {
+            continue;
+        }
+        remaining.extend_from_slice(&spans[start..i]);
+        start = i + 1;
+        let mut low = s.low;
+        for &(a, b) in &holes {
+            if low < a {
+                remaining.push(Span { low, high: a - 1, ..s });
+            }
+            low = b + 1;
+        }
+        if low <= s.high {
+            remaining.push(Span { low, ..s });
+        }
+    }
+    if start == 0 {
+        return (Vec::new(), counts);
+    }
+    remaining.extend_from_slice(&spans[start..]);
+    if remaining.is_empty() {
+        return (Vec::new(), counts);
+    }
+    // The intervals stay sorted across column and material boundaries.
+    // Drop broken bonds incident to holes before splitting vertical spans.
+    let occupied = |p: IVec3| {
+        let i = remaining.partition_point(|s| (s.x, s.z, s.high) < (p.x, p.z, p.y));
+        remaining.get(i).is_some_and(|s| (s.x, s.z) == (p.x, p.z) && s.low <= p.y)
+    };
+    let surviving = cracks.iter().copied().filter(|[a, b]| occupied(*a) && occupied(*b)).collect();
+    let nodes = divide(&remaining, &surviving, None).unwrap_or(remaining);
+    (components(nodes, &surviving, direction, None, true), counts)
+}
+
+// Each event consumes the column through y. A crack retains y, a hole
+// ends at y-1. Reuse the original spans if no vertical split is needed.
+fn divide(
+    spans: &[Span],
+    cracks: &HashSet<[IVec3; 2]>,
+    removed: Option<&HashSet<IVec3>>,
+) -> Option<Vec<Span>> {
+    let mut vertical = Vec::new();
+    if let Some(cut) = removed {
+        vertical.extend(cut.iter().map(|p| ((p.x, p.z, p.y), p.y - 1)));
+    }
+    for &[a, b] in cracks {
+        if a.y != b.y {
+            vertical.push(((a.x, a.z, a.y), a.y));
+        }
+    }
+    if vertical.is_empty() {
+        return None;
+    }
+    vertical.sort_unstable();
+    let mut nodes = Vec::with_capacity(spans.len() + vertical.len());
+    let mut events = vertical.as_slice();
+    for &s in spans {
+        let mut low = s.low;
+        while let Some((&(key, high), rest)) = events.split_first() {
+            if key > (s.x, s.z, s.high) {
+                break;
+            }
+            events = rest;
+            debug_assert!(key >= s.key(), "cut outside the native spans");
+            if low <= high {
+                nodes.push(Span { low, high, ..s });
+            }
+            low = key.2 + 1;
+        }
+        if low <= s.high {
+            nodes.push(Span { low, ..s });
+        }
+    }
+    debug_assert!(events.is_empty());
+    Some(nodes)
+}
+
+fn components(
+    nodes: Vec<Span>,
+    cracks: &HashSet<[IVec3; 2]>,
+    direction: Vec3,
+    joint: Option<Joint>,
+    carved: bool,
+) -> Vec<FallingBody> {
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let horizontal: HashSet<_> = cracks.iter()
+        .filter_map(|[a, b]| (a.y == b.y).then_some((a.x, a.z, b.x, b.z)))
+        .collect();
     let mut parent: Vec<_> = (0..nodes.len()).collect();
     // Both sequences of neighbor keys are monotone in (x,z) span order.
     // A pair of cursors replaces a hash table of every occupied column.
@@ -280,31 +465,48 @@ pub(super) fn split(
         }
         start = end;
     }
-    if (1..parent.len()).all(|i| root(&mut parent, i) == 0) {
-        return Vec::new();
-    }
-    let mut ids = vec![usize::MAX; nodes.len()];
-    let mut groups: Vec<Vec<Span>> = Vec::new();
-    for (i, &s) in nodes.iter().enumerate() {
-        let r = root(&mut parent, i);
-        if ids[r] == usize::MAX {
-            ids[r] = groups.len();
-            groups.push(Vec::new());
+    drop(horizontal);
+    if (1..parent.len()).all(|i| parent[i] != i) {
+        if !carved {
+            return Vec::new();
         }
-        groups[ids[r]].push(s);
+        drop(parent);
+        let mut body = rebuild(&nodes, direction);
+        *Arc::make_mut(&mut body.cracks) = cracks.clone();
+        return vec![body];
     }
-    let mut pieces: Vec<_> = groups.iter().map(|g| rebuild(g, direction)).collect();
+    // join always links the higher index to the lower one. Convert parents
+    // to group IDs in order, reusing the same table for crack ownership.
+    let mut groups: Vec<(Vec<Span>, HashSet<[IVec3; 2]>)> = Vec::new();
+    for (i, &s) in nodes.iter().enumerate() {
+        if parent[i] == i {
+            parent[i] = groups.len();
+            groups.push(Default::default());
+        } else {
+            parent[i] = parent[parent[i]];
+        }
+        groups[parent[i]].0.push(s);
+    }
     let owner = |p: IVec3| {
         let k = nodes.partition_point(|s| (s.x, s.z, s.high) < (p.x, p.z, p.y));
-        ids[parent[k]]
+        parent[k]
     };
     for &[a, b] in cracks {
         let id = owner(a);
         if id == owner(b) {
-            Arc::make_mut(&mut pieces[id].cracks).insert([a, b]);
+            groups[id].1.insert([a, b]);
         }
     }
-    pieces
+    drop(nodes);
+    drop(parent);
+    groups
+        .into_iter()
+        .map(|(spans, cracks)| {
+            let mut child = rebuild(&spans, direction);
+            *Arc::make_mut(&mut child.cracks) = cracks;
+            child
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -495,6 +697,311 @@ mod tests {
         assert_eq!(chunks[1].cracks.as_ref(), &HashSet::from([internal]));
         assert_eq!(chunks[0].grids.cells.len(), 4);
         assert_eq!(chunks[1].grids.cells.len(), 8);
+    }
+
+    #[test]
+    fn sphere_intervals_match_dense_tangencies_and_cancellation() {
+        let n = MAX_COORD as i32;
+        let s = Span { x: 0, z: 0, low: -n, high: n, material: Material::Ice };
+        let one = 1f64.to_bits();
+        for (center, radius_sq) in [
+            (DVec3::new(-1., 0., 0.), f64::from_bits(one - 1)),
+            (DVec3::new(-1., 0., 0.), 1.),
+            (DVec3::new(-1., 0., 0.), f64::from_bits(one + 1)),
+            (DVec3::new(-0.5, -0.5, 1.), 1.5),
+            (DVec3::new(1e12, 1., 0.), 1e24),
+            (DVec3::new(0., f64::from(-n), 0.), 0.),
+            (DVec3::new(0., f64::from(n) + 2., 0.), 4.),
+        ] {
+            let hits = (s.low..=s.high).filter(|&y| {
+                DVec3::new(0., f64::from(y), 0.).distance_squared(center) <= radius_sq
+            });
+            let expected = hits.clone().next().zip(hits.last());
+            assert_eq!(sphere_interval(s, center, radius_sq), expected, "{center:?} {radius_sq}");
+        }
+    }
+
+    #[test]
+    fn ordered_spheres_match_point_cuts_across_materials_cracks_and_rotations() {
+        let mut spans = Vec::new();
+        let mut cracks = HashSet::new();
+        for x in -3..=2 {
+            for z in -2..=2 {
+                for (low, high, material) in [
+                    (-6, -3, Material::Wood),
+                    (-2, 0, Material::Stone),
+                    (1, 6, Material::Ice),
+                ] {
+                    if (x, z, low) != (0, 0, -2) {
+                        spans.push(Span { x, z, low, high, material });
+                    }
+                }
+                // One intact ligament beside a vertical bore.
+                if !matches!((x, z), (0, 0) | (-1, 0)) {
+                    cracks.insert([IVec3::new(x, 0, z), IVec3::new(x, 1, z)]);
+                }
+            }
+        }
+        cracks.insert([IVec3::new(-2, 0, 0), IVec3::new(-1, 0, 0)]);
+        cracks.insert([IVec3::new(-3, -4, -2), IVec3::new(-2, -4, -2)]);
+        cracks.insert([IVec3::new(2, 2, 2), IVec3::new(2, 3, 2)]);
+        let check = |spheres: &[(DVec3, f64)]| {
+            let mut cut = HashSet::new();
+            let mut charged = vec![[0u64; Material::ALL.len()]; spheres.len()];
+            for s in &spans {
+                for y in s.low..=s.high {
+                    let p = IVec3::new(s.x, y, s.z);
+                    if let Some(i) = spheres.iter().position(|&(c, r)| p.as_dvec3().distance_squared(c) <= r) {
+                        charged[i][s.material as usize] += 1;
+                        cut.insert(p);
+                    }
+                }
+            }
+            let (pieces, counts) = carve_spheres(&spans, &cracks, Vec3::Z, spheres);
+            assert_eq!(counts, charged);
+            if cut.is_empty() {
+                assert!(pieces.is_empty());
+                return pieces;
+            }
+            let dense = carve(&spans, &cracks, Vec3::Z, &cut);
+            assert_eq!(pieces.len(), dense.len());
+            for (a, b) in pieces.iter().zip(&dense) {
+                assert_eq!(a.native_cells(), b.native_cells());
+                assert_eq!(a.cracks, b.cracks);
+                assert_eq!(a.center_local, b.center_local);
+                assert_eq!(a.direction, Vec3::Z);
+                for s in &spans {
+                    for y in s.low..=s.high {
+                        let p = IVec3::new(s.x, y, s.z);
+                        assert_eq!(a.word(p), b.word(p), "{p:?}");
+                    }
+                }
+            }
+            pieces
+        };
+        check(&[]);
+        check(&[(DVec3::ZERO, 0.)]);
+        let ligament = (DVec3::new(-1., 0., 0.), 0.);
+        let pieces = check(&[ligament, ligament]);
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces.iter().map(|b| b.cracks.len()).sum::<usize>(), 2);
+        for i in 0..12 {
+            let q = glam::DQuat::from_rotation_z(f64::from(i) * 0.43)
+                * glam::DQuat::from_rotation_y(-0.72);
+            let local = q.conjugate() * DVec3::new(0.75, -2.125, -0.5);
+            check(&[
+                (local - DVec3::Y * 1.8, 1.25),
+                (local + DVec3::Y * 1.8, 1.25),
+                (local, 6.25),
+                ligament,
+                (local, 6.25),
+            ]);
+        }
+    }
+
+    #[test]
+    fn sphere_erases_nearly_a_billion_native_cells_without_expansion() {
+        let n = MAX_COORD as i32;
+        let spans: Vec<_> = (-7500..7500).map(|x| Span {
+            x, z: 0, low: -n, high: n,
+            material: if x < 0 { Material::Stone } else { Material::Wood },
+        }).collect();
+        let tangent = (DVec3::new(0.5, f64::from(-n), 0.), 0.25);
+        let all = (DVec3::ZERO, f64::from(n).powi(2) + 7500f64.powi(2));
+        let (pieces, counts) = carve_spheres(
+            &spans, &HashSet::new(), Vec3::X, &[tangent, tangent, all, all],
+        );
+        assert!(pieces.is_empty());
+        let half = 7500 * (2 * u64::from(MAX_COORD) + 1);
+        assert_eq!(counts[0][Material::Wood as usize], 2);
+        assert_eq!(counts[2][Material::Wood as usize], half - 2);
+        assert_eq!(counts[2][Material::Stone as usize], half);
+        assert_eq!(counts.iter().flatten().sum::<u64>(), 2 * half);
+    }
+
+    #[test]
+    fn carve_preserves_high_native_words_then_severs_a_saved_crack() {
+        let limit = MAX_COORD as i32;
+        let p = |x, y| IVec3::new(x, y, -17);
+        let mut spans = Vec::new();
+        for x in -4..=-3 {
+            for (low, high, material) in [(-limit, -1, Material::Stone), (0, limit, Material::Ice)] {
+                spans.push(Span { x, z: -17, low, high, material });
+            }
+        }
+        let before = rebuild(&spans, Vec3::Z);
+        let seam = [p(-4, 3), p(-4, 4)];
+        let internal = [p(-4, 15), p(-3, 15)];
+        let cracks = HashSet::from([
+            seam,
+            internal,
+            [p(-4, -17), p(-4, -16)],
+            [p(-4, -16), p(-3, -16)],
+            [p(-4, -1), p(-4, 0)],
+            [p(-4, 0), p(-4, 1)],
+        ]);
+        let cut = [-limit, -17, -16, -15, 0, limit].map(|y| p(-4, y)).into();
+        let pieces = carve(&spans, &cracks, Vec3::Z, &cut);
+        assert_eq!(pieces.len(), 1);
+        let b = &pieces[0];
+        assert_eq!(b.direction, Vec3::Z);
+        assert_eq!(b.native_cells(), before.native_cells() - cut.len());
+        assert_eq!(b.cracks.as_ref(), &HashSet::from([seam, internal]));
+        for y in -limit..=limit {
+            for q in [p(-4, y), p(-3, y)] {
+                let expected = if cut.contains(&q) { 0 } else { before.word(q) };
+                assert_eq!(b.word(q), expected, "{q:?}");
+            }
+        }
+        let mut bytes = Vec::new();
+        checkpoint::write(&mut bytes, &pieces, std::iter::empty());
+        let (saved, tail) = checkpoint::read(&bytes).unwrap();
+        assert!(tail.is_empty());
+        let restored = &saved.bodies[0];
+        let halves = carve(
+            restored.stone.as_deref().unwrap(),
+            &restored.cracks,
+            restored.direction,
+            &HashSet::from([p(-3, 3)]),
+        );
+        assert_eq!(halves.len(), 2);
+        assert_eq!(halves.iter().map(FallingBody::native_cells).sum::<usize>(), b.native_cells() - 1);
+        assert!(halves[0].cracks.is_empty());
+        assert_eq!(halves[1].cracks.as_ref(), &HashSet::from([internal]));
+        assert_eq!(halves[0].word(p(-4, 3)), before.word(p(-4, 3)));
+        assert_eq!(halves[1].word(p(-4, 4)), before.word(p(-4, 4)));
+    }
+
+    #[test]
+    fn carving_the_last_bridge_preserves_local_offsets_and_shares_identical_payloads() {
+        let mut spans = Vec::new();
+        let mut cut = HashSet::new();
+        for x in -16..32 {
+            if (0..16).contains(&x) {
+                spans.push(Span { x, z: -8, low: 0, high: 0, material: Material::Wood });
+                cut.insert(IVec3::new(x, 0, -8));
+            } else {
+                for z in -16..0 {
+                    for (low, high, material) in [(-32, 6, Material::Stone), (7, 31, Material::Wood)] {
+                        spans.push(Span { x, z, low, high, material });
+                    }
+                }
+            }
+        }
+        let mut twins = carve(&spans, &HashSet::new(), Vec3::X, &cut);
+        assert_eq!(twins.len(), 2);
+        FallingBody::share_payloads(&mut twins);
+        assert_eq!(twins[0].grids.cells.as_ptr(), twins[1].grids.cells.as_ptr());
+        for (i, b) in twins.iter().enumerate() {
+            assert_eq!(b.native_cells(), MIN_CELLS);
+            assert!(b.stone.is_some());
+            assert!(cut.iter().all(|&p| b.word(p) == 0));
+            let x = [-1, 16][i];
+            assert_eq!(b.blocking_cell(IVec3::new(x, 6, -8)), Some(Material::Stone));
+            assert_eq!(b.blocking_cell(IVec3::new(x, 7, -8)), Some(Material::Wood));
+        }
+    }
+
+    #[test]
+    fn carve_respects_a_cracked_side_and_distinguishes_complete_removal() {
+        let spans = [-1, 0].map(|x| Span { x, z: 0, low: 0, high: 2, material: Material::Stone });
+        let cracks = [0, 1].map(|y| [IVec3::new(-1, y, 0), IVec3::new(0, y, 0)]).into();
+        let cut = HashSet::from([IVec3::new(-1, 2, 0)]);
+        let pieces = carve(&spans, &cracks, Vec3::X, &cut);
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[0].native_cells(), 2);
+        assert_eq!(pieces[1].native_cells(), 3);
+        assert!(pieces.iter().all(|b| b.cracks.is_empty() && b.stone.is_none()));
+        let all = (-1..=0).flat_map(|x| (0..=2).map(move |y| IVec3::new(x, y, 0))).collect();
+        assert!(carve(&spans, &cracks, Vec3::X, &all).is_empty());
+    }
+
+    #[test]
+    #[ignore = "mixed material wall, exact release and two subsequent cuts"]
+    fn compact_body_carve_pressure() {
+        use std::time::Instant;
+        let mut spans = Vec::new();
+        for x in -320..320 {
+            for z in -16..16 {
+                for (low, high, material) in [
+                    (0, 135, Material::Stone),
+                    (136, 255, Material::Soil),
+                    (256, 391, Material::Wood),
+                    (392, 511, Material::Ice),
+                ] {
+                    spans.push(Span { x, z, low, high, material });
+                }
+            }
+        }
+        let count = 640 * 32 * 512;
+        let mut runs: Vec<_> = Input::Local(&spans).iter().collect();
+        runs.reverse();
+        let notch: HashSet<_> = (31..35)
+            .flat_map(|x| (119..152).flat_map(move |y| (0..16).map(move |z| IVec3::new(x, y, z))))
+            .collect();
+        let slice: HashSet<_> = (0..512)
+            .flat_map(|y| (-16..16).map(move |z| IVec3::new(0, y, z)))
+            .collect();
+        let edge = voxel_size() as f32;
+        let words = Material::ALL.map(|m| (linear_rgb(m.color()).packed() & 0xffffff) | ((m as u32) << 24));
+        let mut samples = [[0.; 5]; 3];
+        for sample in &mut samples {
+            let t = Instant::now();
+            let expanded = stone_bricks::expanded(&spans, &words, edge);
+            sample[0] = t.elapsed().as_secs_f64() * 1000.;
+            let t = Instant::now();
+            let (packed, index) = stone_bricks::pack(&spans, &words, edge);
+            sample[1] = t.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(expanded.cells, packed.cells);
+            assert_eq!(expanded.grid.len(), index.len());
+            assert!(expanded.grid.iter().zip(&packed.grid).all(|(a, b)| a.block() == b.block()));
+
+            let t = Instant::now();
+            let source = FallingBody::pack(
+                Cell::default(),
+                None,
+                count,
+                std::iter::empty(),
+                Some(Input::World(&runs)),
+                Vec3::ZERO,
+                0,
+                Some(Vec3::X),
+            );
+            sample[2] = t.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(source.stone.as_deref(), Some(spans.as_slice()));
+            assert_eq!(source.grids.cells, expanded.cells);
+            let t = Instant::now();
+            let first = carve(&spans, &source.cracks, source.direction, &notch);
+            sample[3] = t.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].native_cells(), count - notch.len());
+            let t = Instant::now();
+            let mut pieces = carve(
+                first[0].stone.as_deref().unwrap(),
+                &first[0].cracks,
+                first[0].direction,
+                &slice,
+            );
+            FallingBody::share_payloads(&mut pieces);
+            sample[4] = t.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(pieces.len(), 2);
+            assert_eq!(pieces.iter().map(FallingBody::native_cells).sum::<usize>(),
+                count - notch.len() - slice.len());
+            for b in &pieces {
+                assert!(b.stone.is_some());
+                assert!(notch.iter().chain(&slice).all(|&p| b.word(p) == 0));
+                assert!(b.grids.cells.len() < 128 * 1024);
+            }
+        }
+        let medians: [f64; 5] = std::array::from_fn(|i| {
+            let mut column = samples.map(|s| s[i]);
+            column.sort_unstable_by(f64::total_cmp);
+            column[1]
+        });
+        eprintln!(
+            "{count} voxels, {} runs, cuts {} + {}, median CPU ms [expanded layers, packed + index, release packing, notch, split] {medians:?}",
+            spans.len(), notch.len(), slice.len()
+        );
     }
 
     #[test]

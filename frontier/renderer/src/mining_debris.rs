@@ -167,7 +167,12 @@ impl Debris {
         }
     }
 
-    pub(super) fn wake_near(&mut self, pieces: &mut [Loose], cuts: &[Cell]) {
+    pub(super) fn wake_near(
+        &mut self,
+        pieces: &mut [Loose],
+        cuts: &[Cell],
+        mask: Option<&frontier_world::CutMask>,
+    ) {
         if cuts.is_empty() || (self.asleep.is_empty() && self.active.is_empty()) {
             return;
         }
@@ -223,13 +228,13 @@ impl Debris {
             if self
                 .asleep
                 .get(&c)
-                .is_some_and(|ids| ids.iter().any(|&i| nearby(&pieces[i], cuts, bounds)))
+                .is_some_and(|ids| ids.iter().any(|&i| nearby(&pieces[i], cuts, bounds, mask)))
             {
                 self.wake(pieces, c);
             }
         }
         for &i in &self.active[..active_before] {
-            if nearby(&pieces[i], cuts, bounds) {
+            if nearby(&pieces[i], cuts, bounds, mask) {
                 pieces[i].quiet = 0.;
             }
         }
@@ -365,14 +370,37 @@ fn edit_bounds(edits: &[Cell]) -> Option<(DVec3, DVec3)> {
     }))
 }
 
-fn nearby(chip: &Loose, cuts: &[Cell], bounds: (DVec3, DVec3)) -> bool {
+fn nearby(
+    chip: &Loose,
+    cuts: &[Cell],
+    bounds: (DVec3, DVec3),
+    mask: Option<&frontier_world::CutMask>,
+) -> bool {
     let radius = f64::from(chip.body.shape.size.length() + 2. * chip.edge);
     let p = chip.body.pose.center;
     if p.distance_squared(p.clamp(bounds.0, bounds.1)) >= radius * radius {
         return false;
     }
-    cuts.iter()
-        .any(|&c| center(c).distance_squared(chip.body.pose.center) < radius * radius)
+    // For dense cuts probe the small cube around this chip. Include a
+    // one-cell margin for rounding at large signed world coordinates.
+    if let Some(mask) = mask {
+        let h = (radius / voxel_size()).ceil() as i64 + 1;
+        if (2*h+1).saturating_pow(3) < cuts.len() as i64 {
+            let q = Cell::from_meters(p.to_array());
+            for x in q.x-h..=q.x+h {
+                for y in q.y-h..=q.y+h {
+                    for z in q.z-h..=q.z+h {
+                        let c = Cell { x, y, z };
+                        if mask.contains(c) && center(c).distance_squared(p) < radius * radius {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+    }
+    cuts.iter().any(|&c| center(c).distance_squared(p) < radius * radius)
 }
 
 /// A fragment's diagonal encloses every voxel corner even for a very
@@ -652,7 +680,7 @@ mod tests {
         m.advance(&mut w, Camera::fixture(), false, 1. / 60.);
         assert!(m.debris.active.is_empty());
         let cuts = [-128, 128].map(|x| Cell { x, y: 1500, z: 300 });
-        m.debris.wake_near(&mut m.fractures, &cuts);
+        m.debris.wake_near(&mut m.fractures, &cuts, None);
         assert_eq!(m.debris.active, [8, 24]);
         assert_eq!(m.debris.asleep.len(), 31);
     }

@@ -77,7 +77,10 @@ Use `./eval perf` for flight frame times.
 The `physics-load` excavation fixture alternates two implementations on a
 fixed Earth surface with 131,072 previous construction edits. It checks the
 order of removed cells and both resulting edit maps on every comparison.
-It reports CPU excavation and edit-page packing separately. GPU transfers,
+The control uses `excavate_batch` and the candidate uses the page sampler
+including chip selection and publication. Both run the same page update
+code. The comparison is one full-volume operation per sample. It reports
+CPU excavation and edit-page packing separately. GPU transfers,
 lighting, support searches and detached bodies are outside these two timers.
 For each size a separate control-first check compares support on the
 entire cut against its surviving six-face boundary, including pivots,
@@ -87,6 +90,34 @@ support publication and landing. Its synchronous checkpoint barriers
 expose worker cost. The queued byte count models dirty terrain ranges
 with enough GPU capacity. It excludes lighting and resource growth.
 The walking and rotating aircraft fixtures exercise separate physics workloads.
+
+### Construction and destruction
+
+| Command | Workload |
+| --- | --- |
+| `./eval visual --construction --film` | Exercise the build tool on seed 44. Place a timber wall, cut a doorway, rotate the copy, remove its footing and measure the fall. Without `--film`, retain selected stills. |
+| `./eval visual --demolition --film` | Record the Earth lookout before and after a 1× charge at frame 24. Remove `--film` to capture only the final image. |
+| `./eval perf --demolition` | Measure 150 fixed steps at 60 Hz with ten warmup frames and no readback. Check that the structure moves. |
+| `./eval visual --hangar --film` | Audit the DA62 hangar on seed 44, with the 125× roof charge at frame 120. Use `--ticks 90` for a pre-cut frame. |
+| `./eval perf --hangar` | Measure a 1,200-frame orbit with the same fixed scene and no capture. Verify native counts, bores, wake and aircraft contact. |
+| `./eval perf --hangar --live` | Run 20 simulation seconds on the wall clock with asynchronous workers. Report 120 Hz tick debt, drain time and peak memory. |
+| `./eval perf --hangar --profile-collapse` | Profile the first 360 fixed steps. Add `--serial-aircraft` for a single-threaded aircraft contact control. |
+
+All three timed scenes use embedded desktop settings. Set `--width 1920` for
+1080p. Times include frame submission, physics and worker drains in a
+fixed-step replay. A requested 60 Hz clock does not guarantee 60 FPS.
+Recorded frames incur readback and PNG encoding. Never compare their frame
+times with a perf run. A film uses temporary PNGs and retains only the
+MP4, a small selection of frames, final capture and report under
+`output/engine/eval/`. Inspect `mining.last_blast`, `mining.demolition`,
+`mining.hangar` and `rubble_aircraft` in `report.json`. For the arch
+recording check `construction.released_cells`, `construction.peak_drop_m`
+and `construction.peak_tilt_deg`. The two fixed timing routes also write `intervals.json`. Compare mean throughput, worst frame
+and the count above 33.3 ms before the cut, over the first 60 steps
+starting at the cut, and later. The interval recorded on frame i+1
+includes work and waits after the start of frame i. GPU queues can shift
+a stall by several frames. The fixed replay waits for publication and
+audits geometry. It measures the cost of those barriers too.
 
 ## Checking a renderer or generator change
 

@@ -81,6 +81,10 @@ case "$mode" in
                 } >&2
             elif [[ $mode == waterfall ]]; then
                 echo "Earth waterfall. Reopen with ./tools/play_earth.sh waterfall --seed $seed" >&2
+            elif [[ ${FRONTIER_EARTH_DEMOLITION:-0} == hangar ]]; then
+                echo "Earth hangar. Reopen with ./tools/play_earth.sh hangar ${FRONTIER_BOMB_STRENGTH:-1} --seed $seed" >&2
+            elif [[ ${FRONTIER_EARTH_DEMOLITION:-0} == 1 ]]; then
+                echo "Earth seed $seed. Reopen with ./tools/play_earth.sh demolition ${FRONTIER_BOMB_STRENGTH:-1} --seed $seed" >&2
             elif [[ ${FRONTIER_EARTH_BOMBS:-0} == 1 ]]; then
                 echo "Earth seed $seed. Reopen with ./tools/play_earth.sh bomb ${FRONTIER_BOMB_STRENGTH:-1} --seed $seed" >&2
             else
