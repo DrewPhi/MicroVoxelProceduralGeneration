@@ -6,6 +6,14 @@ Choose your system below. Each package includes the engine, shaders and native l
 
 ### What’s new
 
+Choose **Build → DA62 hangar** or **Build → Timber lookout**. Click in the game to capture the pointer, then press **F4** outside the cockpit to fire the planted charge. The hangar roof charge is fixed at 125×. Strength changes thrown bombs and the lookout charge.
+
+Press **0** on the number row for construction. Choose a material with **1–7** and press **K** at two corners to place a wall. **8** switches between building and cutting. **U** bores into a standing or detached piece. **C** starts a copy, **K** marks each corner, and **,** or **.** rotates the stamp. Press **K** to place it.
+
+[Watch three construction and demolition films](https://drewphi.github.io/microvoxel-gallery/destruction/) · [Builder controls](https://github.com/DrewPhi/MicroVoxelProceduralGeneration/blob/6.8-changes/frontier/EARTH_68.md#build-and-demolish)
+
+### Rendering and wildlife
+
 **Adaptive sampling with integrated meadow filtering** is now the standard 6 km Earth display. It reduces shimmer over distant grass and flowers.
 
 In the launcher, choose **Wildlife → Design**. Try `green newt land group 3` for grazing newts with flexible spines, or `red adder hunter sand pack of 3` for legless hunters. Try seed `2715813613` for sand.
@@ -16,12 +24,14 @@ Press **Apply** to preview one animal. Drag to orbit, **Push** to test balance o
 
 ### Play and save
 
-Leave the seed blank for a random world or enter 0 to 4294967295. Choose **Wilderness**, **Runway** or **Wildlife**, then pick a tool and resolution. Some runways cross water on raised causeways.
+Choose **Wilderness**, **Runway**, **Wildlife** or **Build**. Where available, leave the seed blank for a random world or enter 0 to 4294967295. Some runways cross water on raised causeways.
 
 * **Expeditions** autosave on normal exit. Reopen the same seed to resume. Custom populations also require the exact exported JSON. Even formatting changes select a different slot.
 * **Other modes** start fresh. Fixed wildlife studies in the same world share a save slot. Flight has its own checkpoint.
 
-On foot, **F5** saves edits and creatures and **F9** restores them. Wait for excavation or detonation to finish before saving.
+On foot, **F5** saves edits and creatures and **F9** restores them. Wait for excavation or detonation to finish before saving. The lookout has its own checkpoint. The hangar always starts fresh and has no checkpoint. Older builds cannot load new saves containing debris pigment data.
+
+To keep a blueprint across sessions, press **Insert** while stamping. **End** cycles through 16 slots and **Home** loads a saved stamp. Saving requires an empty slot.
 
 * **Explore** with WASD. Click to capture the pointer, Esc to release, F to toggle flight and V to board a parked plane.
 * **Wildlife** uses Q to zoom, F2 to select, arrows to steer, Page Up/Down to climb or dive and F1 to release. F3 sends a walker toward the cursor.
